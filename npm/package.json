@@ -1,7 +1,7 @@
 {
   "name": "@ushawarma/stack",
-  "version": "0.2.0",
-  "description": "Reusable, agent-safe development stacks",
+  "version": "0.2.1",
+  "description": "Reusable development stacks for people and agents",
   "repository": { "type": "git", "url": "git+https://github.com/usharma123/stack.git" },
   "homepage": "https://github.com/usharma123/stack#readme",
   "bin": { "stack": "bin/stack", "stack-install-native": "bin/install-native.cjs" },

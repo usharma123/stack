@@ -72,6 +72,58 @@ function e2eFixture(stackScript) {
   return { dir, env };
 }
 
+test('the loopback HTTP fixtures serve requests without reverse DNS', async () => {
+  // Let each scenario write its real service command, then stop at compile before any downloads.
+  const { dir, env } = e2eFixture('exit 42');
+  try {
+    // Inject only into the service process. Port zero avoids a port race. Handle one queued
+    // request on the real listening socket in place of the infinite loop.
+    writeFileSync(path.join(dir, 'sitecustomize.py'), `
+import http.client, os, socket, socketserver
+def forbidden(host):
+    raise AssertionError("reverse DNS for " + host)
+socket.getfqdn = socket.gethostbyaddr = forbidden
+def serve_one(server):
+    host, port = server.socket.getsockname()
+    if host != "127.0.0.1" or (server.server_name, server.server_port) != (host, port):
+        raise AssertionError("wrong bound address")
+    client = http.client.HTTPConnection(host, port, timeout=5)
+    client.request("GET", os.environ["TEST_URL"])
+    server.handle_request()
+    response = client.getresponse()
+    if response.status != 200:
+        raise AssertionError(response.status)
+    print(response.read().decode())
+socketserver.BaseServer.serve_forever = serve_one
+`);
+    for (const [scenario, manifest, url, expected] of [
+      ['8-identity-probe', 'webid-probe-override/bundle.toml', '/identity', 'stack-test'],
+      ['11-field-regressions', 'appR/stack.toml', '/sample.txt', 'fixture'],
+      ['13-port-isolation', 'portP1/stack.toml', '/sample.txt', 'fixture'],
+      ['14-run-logs-cursor', 'appQ/stack.toml', '/say/again/2', 'again\nagain\nok'],
+    ]) {
+      const made = await run('bash', [`tests/e2e/${scenario}.sh`], {
+        env: { ...env, STACK_E2E_EXAMPLES: path.resolve('examples') }, timeout: 30000,
+      });
+      assert.equal(made.status, 42, made.stderr);
+      const file = path.join(env.STACK_E2E_WORK, manifest);
+      const cwd = path.dirname(file);
+      const service = readFileSync(file, 'utf8').match(/^run = "([^"]+)"$/m);
+      assert.ok(service, `missing service command in ${manifest}`);
+      const command = service[1].replace('{{bundle_dir}}', '.');
+      if (url === '/sample.txt') writeFileSync(path.join(cwd, 'sample.txt'), 'fixture');
+      const probe = await run('sh', ['-c', command], {
+        cwd, env: { PATH: env.PATH, PYTHONPATH: dir, PORT: '0', STACK_IDENTITY_WEB: 'stack-test', TEST_URL: url }, timeout: 15000,
+      });
+      assert.equal(probe.status, 0, `${scenario}: ${probe.stderr}`);
+      assert.equal(probe.stdout.replace(/^Serving HTTP .*\n/, ''), expected + '\n', scenario);
+      if (manifest.endsWith('bundle.toml')) assert.ok(!existsSync(path.join(cwd, '__pycache__')), 'server changed its locked bundle');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a not_ready timeout without a completed probe cannot pass the identity scenario', async () => {
   // Both warm starts, status and exec give the expected answers. Only the refused up
   // omits the probe, and its error alone cannot distinguish that from a real refusal.
@@ -225,6 +277,94 @@ esac`);
     assert.match(result.stderr, /FAIL: still running after 2s, stopped: stack run args --timeout 3 --json -q x/);
     assert.ok(Date.now() - started < 30000, 'the scenario outlived its bound');
     assert.ok(allGone(path.join(dir, 't', 'fake.pids')), 'the stalled call survived the scenario');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Only the diagnostic listing is synthetic. The harness still tracks its jobs
+// using the host's ps.
+function snapshotFixture(dir, body) {
+  const ps = execFileSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).trim();
+  writeFileSync(path.join(dir, 'bin', 'ps'), `#!/bin/sh
+if [ "$1" != -A ]; then exec "${ps}" "$@"; fi
+${body}
+`, { mode: 0o755 });
+}
+
+test.alone('scenario 16 keeps its warm-up failure and bounds a stuck ps', async () => {
+  const { dir, env } = e2eFixture(`
+    [[ "$*" == compile ]] && exit 0
+    [[ "$*" == 'run warm' ]] || exit 99
+    echo cold-start-failure >&2
+    exit 37`);
+  try {
+    snapshotFixture(dir, 'exec sleep 30');
+    const started = Date.now();
+    const result = await run('bash', ['tests/e2e/16-task-deadline.sh'], { env, timeout: 15000 });
+    assert.equal(result.status, 37, result.stderr);
+    assert.match(result.stderr, /snapshot unavailable: ps exceeded 5s/);
+    assert.equal(result.stderr.split('cold-start-failure').length - 1, 1, result.stderr);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 5000 && elapsed < 10000, `snapshot ended after ${elapsed} ms`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.alone('scenario 16 gives warm-up its own allowance and keeps stderr out of descendants', async () => {
+  const { dir, env } = e2eFixture('');
+  try {
+    snapshotFixture(dir, `echo '80000001 5 80000001 123 S Mon Jan 1 00:00:00 2024 probe'
+echo '80000002 5 80000002 123 Z Mon Jan 1 00:00:00 2024 worker'
+echo '80000003 5 80000003 123 S Mon Jan 1 00:00:00 2024 in-session'
+echo '80000004 5 80000004 0 S Mon Jan 1 00:00:00 2024 unrelated'`);
+    writeFileSync(path.join(dir, 'bin', 'stack'), `#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+tmp = Path(os.environ['STACK_E2E_TMP'])
+args = sys.argv[1:]
+def identity(fd):
+    s = os.fstat(fd)
+    return str((s.st_dev, s.st_ino))
+if args == ['compile']:
+    (tmp / 'stderr').write_text(identity(2))
+    sys.exit(0)
+original = (tmp / 'stderr').read_text()
+for fd in range(3, 64):
+    try:
+        if identity(fd) == original:
+            (tmp / 'leak').write_text(str((args, fd)))
+            sys.exit(99)
+    except OSError:
+        pass
+if args == ['run', 'warm']:
+    time.sleep(2.5)
+    sys.exit(0)
+if args == ['mcp']:
+    messages = [json.loads(line) for line in sys.stdin]
+    assert messages[-1]['params']['arguments']['timeout_secs'] == 3
+    print('{"id":2,"result":{"isError":true}}')
+    sys.exit(0)
+probe = os.environ['PROBE']
+assert args == ['run'] + (['--json'] if probe == 'json' else []) + ['--timeout', '3s', 'probe']
+base = 'deadline-' + probe
+(tmp / base).write_text('began\\nbegan-worker\\n')
+(tmp / (base+'.proc')).write_text('80000001 80000001 5 fixture\\n')
+(tmp / (base+'.worker.proc')).write_text('80000002 80000002 80000001 fixture\\n')
+print('session cleanup confirmed' if probe == 'plain' else
+    '{"error":{"code":"timed_out","details":[{"timed_out":true,"cleanup":{"status":"confirmed"}}]}}')
+sys.exit(124)
+`);
+    const result = await run('bash', ['tests/e2e/16-task-deadline.sh'], {
+      env: { ...env, STACK_E2E_CALL_SECONDS: '2', STACK_E2E_WARMUP_SECONDS: '8' }, timeout: 15000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.ok(!existsSync(path.join(dir, 't', 'leak')), 'a saved stderr descriptor reached Stack');
+    assert.match(result.stderr, /FAIL: mcp:/);
+    assert.match(result.stderr, /80000002 5 80000002 123 Z .* worker/);
+    assert.match(result.stderr, /80000003 .* in-session/);
+    assert.doesNotMatch(result.stderr, /unrelated/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -855,14 +995,26 @@ for (const [what, [hook, reported]] of Object.entries(forged)) {
   });
 }
 
-test('native shards, sent TERM, stop both shards and wait for them before exiting', async () => {
+async function stopShards(lateWriter) {
   const f = shardFixture();
-  let stderr = '';
+  let stdout = '', stderr = '';
+  let shards, drained;
   try {
-    const shards = spawn('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary],
-      { env: { ...f.env, STACK_E2E_FIXTURE_SECONDS: '60', STACK_E2E_FIXTURE_B_SECONDS: '60' }, stdio: ['ignore', 'ignore', 'pipe'] });
+    if (lateWriter) {
+      // Force the fork race: TERM has already reached this scenario's group
+      // when the new child inherits the FIFO. It has the default TERM action.
+      for (const name of SHARD_B) {
+        const scenario = path.join(f.tree, 'tests/e2e', `${name}.sh`);
+        const late = `trap 'sleep 60 & echo "$!" >"$STACK_E2E_FIXTURE_LOG.child"; echo late-writer; exit 143' TERM`;
+        writeFileSync(scenario, late + '\n' + readFileSync(scenario, 'utf8'));
+      }
+    }
+    shards = spawn('bash', [path.join(f.tree, 'tests/e2e/native-shards.sh'), f.binary],
+      { env: { ...f.env, STACK_E2E_FIXTURE_SECONDS: '60', STACK_E2E_FIXTURE_B_SECONDS: '60' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    shards.stdout.on('data', chunk => { stdout += chunk; });
     shards.stderr.on('data', chunk => { stderr += chunk; });
     const ended = new Promise(resolve => shards.on('exit', (code, signal) => resolve({ code, signal })));
+    drained = new Promise(resolve => shards.on('close', resolve));
     const running = () => f.events().filter(e => e.event === 'begin');
     for (const deadline = Date.now() + 20000; running().length < 2; await new Promise(r => setTimeout(r, 50))) {
       assert.ok(Date.now() < deadline, 'both shards never started a scenario');
@@ -874,12 +1026,20 @@ test('native shards, sent TERM, stop both shards and wait for them before exitin
     assert.equal(code, 1, `${signal} ${stderr}`);
     assert.ok(Date.now() - started < 15000, 'the stopped run outlived its grace');
     for (const pid of pids) assert.ok(!exists(pid), `scenario ${pid} outlived the run`);
+    if (lateWriter) assert.ok(allGone(`${f.env.STACK_E2E_FIXTURE_LOG}.child`), 'late FIFO writer outlived the run');
+    await drained;
+    if (lateWriter) assert.match(stdout, /^\[B\] late-writer$/m);
     assert.match(stderr, /native-shards: stopped by TERM/);
     assert.match(stderr, /kept: shared state and results/);
   } finally {
+    if (shards?.exitCode === null && shards.signalCode === null) shards.kill('SIGTERM');
+    await drained;
     f.remove(stderr);
   }
-});
+}
+
+test('native shards, sent TERM, stop both shards and wait for them before exiting', () => stopShards(false));
+test('native shards, sent TERM, drain a FIFO writer forked after the group signal', () => stopShards(true));
 
 describe('harness', { concurrency: 4 }, () => {
   for (const args of tests) nodeTest(...args);

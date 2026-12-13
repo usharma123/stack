@@ -322,11 +322,14 @@ fn a_data_record_is_confirmed_stopped_from_the_supervisor_state() {
     let dir = tempfile::tempdir().unwrap();
     let me = crate::procinfo::process(std::process::id()).unwrap();
     let state = supervisor::State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor: None,
         applied: 1,
         services: [(
             "db".to_string(),
             supervisor::Instance {
+                generation: None,
                 status: "running".into(),
                 process: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
                 group: None,
@@ -366,6 +369,7 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
     let me = crate::procinfo::process(std::process::id()).unwrap();
     let write = move |dir: &Path, status: &str, exit: Option<&str>| {
         let instance = supervisor::Instance {
+            generation: None,
             status: status.into(),
             process: None,
             group: None,
@@ -377,6 +381,8 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
             restarts: 0,
         };
         let state = supervisor::State {
+            unconfirmed_probe_groups: Vec::new(),
+            probe_groups_boot: None,
             // A live supervisor (this test), so a service without a process is a failure.
             supervisor: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
             applied: 1,
@@ -384,7 +390,11 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
             project: None,
             token: None,
         };
-        fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        // Publish like the supervisor. Truncating the live record can make the
+        // concurrent reader see no service and stop waiting for its exit.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        serde_json::to_writer(&mut tmp, &state).unwrap();
+        tmp.persist(dir.join("state.json")).unwrap();
     };
     // Reaped, not recorded yet: still `starting`, with no exit.
     write(&dir, "starting", None);
@@ -474,7 +484,7 @@ fn a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_rea
             project_dir_created: dir_created(&root),
             project_location: here.location.clone(),
             provider: Some(ProviderRecord::native(sup.clone())),
-            services: [("web".to_string(), ServiceRecord { port: 0, pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 1, started_at_ms: None, provider_id: None })].into_iter().collect(),
+            services: [("web".to_string(), ServiceRecord { uds: false, port: 0, pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 1, started_at_ms: None, provider_id: None })].into_iter().collect(),
             ..Session::default()
         };
         write_json(&index_path(&state, &root), &session).unwrap();

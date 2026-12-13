@@ -1,10 +1,16 @@
 //! `stack doctor`: check what Stack relies on before the first `up` fails on it.
 
+use crate::cow::ProbeDir;
 use crate::error::{Result, StackError};
-use crate::project::Ctx;
+use crate::project::{Ctx, Report};
+use crate::runtime::{compile::host_key, store};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+mod security;
+pub use security::{Capability, CapabilityDetails, Enforcement, Security, State};
 
 #[derive(Debug, Serialize)]
 pub struct Check {
@@ -16,28 +22,32 @@ pub struct Check {
     /// The `storage` check's findings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
+    /// Host observations only. An ok check means the report was produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<Security>,
 }
 
 /// Return all checks, also on failure so callers can report every issue at once.
 pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
-    let Ctx { root, cache, state, .. } = ctx;
+    let Ctx { root, state, .. } = ctx;
     let mut checks = vec![
         tool("git", "git", &["--version"], "install git; it fetches git+ bundles"),
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
-        writable(state),
-        storage(root, state),
-        stack_release(root),
     ];
+    let (write_check, opened) = writable(state);
+    checks.extend([write_check, storage(root, state, &opened), security::probe().check(), stack_release(root)]);
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = ctx.preview();
         if let Ok(r) = &compiled {
             for detail in crate::init::conflicts(root, r) {
-                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
+                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None, security: None });
             }
-            let store = crate::runtime::store::Store::open(r.store.clone());
-            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
-                let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
-                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
+            let store = store::Store::open(r.store.clone());
+            let secrets = crate::secrets::doctor(ctx, r, &store);
+            checks.extend(store_checks(r, &store, matches!(secrets, Some(("fnox", _)))));
+            if let Some((name, f)) = secrets {
+                let hint = f.hint.or_else(|| (!f.ok && name == "fnox").then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
+                checks.push(Check { name, ok: f.ok, detail: f.detail, hint, storage: None, security: None });
             }
         }
         checks.push(match compiled {
@@ -52,8 +62,9 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
                 ),
                 hint: None,
                 storage: None,
+                security: None,
             },
-            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None },
+            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None, security: None },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
@@ -62,6 +73,48 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
     }
     Err(StackError::new("doctor_failed", format!("{failed} check(s) failed"))
         .details(checks.iter().map(|c| serde_json::to_value(c).expect("check serializes")).collect()))
+}
+
+/// Verify every distinct entry. Only skip the fnox tool when it already got a
+/// full check for secret resolution. A service named fnox is still checked here.
+fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Vec<Check> {
+    let Some(lock) = &report.native_lock else { return Vec::new() };
+    let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None, security: None };
+    let tools = lock.tools.iter().filter(|p| !checked_fnox || p.name != crate::secrets::FNOX);
+    let mut seen = HashSet::new();
+    let mut checks = Vec::new();
+    for pin in tools.chain(&lock.services).filter(|p| !p.is_local()) {
+        let platform = host_key(pin, &report.host);
+        let tool = pin.tool.as_deref().unwrap_or(&pin.name);
+        let version = &pin.resolved;
+        // Preview already rejected an outdated lock. A recorded miss can still pass under
+        // best-effort locking, but this machine cannot install that release.
+        let Some(target) = pin.target(&platform) else {
+            checks.push(check(
+                false,
+                format!("{tool} {version} has no build for this machine ({platform})"),
+                Some("pin a release that builds for this machine and run `stack compile`"),
+            ));
+            continue;
+        };
+        let request = store::request_for(pin, target);
+        if !seen.insert(store::key(&request)) {
+            continue;
+        }
+        checks.push(match store.verify(&request) {
+            Ok(Some(_)) => check(true, format!("{tool} {version} matches its store manifest"), None),
+            Ok(None) => check(true, format!("{tool} {version} is pinned but not installed. Run `stack install` to install it"), None),
+            Err(e) => {
+                let hint = if e.code == "artifact_mismatch" {
+                    Some("inspect the path, move the damaged entry aside and run `stack install`")
+                } else {
+                    e.info().map(|info| info.hint)
+                };
+                check(false, e.message, hint)
+            }
+        });
+    }
+    checks
 }
 
 fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) -> Check {
@@ -73,6 +126,7 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             detail: String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim().to_string(),
             hint: None,
             storage: None,
+            security: None,
         },
         Ok(o) => Check {
             name,
@@ -80,8 +134,9 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             detail: format!("`{program} {}` exited with {}", args.join(" "), o.status),
             hint: Some(hint),
             storage: None,
+            security: None,
         },
-        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None },
+        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None, security: None },
     }
 }
 
@@ -116,6 +171,7 @@ fn stack_release(root: &Path) -> Check {
         detail: notes.join("; "),
         hint: warned.then_some("run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path"),
         storage: None,
+        security: None,
     }
 }
 
@@ -155,10 +211,15 @@ fn same_install(on_path: &Path, me: Option<&Path>) -> bool {
     )
 }
 
-fn writable(state: &Path) -> Check {
-    let probe = std::fs::create_dir_all(state).and_then(|_| tempfile::tempfile_in(state).map(drop));
+/// Keep the state directory open for the storage check, even when it is read-only.
+fn writable(state: &Path) -> (Check, std::io::Result<ProbeDir>) {
+    let opened = std::fs::create_dir_all(state).and_then(|()| ProbeDir::open(state));
+    let probe = match &opened {
+        Ok(dir) => dir.writable().map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
     let ok = probe.is_ok();
-    Check {
+    let check = Check {
         name: "state_dir",
         ok,
         detail: match probe {
@@ -167,7 +228,9 @@ fn writable(state: &Path) -> Check {
         },
         hint: (!ok).then_some("set STACK_STATE_DIR to a writable directory"),
         storage: None,
-    }
+        security: None,
+    };
+    (check, opened)
 }
 
 /// What the `storage` check found.
@@ -193,11 +256,9 @@ pub struct CrossVolume {
     pub data_dir: String,
 }
 
-/// Whether snapshots can clone rather than copy: the project's snapshot store probed with a
-/// clone of a tiny file (see [`crate::cow::probe`]), and each data directory `up`
-/// recorded for this checkout compared by device with the snapshot store, since no clone
-/// crosses volumes. Advisory: never a failure, and `unknown` for what cannot be read.
-fn storage(root: &Path, state: &Path) -> Check {
+/// Check clone support at the snapshot store and compare its device with each
+/// recorded data directory. This check is advisory, including on a probe error.
+fn storage(root: &Path, state: &Path, opened: &std::io::Result<ProbeDir>) -> Check {
     let canonical = root.canonicalize().ok();
     let dirs: Vec<(String, PathBuf, Option<u64>)> = crate::datadirs::entries(state)
         .unwrap_or_default()
@@ -209,21 +270,20 @@ fn storage(root: &Path, state: &Path) -> Check {
             (e.service, dir, dev)
         })
         .collect();
-    // The store may not exist yet: the nearest directory it will be made in, never one above
-    // the state directory (nothing is written outside it).
+    // Only a missing component lets us try the parent. A dangling link, a file
+    // or an unreadable entry at the store must not give a result for its parent.
     let store = crate::snapshot::store_dir(state, root);
-    let Some(probed) = store.ancestors().take_while(|p| p.starts_with(state)).find(|p| p.is_dir()) else {
-        return storage_check(&store, crate::cow::Support::Unknown(format!("{} does not exist", state.display())), None, &dirs);
+    let probed = store.ancestors()
+        .take_while(|p| p.starts_with(state))
+        .find(|p| !p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+        .unwrap_or(&store);
+    let result = match opened {
+        Ok(dir) => dir.probe_inside(probed).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
-    // A link on the way (`snapshots` pointing elsewhere) would take the probe's scratch files
-    // out of the state directory: the directory is probed only where it really is inside it.
-    match (state.canonicalize(), probed.canonicalize()) {
-        (Ok(inside), Ok(real)) if real.starts_with(&inside) => storage_check(probed, crate::cow::probe(&real), device(&real), &dirs),
-        (Ok(_), Ok(real)) => {
-            let why = format!("it is a link to {}, outside the state directory, and is not probed", real.display());
-            storage_check(probed, crate::cow::Support::Unknown(why), None, &dirs)
-        }
-        (Err(e), _) | (_, Err(e)) => storage_check(probed, crate::cow::Support::Unknown(e.to_string()), None, &dirs),
+    match result {
+        Ok((support, dev)) => storage_check(probed, support, Some(dev), &dirs),
+        Err(why) => storage_check(probed, crate::cow::Support::Unknown(why), None, &dirs),
     }
 }
 
@@ -236,8 +296,8 @@ fn device(path: &Path) -> Option<u64> {
 fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<u64>, dirs: &[(String, PathBuf, Option<u64>)]) -> Check {
     use crate::cow::Support;
     let (cow, clone, mut notes) = match support {
-        Support::Yes(how) => ("yes", Some(how), vec![format!("snapshot store {} clones copy-on-write ({how})", probed.display())]),
-        Support::No(why) => ("no", None, vec![format!("warning: snapshot store {} cannot clone copy-on-write ({why}); snapshots there are full copies", probed.display())]),
+        Support::Yes(how) => ("yes", Some(how), vec![format!("snapshot store {} supports copy-on-write cloning ({how})", probed.display())]),
+        Support::No(why) => ("no", None, vec![format!("warning: snapshot store {} cannot clone copy-on-write ({why}); snapshots there use file copies", probed.display())]),
         Support::Unknown(why) => ("unknown", None, vec![format!("copy-on-write at snapshot store {} unknown: {why}", probed.display())]),
     };
     let cross_volume: Vec<CrossVolume> = dirs
@@ -246,7 +306,7 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
         .map(|(service, dir, _)| CrossVolume { service: service.clone(), data_dir: dir.display().to_string() })
         .collect();
     for c in &cross_volume {
-        notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots are full copies", c.service, c.data_dir));
+        notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots use file copies", c.service, c.data_dir));
     }
     let warned = cow == "no" || !cross_volume.is_empty();
     Check {
@@ -255,12 +315,17 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
         detail: notes.join("; "),
         hint: warned.then_some("keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying"),
         storage: Some(Storage { cow, clone, probed: probed.display().to_string(), cross_volume }),
+        security: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn storage(root: &Path, state: &Path) -> Check {
+        super::storage(root, state, &ProbeDir::open(state))
+    }
 
     #[test]
     fn the_lock_writer_is_read_whatever_the_lock_version() {
@@ -363,8 +428,7 @@ mod tests {
         // The first directory under the state directory on the way to the store.
         let link = store.ancestors().find(|p| p.parent() == Some(state.as_path())).unwrap();
         std::os::unix::fs::symlink(&outside, link).unwrap();
-        // A watcher would see the probe's scratch directory come and go; a read-only target
-        // refuses it, and so tells a probe that was tried from one that was not.
+        // Containment must be checked before probing access to the destination.
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
         let c = storage(&root, &state);
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
@@ -380,6 +444,92 @@ mod tests {
         let c = storage(&root, &alias);
         assert!(!c.detail.contains("outside the state directory"), "{}", c.detail);
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0, "the probe cleaned up");
+    }
+
+    #[test]
+    fn replacing_the_state_path_between_checks_cannot_redirect_storage() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let (check, opened) = writable(&state);
+        assert!(check.ok, "{check:?}");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("snapshots")).unwrap();
+        fs::rename(&state, tmp.path().join("held")).unwrap();
+        std::os::unix::fs::symlink(&outside, &state).unwrap();
+        let c = super::storage(tmp.path(), &state, &opened);
+        assert!(c.ok && c.detail.contains("outside the state directory"), "{c:?}");
+        assert_eq!(c.storage.unwrap().cow, "unknown");
+        assert_eq!(fs::read_dir(outside.join("snapshots")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_write_check_matches_actual_access_and_storage_stays_advisory() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+        let (write, opened) = writable(&state);
+        let c = super::storage(tmp.path(), &state, &opened);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        // Root and some shared filesystems can write through a read-only mode.
+        let can_write = fs::File::create_new(state.join("fixture")).is_ok();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(opened.is_ok(), "{write:?}");
+        assert_eq!(write.ok, can_write, "{write:?}");
+        assert!(c.ok, "{c:?}");
+        if !can_write {
+            assert!(c.hint.is_none(), "{c:?}");
+            assert_eq!(c.storage.unwrap().cow, "unknown");
+        }
+    }
+
+    #[test]
+    fn a_store_alias_inside_state_and_search_only_ancestors_work() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let store = crate::snapshot::store_dir(&state, tmp.path());
+        let other = state.join("other");
+        let real = other.join(store.file_name().unwrap());
+        fs::create_dir_all(&real).unwrap();
+        symlink(&other, store.parent().unwrap()).unwrap();
+        let expected = storage(tmp.path(), &state);
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o311)).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o111)).unwrap();
+        let c = storage(tmp.path(), &state);
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(c.detail, expected.detail);
+        let found = c.storage.unwrap();
+        assert_eq!(found.probed, store.display().to_string());
+        #[cfg(target_os = "macos")]
+        assert_eq!(found.clone, Some("clonefile"));
+    }
+
+    #[test]
+    fn an_invalid_store_is_not_probed_as_its_parent() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let store = crate::snapshot::store_dir(&state, tmp.path());
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing", &store).unwrap();
+        let check = || {
+            let c = storage(tmp.path(), &state);
+            assert!(c.ok, "{c:?}");
+            let found = c.storage.unwrap();
+            assert_eq!(found.cow, "unknown");
+            assert_eq!(found.probed, store.display().to_string());
+        };
+        check();
+        fs::remove_file(&store).unwrap();
+        fs::write(&store, b"keep").unwrap();
+        check();
+        assert_eq!(fs::read(&store).unwrap(), b"keep");
     }
 
     /// A path that is not UTF-8 is a valid directory name on Linux and an error (`EILSEQ`) on
@@ -399,7 +549,7 @@ mod tests {
         // The real checks, on a state directory with such a name: made or refused, never a panic.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
-        for c in [writable(&state), storage(dir.path(), &state)] {
+        for c in [writable(&state).0, storage(dir.path(), &state)] {
             serde_json::to_value(&c).unwrap_or_else(|e| panic!("{}: {e}", c.name));
         }
         let ctx = Ctx { root: dir.path().to_owned(), cache: dir.path().join("cache"), state, data: dir.path().join("data") };

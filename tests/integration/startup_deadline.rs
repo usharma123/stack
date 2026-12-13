@@ -5,14 +5,14 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 use tempfile::TempDir;
 
-use crate::native;
+use crate::{child, native};
 
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 /// A project in a directory of its own, run with every state, cache and config location inside
 /// it and no provider on PATH.
@@ -63,23 +63,18 @@ impl Project {
         command
     }
 
-    /// Run `calls` through one MCP server; returns each call's result and how long it all took.
-    fn mcp(&self, mut command: Command, calls: &[(&str, Value)]) -> (Vec<Value>, Duration) {
+    /// Run `calls` through one MCP server; returns each call's result.
+    fn mcp(&self, mut command: Command, calls: &[(&str, Value)]) -> Vec<Value> {
         let mut input = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}).to_string() + "\n";
         for (i, (name, args)) in calls.iter().enumerate() {
             let mut args = args.clone();
             args["dir"] = json!(self.path("app"));
             input += &format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}}));
         }
-        let start = Instant::now();
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        let took = start.elapsed();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = child::output(&mut command, Some(&input), WATCHDOG).unwrap();
+        assert!(out.status.success(), "MCP exited ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
         let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let results = (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone()).collect();
-        (results, took)
+        (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"].clone()).collect()
     }
 
     /// Every file anything wrote outside the project's own sources.
@@ -110,13 +105,13 @@ fn a_timeout_too_long_to_track_is_refused_before_any_work() {
     let project = Project::new("", None);
     let max = u64::MAX.to_string();
     for args in [&["up", "--timeout", &format!("{max}s")][..], &["restart", "--timeout", &max]] {
-        let out = project.command(&[&["--json"][..], args].concat()).output().unwrap();
+        let out = child::output(&mut project.command(&[&["--json"][..], args].concat()), None, WATCHDOG).unwrap();
         assert!(!out.status.success() && out.status.code() != Some(124), "{args:?}");
         let error = &json_result(&out)["error"];
         assert_eq!(error["code"], "usage", "{args:?}: {error}");
         assert_eq!(error["message"], format!("a startup timeout of {max}s is too long"), "{error}");
     }
-    let (results, _) = project.mcp(
+    let results = project.mcp(
         project.command(&["mcp"]),
         &[
             ("stack_up", json!({ "timeout_secs": u64::MAX })),
@@ -131,28 +126,36 @@ fn a_timeout_too_long_to_track_is_refused_before_any_work() {
     assert_eq!(project.written(), Vec::<PathBuf>::new());
 }
 
-/// Makes the system resolver stall for `STALLED_HOST`: each lookup of it is noted in
-/// `STALL_MARKER` and answered only after `STALL_SECS`, with a temporary failure.
+/// Never answer the lookup. Arm a kernel timer *in the child, at the lookup*.
+/// Starting the binary and scheduling the test to collect it are outside that
+/// window. An ignored startup timeout cannot pass by eventually timing out at
+/// the registry's separate 30 s limit, even if the test wakes up much later.
 const STALLING_RESOLVER: &str = r#"
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <netdb.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-static int stall(const char *node) {
+static void stall(const char *node) {
     const char *host = getenv("STALLED_HOST");
-    if (!node || !host || strcmp(node, host) != 0) return 0;
+    if (!node || !host || strcmp(node, host) != 0) return;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    if (signal(SIGALRM, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &mask, NULL)) _exit(86);
+    alarm(atoi(getenv("LOOKUP_LIMIT")));
     int fd = open(getenv("STALL_MARKER"), O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0) { write(fd, "lookup\n", 7); close(fd); }
-    sleep(atoi(getenv("STALL_SECS")));
-    return 1;
+    for (;;) pause();
 }
 
 #ifdef __APPLE__
 static int stalling_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    if (stall(node)) return EAI_AGAIN;
+    stall(node);
     return getaddrinfo(node, service, hints, res);
 }
 __attribute__((used)) static struct { const void *replacement; const void *replacee; } interpose
@@ -160,7 +163,7 @@ __attribute__((used)) static struct { const void *replacement; const void *repla
 #else
 #include <dlfcn.h>
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
-    if (stall(node)) return EAI_AGAIN;
+    stall(node);
     int (*real)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = dlsym(RTLD_NEXT, "getaddrinfo");
     return real(node, service, hints, res);
 }
@@ -168,10 +171,9 @@ int getaddrinfo(const char *node, const char *service, const struct addrinfo *hi
 "#;
 
 const STALLED_HOST: &str = "stalled-registry.invalid";
-const STALL_SECS: u64 = 8;
 
 /// `command` with the system resolver stalling for STALLED_HOST.
-fn with_stalled_resolver(project: &Project, mut command: Command) -> Command {
+fn with_stalled_resolver(project: &Project, mut command: Command, lookup_limit: u32) -> Command {
     let source = project.path("stall.c");
     fs::write(&source, STALLING_RESOLVER).unwrap();
     let (library, flags, preload) = if cfg!(target_os = "macos") {
@@ -180,14 +182,14 @@ fn with_stalled_resolver(project: &Project, mut command: Command) -> Command {
         (project.path("stall.so"), &["-shared", "-fPIC"][..], "LD_PRELOAD")
     };
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let built = Command::new(&cc).args(flags).arg("-o").arg(&library).arg(&source).arg("-ldl").output();
+    let built = child::output(Command::new(&cc).args(flags).arg("-o").arg(&library).arg(&source).arg("-ldl"), None, WATCHDOG);
     let built = built.unwrap_or_else(|e| panic!("this test needs a C compiler ({cc}): {e}"));
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     command
         .env(preload, &library)
         .env("STALLED_HOST", STALLED_HOST)
         .env("STALL_MARKER", project.path("lookups"))
-        .env("STALL_SECS", STALL_SECS.to_string());
+        .env("LOOKUP_LIMIT", lookup_limit.to_string());
     command
 }
 
@@ -210,32 +212,10 @@ fn lookups(project: &Project) -> usize {
 #[test]
 fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() {
     let project = stalled_registry_project();
-    // Built first: compiling the stalling resolver is no part of what is timed.
-    let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]));
-    // Output goes to files and the wait is bounded, so a `stack` that never ended is killed,
-    // reaped and reported instead of holding the test.
-    let (out_file, err_file) = (project.path("up.out"), project.path("up.err"));
-    command.stdin(Stdio::null()).stdout(fs::File::create(&out_file).unwrap()).stderr(fs::File::create(&err_file).unwrap());
-    let start = Instant::now();
-    let mut child = command.spawn().unwrap();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if start.elapsed() >= Duration::from_secs(20) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("`stack up --timeout 1s` did not end within 20 s; killed\nstderr:\n{}", fs::read_to_string(&err_file).unwrap_or_default());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    let took = start.elapsed();
-    let out = Output { status, stdout: fs::read(&out_file).unwrap(), stderr: fs::read(&err_file).unwrap() };
+    let mut command = with_stalled_resolver(&project, project.command(&["--json", "up", "--timeout", "1s"]), 6);
+    let out = child::output(&mut command, None, WATCHDOG).unwrap();
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // The lookup itself would have taken STALL_SECS. The bound leaves a loaded machine room to
-    // start the process: correct runs have taken just over four seconds there.
-    assert!(took < Duration::from_secs(6), "{took:?}");
-    assert_eq!(out.status.code(), Some(124));
+    assert_eq!(out.status.code(), Some(124), "up exited ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
     assert_eq!(error["message"], "`stack up` did not finish within 1s");
@@ -248,15 +228,14 @@ fn a_registry_host_the_resolver_never_answers_cannot_hold_up_past_its_timeout() 
 #[test]
 fn mcp_up_against_a_registry_host_the_resolver_never_answers_ends_at_its_timeout() {
     let project = stalled_registry_project();
-    let command = with_stalled_resolver(&project, project.command(&["mcp"]));
-    let (results, took) = project.mcp(command, &[("stack_up", json!({ "timeout_secs": 1 })), ("stack_gc", json!({}))]);
+    let command = with_stalled_resolver(&project, project.command(&["mcp"]), 5);
+    let results = project.mcp(command, &[("stack_up", json!({ "timeout_secs": 1 })), ("stack_gc", json!({}))]);
     assert_eq!(lookups(&project), 1, "registry host lookups");
-    // Both calls were answered, and the server exited, before one lookup would have finished.
-    assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(results[0]["isError"], true, "{}", results[0]);
     let error = &results[0]["structuredContent"]["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
     assert_eq!(error["message"], "`stack up` did not finish within 1s");
     assert_eq!(error["details"][0]["cause"]["code"], "oci_unreachable", "{error}");
+    assert!(error["details"][0]["cause"]["message"].as_str().unwrap().contains("did not finish in time"), "{error}");
     assert_eq!(results[1]["isError"], false, "{}", results[1]);
 }

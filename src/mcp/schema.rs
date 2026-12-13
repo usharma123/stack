@@ -1,5 +1,5 @@
 //! The schemas sent by tools/list and used to validate tools/call.
-use super::Profile;
+use super::{Policy, Profile};
 use crate::error::{Result, StackError};
 use crate::session;
 use serde_json::{json, Value};
@@ -102,7 +102,7 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             let known: Vec<&str> = properties.keys().map(String::as_str).collect();
             let hint = match closest(key, &known) {
                 _ if name == "stack_run" && key.starts_with("secret") => {
-                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec with secrets".to_string()
+                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
                 }
                 _ if name == "stack_run" && (key.starts_with("require") || key == "services") => {
                     "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
@@ -112,11 +112,13 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             };
             return Err(usage(format!("unknown argument `{key}`")).hint(hint));
         };
-        // A malformed secret name is the same `invalid_secret` the CLI's `--secret` reports.
-        if key == "secrets" {
-            if let Some(names) = value.as_array().and_then(|items| items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
-                crate::secrets::malformed(&names)?;
-            }
+        // The generic array diagnostic quotes an offending item. Don't repeat a
+        // malformed grant (for example an object containing a pasted value).
+        if key == "secrets" && !value.is_null() {
+            let names = value.as_array().and_then(|items| {
+                items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()
+            }).ok_or_else(|| usage("`secrets` must be an array of variable names".to_string()))?;
+            crate::secrets::malformed(&names)?;
         }
         if !value.is_null() {
             check_value(value, property).map_err(|why| {
@@ -278,8 +280,23 @@ pub(super) fn definition(name: &str) -> Option<&'static Value> {
     TOOLS.iter().find(|t| t["name"] == name)
 }
 
-pub(super) fn tools_for(profile: Profile) -> Value {
-    let mut tools: Vec<_> = TOOLS.iter().filter(|t| profile.offers(t["name"].as_str().unwrap())).cloned().collect();
+pub(super) fn tools_for(profile: Profile, policy: &Policy) -> Value {
+    let mut tools = Vec::new();
+    for template in TOOLS.iter() {
+        let name = template["name"].as_str().unwrap();
+        if !profile.offers(name) || !policy.allows(name) {
+            continue;
+        }
+        let mut tool = template.clone();
+        let props = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+        for key in policy.excluded_args(name) {
+            props.remove(*key);
+        }
+        if policy.scope.is_some() && name == "stack_down" {
+            props["purge"]["description"] = json!("Delete this checkout's service data");
+        }
+        tools.push(tool);
+    }
     if profile == Profile::Full {
         let schema = output_schema();
         for tool in &mut tools {
@@ -306,10 +323,11 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session; timeout excludes time queued behind other calls. Cut short, the session is swept; timed_out after start has error.details[0].cleanup, exec_failed if recorded; a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
+const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. If cut short, the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
+    props["clean_env"] = json!({ "type": "boolean", "description": "Limit inherited env" });
     props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
     props["ttl"] = json!({ "type": "string", "description": "Lease with up, e.g. 30m" });
 }
@@ -319,7 +337,7 @@ fn tool_definitions() -> Vec<Value> {
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
         "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
         "require_all": { "type": "boolean", "description": "Require all services" },
-        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL)" },
+        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox only, no built-in keys (redacted)" },
         "timeout_secs": seconds_schema(),
         "timeout": duration_schema(),
         "install": { "type": "boolean", "description": "Install missing pins" }
@@ -406,7 +424,7 @@ fn tool_definitions() -> Vec<Value> {
                 "cursor": { "type": "string", "description": "A result's cursor: only newer output (\"\" to begin)" }
             }), "Read", false), &[])),
         tool("stack_env", annotations("Command env", true, None, true, false),
-            "Get stack_exec env for unwrapped tools.",
+            "Env for unwrapped tools. Omits managed passwords.",
             schema(json!({}), &[])),
         tool("stack_status", annotations("Check services", true, None, true, false),
             "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",

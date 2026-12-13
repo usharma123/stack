@@ -8,7 +8,7 @@
 //! a call waits without a thread while its checkout is busy or every worker is, and once
 //! [`MAX_WAITING`] calls wait, a new one is refused at once with a JSON-RPC error saying to retry.
 //! A waiting call can be cancelled; it never runs and is not answered. When input ends, every
-//! call already accepted still runs and is answered. Input is read a line (one message) at a
+//! accepted call can finish unless cancelled or interrupted by shutdown. Input is read a line (one message) at a
 //! time, at most [`MAX_FRAME`] bytes of it: a longer line is skipped to its end and answered with
 //! an `invalid request` error (id `null`), nothing else changing. At most [`MAX_PENDING_FRAMES`]
 //! lines read wait to be handled; the reader waits past that (the client's writes then block),
@@ -88,7 +88,13 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
-    serve_with(input, output, Arc::new(move |params, target| call_at(profile, params, target)), profile, policy)
+    // The dispatcher can still end signal shutdown if any worker, heartbeat
+    // or the server loop itself is blocked in Out::send. Ordinary EOF drains
+    // accepted calls without starting a shutdown clock.
+    #[cfg(unix)]
+    crate::process::start_mcp_shutdown()?;
+    let admission = policy.clone();
+    serve_with(input, output, Arc::new(move |params, target| call_at(profile, &admission, params, target)), profile, policy)
 }
 
 fn serve_with(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, caller: Caller, profile: Profile, policy: Policy) -> std::io::Result<()> {
@@ -110,7 +116,7 @@ fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Se
     let result = loop {
         // A signal that would have ended the server was passed on to the command a call ran
         // instead: nothing more starts, and the server ends as the signal asked once the calls
-        // in flight are answered.
+        // in flight are answered or the dispatcher's deadline expires.
         if server.stopping() {
             server.drop_waiting();
             break Ok(());
@@ -312,6 +318,7 @@ enum Roots {
     /// Asked for (or about to be); calls that need them wait. `since` starts [`ROOTS_WAIT`].
     Pending { since: Instant, asked: Option<String> },
     Known(Vec<PathBuf>),
+    Failed,
 }
 
 struct Server {
@@ -451,13 +458,13 @@ impl Server {
                     "protocolVersion": self.version,
                     "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false }, "logging": {} },
                     "serverInfo": { "name": "stack", "title": "Stack", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": self.profile.instructions(),
+                    "instructions": self.profile.instructions(&self.policy),
                 }));
             }
             "ping" => reply.ok(&id, json!({})),
             "tools/list" => {
                 let mut list = json!({});
-                list["tools"] = tools_for(self.profile);
+                list["tools"] = tools_for(self.profile, &self.policy);
                 reply.ok(&id, list);
             }
             "resources/list" => reply.ok(&id, json!({ "resources": [{
@@ -485,7 +492,7 @@ impl Server {
                         "data": { "retryable": true, "running": self.running, "waiting": MAX_WAITING } } }));
                 }
                 // Calls after a held one are held too, so calls on one checkout keep their order.
-                if matches!(self.roots, Roots::Pending { .. }) && (needs_roots(self.profile, params) || !self.deferred.is_empty()) {
+                if matches!(self.roots, Roots::Pending { .. }) && (needs_roots(self.profile, &self.policy, params) || !self.deferred.is_empty()) {
                     self.ask_roots_once();
                     self.deferred.push_back((message, reply));
                 } else {
@@ -522,10 +529,15 @@ impl Server {
         if let Some(error) = message.get("error") {
             return self.roots_failed(&format!("the client answered roots/list with an error: {error}"));
         }
-        let roots = message["result"]["roots"].as_array().cloned().unwrap_or_default();
+        let Some(roots) = message["result"]["roots"].as_array() else {
+            return self.roots_failed("invalid roots/list response");
+        };
         // A root that is not a local directory names no checkout.
         let paths: Vec<PathBuf> = roots.iter().filter_map(|r| r["uri"].as_str().and_then(file_uri_path)).collect();
         if paths.len() < roots.len() {
+            if self.policy.scope.is_some() {
+                return self.roots_failed("unusable client root in scoped server");
+            }
             self.log(3, json!({ "message": "ignored client roots that are not file:// URIs", "roots": roots }));
         }
         self.roots = Roots::Known(paths);
@@ -557,7 +569,7 @@ impl Server {
     fn roots_failed(&mut self, why: &str) {
         if matches!(self.roots, Roots::Pending { .. }) {
             self.log(3, json!({ "message": format!("{why}; calls must pass `dir`") }));
-            self.roots = Roots::Known(Vec::new());
+            self.roots = Roots::Failed;
         }
         self.run_deferred();
     }
@@ -615,10 +627,13 @@ impl Server {
     /// cancelled init must not send the call to an enclosing project's services.
     fn target(&self, params: &Value) -> Target {
         let roots = match &self.roots {
+            Roots::Failed if self.policy.scope.is_some() && needs_roots(self.profile, &self.policy, params) => {
+                return Err(crate::error::StackError::new("scope_denied", "client roots unavailable, pass an explicit `dir`"));
+            }
             Roots::Known(roots) => Some(roots.as_slice()),
-            Roots::Unsupported | Roots::Pending { .. } => None,
+            Roots::Failed | Roots::Unsupported | Roots::Pending { .. } => None,
         };
-        let Some(mut d) = resolve_call(self.profile, self.policy, params, roots)? else { return Ok(None) };
+        let Some(mut d) = resolve_call(self.profile, &self.policy, params, roots)? else { return Ok(None) };
         if d.from != d.stop {
             let running = self.busy.iter().filter_map(|(path, init)| init.then_some(path));
             let queued = self.waiting.iter().filter(|w| w.message["params"]["name"] == "stack_init").filter_map(Waiting::project);

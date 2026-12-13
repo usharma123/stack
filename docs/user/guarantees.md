@@ -5,21 +5,18 @@ differs.
 
 ## Scope
 
-- **Generally available presets: Postgres and Redis.** Locked to an exact release, started by
-  Stack's supervisor on loopback, verified before every command to be this checkout's own server
-  (over the app's `DATABASE_URL` or `REDIS_URL`, by the data directory it reports), and covered
-  by init tasks, snapshots and `down --purge`.
-- **Experimental presets: CockroachDB, NATS and SpiceDB.** They are locked, started and given
-  their extra ports like the others, but are checked for liveness only (unless the project adds
-  an [identity probe](identity-probes.md)), are not covered by snapshots, and run in development
-  modes: CockroachDB `--insecure`, SpiceDB with a fixed development preshared key and an
-  in-memory datastore (its data does not survive a restart). Their arguments, readiness checks
-  and variables may change in any release. NATS's and SpiceDB's readiness checks are an HTTP
-  request Stack makes itself, so they need no `curl`: each passes once Stack has read, within
-  five seconds, a response from the server's health endpoint on loopback with a success status
-  (below 400; a redirect is not followed) and its body to the end, with no proxy used. A
-  response Stack cannot read, such as one with an oversized header or a body it cannot
-  decode, does not pass.
+- **Postgres and Redis** are generally available. Stack locks an exact release, starts
+  the server on loopback by default or on a private Unix socket on request, and checks the
+  server's reported data directory before each command. Both presets support init tasks,
+  snapshots and `down --purge`.
+- **Experimental presets** include CockroachDB, Mailpit, Meilisearch, NATS, Qdrant, SpiceDB
+  and Temporal. Stack locks and starts them, reserves their [application ports](commands.md#endpoints)
+  and checks liveness. Instance verification requires an [identity probe](identity-probes.md).
+  Snapshots exclude them. Their arguments, readiness checks and variables may change in any
+  release. SpiceDB's in-memory datastore does not survive a restart.
+  For HTTP readiness Stack sends a direct loopback request without `curl`, proxies or redirects.
+  The response must have a status below 400 and Stack must finish reading its body within five
+  seconds. A response it cannot read, such as one with an oversized header, fails the check.
 - **Services of your own** (`run = ...`) are checked for liveness only unless they declare an
   identity probe, and labelled that way.
 - **Platforms.** macOS 13+ and Linux on x64 and arm64; Windows is not supported. Where a
@@ -50,24 +47,31 @@ differs.
   build on any listed platform an error at compile time. See [artifact
   checksums](commands.md#artifact-checksums).
 - **Installed tools are read-only.** Each store entry is sealed before it appears (directories
-  and executables `0o555`, other files `0o444`) and carries a manifest of every file. A command
-  runs only from a sealed entry, and an entry is never changed in place: one found unsealed is
-  refused, and `stack doctor` (for fnox) and an install over an existing entry compare it with
-  its manifest. `stack gc` removes an entry no checkout's lock references once it has gone
-  unused for 14 days.
+  and executables `0o555`, other files `0o444`) and carries a manifest of every file. Stack never
+  changes an entry in place. Commands check the receipt and refuse an unsealed entry.
+  `stack doctor` and `stack install` also compare the installed files with their manifests for
+  the tools and presets the project pins for this machine. `stack gc` removes an entry no
+  checkout's lock references once it has gone unused for 14 days.
 - **Conflicts are never silent.** If two layers set the same key differently, `compile` fails
   and lists every conflict. Only `[override.*]` resolves one, and the output says what it
   replaced.
-- **Each checkout gets its own ports.** Ports come from a machine-wide registry (20000-29999,
-  never a service's default) and stay the same across restarts. They stay clear of the ports
-  the system gives outgoing connections, which could otherwise keep a stopped service from
-  starting again; a port an earlier version assigned there is replaced. Bundles cannot pin ports.
-  A preset's further ports (the HTTP, monitoring and metrics ports of CockroachDB, NATS and
-  SpiceDB) are reserved per checkout the same way, so their readiness checks reach this
-  checkout's server.
-- **A command never reaches the wrong instance.** Before every `exec` and `run`, each service is
-  checked live. Postgres and Redis are confirmed, over the app's own `DATABASE_URL` and
-  `REDIS_URL`, to be this checkout's server. Other services can add an [identity
+- **Checkouts sharing a state directory get distinct ports.** Stack records assignments in
+  `$STACK_STATE_DIR/ports.json`. A reservation does not hold a socket open. Two checkouts
+  using different state directories can reserve the same port before either starts. If
+  another checkout is listening when [`up`](commands.md#up) checks the port, plain `up`
+  reports `port_conflict` and leaves both the listener and the assignment alone.
+  A program that binds after the check can still cause startup to fail.
+  Stack automatically assigns ports from 20000-29999 and keeps them across restarts.
+  It avoids service defaults and the system's range for outgoing connections, which could
+  keep a stopped service from starting again. It replaces automatic assignments from an
+  earlier version that fall in that range. Bundles cannot pin ports.
+  Stack reserves additional HTTP, gRPC, UI, monitoring and metrics ports per checkout the
+  same way. Temporal also allocates ephemeral loopback ports for its internal services.
+- **Stack checks connections before each command.** Before `exec` and `run`, Stack checks
+  PostgreSQL and Valkey using the app's URLs in legacy mode. With
+  [authenticated endpoints](local-endpoints.md), it checks the process and generation,
+  authenticates directly, then compares the server's data directory with the checkout's.
+  A service can change after this check. Other services can add an [identity
   probe](identity-probes.md); without one they are checked for liveness only, and labelled
   that way. The address of a service that fails is replaced with `unverified.stack.invalid`, so
   an app that falls back to `localhost` fails loudly. `--require` refuses to run instead, as
@@ -122,8 +126,8 @@ the lease is kept and `owner_unknown` says
 - **A command cut short sweeps its session and reports whether cleanup was confirmed.** `exec` and
   `run` with `--timeout`, `--json` (even without `--timeout`) or over MCP start the command in a
   session of its own, so it has no controlling terminal (opening `/dev/tty` fails with `ENXIO`,
-  and stdin is `/dev/null`; plain `exec`/`run --timeout` still inherits stdout and stderr even
-  when they are TTYs). When the deadline passes, the call is cancelled before the retirement
+  and stdin is `/dev/null`). Plain `exec` and `run --timeout` inherit stdout and stderr unless
+  Stack supplies [managed passwords](local-endpoints.md), when it filters both through pipes. When the deadline passes, the call is cancelled before the retirement
   decision closes, a forwarded `SIGTERM`/`SIGINT`/`SIGHUP` interrupts the command (even if the
   wrapper exits promptly on the first signal), or the grace after a forwarded signal ends, Stack
   kills the command's primary process group while the direct child stays waitable and then sweeps
@@ -159,21 +163,20 @@ the lease is kept and `owner_unknown` says
   attempt reaping on inspection errors). When `SIGTERM`/`SIGINT`/`SIGHUP` arrives while an
   eligible user command overlaps one of Stack's own non-passing provider commands (such as
   `stack_doctor` alongside `stack_exec` over MCP), Stack closes new command admissions and defers
-  its default termination action for a cooperative 17-second retirement wait (starting when the
-  dispatcher claims deferred shutdown) until eligible active user commands finish retiring and
-  sweeping their sessions, while keeping signal dispatch active for subsequent signals.
-  Unconfirmed cleanup reports from retiring user commands are preserved through each command's
-  signal-arrival boundary (identified by command name and PID), written best-effort to stderr
-  outside the process registry within a bounded portion of that 17-second limit (skipped
-  immediately if the bounded writer thread cannot start so a blocked stderr pipe cannot hang
-  shutdown), and CLI and MCP return paths yield to the deferred-shutdown owner so Stack terminates
-  with the original signal rather than exiting normally — or exits with `128 + signal` without a
-  stdio flush if raising the default signal returns (for example as Linux PID 1); if the process
-  registry cannot be snapshotted before the cooperative retirement wait expires, Stack attempts a
-  best-effort generic unconfirmed-cleanup warning to stderr instead of per-command details before
-  terminating.
-  Attached
-  terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
+  its default termination action while eligible user commands retire and sweep their sessions.
+  Signal dispatch stays active. One cooperative 17-second budget starts when the dispatcher reads
+  the first report or a returning caller first sees it pending, whichever comes first. It covers
+  registry access, forwarding, retirement, the exit path and up to 500 ms for diagnostics.
+  Later signals do not restart the clock. The dispatcher and exit fallback request at most
+  10 ms per timed wait. Scheduling, a system call in progress and one final wait can delay exit.
+
+  Stack preserves unconfirmed cleanup reports through each command's signal-arrival boundary.
+  It attempts to write the command name, PID and details to stderr outside the registry.
+  If the registry stays busy, even on the first signal, Stack attempts a generic warning
+  instead. If time runs out or the writer cannot start, the warning may be missing. Stack
+  terminates with the original signal. If raising it returns (for example as Linux PID 1),
+  Stack exits with `128 + signal` without flushing stdio.
+  Attached terminal commands that do not accept forwarded `SIGINT`/`SIGHUP` never claim deferred shutdown
   for those signals and take Stack's immediate default action. When an explicit MCP
   `notifications/cancelled` discards a call result whose session cleanup was unconfirmed and
   deferred shutdown did not take ownership of that command's report, Stack still sends no JSON-RPC
@@ -181,27 +184,51 @@ the lease is kept and `owner_unknown` says
   writer runs at a time, and additional warnings while that writer is occupied (or if its thread
   cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
   accumulating blocked threads.
-  Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
-  stdout/MCP responses assume writable output streams; a closed stderr does not change the exit
-  status of a plain `exec` or `run` (124 on timeout, the command's code otherwise) or of a
-  reported error, though a full stderr pipe can still block its diagnostics.
+  `stack mcp` installs signal handling before accepting requests, including when it runs as
+  Linux PID 1. Signals inherited as ignored stay ignored. When a signal reaches only user
+  commands, the server allows running calls to reply within the same 17-second budget.
+  It exits with `128 + signal`, even if a client has stopped draining output. A reply can
+  be incomplete or missing. Closing input alone starts no shutdown timer.
+
+  Stack waits up to two seconds in total per process for its other stderr diagnostics,
+  including argument errors and progress. It can abandon a blocked writer at exit and
+  skips further diagnostics once that budget runs out. A closed or full stderr leaves the
+  command's exit status intact. A warning before launch can still spend the command's
+  remaining time. This limit leaves inherited descriptors unchanged. Programs using them
+  directly handle their own output. Outside signal shutdown, a blocking stdout or MCP
+  transport still needs a reader.
+
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
-  table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
-  groups in the session within the sweep's limits (reducing a fork race, though two clean
-  observations alone cannot atomically prove a secondary worker did not fork and exit behind a
-  pass's PID snapshot without kernel containment; an incomplete or unbound result on an earlier
-  pass can clear if two clean passes follow before the budget expires). The two-second session
+  table observed no remaining live processes or thread groups in the session. Each Linux
+  scan holds one open `/proc` directory for namespace and mount checks, listing and process
+  metadata. Processes and mount options can still change during a scan. Two clean scans
+  reduce the risk of missing a worker that forks and exits after its PID was listed. Without
+  kernel containment they cannot rule it out. An incomplete or unbound result can clear if
+  two clean passes follow before the budget expires. The two-second session
   sweep limit is a cooperative deadline checked between scans, during per-PID enumeration and
   between member signals (blocking syscalls or directory reads precede per-PID budget checks and
   can overrun without a known maximum); leader reaping waits up to one second outside the process
   registry before handing an unstopped leader to a background reaper thread and reporting
   `still_running` (last observed) only if cleanup was otherwise confirmed (any earlier
-  `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
-  post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
-  registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
-  acknowledgement pipe rather than waiting for helper process exit. On plain `--timeout`, the
-  command's computed wait begins after spawn and macOS helper setup return, so startup overhead
-  can consume time outside that wait.
+  `unverifiable` status is retained). If the reaper cannot start, Stack reports the failure
+  and keeps the child for a nonblocking reap. The signal dispatcher collects any remaining
+  exit status without signalling the group again.
+  On macOS, Stack prepares the helper and runs the session launch outside the registry lock.
+  Signals arriving during launch count toward cancellation and reach the group once Stack
+  has a waitable child. Older macOS versions use private FIFOs in `/tmp`, unlinked before
+  launch, so unrelated commands cannot inherit the helper's control descriptors on exec.
+  The two-second startup limit covers the handshake after `spawn()` returns. The 500 ms
+  shutdown limit covers waiting for EOF on the acknowledgement pipe.
+  Timed and captured commands share one budget from planning through execution.
+  Stack checks it just before spawning.
+  A synchronous spawn or helper handshake already in progress can finish after the deadline,
+  leaving no time to wait for the command.
+  On macOS, a primary group whose members have just exited can still refuse a signal with
+  `EPERM`. Stack rescans within the two-second budget. When only the refusal persists, Stack
+  allows 250 ms from the end of the first refused pass. A complete scan that finds no member
+  of that group clears the refusal even if other groups remain. An incomplete scan cannot
+  clear it. If another error stops cleanup while the refusal is unresolved, `unverifiable`
+  reports both reasons and the combined process IDs, excluding members found gone.
   Cleanup is reported as `unverifiable` (never `confirmed`) whenever observation is incomplete —
   a mismatched `/proc` PID namespace, `/proc` mounted with `hidepid`, ambiguous stacked `/proc`
   mounts or unreadable `mountinfo`, directory iteration errors, or unreadable live processes or
@@ -223,7 +250,7 @@ the lease is kept and `owner_unknown` says
   in time (with no deadline expiry, cancellation or forwarded signal) keeps what it started
   outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
-  services' processes are gone, their ports closed, and no command Stack started for it
+  services' processes are gone, their TCP listeners closed, and no command Stack started for it
   (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such
   command, and no process the registry shows to be another checkout's command, whatever its
   environment holds: it stops the services and reports `stop_unconfirmed`, and so does every
@@ -242,11 +269,11 @@ the lease is kept and `owner_unknown` says
   directory, its marker naming the checkout. A mount found during preflight keeps the whole
   directory. A mount found during deletion stops the walk. Avoid mounting over or moving
   directories during cleanup. [gc](commands.md#gc) explains what can already be gone.
-- **Secrets go only where granted.** A command receives exactly the fnox secrets it was
-  granted. Values never enter `stack.lock`, generated config, session records or logs, and
-  are redacted from output captured with `--json` or MCP. Terminal output is not redacted, and
-  a grant is not access control: the command can still call fnox itself. See
-  [secrets](secrets.md#boundary).
+- **Grants are scoped to one service, task or command.** Stack keeps the built-in values in a
+  private plaintext store outside worktrees. It never writes a grant's values to `stack.lock`,
+  generated configuration or session and supervisor records. It redacts literal matches in
+  service logs and output captured with `--json` or MCP. Uncaptured terminal output can show
+  values. See the [limits of grants](secrets.md#boundary).
 - **Failures say what happened.** `up` reports which steps finished, whether anything changed,
   and whether a retry is safe. Deadlines report `timed_out` and keep the launch record, so
   `status` and `down` still work. A signal that cancels a service's `setup` is `cancelled`,
@@ -264,21 +291,36 @@ the lease is kept and `owner_unknown` says
 
 Stack isolates checkouts from each other's mistakes, not users or processes from each other.
 
-- **Loopback is trusted.** Services listen on `127.0.0.1` without authentication: Postgres
-  with `trust` authentication, Redis without a password, CockroachDB `--insecure`, SpiceDB with
-  a well-known development key. Any process on the machine, of any user, can connect to them.
+The [doctor security report](commands.md#doctor-and-setup) observes OS support, policy and
+enforcement separately. It makes no changes to host policy. Its `ok` field confirms the
+report ran even when a probe was denied or inconclusive.
+
+- **Default presets trust loopback.** By default, services listen on `127.0.0.1` without authentication. Postgres
+  uses `trust` authentication, Redis starts without a password, CockroachDB uses `--insecure`
+  and SpiceDB uses
+  a well-known development key. Mailpit accepts any or no SMTP credentials in plaintext.
+  Meilisearch, Qdrant and Temporal allow unauthenticated access. Any process on the machine,
+  of any user, can connect to them.
   Do not put data in them that other local users must not read or change, and do not run
   Stack on a host shared with users you do not trust.
+- **Managed passwords restrict client access.** Both opt-in modes require authentication.
+  PostgreSQL uses SCRAM-SHA-256. Valkey receives `AUTH` before it identifies its directory.
+  TCP lacks encryption and a replacement listener can receive the Valkey password. The
+  Unix option disables TCP and Stack checks the peer's user, PID and process generation.
+  Neither mode protects against code running as you. Avoid putting connection URLs in
+  arguments. Secure physical copies of PostgreSQL data, including its salted verifier.
+  See [authenticated local endpoints](local-endpoints.md) for the limits.
 - **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as
   you, with your files and environment. The supervisor's records are readable by your user
-  alone, but any process running as you can read or change Stack's state, and can run fnox for
-  secrets that were not granted. Instance tokens and identity checks tell instances apart;
-  they are not credentials and do not authenticate anyone.
+  alone, but any process running as you can read or change Stack's state, including the secret
+  store, and run fnox for keys outside a grant. Instance tokens and identity checks distinguish
+  instances without authenticating anyone.
 - **Bundles and tasks are code you run.** A bundle's tasks, `setup` commands, identity probes
   and service commands run with your privileges. Review a bundle like any other dependency.
-- **MCP roots are not a sandbox.** An agent connected over MCP can act on every checkout Stack
-  has records for on the machine; see [coding agents](agents.md#connect-over-mcp). Deleting
-  service data of checkouts selected machine-wide by labels needs `stack mcp --allow-host-purge`.
+- By default an MCP agent can act on every checkout Stack knows about. Machine-wide label
+  purges need `--allow-host-purge`. [`stack mcp --scope DIR`](agents.md#restrict-checkout-selection)
+  restricts checkout selection, disables fleet and shared snapshot calls and skips startup
+  GC. It cannot confine what commands do once admitted.
 
 Reporting a vulnerability: see [SECURITY.md](../../SECURITY.md).
 

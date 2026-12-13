@@ -13,6 +13,7 @@ docker run -d --init --name stack-e2e -v "$root/examples":/examples:ro \
 docker run -d --name stack-e2e-reg --network container:stack-e2e registry:2 >/dev/null
 trap 'docker rm -f stack-e2e stack-e2e-reg >/dev/null' EXIT
 docker cp "$root/tests/e2e/assert.sh" stack-e2e:/tmp/stack-e2e-assert.sh
+docker cp "$root/tests/e2e/loopback_http.py" stack-e2e:/tmp/loopback_http.py
 docker exec stack-e2e bash -c 'mkdir -p /srv && chown agent /srv'
 count=0
 for t in "$root"/tests/e2e/[0-9]*-*.sh; do

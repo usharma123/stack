@@ -62,8 +62,8 @@ Resolution (`src/runtime/resolve.rs`, `src/runtime/catalog/`) maps a request and
 platforms to rows. Recipes never call the GitHub API: releases are listed from upstream indexes
 (nodejs.org, go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tags
 as Git serves them over HTTPS, or from the redirect of `releases/latest`. Checksums come from the
-files and indexes upstreams publish; only where none exists (pnpm, verified artifacts) does Stack
-download the file and hash it itself. PostgreSQL and Valkey are Stack's own builds, released from
+files and indexes upstreams publish. For pnpm, Mailpit, Meilisearch, Qdrant and generic verified
+artifacts Stack downloads each file and hashes it at lock time. PostgreSQL and Valkey are Stack's own builds, released from
 `usharma123/stack-binaries`, whose versions come only from its tags (`postgres-<major>.<minor>`,
 `valkey-8.1.<patch>`), each asset with a `.sha256` beside it.
 
@@ -78,11 +78,15 @@ download the file and hash it itself. PostgreSQL and Valkey are Stack's own buil
 - One exact version applies to every platform. A machine whose platform is a recorded miss
   cannot install that pin (`artifact_unlocked`); stack does not resolve differently per machine
   and installs only verified builds.
-- Preset mappings are postgres → postgres, redis → valkey, cockroachdb → cockroach, nats →
-  nats-server and spicedb → spicedb. The `redis` preset accepts only `latest`, `7`, `8` or no
+- A preset runs the tool of the same name except for redis → valkey, cockroachdb → cockroach
+  and nats → nats-server. The `redis` preset accepts only `latest`, `7`, `8` or no
   version, all meaning the newest Valkey 8.1 release; postgres accepts `latest`, a major or an
   exact `major.minor`. An omitted service version becomes a `latest` request, resolved and
-  pinned once. Unknown presets fail.
+  pinned once. Mailpit, Meilisearch, Qdrant and Temporal require stable three-component
+  releases at or above the [launcher minimum](user/bundles.md#services). The service check
+  applies to requests, resolved releases and reused locks. Stack also verifies that each
+  locked target names that release's platform asset, extraction layout and checksum source.
+  A standalone tool with the same name has no service version floor.
 - Requests the runtime cannot honour fail at compile, before anything is resolved: a
   backend-qualified tool name or an uncatalogued tool without `github` or `url` is
   `tool_unsupported`; a `ref:`, `prefix:` or `sub-<n>:` selector, or any option key, is
@@ -111,41 +115,48 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
 
 ## Runtime contract
 
-- **Ports.** Stack records each checkout's assignments in a machine-wide registry. Writers
-  hold an exclusive lock while they plan and replace the file. On Unix, a compile that
+- **Ports.** Stack records each checkout's assignments in `$STACK_STATE_DIR/ports.json`.
+  The bind probe releases the socket before `compile` returns. Independent state directories
+  have independent registries and can assign the same port before either service binds.
+  Writers hold an exclusive lock while they plan and replace the file. On Unix, a compile that
   reuses every reservation can read concurrently and checks that the file it opened
   is still current before returning. The same rule applies to service identity tokens.
   Stack assigns ports from 20000-29999 and reuses them across restarts. It excludes the
   system's ephemeral range, where an outgoing connection can hold a stopped service's
   port, and replaces reservations that fall inside that range.
-  The next compile anywhere prunes reservations for deleted checkouts. So does `gc` once
-  the checkout's sessions are gone. If another program takes a port, `compile --reassign-ports`
-  gives every unpinned service a new port, excluding every port the checkout gives up.
-  Projects may pin ports in `[override.services]`. Pins cannot take another project's
-  reservation. A pin can take an automatically assigned port in the same checkout.
+  The next compile using that registry prunes reservations for deleted checkouts. So does
+  `gc` once the checkout's sessions are gone. `compile --reassign-ports` replaces every
+  unpinned reservation, excluding every port the checkout gives up.
+  Projects may pin ports in `[override.services]`. Within one registry, a pin cannot take
+  another project's reservation. It can take an automatically assigned port in the same checkout.
   The displaced service gets a new port at the next compile. Stack never assigns service
   defaults such as 5432 or 6379 automatically.
-  Before starting, `up` checks every assigned port. If one accepts connections without a
-  running or starting supervisor for that service, `port_conflict` names the service, port
-  and, when `lsof` or `/proc` can tell, the holding process. The hint points to
-  `--reassign-ports` for assigned ports and the override for pinned ones. `down` removes
-  the session and keeps the reservations.
+  Before starting, `up` checks every assigned port, including each preset's additional
+  ports. A kept service owns its listeners. If another program is already listening,
+  `port_conflict` names the reservation (`<service>` or `<service>.<role>`), port and,
+  when `lsof` or `/proc` can tell, the holding process. Stack leaves that program and
+  the reservation alone. A bind after this check can still cause startup to fail.
+  `down` removes the session and keeps the reservations.
   With `up --reassign-ports` Stack retries a port conflict once if no pinned port is
-  involved. Only the conflicting services move. Their old ports stay excluded throughout
-  reassignment. If there are too few free ports, none moves. The retry reports
-  `reassigned_ports`.
+  involved. Only the conflicting reservations move. A primary pin does not pin the
+  preset's other ports. The old ports stay excluded throughout reassignment. If there
+  are too few free ports, none moves. The retry reports `reassigned_ports`.
 - **Fewer round-trips.** `exec`/`run --up` run a live `status` first and `up` only when it finds
   no session, a launching, stale or expired one, or a service that does not verify; the lease is
   carried over unless `--ttl` is given. `exec --install` runs `install` when a pin is missing.
   Both happen before planning, outside the plan's lock,
   within the call's deadline.
-- **Generations.** A session fingerprints the composed configuration except its tasks, the
-  bundle lock and the assigned ports. Tasks change what `run` runs, never a service, so editing
-  one keeps the session; a fingerprint recorded before tasks were left out, which still matches
-  the configuration with its tasks, is accepted too. `status` reports a change as stale; `exec` withholds service endpoints until
-  `up` stops the previous owned instance and verifies the new configuration. Preset data-version checks
-  remain in force: incompatible version changes fail explicitly and preserve the data, rather
-  than silently reusing the old process or resetting the database.
+- **Generations.** A session fingerprints the composed configuration (excluding tasks), the
+  bundle lock and the primary ports. It records additional preset ports in `secondary_ports`.
+  Changing one makes the session stale even if its primary is pinned. An older session
+  missing these assignments also needs a refresh. When a running service's configuration
+  or ports change, `up` first stops the previous generation it owns. When only the
+  additional ports of services yet to start have changed, `up` can keep the running services.
+  Editing a task changes what `run` runs and keeps the session. Stack also accepts an older
+  fingerprint that still matches the configuration with its tasks. `status` reports a
+  change as stale. `exec` withholds service endpoints until `up` verifies the new
+  configuration. Preset data-version checks remain in force. Incompatible version changes
+  fail explicitly and preserve the data without reusing the old process or resetting the database.
 - **Verification** happens on every `exec` and `status`, not from the record: supervisor state,
   PID alive, supervisor port equals assigned port, TCP accept, then identity. Postgres and Redis
   connect with the app's own URL and compare the server's data directory to the supervisor's.
@@ -173,7 +184,12 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   the service as `STACK_IDENTITY_<NAME>`, and part of the configuration fingerprint. The probe is
   bounded (deadline, 4 KiB of output, process-group kill). Services without a probe get liveness
   only, labelled `liveness` rather than `instance`. Probes are trusted bundle code, not a sandbox.
-- **Withholding.** Endpoints of unverified services are poisoned (`unverified.stack.invalid`)
+- **Withholding.** Stack matches local hosts and numeric ports against each checkout's
+  reservations for both reporting and withholding. The effective value determines which
+  service owns a shared address. Mailpit's SMTP host and port form a pair independent of the
+  SMTP URL. For Mailpit, Meilisearch, Qdrant and Temporal, a project override that selects
+  another server remains available. PostgreSQL and Redis always withhold their client
+  variables on verification failure. Endpoints of unverified services are poisoned (`unverified.stack.invalid`)
   rather than unset, because apps commonly fall back to `localhost:<default>`. This covers the
   service's variables whether the stack set them or the command would inherit them from the
   caller, including caller values that are not valid Unicode; every other inherited variable
@@ -197,12 +213,15 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   service connection variables, identity tokens, then the stack's explicit `[env]`. Session
   markers, withholding and secrets are applied on top. `exec` requires every pinned entry to be
   in the store (`tools_not_installed` otherwise) rather than run what `PATH` holds.
-- **Secret grants.** Stack resolves grants itself, because it composes every command's
-  environment and runs the program itself. Names are checked at compile and plan time
-  against service endpoints, `[env]` and reserved variables. After verification, stack runs the
-  pinned `fnox` twice (`--describe`, then `--keys`), bounded in time and output, validates the
-  whole answer before applying it, and never forwards what fnox printed. Captured output passes
-  through a streaming matcher before it is bounded. See [secret grants](user/secrets.md).
+- **Secret grants.** A service, task or CLI command names the variables it needs. Stack
+  validates the names against the composed stack and the planned environment. The private
+  store under `<state>/secrets` is keyed by Git common directory and project subdirectory,
+  or by canonical checkout path outside Git. Each writer holds a project-specific lock and
+  replaces the mode-`0600` file by rename inside a verified mode-`0700` directory. A pinned
+  fnox handles only missing names through bounded `--describe` and `--keys` requests.
+  Ad-hoc MCP grants refuse any stored key. Stack validates the complete grant before launch
+  and redacts matches in captured output and service logs before bounding or splitting them.
+  See [secret grants](user/secrets.md).
 - **Leases.** `--ttl` (renewed by `exec`/`run`/`renew`, and by `status` while not yet
   expired; `renew --ttl` changes it) or `--owner-pid` (a long-lived runner, not the
   short-lived shell that ran `stack up`). Owner PIDs must be 1 to 2147483647 (a positive
@@ -309,9 +328,9 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   `exec` would get, so migrations and seeding need not be chained into `run`.
 - **Starting.** Each checkout's services run under a supervisor of its own: the `stack` binary
   re-executed as `stack __supervise <dir>`, forked twice into a session of its own, with no
-  socket and nothing shared with another checkout. `<dir>` is
+  persistent socket or cross-checkout daemon. `<dir>` is
   `$STACK_STATE_DIR/supervisors/<checkout key>`. Commands talk to it through files: under the
-  project lock they replace `spec.json` (each service's argv, its whole environment, port,
+  project lock they replace `spec.json` (each service's argv, non-secret environment, port,
   readiness check, stop signal, data directory, whether it is wanted, and a start counter;
   `shutdown` to stop everything and exit), with a revision one higher, then send `SIGHUP` to the
   pid `state.json` records while that pid still has the recorded process start time, or start a
@@ -322,9 +341,14 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   for each service its status (`starting`, `running`, `stopping`, `stopped`, `failed`), pid,
   process start time, process group, port, data directory and how it last ended. Each service is
   spawned directly (a `run` command through `/bin/sh -c`) in a session and process group of its
-  own, with signal dispositions reset, its environment exactly the spec's: what the command that
-  started it inherited (without `STACK_*`), the preset's locale, `STACK_CHECKOUT_TOKEN`,
-  `$PORT`, then the stack's composed environment (see *Environment*), which wins. Its output goes through a pipe the supervisor drains into `logs/<service>.log`,
+  own, with signal dispositions reset. Its base environment includes what the command that
+  started it inherited (without `STACK_*` or declared secret names), the preset's locale, `STACK_CHECKOUT_TOKEN`,
+  `$PORT`, then the stack's composed environment (see *Environment*), which wins. For a
+  service grant, the spec additionally names the keys and a one-use socket. The calling
+  process serves the grant while waiting for the revision. Both ends check the peer's UID.
+  The supervisor checks the full set before adding it only to the service command. A stale
+  or unavailable socket cannot authorize a launch. The supervisor redacts the raw output
+  stream before the log writer splits it into lines in `logs/<service>.log`,
   each line stamped with the millisecond it was read; logs rotate at 16 MiB. A service is
   `starting` until its readiness passes (its `ready_cmd`, run through `sh` from its PATH and
   bounded at 5 seconds per try, else its `ready_port`, else for Postgres and Redis the assigned
@@ -338,8 +362,8 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   `start_failed`, its exit and last lines in the details. Listing what runs (`status`, `exec`,
   `ps` through records, every check of `up`) is a read of `state.json` and a start-time check
   of each pid: no process is started for it.
-- **Presets.** Stack runs five presets, with the data layout Stack 0.1's presets used, so data
-  they initialised keeps working: `stack __preset <preset> <data dir> <port> <pinned version>
+- **Presets.** Stack retains the data layout of Stack 0.1. The helper
+  `stack __preset <preset> <data dir> <port> <pinned version>
   [<role>=<port>...] [templates=<dir>]` initialises the data directory when it is empty or missing and then
   becomes the server. Each preset service runs its own pinned release: its PATH starts with
   the `bin` directory of that release's store entry, so two
@@ -354,16 +378,24 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   ports (otherwise fixed at 8080, 8222, 8443 and 9090) are reserved per checkout in the port registry, as
   `<service>.http` (CockroachDB, SpiceDB), `<service>.monitor` (NATS) and `<service>.metrics`
   (SpiceDB), exported in their variables (`NATS_MONITOR_PORT`, ...) and used by their readiness
-  checks, so two checkouts run them at once and each check reaches its own server. Each
-  directory records `<preset>:<major>` (for Valkey, `redis:valkey-<major>`) in
+  checks, so two checkouts run them at once and each check reaches its own server.
+  Mailpit, Meilisearch, Qdrant and Temporal run in their data directories with server
+  configuration variables filtered out. Their version checks run in the sealed release.
+  Stack probes their [health endpoints](user/bundles.md#services) on loopback and checks
+  each assigned listener for liveness. The Temporal CLI also selects its own internal
+  loopback ports. Each directory records `<preset>:<major>` (for Valkey, `redis:valkey-<major>`) in
   `.stack-daemon-version`, and reads the record an older Stack wrote under its earlier name
   (both, if present, must agree); existing data whose record differs is refused
   (`incompatible ... data`), Redis-written data is never opened by Valkey (the refusal says how to
   reset or convert it), one without a record is refused as not initialised completely, and a
-  server on PATH whose major version is not the pinned one initialises nothing. A preset's
-  connection variables (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`)
+  server on PATH whose version differs from the pin initialises nothing. A preset's
+  [connection variables](user/commands.md#endpoints)
   and a custom service's `<NAME>_URL` and `<NAME>_PORT` are part of the composed environment; a
   project's own value wins. Each preset's server is a `[[service]]` pin at its exact release.
+  Run `cargo test --locked --test single_binary_presets -- --ignored` to exercise Mailpit,
+  Meilisearch, Qdrant and Temporal together. This downloads real releases, writes synthetic
+  data and checks two simultaneous checkouts through restart and purge. It needs Python 3
+  and either macOS or Linux with glibc 2.39 or newer.
 - **Postgres templates.** `initdb` costs about half a second of CPU and disk per new data
   directory, and checkouts started together contend for both. Stack runs it once per recipe
   and clones the result (`src/pgtemplate.rs`). A template is
@@ -401,13 +433,31 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     `::1` resolved, which do not matter while the preset listens on 127.0.0.1 only. The key
     includes device numbers, so a volume renumbered across boots orphans its templates until
     `stack gc`.
-  - *Build.* `stack install` builds the template of each Postgres preset service whose major
-    has a verified layout by running that service's own `stack __preset postgres ... warm`
-    with the argv, environment and working directory `up` gives the supervisor for it (the same
-    `service_specs`), so the version probe, the key and `initdb` see exactly what that start's
-    would (`pgtemplate::warm`). The store seals the directory read-only after installing all
-    files. A fresh release is eligible immediately when the receipt identifies that directory
-    and full key, and the newest input change time matches the seal with subsecond precision.
+  - *Lookup during install.* After verifying the store entry, `stack install` uses the same
+    `service_specs` as `up`. When the template store exists, install checks the release's
+    `bin` and its place on the service's PATH and can run `postgres --version` directly with
+    the service's complete environment and working directory. The probe shares the warm's
+    deadline and cancellation and runs in a session swept on exit. If install dies, the
+    macOS session helper stops the probe's group on loss of the control pipe. On Linux,
+    `PR_SET_PDEATHSIG` stops the native server's single-process version check. A script
+    could leave a worker behind, so Linux keeps the preset helper unless the release's
+    server is a regular ELF file and neither `LD_PRELOAD` nor `LD_AUDIT` supplies code.
+    Both paths run the actual server. A failed, interrupted, truncated or mismatched
+    probe cannot give a cache hit. For a verified server major, `pgtemplate::cached`
+    keys the recipe from that same environment, checks that the install has settled and reads
+    the record through `generation` (stable directory identity, matching format and recipe,
+    fully flushed or same boot). The record must be a regular file of at most 16 MiB.
+    Only then can install report `cached` without running `stack __preset`. The cluster
+    digest is checked at clone time. `STACK_TIMINGS=1` reports `postgres_template.lookup.hit`
+    for a direct hit and `postgres_template.total` for the whole warm.
+  - *Build.* On a cold install or a miss, the service's own `stack __preset postgres ... warm`
+    checks the server, key and record with the time left in the budget. This repeats the
+    probe on a miss. When the template store is absent, only the helper probes. It runs
+    with the argv, environment and working directory `up` gives the supervisor, so
+    `initdb` sees exactly what that start's would (`pgtemplate::warm`). The store seals
+    the directory read-only after installing all files. A fresh release is eligible
+    immediately when the receipt identifies that directory and full key, and the newest
+    input change time matches the seal with subsecond precision.
     The build still checks the full recipe again before publishing. Other changes in the last
     two seconds make `up` use `initdb` directly. A warm waits once, then skips a still-changing
     install. A warm also skips a held `<key>.lock`. It builds exactly as a start does, without making
@@ -432,19 +482,16 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     on, as to a setup, after which install stops with `cancelled`: the install step stays
     recorded as completed, with what it installed, and the interrupted warm is a failed
     `postgres_template` step. Install waits 5 seconds past the budget before killing the helper.
-    Its report (one JSON line) is read whole, up to 64 KiB; one longer is an error, not read cut
-    short. As root nothing is run (`up` refuses Postgres as root). The install step reports
-    `built`, `cached` or `skipped` per service. A helper that failed is a warning (not built)
-    carrying the end of its standard error (at most 1 KiB, escaped); a sweep that could not
-    confirm the helper's processes stopped adds the setup-style `cleanup` (and `reap_error`) to
-    its entry and a warning that its `initdb` may still run, also in a cancellation's details;
-    one stopped by install's
-    deadline or a cancellation before it reported, or whose report cannot be read, is a warning
-    that the outcome is unknown, for the reason above. Neither fails `install`. A cached install
-    costs one helper per service (about 20 ms: process start, version probe, install scan,
-    record read); skipping it would mean keying outside the service's environment. Otherwise,
-    or when the key changed since, a missing template is built by the first start that needs it
-    under `<key>.lock`:
+    Install rejects a helper report (one JSON line) or version stream over 64 KiB. As
+    root nothing is run (`up` refuses Postgres as root). The install step reports
+    `built`, `cached` or `skipped` per service. A failed helper produces a warning with
+    the end of its standard error (at most 1 KiB, escaped). If the sweep cannot confirm
+    the processes stopped, the entry includes `cleanup` and any `reap_error`. A warning
+    names the version probe or `initdb`, including in a cancellation's details. A direct
+    probe cannot publish anything. A helper interrupted before it can report, or whose
+    report cannot be read, may have already published, so the warning calls its outcome
+    unknown. These warnings leave `install` successful. If the template is still missing or
+    the key has changed, the first start that needs it builds it under `<key>.lock` with
     `initdb` into `.build-<key>-*`, the marker written and flushed, a digest of every entry of
     the cluster (path, kind, mode, size, inode, link count, modification and change time), the
     recipe checked again, the record written and flushed, then on macOS one `F_FULLFSYNC` (the
@@ -468,9 +515,13 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     directory; if that fails too, both errors are reported.
   - *Clone.* `clonefile` of the directory on macOS, and nothing else: on another volume, or a
     filesystem that cannot clone (HFS+), `initdb` runs at the data directory, since a copy saves
-    little and would need every file flushed. On Linux `FICLONE` per file (Btrfs, XFS), else
-    `sendfile`, then `syncfs` (the per-file clone is `src/cow.rs`, which snapshots share). On
-    Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
+    little and would need every file flushed. On Linux Stack tries `FICLONE` per file (Btrfs,
+    XFS) and falls back to the sparse copy used for snapshots. For each copied file,
+    Stack checks both lengths against the original and compares the copy with the template
+    byte for byte, including holes, before `syncfs` and the identity edit. On a mismatch or read
+    error Stack discards the copy and runs `initdb`. The template stays if its metadata digest
+    still matches. Neither a successful reflink nor a macOS directory clone incurs these reads.
+    On Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
     filesystem and the `FICLONE` success path for Postgres templates on a loop-mounted XFS
     (`reflink=1`) image (checking shared extents with `FIEMAP`); a snapshot save and restore run
     on the same mount and must report `reflink`, and on ext4 `copy` with its warning; Btrfs is
@@ -534,7 +585,15 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     true with `initdb`.
 - **Stopping.** A stop is a spec change: the supervisor sends each unwanted service's group its
   stop signal (`SIGINT` for Postgres, `SIGTERM` otherwise), `SIGKILL`s the group after 10
-  seconds, and kills what a leader left in its group as soon as the leader is reaped. `down`
+  seconds, and kills what a leader left in its group before reaping it. A readiness command
+  runs in its own process group. When the command ends, times out or loses its service, the
+  supervisor kills that group before reaping its leader. It then watches the group without
+  sending it further signals. Shutdown waits for live members, including a child still exiting
+  after the kill. Zombies do not hold it up. While waiting, the supervisor records the
+  remaining group numbers in `state.json` under `unconfirmed_probe_groups`. If the process
+  table stays unreadable for a second, the supervisor exits with an error. The waiting
+  command checks those groups again and reports `stop_unconfirmed` if it cannot show
+  them gone. A group number alone is never authority to signal a process. `down`
   writes `shutdown` and waits until every recorded process is gone and the supervisor exited;
   then it reconciles recorded PIDs and ports as before, including ports from an older generation.
   Query and stop failures preserve ownership records. Success requires those processes dead and
@@ -554,10 +613,15 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   reads the state again after staging its write, and keeps one it can no longer read). A
   supervisor starts over a `state.json` it may not read only when a directory is in its place;
   any other read error stops it before anything starts. Both records carry
-  `schema_version` (1). One without it was written by Stack 0.1.24 or earlier, or by a
-  supervisor of such a release still running after an upgrade, and is read as before (every
-  reader ignores fields it does not know, so such a supervisor reads this Stack's spec too). One
-  of a later version is `state_invalid`: `up`, `restart`, `down` and `gc` stop, start, write and
+  `schema_version`. Plain records use 1. A spec with store leases needs 2. Service
+  grants require a version 4 spec so older supervisors cannot launch without a grant.
+  A state with unconfirmed readiness probe groups needs 3 so an older reader cannot
+  discard those groups and report a successful shutdown. Managed endpoints and their
+  dependent services require a version 5 spec. State with a credential generation also
+  needs 5. Each record uses the highest version its remaining fields require. Clearing
+  the last generation leaves state at version 3 if any probe groups remain, otherwise 1.
+  Stack reads an unversioned record from 0.1.24 or earlier
+  as version 1. A newer version yields `state_invalid`. `up`, `restart`, `down` and `gc` stop, start, write and
   remove nothing on its word, `up` checks both records before its port check could take a
   listed-as-gone service for a stray, and a supervisor refuses to start over such a state. A start asked of a
   service already running is consumed by it: it is not started again when it later exits. A
@@ -568,9 +632,8 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   for a service still starting after 2 seconds; `up` checks every 5-25 ms for 2 seconds, then
   less often up to every half second, and checks a service only while the supervisor no longer
   reports it starting, keeping a check that passed. At the deadline a service never checked is
-  reported "not verified before the deadline", apart from one whose check failed. A readiness
-  probe runs in its own group, killed with its service; the supervisor does not finish a stop
-  or exit while one runs. `supervisor.log` is cut to its last 256 KiB, from a line, once it
+  reported "not verified before the deadline", apart from one whose check failed.
+  `supervisor.log` is cut to its last 256 KiB, from a line, once it
   passes 1 MiB: at start, and by the running supervisor itself, which checks its size every
   pass.
 - **A supervisor that dies.** When the supervisor is killed its services keep running (on Linux
@@ -818,9 +881,14 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   source's permission bits and no set-user-ID, set-group-ID or sticky bit (directories keep
   their mode bits); on macOS those bits are left to the system (`COPYFILE_STAT` drops the
   set-user-ID and set-group-ID bits across a `nosuid` mount), and the permission bits are
-  checked after the copy and set if `fcopyfile` missed them. The fallback
-  writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
-  taken to be one filesystem: a mount beneath it (another device without mount ids, or on
+  checked after the copy and set if `fcopyfile` missed them.
+  On Linux the fallback copies the ranges reported by `SEEK_DATA` and `SEEK_HOLE` at
+  their original offsets and sets the length for trailing holes. A zero-length report,
+  non-seekable file or unavailable extent seeks before the first transfer take the
+  sequential path. A seek error after copying starts fails the copy. On macOS
+  `COPYFILE_DATA_SPARSE` with `COPYFILE_DATA` lets `fcopyfile` preserve holes when
+  possible and copy normally otherwise. Both paths count holes in the logical size.
+  A data tree must stay on one filesystem. A mount beneath it (another device without mount ids, or on
   Linux another mount id, a single file mounted over included) is refused with
   `snapshot_unsupported`, by the descriptor-relative check data removal uses: one present when
   the command starts before anything is copied (every service's tree, the snapshot's
@@ -832,12 +900,17 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   still be absent: a mount point there is `snapshot_unsupported`, anything else
   `snapshot_failed`). After that only the root is checked, by `swap_in`: a mount blocking the
   swap fails it and the restore rolls back; one added beneath the destination moves aside with
-  the old data, which cleanup keeps (`old_data_kept`) rather than remove across a mount. `doctor`'s
-  advisory `storage` check probes the project's snapshot store (or the nearest state
-  directory it will be made in, and only where that really lies inside the state directory:
-  a link out of it is reported `unknown`, not followed; the paths are resolved once, so this
-  holds for paths that are not replaced while it runs) for clones and flags data directories
-  on another volume than the store. Restored data carries the
+  the old data, which cleanup keeps (`old_data_kept`) rather than remove across a mount.
+  The `state_dir` and advisory `storage` checks in `doctor` share a descriptor for the
+  state directory. Stack resolves aliases, opens the resolved components one at a time
+  without following links, and opens the store (or its nearest existing parent) relative
+  to the held state directory. A path outside it gives `unknown`. The clone check and
+  device comparison use the same open directory. Linux tries `FICLONE` on two
+  `O_TMPFILE | O_EXCL` files, reporting `unknown` if they cannot be created. macOS
+  queries the volume's `VOL_CAP_INT_CLONE` capability through `fgetattrlist`.
+  Where no anonymous file can be used, the write check asks the kernel for write and
+  search access. Neither check creates a scratch name that could be replaced before cleanup.
+  Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).

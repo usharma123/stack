@@ -1,5 +1,8 @@
 use super::*;
 
+mod mcp;
+mod shutdown;
+
 /// Whether `pid` still runs, as [`ends_soon`] judges it: a process that exited but is not yet
 /// reaped (a zombie, which `kill(pid, 0)` still finds) runs no more, so it does not count on
 /// either Linux or Darwin.
@@ -129,14 +132,17 @@ fn output_under_a_deadline_kills_the_whole_group_and_keeps_what_was_written() {
 
 #[test]
 fn output_that_finishes_in_time_leaves_what_it_started_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("started");
+    let gate = Gate::new(&base);
     let _deadline = deadline_scope(Some(Instant::now() + Duration::from_secs(30)));
-    let out = output(Command::new("sh").args(["-c", "sleep 20 >/dev/null 2>&1 & echo $!"])).unwrap();
+    let script = format!(r#"exec 9<>"$1.alive"; (exec {WAITS}) >/dev/null 2>&1 & echo $!"#);
+    let out = output(Command::new("sh").args(["-c", &script, "sh"]).arg(&base)).unwrap();
     assert!(out.status.success());
     let started: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
     // As a supervisor client leaves the supervisor it started.
-    assert!(alive(started), "a command that finished lost {started}");
-    // SAFETY: the test's own detached `sleep`.
-    unsafe { libc::kill(started, libc::SIGKILL) };
+    assert!(gate.running(), "a command that finished lost {started}");
+    gate.finish(started);
 }
 
 #[test]
@@ -208,6 +214,10 @@ fn commands_run_at_once_are_each_named_for_forwarding_and_released_once() {
 
 #[test]
 fn a_signal_is_decided_by_the_commands_named_when_it_arrived() {
+    let decide = |commands: &mut [Named], arrival, signal| {
+        let decision = dispatch::decide(commands, arrival, signal, Instant::now() + Duration::from_secs(1)).unwrap();
+        (decision.targets, decision.goes_on)
+    };
     let named = |group, passing, since, phase| Named {
         group,
         program: String::new(),
@@ -358,6 +368,40 @@ fn at_stage(stage: Stage, hook: impl FnOnce() + Send + 'static) {
     }));
 }
 
+#[test]
+fn a_deadline_spent_during_admission_starts_no_session() {
+    // The admission hook is process-wide.
+    passes_alone("expired_at_admission");
+}
+
+#[test]
+#[ignore = "run by a_deadline_spent_during_admission_starts_no_session"]
+fn expired_at_admission() {
+    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let marker = dir.join("late-launch");
+    for captured in [false, true] {
+        let timeout = Duration::from_secs(30);
+        let _deadline = deadline_scope(Some(Instant::now() + timeout));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = on_next_spawn(Box::new(move |pid| tx.send(pid).unwrap()));
+        at_stage(Stage::Admitted, || DEADLINE.with(|at| at.set(Some(Instant::now()))));
+        let mut command = Command::new("touch");
+        command.arg(&marker);
+        let err = if captured {
+            capture_redacted(&mut command, timeout, 1024, None).err().expect("captured command launched")
+        } else {
+            run_with_deadline(&mut command, timeout).unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.get_ref().is_some_and(|e| e.is::<LaunchExpired>()));
+        assert!(rx.try_recv().is_err());
+        assert!(expired() && !marker.exists() && registry().commands.is_empty());
+    }
+    // A refusal leaves the process able to run the next call.
+    let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(30), 1024, None).unwrap();
+    assert_eq!(out.exit_code, Some(0));
+}
+
 /// Send this process SIGTERM, and wait until stack's handler counted it as arrival `n`.
 fn terminate_self(n: u64) {
     // SAFETY: signals this process alone, which runs no other test.
@@ -374,21 +418,105 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Writes its PID to `$1` whole, then runs on: a command that would outlive stack.
-const STARTS: &str = r#"echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec sleep 30"#;
+/// The waiter inherits the gate FIFO as fd 9. Only a voluntary release writes its own PID
+/// back to the test. Removing the fixture or hitting the watchdog also ends it.
+macro_rules! waits {
+    () => {
+        r#"perl -e '
+            my ($base) = @ARGV;
+            my $end = time() + 60;
+            until (-e "$base.release") {
+                exit 1 if !-p "$base.alive" || time() >= $end;
+                select(undef, undef, undef, 0.02);
+            }
+            open my $done, ">", "$base.done" or die $!;
+            print $done $$;
+            close $done or die $!;
+        ' "$1""#
+    };
+}
+
+const WAITS: &str = waits!();
+/// Write the PID atomically and wait for release in that same process.
+const STARTS: &str = concat!(r#"exec 9<>"$1.alive"; echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec "#, waits!());
 
 /// The PID a command running [`STARTS`] wrote to `file`.
 fn pid_in(file: &std::path::Path) -> Option<i32> {
     std::fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
-/// End a test's own command left running, so a failing schedule leaves nothing behind. One
-/// that ended but whose new parent has yet to reap it is not left (see [`alive`]).
-fn reap_left(file: &std::path::Path) -> Option<i32> {
-    let pid = pid_in(file).filter(|pid| alive(*pid))?;
-    // SAFETY: the PID of the test's own `sleep`, just checked to be running.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    Some(pid)
+/// The release gate and liveness check of what a fixture run with `$1` = `base` leaves
+/// running: its processes hold the FIFO `{base}.alive` open and exit by themselves once
+/// `{base}.release` exists (see [`waits!`]). Whether any still runs is read from the FIFO
+/// alone, so it cannot be mistaken for another process that reuses a PID: once none holds
+/// it, a read sees end of file, as it does once one has ended but is not yet reaped.
+/// Releases on drop.
+struct Gate {
+    base: std::path::PathBuf,
+    alive: std::fs::File,
+}
+
+impl Gate {
+    /// Make the FIFO, before what holds it is started, and open it.
+    fn new(base: &std::path::Path) -> Self {
+        fifo(&Self::path(base, "alive"));
+        Self::open(base)
+    }
+
+    /// Open the FIFO another made.
+    fn open(base: &std::path::Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let alive = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(Self::path(base, "alive"))
+            .unwrap();
+        Self { base: base.to_path_buf(), alive }
+    }
+
+    fn path(base: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        let mut path = base.as_os_str().to_owned();
+        path.push(format!(".{suffix}"));
+        path.into()
+    }
+
+    /// Whether a process holding the FIFO still runs.
+    fn running(&self) -> bool {
+        match io::Read::read(&mut &self.alive, &mut [0u8; 1]) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Err(e) => panic!("cannot read {}: {e}", Self::path(&self.base, "alive").display()),
+        }
+    }
+
+    fn release(&self) {
+        std::fs::write(Self::path(&self.base, "release"), "go\n").unwrap();
+    }
+
+    /// What still runs, released so a failing schedule leaves nothing behind: the PID
+    /// written to `base` (0 if none was), or `None` if nothing runs.
+    fn left(&self) -> Option<i32> {
+        if !self.running() {
+            return None;
+        }
+        self.release();
+        Some(pid_in(&self.base).unwrap_or(0))
+    }
+
+    /// EOF alone could also mean a pending SIGKILL landed. Require the waiter identified
+    /// by the command to acknowledge our release before it closes its last descriptor.
+    fn finish(&self, pid: i32) {
+        self.release();
+        wait_for("the released command to end", || !self.running());
+        assert_eq!(pid_in(&Self::path(&self.base, "done")), Some(pid), "waiter {pid} did not exit voluntarily");
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = std::fs::write(Self::path(&self.base, "release"), "go\n");
+    }
 }
 
 /// As a command that was passed a signal and orphaned is, until its new parent reaps it.
@@ -397,22 +525,26 @@ fn reap_left(file: &std::path::Path) -> Option<i32> {
 fn a_command_that_ended_but_is_not_yet_reaped_is_not_left_running() {
     let dir = tempfile::tempdir().unwrap();
     let started = dir.path().join("started");
+    let gate = Gate::new(&started);
     let mut child = Command::new("sh").args(["-c", STARTS, "sh"]).arg(&started).spawn().unwrap();
     wait_for("the command to start", || pid_in(&started).is_some());
     let pid = pid_in(&started).unwrap();
-    assert!(alive(pid) && reap_left(&started).is_some_and(|left| left == pid), "a running command is left");
-    wait_for("the killed command to end", || !alive(pid));
-    // SAFETY: signal 0 only checks that the process exists.
+    assert_eq!(child.id(), pid as u32);
+    assert!(alive(pid) && gate.running(), "a running command is left");
+    gate.finish(pid);
+    wait_for("the released command to end", || exited(&child).unwrap());
+    assert!(!alive(pid), "a zombie runs no more");
+    // SAFETY: signal 0 only checks that the process exists; it is this test's unreaped child.
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{pid} is unreaped, so still found");
-    assert_eq!(reap_left(&started), None, "a zombie runs no more");
     child.wait().unwrap();
 }
 
 #[test]
 fn a_signal_that_arrives_as_a_command_is_admitted_is_handled_before_it_starts() {
     let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(&dir.path().join("started"));
     let run = run_alone("signal_during_admission", dir.path());
-    let left = reap_left(&dir.path().join("started"));
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!(left, None, "a command admitted after the signal arrived, but before it was handled, outlived stack\n{shown}");
     // With no command to pass it on to, the signal ended stack (this child) as it asked.
@@ -443,11 +575,12 @@ fn signal_during_admission() {
 #[test]
 fn a_signal_after_a_commands_admission_boundary_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
-    let run = run_alone("signal_after_admission", dir.path());
     let started = dir.path().join("started");
+    let gate = Gate::new(&started);
+    let run = run_alone("signal_after_admission", dir.path());
     let pid = pid_in(&started);
     let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
-    let left = reap_left(&started);
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(pid.is_some() && ended && left.is_none(), "the admitted command {pid:?} was not passed the signal (ended within 1s: {ended}, still running: {left:?})\n{shown}");
     // A provider command's signal is passed on, then ends stack.
@@ -474,8 +607,9 @@ fn signal_after_admission() {
 #[test]
 fn a_signal_for_a_running_command_is_handled_before_another_is_admitted() {
     let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(&dir.path().join("first"));
     let run = run_alone("signal_between_overlapping_admissions", dir.path());
-    let left = reap_left(&dir.path().join("first"));
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!(left, None, "the running command outlived stack\n{shown}");
     assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -513,9 +647,9 @@ fn signal_between_overlapping_admissions() {
     assert!(registry().commands.is_empty());
 }
 
-/// Starts a background `sleep`, writes its PID to `$1` whole and waits for it, both ignoring
+/// Starts a background waiter, writes its PID to `$1` whole and waits for it, both ignoring
 /// SIGTERM: a user's command that keeps working after a cancellation.
-const IGNORES: &str = r#"trap '' TERM; sleep 60 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait"#;
+const IGNORES: &str = concat!(r#"exec 9<>"$1.alive"; trap '' TERM; "#, waits!(), r#" & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait"#);
 
 /// An unrelated process, in a group of its own, that no signal of stack's may reach; killed
 /// once dropped.
@@ -551,8 +685,9 @@ enum Watched {
 /// started may be left.
 fn signal_before_watching(name: &str) {
     let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(&dir.path().join("started"));
     let run = run_alone(name, dir.path());
-    let left = reap_left(&dir.path().join("started"));
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!(left, None, "the command's group outlived its run\n{shown}");
     assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -603,7 +738,7 @@ fn watched_after_a_signal(how: Watched) {
     assert_eq!(signal, Some(libc::SIGKILL), "the command was killed with its group");
     assert_eq!((ARRIVALS.load(SeqCst), passed_on()), (1, Some(libc::SIGTERM)), "one signal, owed");
     let child = pid_in(&started).unwrap();
-    assert!(ends_soon(child as u32), "the group's sleep {child} survived");
+    assert!(ends_soon(child as u32), "the group's waiter {child} survived");
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
 
@@ -640,17 +775,17 @@ fn signal_before_watching_an_attached_run() {
     watched_after_a_signal(Watched::Attached);
 }
 
-/// Starts a background `sleep` (ignoring SIGTERM when `ignoring`) and writes its PID to `$1`
+/// Starts a background waiter (ignoring SIGTERM when `ignoring`) and writes its PID to `$1`
 /// whole, sends stack (its parent) SIGTERM, waits for a line from the FIFO `$2`, then exits 0:
 /// a command that ends on its own just after it was cancelled.
 fn queues(ignoring: bool) -> String {
-    let sleep = if ignoring { "(trap '' TERM; exec sleep 60)" } else { "sleep 60" };
-    format!(r#"{sleep} & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; kill -TERM $PPID && read go < "$2"; exit 0"#)
+    let sleep = if ignoring { format!("(trap '' TERM; exec {WAITS})") } else { WAITS.to_string() };
+    format!(r#"exec 9<>"$1.alive"; {sleep} & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; kill -TERM $PPID && read go < "$2"; exit 0"#)
 }
 
-/// Starts a background `sleep` that ignores SIGTERM, writes its PID to `$1` whole, and exits
+/// Starts a background waiter that ignores SIGTERM, writes its PID to `$1` whole, and exits
 /// 0 at once: a command that leaves something running, meant to outlive it.
-const LEAVES: &str = r#"(trap '' TERM; exec sleep 60) & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exit 0"#;
+const LEAVES: &str = concat!(r#"exec 9<>"$1.alive"; (trap '' TERM; exec "#, waits!(), r#") & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; exit 0"#);
 
 /// A FIFO at `path`, for a test to release a command that waits on it.
 fn fifo(path: &std::path::Path) {
@@ -662,8 +797,9 @@ fn fifo(path: &std::path::Path) {
 /// Run `name` in a process of its own, expecting it to pass, with nothing it started left.
 fn passes_alone(name: &str) {
     let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(&dir.path().join("started"));
     let run = run_alone(name, dir.path());
-    let left = reap_left(&dir.path().join("started"));
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert_eq!(left, None, "what the command started outlived its run\n{shown}");
     assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "{shown}");
@@ -691,7 +827,7 @@ fn attached_signal_queued_as_it_exits() {
     command.args(["-c", &queues(true), "sh"]).arg(&started).arg(&go);
     std::thread::spawn(move || tx.send((run_attached(&mut command).map(|s| s.code()).map_err(|e| e.to_string()), passed_on())).unwrap());
     arrived(1);
-    // Only now may the command exit 0, its SIGTERM-ignoring sleep still running.
+    // Only now may the command exit 0, its SIGTERM-ignoring waiter still running.
     std::fs::write(&go, "\n").unwrap();
     wait_for("the run to retire its command with the signal unhandled", || SETTLE_WAITS.load(SeqCst) > waits);
     assert!(rx.try_recv().is_err(), "the run returned before the signal it got was handled");
@@ -699,7 +835,7 @@ fn attached_signal_queued_as_it_exits() {
     let (status, passed) = rx.recv_timeout(Duration::from_secs(10)).expect("the run returns once the signal is handled");
     assert_eq!((status, passed), (Ok(Some(0)), Some(libc::SIGTERM)), "the command's own exit, and the signal owed");
     let child = pid_in(&started).unwrap();
-    assert!(ends_soon(child as u32), "the cancelled command's sleep {child} was left running");
+    assert!(ends_soon(child as u32), "the cancelled command's waiter {child} was left running");
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
 
@@ -725,7 +861,7 @@ fn attached_signal_as_it_is_retired() {
     let status = run_attached(Command::new("sh").args(["-c", LEAVES, "sh"]).arg(&started)).unwrap();
     assert_eq!((status.code(), passed_on()), (Some(0), Some(libc::SIGTERM)), "the command's own exit, and the signal owed");
     let child = pid_in(&started).unwrap();
-    assert!(ends_soon(child as u32), "the cancelled command's sleep {child} was left running");
+    assert!(ends_soon(child as u32), "the cancelled command's waiter {child} was left running");
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
 
@@ -744,21 +880,22 @@ fn attached_ends_unsignalled() {
     assert_eq!((status.code(), passed_on()), (Some(0), None));
     // As a shell would: what a command that ended on its own started is left running.
     let child = pid_in(&started).unwrap();
-    assert!(alive(child), "the sleep {child} was killed though no signal came");
+    let gate = Gate::open(&started);
+    assert!(gate.running(), "the waiter {child} was killed though no signal came");
     assert!(registry().commands.is_empty(), "the command stayed named");
-    // SAFETY: the test's own `sleep`, just checked to be running.
-    unsafe { libc::kill(child, libc::SIGKILL) };
+    gate.finish(child);
 }
 
 #[test]
 fn a_signal_queued_as_a_provider_command_exits_still_reaches_its_group() {
     let dir = tempfile::tempdir().unwrap();
     let mut sentinel = Sentinel::start();
-    let run = run_alone("provider_signal_queued_as_it_exits", dir.path());
     let started = dir.path().join("started");
+    let gate = Gate::new(&started);
+    let run = run_alone("provider_signal_queued_as_it_exits", dir.path());
     let pid = pid_in(&started);
     let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
-    let left = reap_left(&started);
+    let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
     assert!(pid.is_some() && ended && left.is_none(), "the signal never reached {pid:?}, which the command started (ended within 1s: {ended}, still running: {left:?})\n{shown}");
     // A provider command's signal is passed on, then ends stack.
@@ -811,17 +948,19 @@ fn capture_is_cut_short_by_the_deadline() {
 fn a_detached_command_still_running_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
-    // `exec`, so the recorded PID is the whole command: dash would otherwise fork `sleep`
-    // and leave it running once the shell is killed.
-    let script = format!("echo $$ >{}; exec sleep 20", pid_file.display());
-    let status = run_detached(Command::new("sh").args(["-c", &script]), Duration::from_millis(300)).unwrap();
+    let gate = Gate::new(&pid_file);
+    // `exec`, so the recorded PID is the whole command.
+    let status = run_detached(Command::new("sh").args(["-c", STARTS, "sh"]).arg(&pid_file), Duration::from_millis(300)).unwrap();
     assert!(status.is_none());
-    let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-    assert!(alive(pid));
-    // In a session of its own, so no group signal of stack's reaches it.
+    wait_for("the command to write its PID", || pid_in(&pid_file).is_some());
+    let pid = pid_in(&pid_file).unwrap();
+    assert!(gate.running());
+    // In a session of its own, so no group signal of stack's reaches it. Checked while it
+    // still holds the gate, so `pid` is still its own.
     // SAFETY: getsid only reads.
     assert_eq!(unsafe { libc::getsid(pid) }, pid);
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(gate.running());
+    gate.finish(pid);
     let quick = run_detached(Command::new("sh").args(["-c", "exit 4"]), Duration::from_secs(10)).unwrap();
     assert_eq!(quick.and_then(|s| s.code()), Some(4));
 }
@@ -901,23 +1040,32 @@ fn deadline_run_with_a_slow_spawn() {
     if std::env::var_os(ALONE).is_none() {
         return;
     }
-    let mut command = Command::new("sleep");
-    command.arg("30");
-    // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
-    // SAFETY: sleep(3) is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            libc::sleep(3);
-            Ok(())
-        });
+    for captured in [false, true] {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
+        // SAFETY: sleep(3) is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::sleep(3);
+                Ok(())
+            });
+        }
+        let start = Instant::now();
+        let timeout = Duration::from_secs(4);
+        let (timed_out, exit_code) = if captured {
+            let run = capture_redacted(&mut command, timeout, 1024, None).unwrap();
+            (run.timed_out, run.exit_code)
+        } else {
+            let run = run_with_deadline(&mut command, timeout).unwrap();
+            (run.timed_out, run.exit_code)
+        };
+        let took = start.elapsed();
+        assert!(timed_out && exit_code.is_none(), "captured={captured}: timed_out={timed_out}, exit_code={exit_code:?}");
+        // The deadline falls 1 s after the spawn returns. Restarting the clock after the spawn
+        // would take at least 3 + 4 seconds. Allow 2.5 s for the helper handshake, sweep and reap.
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "captured={captured}: {took:?}");
     }
-    let start = Instant::now();
-    let run = run_with_deadline(&mut command, Duration::from_secs(4)).unwrap();
-    let took = start.elapsed();
-    assert!(run.timed_out && run.exit_code.is_none(), "{run:?}");
-    // The deadline falls 1 s after the spawn returns; a clock started after the spawn would
-    // wait at least 3 + 4 seconds. The gap leaves the helper handshake, sweep and reap 2.5 s.
-    assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "{took:?}");
 }
 
 #[test]
@@ -948,6 +1096,136 @@ fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_helper_descriptors_are_sealed_before_concurrent_exec() {
+    // An unrelated test forking at the instant we check EOF could transiently
+    // hold one of our descriptors until its own exec.
+    passes_alone("macos_helper_descriptor_inheritance");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by macos_helper_descriptors_are_sealed_before_concurrent_exec"]
+fn macos_helper_descriptor_inheritance() {
+    use std::os::fd::AsRawFd;
+
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+
+    for fallback in [false, true] {
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+        let mut unused = Command::new("true");
+        let pipes = own_session(&mut unused, false, None).unwrap();
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
+        for end in [&pipes._req_r, &pipes.req_w, &pipes.ack_r, &pipes._ack_w] {
+            // SAFETY: query a descriptor owned by this test.
+            let flags = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "inheritable control descriptor");
+        }
+        assert!(fd_still_open(pipes.ack_r.as_raw_fd()));
+        // An unrelated exec, deliberately outside Stack's registry. Its success is
+        // a barrier: any descriptor it inherited would now be held until we release it.
+        let mut other = std::thread::spawn(|| Command::new("cat").stdin(Stdio::piped()).spawn().unwrap()).join().unwrap();
+        drop(pipes._ack_w);
+        drop(pipes._req_r);
+        let writer_leaked = fd_still_open(pipes.ack_r.as_raw_fd());
+        let reader_leaked = write_all_fd(pipes.req_w.as_raw_fd(), &[0]);
+        assert!(other.try_wait().unwrap().is_none());
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        assert!(!writer_leaked && !reader_leaked, "fallback={fallback}: writer={writer_leaked} reader={reader_leaked}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_legacy_control_pipes_run_a_real_helper_and_disarm_old_callbacks() {
+    for fallback in [true, false] {
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+        let mut command = Command::new("cat");
+        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        // A failed spawn or a refused admission leaves its callbacks on Command.
+        drop(own_session(&mut command, false, None).unwrap());
+        let pending = own_session(&mut command, false, None).unwrap();
+        macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
+        let mut child = command.spawn().unwrap();
+        let helper = pending.finish(child.id());
+        let pid = helper.pid().expect("a handshake on this attempt's descriptors");
+        assert_eq!(crate::procinfo::session(pid), Some(child.id()));
+        helper.shutdown();
+        assert!(ends_soon(pid), "helper {pid} held open after shutdown");
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stalled_macos_pre_exec_allows_spawns_and_accounts_for_both_signals() {
+    passes_alone("macos_pre_exec_stall");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run by a_stalled_macos_pre_exec_allows_spawns_and_accounts_for_both_signals"]
+fn macos_pre_exec_stall() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering::SeqCst;
+    if std::env::var_os(ALONE).is_none() {
+        return;
+    }
+    forwarder().unwrap();
+    let mut sentinel = Sentinel::start();
+    let mut arrival = 0;
+    for ignore in [false, true] {
+        let (mut gate, child_gate) = UnixStream::pair().unwrap();
+        gate.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            // SAFETY: only async-signal-safe syscalls after fork. This blocks the
+            // actual spawn until the parent has exercised the in-flight reservation.
+            unsafe {
+                command.pre_exec(move || {
+                    let fd = child_gate.as_raw_fd();
+                    if ignore {
+                        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                    }
+                    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                    if !write_all_raw(fd, b"R") || libc::poll(&mut pfd, 1, 15_000) != 1 || !read_exact_raw(fd, &mut [0]) {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                    Ok(())
+                });
+            }
+            capture_redacted(&mut command, Duration::from_secs(5), 1024, None).unwrap()
+        });
+        gate.read_exact(&mut [0]).unwrap();
+        assert!(try_lock_registry().is_some(), "pre_exec held the registry");
+        let other = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).unwrap();
+        assert_eq!(other.exit_code, Some(0));
+        for _ in 0..if ignore { 2 } else { 1 } {
+            arrival += 1;
+            terminate_self(arrival);
+            wait_for("dispatch during pre_exec", || HANDLED.load(SeqCst) == arrival);
+        }
+        gate.write_all(b"G").unwrap();
+        let result = worker.join().unwrap();
+        assert!(!result.timed_out && result.cleanup.confirmed(), "{:?}", result.cleanup);
+        assert_eq!(result.signal, Some(if ignore { libc::SIGKILL } else { libc::SIGTERM }));
+        assert!(registry().commands.is_empty());
+        assert!(sentinel.alive());
+    }
+    let mut missing = Command::new("/nonexistent/stack-missing-test-executable");
+    assert!(capture_redacted(&mut missing, Duration::from_secs(5), 1024, None).is_err());
+    assert!(registry().commands.is_empty(), "failed exec left an admission behind");
+}
+
 /// On macOS, the in-session helper uses the kernel's same-session `setpgid` check before
 /// `kill(0, SIGKILL)`: asking it to target a live process group in another session (as if a
 /// secondary PGID were recycled) is refused by XNU without delivering any signal, while a
@@ -956,6 +1234,13 @@ fn a_users_command_that_ends_in_time_leaves_what_moved_to_another_group() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group() {
+    for fallback in [false, true] {
+        exercise_session_helper(fallback);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exercise_session_helper(fallback: bool) {
     let dir = tempfile::tempdir().unwrap();
     let moved_file = dir.path().join("moved");
     let mut bystander = Sentinel::start();
@@ -967,7 +1252,9 @@ fn macos_session_helper_refuses_other_session_group_and_kills_same_session_group
             exec sleep 60
         "#;
     command.args(["-c", script, "sh"]).arg(&moved_file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    macos_pipe::FORCE_FIFO.with(|flag| flag.set(fallback));
+    let pending = own_session(&mut command, false, None).unwrap();
+    macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
     let mut child = command.spawn().unwrap();
     let mut helper = pending.finish(child.id());
     let helper_pid = helper.pid().expect("in-session helper started");
@@ -1565,7 +1852,7 @@ fn provider_overlap_ignoring_wrapper_second_signal() {
     // wrapper stays alive and in Phase::Running waiting on the 60s grace.
     terminate_self(1);
     wait_for("first SIGTERM handled and provider dead", || {
-        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && deferred_signal() == Some(libc::SIGTERM)
     });
     assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must still be alive after first SIGTERM");
     assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must still be alive after first SIGTERM");
@@ -1689,7 +1976,7 @@ fn provider_overlap_ignoring_wrapper_grace_expiry() {
     // advance the test grace clock to 0 with no second signal.
     terminate_self(1);
     wait_for("first SIGTERM handled and provider dead", || {
-        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && registry().shutting_down == Some(libc::SIGTERM)
+        HANDLED.load(SeqCst) >= 1 && !alive(provider_pid) && deferred_signal() == Some(libc::SIGTERM)
     });
     assert!(alive(leader_sid as i32), "ignoring session leader {leader_sid} must survive first SIGTERM until grace expires");
     assert!(alive(moved_pid as i32), "secondary-group worker {moved_pid} must survive first SIGTERM until grace expires");
@@ -1998,9 +2285,12 @@ fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
         eprintln!("SKIPPING linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning: Linux-only PID namespace test");
     }
     #[cfg(target_os = "linux")]
-    {
+    for cold in [false, true] {
         use std::os::unix::process::ExitStatusExt;
         let dir = tempfile::tempdir().unwrap();
+        if cold {
+            std::fs::write(dir.path().join("cold_mcp"), b"").unwrap();
+        }
         let release = dir.path().join("release");
         let _release_guard = ReleaseOnDrop(release);
         // Output goes to scratch files, not pipes: the launcher's descendants inherit it, and
@@ -2050,6 +2340,11 @@ fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
             dir.path().join("ran_as_pid1").exists(),
             "child did not verify getpid() == 1\nstderr:\n{stderr}"
         );
+        if cold {
+            assert!(dir.path().join("ping").exists(), "PID 1 did not answer the initial MCP ping");
+            assert!(!stderr.contains("shutdown limit elapsed"), "{stderr}");
+            continue;
+        }
         assert_eq!(
             stderr.matches("shutdown limit elapsed").count(),
             1,
@@ -2155,6 +2450,9 @@ fn linux_pid1_deferred_shutdown_child() {
     let pid = unsafe { libc::getpid() };
     assert_eq!(pid, 1, "expected to run as real PID 1 in PID namespace, got {pid}");
     std::fs::write(dir.join("ran_as_pid1"), "1\n").unwrap();
+    if dir.join("cold_mcp").exists() {
+        return mcp::idle_server(&dir, false);
+    }
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
     let moved_file = dir.join("moved");
@@ -2221,11 +2519,11 @@ fn deferred_shutdown_stalled_sink_child() {
             "expected overrun diagnostic payload"
         );
         // Prove `REGISTRY` is NOT held while diagnostics are being written: if `forwarder`
-        // held `REGISTRY` across `write_shutdown_diagnostics`, `try_lock()` would fail.
+        // held `REGISTRY` across `write_bounded_stderr`, `try_lock()` would fail.
         let reg = REGISTRY
             .try_lock()
             .expect("REGISTRY must not be held while writing shutdown diagnostics");
-        assert_eq!(reg.shutting_down, Some(libc::SIGTERM));
+        assert_eq!(deferred_signal(), Some(libc::SIGTERM));
         drop(reg);
         std::fs::write(&unlocked_in_sink, "ok\n").unwrap();
         // Now stall far longer than `shutdown_wait_limit()` to prove the shutdown waiter
@@ -2383,7 +2681,7 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
     let flushed_file = dir.join("diagnostic_flushed");
     let early_exit_file = dir.join("exited_early_143");
 
-    // Hold both the diagnostic sink AND the start of its writer budget until the main thread
+    // Hold both the diagnostic sink and the dispatcher until the main thread
     // has joined BOTH workers and acknowledged entering `wait_for_deferred_shutdown()`.
     let (sink_release_tx, sink_release_rx) = std::sync::mpsc::channel();
     let (budget_start_tx, budget_start_rx) = std::sync::mpsc::channel();
@@ -2460,7 +2758,7 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
     cancel.cancel();
     entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
     terminate_self(1);
-    wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+    wait_for("dispatcher to claim deferred shutdown", || deferred_signal() == Some(libc::SIGTERM));
 
     // Force unconfirmed cleanup on the retiring user command, then let both workers finish
     // completely while the shutdown reporter is still held in the diagnostic sink.
@@ -2522,7 +2820,7 @@ fn deferred_shutdown_exit_waiter_releases_registry_child() {
     let entered_wait_file = dir.join("entered_exit_wait");
     let registry_state_file = dir.join("registry_state");
 
-    // Pause the dispatcher right after it claims `registry.shutting_down` and drops `REGISTRY`
+    // Pause the dispatcher right after it claims termination and drops `REGISTRY`
     // (before it enters the shutdown loop's registry snapshot), and release it only after main
     // has entered `wait_for_deferred_shutdown()`'s park.
     let (release_disp_tx, release_disp_rx) = std::sync::mpsc::channel();
@@ -2593,7 +2891,7 @@ fn deferred_shutdown_exit_waiter_releases_registry_child() {
     cancel.cancel();
     entered_rx.recv_timeout(Duration::from_secs(10)).expect("user command reached Sweeping");
     terminate_self(1);
-    wait_for("deferred shutdown to claim shutting_down", || registry().shutting_down == Some(libc::SIGTERM));
+    wait_for("dispatcher to claim deferred shutdown", || deferred_signal() == Some(libc::SIGTERM));
 
     // Force unconfirmed cleanup on the retiring user command, then let both workers finish
     // while the dispatcher is still paused before its shutdown snapshot.
@@ -2652,8 +2950,7 @@ fn best_effort_stderr_caps_writers_child() {
         }
     }));
 
-    // First call starts the single writer and returns after its short budget while writer #1
-    // remains stalled in the sink.
+    // The first caller returns while its writer remains stalled in the sink.
     let (budget_ready_tx, budget_ready_rx) = std::sync::mpsc::channel();
     let wait_started = std::thread::spawn(move || {
         first_entered_rx
@@ -2664,9 +2961,9 @@ fn best_effort_stderr_caps_writers_child() {
     *SHUTDOWN_DIAG_BUDGET_GATE.lock().unwrap() = Some(Box::new(move || {
         budget_ready_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("first writer did not enter sink before budget started");
+            .expect("first writer did not enter sink before the dispatcher waited");
     }));
-    write_best_effort_stderr(b"first warning\n", Duration::from_millis(50));
+    write_best_effort_stderr(b"first warning\n", Duration::from_millis(500));
     wait_started.join().unwrap();
     assert_eq!(calls.load(SeqCst), 1, "first writer must have started");
 
@@ -2706,11 +3003,11 @@ fn deferred_shutdown_limit_overrun() {
     forwarder().unwrap();
     *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(300));
     let rejected_file = dir.join("admission_rejected");
-    // Gate the 300ms shutdown clock until the admission-rejection check has run and written
-    // its proof file, eliminating any scheduling race on slow runners.
-    let (start_clock_tx, start_clock_rx) = std::sync::mpsc::channel();
+    // Hold the dispatcher until the admission-rejection check has run. The
+    // time spent here is part of the same shutdown allowance.
+    let (release_dispatch_tx, release_dispatch_rx) = std::sync::mpsc::channel();
     *SHUTDOWN_WAIT_HOOK.lock().unwrap() = Some(Box::new(move || {
-        start_clock_rx
+        release_dispatch_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("SHUTDOWN_WAIT_HOOK watchdog expired before admission check completed");
     }));
@@ -2718,13 +3015,13 @@ fn deferred_shutdown_limit_overrun() {
 
     terminate_self(1);
     wait_for("forwarder to advance HANDLED during deferred shutdown", || HANDLED.load(SeqCst) >= 1);
-    // Even though HANDLED advanced, admissions MUST be closed independently via shutting_down.
+    // Even though HANDLED advanced, admissions MUST be closed independently by the deferred signal.
     let err = capture_redacted(&mut Command::new("true"), Duration::from_secs(5), 1024, None).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted, "unexpected error: {err}");
     std::fs::write(&rejected_file, "rejected\n").unwrap();
-    start_clock_tx
+    release_dispatch_tx
         .send(())
-        .expect("SHUTDOWN_WAIT_HOOK exited before test released shutdown clock");
+        .expect("SHUTDOWN_WAIT_HOOK exited before test released dispatcher");
     std::thread::sleep(Duration::from_secs(10));
     panic!("still running after shutdown limit elapsed");
 }
@@ -2930,6 +3227,108 @@ fn reap_wait_outside_registry() {
     );
 }
 
+/// The handle must survive a failed spawn or send, and a caller can reap it later.
+#[test]
+fn failed_reaper_submission_retains_the_live_child() {
+    use std::os::unix::process::CommandExt;
+    let mut child = Command::new("sh")
+        .args(["-c", "read line; exit 0"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let release = child.stdin.take().unwrap();
+    let mut owner = OwnedChild::new(child);
+    owner.handoff_reaper(Err(io::Error::other("no threads")));
+    assert_eq!(owner.teardown, Teardown::ReapOnly);
+    assert!(owner.child.is_some());
+    assert!(matches!(owner.cleanup, Cleanup::StillRunning { ref pids, .. } if pids == &[owner.pid]));
+    let err = wrap_wait_error(io::Error::other("wait failed"), &owner);
+    assert!(err.to_string().contains("cannot start background reaper (no threads)"), "{err}");
+    let (send, receive) = std::sync::mpsc::channel();
+    drop(receive);
+    owner.handoff_reaper(Ok(send));
+    assert_eq!(owner.teardown, Teardown::ReapOnly);
+    assert!(owner.child.is_some());
+    assert_eq!(owner.reap_error.as_deref(), Some("background reaper disconnected"));
+    assert!(!owner.try_reap());
+    drop(release);
+    wait_for("the child to exit voluntarily", || owner.try_reap());
+    assert!(owner.status.is_some_and(|status| status.success()));
+    assert_eq!(owner.teardown, Teardown::Done);
+}
+
+/// Fail every attempt to start a reaper in an isolated process. Neither an unreaped live
+/// child nor an already exited command may trigger another group kill on drop.
+#[test]
+fn a_failed_reaper_handoff_never_repeats_teardown() {
+    passes_alone("failed_reaper_handoff");
+}
+
+#[test]
+#[ignore = "run by a_failed_reaper_handoff_never_repeats_teardown"]
+fn failed_reaper_handoff() {
+    use std::os::unix::process::CommandExt;
+    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    // Even a disconnected receiver for a detached command must leave its
+    // child with a waiter, without changing signal handling.
+    let (send, receive) = std::sync::mpsc::channel();
+    drop(receive);
+    let child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let pid = child.id();
+    assert!(handoff_detached(send, child).is_err());
+    wait_for("the detached fallback to reap", || inspect_waitable_pid(pid) == Waitability::Lost);
+    assert_eq!(SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst), -1);
+
+    forwarder().unwrap();
+    FAIL_REAPER_SPAWN.with(|f| f.set(true));
+
+    let unstarted = dir.join("unstarted");
+    let result = run_detached(Command::new("touch").arg(&unstarted), Duration::ZERO);
+    assert!(result.is_err() && !unstarted.exists(), "detached launch without a reaper");
+
+    let base = dir.join("started");
+    let gate = Gate::open(&base);
+    TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
+    let err = run_attached(Command::new("sh").args(["-c", LEAVES, "sh"]).arg(&base)).unwrap_err();
+    let detail = wait_error_detail(&err).expect("a wait error");
+    assert!(detail.reap_error.as_deref().is_some_and(|e| e.contains("cannot start background reaper")), "{detail:?}");
+    assert!(matches!(detail.cleanup, Some(Cleanup::Unverifiable { .. })), "lost the earlier failure: {detail:?}");
+    assert!(TEST_REAP_ERRORS.lock().unwrap().is_empty());
+    assert!(gate.running());
+    gate.finish(pid_in(&base).unwrap());
+
+    // Drop a live child too. The existing dispatcher must eventually collect its
+    // exit status without needing either another command or another signal.
+    let base = dir.join("live");
+    let gate = Gate::new(&base);
+    let child = Command::new("sh").args(["-c", STARTS, "sh"]).arg(&base).process_group(0).spawn().unwrap();
+    let pid = child.id();
+    let mut owner = OwnedChild::new(child);
+    wait_for("the command to start", || pid_in(&base) == Some(pid as i32));
+    owner.handoff_reaper(start_reaper());
+    drop(owner);
+    assert!(is_waitable_pid(pid));
+    gate.finish(pid as i32);
+    wait_for("the dispatcher to reap the voluntarily exited child", || inspect_waitable_pid(pid) == Waitability::Lost);
+
+    // Child::wait closes a piped stdin. Its fallback must do the same or it
+    // could keep a reader waiting forever while polling for its exit.
+    let marker = dir.join("eof");
+    let child = Command::new("sh")
+        .args(["-c", "read line || echo done > \"$1\"", "sh"])
+        .arg(&marker)
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut owner = OwnedChild::new(child);
+    owner.handoff_reaper(start_reaper());
+    drop(owner);
+    wait_for("stdin EOF and a voluntary exit", || marker.exists() && inspect_waitable_pid(pid) == Waitability::Lost);
+}
+
 #[test]
 fn sigchld_disposition_check_fails_closed_on_auto_reap_and_syscall_error() {
     assert!(sigchld_disposition_allows_wait(0, libc::SIG_DFL, 0).is_ok());
@@ -3057,7 +3456,7 @@ fn lost_waitability_skips_numeric_group_and_session_signalling() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    let pending = own_session(&mut command, false, None).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());
@@ -3098,6 +3497,8 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
     let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
     let reason = format!("primary group {leader} kill refused (Operation not permitted (os error 1))");
     let refused = || SessionSignal::RefusedRetryable(reason.clone());
+    let after = |exit: &str, pids| Cleanup::Unverifiable { reason: format!("{reason}; {exit}"), pids };
+    let last_seen = "processes were last observed running in the command's session after 0s";
     let base = Instant::now();
     let step = |clock: &Cell<Instant>, by: u64| clock.set(clock.get() + Duration::from_millis(by));
 
@@ -3183,7 +3584,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         },
         |_, _| refused(),
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+    assert_eq!(outcome, after(last_seen, vec![201]));
 
     //    (b) between members of the first refused pass,
     let clock = Cell::new(base);
@@ -3198,7 +3599,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
             refused()
         },
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 202] });
+    assert_eq!(outcome, after("cleanup budget elapsed while signalling session (2s); processes were last observed running", vec![201, 202]));
 
     //    (c) and at the top of the loop, before the next scan.
     let clock = Cell::new(base);
@@ -3224,7 +3625,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |_, _| refused(),
     );
     assert_eq!((scans, checks.get()), (1, 3));
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201] });
+    assert_eq!(outcome, after("cleanup budget elapsed (0s) before session cleanup could be confirmed", vec![201]));
 
     // 3d. Progress elsewhere in the session does not resolve the refusal: the primary group
     //     keeps refusing while a secondary member is signalled each pass, and the budget
@@ -3241,7 +3642,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         },
         |m, _| if m.pid == 201 { refused() } else { SessionSignal::Delivered },
     );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+    assert_eq!(outcome, after(last_seen, vec![201, 301]));
     //     The same with the secondary member found gone instead of signalled.
     let clock = Cell::new(base);
     let outcome = end_session_with_clock(
@@ -3256,7 +3657,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |m, _| if m.pid == 201 { refused() } else { SessionSignal::Gone },
     );
     //     (both were listed by the scan that met the deadline)
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: reason.clone(), pids: vec![201, 301] });
+    assert_eq!(outcome, after(last_seen, vec![201, 301]));
 
     // 3e. The grace runs from the first refusal through passes that made progress elsewhere:
     //     the sweep goes on while the secondary member is still signalled (scans 1-8, past the
@@ -3280,7 +3681,7 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
     assert_eq!(deadlines.len(), 9, "the grace must not restart after progress elsewhere");
     assert!(deadlines.iter().all(|&d| d == base + Duration::from_secs(2)), "{deadlines:?}");
 
-    //     A pass that no longer gets the refusal resolves it, even one that signalled something
+    //     A complete scan without the primary group resolves it, even one that signalled something
     //     else: the refusal on scan 3 starts a new grace (scans 200ms apart).
     let clock = Cell::new(base);
     let mut scans = 0u32;
@@ -3324,54 +3725,350 @@ fn end_session_rescans_a_retryable_primary_group_refusal_within_a_bounded_grace(
         |_, _| refused(),
     );
     assert_eq!(deadlines, vec![base + Duration::from_secs(2), base + Duration::from_millis(50) + REFUSED_RESCAN_GRACE]);
-    assert_eq!(
-        outcome,
-        Cleanup::Unverifiable { reason: format!("{reason}; cleanup budget elapsed during session enumeration"), pids: vec![201] }
-    );
+    assert_eq!(outcome, after("cleanup budget elapsed during session enumeration", vec![201]));
+}
 
-    // 4. A hard refusal in the same pass still fails fast, as before.
-    let mut scans = 0u32;
-    let outcome = end_session_with_clock(
-        None,
-        Duration::from_secs(2),
-        Instant::now,
-        || Waitability::Waitable,
-        |_| {
-            scans += 1;
-            clean(vec![in_primary(201), in_secondary(301)])
-        },
-        |m, _| {
-            if m.pid == 201 {
-                refused()
-            } else {
-                SessionSignal::Unbound("secondary process group cannot be signalled safely".into())
-            }
-        },
-    );
-    assert_eq!(scans, 1);
-    assert_eq!(
-        outcome,
-        Cleanup::Unverifiable { reason: "secondary process group cannot be signalled safely".into(), pids: vec![201, 301] }
-    );
+mod session_refusal {
+    use super::*;
+    use crate::procinfo::{Process, SessionScan};
+    use crate::stopping::SessionSignal;
 
-    // 5. A refused pass followed by an incomplete scan reports what could not be read.
-    let mut scans = 0u32;
-    let outcome = end_session_with_clock(
-        None,
-        Duration::from_secs(2),
-        Instant::now,
-        || Waitability::Waitable,
-        |_| {
-            scans += 1;
-            if scans == 1 {
-                clean(vec![in_primary(201)])
-            } else {
-                Ok(SessionScan { members: Vec::new(), incomplete: Some("process 555 could not be read".into()), unreadable_pids: vec![555] })
+    const REFUSED: &str = "primary group 100 kill refused (EPERM)";
+    const INCOMPLETE: &str = "process 555 could not be read";
+
+    fn primary(pid: u32) -> Process {
+        Process { pid, parent: 100, group: 100, started: u64::from(pid) }
+    }
+
+    fn secondary(pid: u32) -> Process {
+        Process { group: pid, ..primary(pid) }
+    }
+
+    fn complete(members: Vec<Process>) -> SessionScan {
+        SessionScan { members, ..SessionScan::default() }
+    }
+
+    fn incomplete(members: Vec<Process>) -> SessionScan {
+        SessionScan { members, incomplete: Some(INCOMPLETE.into()), unreadable_pids: vec![555] }
+    }
+
+    fn refuse_primary(member: &Process) -> SessionSignal {
+        if member.group == 100 { SessionSignal::RefusedRetryable(REFUSED.into()) } else { SessionSignal::Delivered }
+    }
+
+    fn after_refusal(exit: &str, pids: Vec<u32>) -> Cleanup {
+        Cleanup::Unverifiable { reason: format!("{REFUSED}; {exit}"), pids }
+    }
+
+    #[test]
+    fn hard_failure_stops_the_first_pass_and_reports_both_reasons() {
+        let base = Instant::now();
+        let mut scan = Some(complete(vec![primary(201), secondary(301)]));
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+            |_| Ok(scan.take().expect("hard failure must stop the sweep")),
+            |m, _| match m.pid {
+                201 => refuse_primary(m),
+                _ => SessionSignal::Unbound("secondary group unavailable".into()),
+            },
+        );
+        assert_eq!(outcome, after_refusal("secondary group unavailable", vec![201, 301]));
+    }
+
+    #[test]
+    fn no_readable_members_does_not_resolve_the_refusal() {
+        let base = Instant::now();
+        let mut scans = [complete(vec![primary(201)]), incomplete(Vec::new())].into_iter();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+            |_| Ok(scans.next().expect("unexpected rescan")),
+            |m, _| refuse_primary(m),
+        );
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![555, 201]));
+    }
+
+    #[test]
+    fn a_hard_secondary_failure_does_not_undo_a_successful_primary_retry() {
+        for retry in [SessionSignal::Delivered, SessionSignal::Gone] {
+            let base = Instant::now();
+            let mut scans = [
+                Ok(complete(vec![primary(201)])),
+                Ok(complete(vec![primary(201), secondary(301)])),
+                Err("session enumeration interrupted".into()),
+            ].into_iter();
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || base, || Waitability::Waitable,
+                |_| scans.next().expect("unexpected rescan"),
+                |m, _| {
+                    signals.push(m.pid);
+                    match signals.len() {
+                        1 => refuse_primary(m),
+                        2 => retry.clone(),
+                        _ => SessionSignal::Unbound("secondary group unavailable".into()),
+                    }
+                },
+            );
+            assert_eq!(signals, [201, 201, 301]);
+            assert_eq!(outcome, Cleanup::Unverifiable { reason: "session enumeration interrupted".into(), pids: vec![] });
+        }
+    }
+
+    #[test]
+    fn incomplete_secondary_only_pass_cannot_clear_a_refusal() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut deadlines = Vec::new();
+        let mut signals = Vec::new();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |deadline| {
+                deadlines.push(deadline);
+                Ok(match deadlines.len() {
+                    1 => complete(vec![primary(201)]),
+                    2 => incomplete(vec![secondary(301)]),
+                    3 => {
+                        clock.set(base + SESSION_END_LIMIT);
+                        complete(vec![primary(201)])
+                    }
+                    _ => panic!("unexpected rescan"),
+                })
+            },
+            |m, _| {
+                signals.push(m.pid);
+                refuse_primary(m)
+            },
+        );
+        assert_eq!(signals, [201, 301]);
+        assert_eq!(deadlines, [base + SESSION_END_LIMIT, base + REFUSED_RESCAN_GRACE, base + SESSION_END_LIMIT]);
+        assert_eq!(outcome, after_refusal("processes were last observed running in the command's session after 2s", vec![201]));
+    }
+
+    #[test]
+    fn only_a_complete_rescan_can_drop_absent_pids_at_expiry() {
+        let expired = "processes were last observed running in the command's session after 2s";
+        for (second, expected) in [
+            (complete(vec![primary(201)]), after_refusal(expired, vec![201])),
+            (complete(vec![primary(202)]), after_refusal(expired, vec![202])),
+            (incomplete(vec![primary(201)]), after_refusal(INCOMPLETE, vec![201, 555, 301])),
+        ] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut scans = [complete(vec![primary(201), secondary(301)]), second].into_iter();
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |deadline| {
+                    let scan = scans.next().expect("unexpected rescan");
+                    if scans.len() == 0 {
+                        clock.set(deadline);
+                    }
+                    Ok(scan)
+                },
+                |m, _| {
+                    signals.push(m.pid);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201, 301]);
+            assert_eq!(outcome, expected);
+        }
+    }
+
+    #[test]
+    fn complete_scan_resolves_an_absent_group_before_the_budget_check() {
+        // The original member may have disappeared or moved to another group.
+        for remaining in [vec![301], vec![201, 302]] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut signals = Vec::new();
+            let mut first = Some(complete(vec![primary(201), secondary(301)]));
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(first.take().unwrap_or_else(|| {
+                    clock.set(base + SESSION_END_LIMIT);
+                    complete(remaining.iter().copied().map(secondary).collect())
+                })),
+                |m, _| {
+                    signals.push(m.pid);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201, 301]);
+            assert_eq!(outcome, Cleanup::StillRunning {
+                pids: remaining,
+                reason: "processes were last observed running in the command's session after 2s".into(),
+            });
+        }
+    }
+
+    #[test]
+    fn first_incomplete_pass_reports_the_refusal_at_expiry_between_or_after_signals() {
+        for members in [vec![primary(201)], vec![primary(201), secondary(301)]] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut signals = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(incomplete(members.clone())),
+                |m, _| {
+                    signals.push(m.pid);
+                    clock.set(base + SESSION_END_LIMIT);
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(signals, [201]);
+            let mut pids: Vec<_> = members.iter().map(|m| m.pid).collect();
+            pids.push(555);
+            assert_eq!(outcome, after_refusal(INCOMPLETE, pids));
+        }
+    }
+
+    #[test]
+    fn incomplete_rescan_at_grace_expiry_retains_the_first_refusal_and_hidden_member() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut scans = [complete(vec![primary(201)]), incomplete(vec![primary(202)])].into_iter();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |_| Ok(scans.next().expect("the original grace must not restart")),
+            |m, _| {
+                if m.pid == 201 {
+                    return refuse_primary(m);
+                }
+                clock.set(base + REFUSED_RESCAN_GRACE);
+                SessionSignal::RefusedRetryable("later refusal".into())
+            },
+        );
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![202, 555, 201]));
+    }
+
+    #[test]
+    fn waitability_failure_stops_before_the_next_scan_or_signal_and_keeps_the_refusal() {
+        for (failure, before_scan, before_signal) in [
+            (
+                Waitability::Lost,
+                "leader process is no longer waitable; numeric group and session signalling skipped",
+                "leader process lost waitability during session cleanup",
+            ),
+            (
+                Waitability::InspectionFailed("synthetic waitid failure".into()),
+                "cannot inspect leader waitability (synthetic waitid failure); numeric group and session signalling skipped",
+                "cannot inspect leader waitability during session cleanup (synthetic waitid failure); numeric group and session signalling skipped",
+            ),
+        ] {
+            // Check 3 either opens the next pass or guards a second member of the
+            // first. Check 4 guards the first signal after a partial rescan.
+            for (scans, fail_at, exit, pids) in [
+                (vec![complete(vec![primary(201)])], 3, before_scan, vec![201]),
+                (vec![incomplete(vec![primary(201), secondary(301)])], 3, before_signal, vec![201, 301, 555]),
+                (vec![complete(vec![primary(201)]), incomplete(vec![secondary(301)])], 4, before_signal, vec![301, 555, 201]),
+            ] {
+                let base = Instant::now();
+                let clock = Cell::new(base);
+                let mut checks = 0;
+                let mut scans = scans.into_iter();
+                let mut signals = Vec::new();
+                let outcome = end_session_with_clock(
+                    None, SESSION_END_LIMIT, || clock.get(),
+                    || {
+                        checks += 1;
+                        if checks < fail_at {
+                            return Waitability::Waitable;
+                        }
+                        // Even a coincident deadline cannot mask the failed check.
+                        clock.set(base + SESSION_END_LIMIT);
+                        failure.clone()
+                    },
+                    |_| Ok(scans.next().expect("must not rescan after losing waitability")),
+                    |m, _| {
+                        signals.push(m.pid);
+                        refuse_primary(m)
+                    },
+                );
+                assert_eq!((checks, signals), (fail_at, vec![201]));
+                assert_eq!(outcome, after_refusal(exit, pids));
             }
-        },
-        |_, _| refused(),
-    );
-    assert_eq!(outcome, Cleanup::Unverifiable { reason: "process 555 could not be read".into(), pids: vec![555] });
+        }
+    }
+
+    #[test]
+    fn budget_expiring_after_secondary_progress_keeps_only_unresolved_pids() {
+        for (secondary_result, pids) in [(SessionSignal::Delivered, vec![201, 301]), (SessionSignal::Gone, vec![201])] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |_| Ok(complete(vec![primary(201), secondary(301)])),
+                |m, _| {
+                    if m.pid == 201 {
+                        return refuse_primary(m);
+                    }
+                    clock.set(base + SESSION_END_LIMIT);
+                    secondary_result.clone()
+                },
+            );
+            assert_eq!(outcome, after_refusal(
+                "cleanup budget elapsed (2s) after signalling; survival of previously observed processes could not be confirmed",
+                pids,
+            ));
+        }
+    }
+
+    #[test]
+    fn interrupted_pass_cannot_restore_a_gone_pid_or_duplicate_an_unreadable_one() {
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut scans = [
+            complete(vec![primary(201), secondary(301), secondary(555)]),
+            incomplete(vec![secondary(301), secondary(302)]),
+        ].into_iter();
+        let mut signals = Vec::new();
+        let outcome = end_session_with_clock(
+            None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+            |_| Ok(scans.next().expect("unexpected rescan")),
+            |m, _| {
+                signals.push(m.pid);
+                if signals.len() == 4 {
+                    clock.set(base + SESSION_END_LIMIT);
+                    SessionSignal::Gone
+                } else {
+                    refuse_primary(m)
+                }
+            },
+        );
+        assert_eq!(signals, [201, 301, 555, 301]);
+        assert_eq!(outcome, after_refusal(INCOMPLETE, vec![302, 555, 201]));
+    }
+
+    #[test]
+    fn grace_starts_at_the_end_of_a_slow_first_pass_and_never_extends_the_budget() {
+        for millis in [500, 1900] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let end = base + Duration::from_millis(millis);
+            let mut deadlines = Vec::new();
+            let outcome = end_session_with_clock(
+                None, SESSION_END_LIMIT, || clock.get(), || Waitability::Waitable,
+                |deadline| {
+                    deadlines.push(deadline);
+                    if deadlines.len() == 1 {
+                        Ok(complete(vec![primary(201), primary(202)]))
+                    } else {
+                        Err("session enumeration interrupted".into())
+                    }
+                },
+                |m, _| {
+                    if m.pid == 202 {
+                        clock.set(end);
+                    }
+                    refuse_primary(m)
+                },
+            );
+            assert_eq!(deadlines, [base + SESSION_END_LIMIT, (end + REFUSED_RESCAN_GRACE).min(base + SESSION_END_LIMIT)]);
+            assert_eq!(outcome, after_refusal("session enumeration interrupted", vec![201, 202]));
+        }
+    }
 }
 
 /// Pins the XNU behaviour the retryable refusal relies on, then drives the real primary
@@ -3388,17 +4085,21 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
     unsafe {
         command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    // Reaps the leader through its owned handle however the test ends, also when it fails
-    // before the final wait (`kill` and `wait` do nothing once it is reaped).
-    struct Reaped(std::process::Child);
-    impl Drop for Reaped {
+    // `true` exits on its own. Reap it on early failure, but never signal a PID
+    // that might have been reused. Both waitid checks disarm the guard on ECHILD.
+    struct ReapOnDrop {
+        child: Child,
+        waitable: bool,
+    }
+    impl Drop for ReapOnDrop {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if self.waitable {
+                let _ = self.child.wait();
+            }
         }
     }
-    let mut child = Reaped(command.spawn().expect("spawn session leader"));
-    let leader = child.0.id();
+    let mut guard = ReapOnDrop { child: command.spawn().expect("spawn session leader"), waitable: true };
+    let leader = guard.child.id();
     // Block until the leader has exited, leaving it unreaped (WNOWAIT): no sleeping.
     loop {
         // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
@@ -3407,6 +4108,9 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
             break;
         }
         let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            guard.waitable = false;
+        }
         assert_eq!(err.kind(), io::ErrorKind::Interrupted, "waitid: {err}");
     }
     // SAFETY: the leader is our unreaped child, so its group number cannot be reused.
@@ -3414,8 +4118,7 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
     let raw = (rc, io::Error::last_os_error().raw_os_error());
 
     let mut scans = 0u32;
-    let mut waitable = true;
-    let outcome = end_session_listed(leader, &mut waitable, None, |deadline| {
+    let outcome = end_session_listed(leader, &mut guard.waitable, None, |deadline| {
         scans += 1;
         if scans == 1 {
             let stale = Process { pid: leader, parent: std::process::id(), group: leader, started: 0 };
@@ -3424,7 +4127,9 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
             crate::procinfo::in_session_before(leader, Some(deadline))
         }
     });
-    let reaped = child.0.wait();
+    assert!(guard.waitable, "lost the session leader during the sweep");
+    guard.waitable = false;
+    let reaped = guard.child.wait();
 
     assert_eq!(raw, (-1, Some(libc::EPERM)), "an exited, unreaped leader's group must refuse SIGKILL with EPERM");
     assert_eq!(outcome, Cleanup::Confirmed);
@@ -3634,7 +4339,7 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     let mut owned3 = OwnedChild::new(child3);
     let reaped = owned3.try_reap_with(|_| Err(io::Error::from_raw_os_error(libc::EINVAL)));
     assert!(!reaped, "non-ECHILD reap error must return false so retry/handoff runs");
-    assert!(!owned3.terminated, "non-ECHILD reap error must not mark child terminated");
+    assert!(owned3.teardown == Teardown::Active, "non-ECHILD reap error must not mark child terminated");
     assert!(owned3.child.is_some(), "non-ECHILD reap error must keep child handle owned");
     assert!(owned3.reap_error.is_some(), "reap error must be retained");
     assert!(matches!(owned3.cleanup, Cleanup::Unverifiable { ref pids, .. } if pids == &[owned3.pid]));
@@ -3896,7 +4601,7 @@ fn linux_sigchld_auto_reap_echild() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let pending = own_session(&mut command).unwrap();
+    let pending = own_session(&mut command, false, None).unwrap();
     let child = command.spawn().unwrap();
     let mut owned = OwnedChild::leading_session(child, pending);
     wait_for("background sleeper pid", || pid_file.exists());
@@ -4480,4 +5185,17 @@ fn a_wait_for_a_child_ends_when_it_exits_and_leaves_it_to_be_reaped() {
     let start = Instant::now();
     watch.wait(Duration::from_millis(50));
     assert!(start.elapsed() >= Duration::from_millis(50));
+}
+
+#[test]
+fn a_live_log_releases_decided_lines_and_holds_multiline_secret_prefixes() {
+    let r = redactor(&[("A", "a_long_value_split\nacross_a_newline"), ("B", "second-value")]);
+    let mut s = r.stream();
+    assert_eq!(s.push(b"on\n"), b"on\n");
+    assert_eq!(s.push(b"more: a_long_value_split\n"), b"more: ");
+    assert_eq!(s.push(b"across_a_newline and second-value\n"), b"[redacted:A] and [redacted:B]\n");
+    let input = b"hello a_long_value_split\n".as_slice().chain(b"across_a_newline.".as_slice());
+    let mut out = String::new();
+    r.reader(input).read_to_string(&mut out).unwrap();
+    assert_eq!(out, "hello [redacted:A].");
 }

@@ -414,12 +414,18 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
-    "secret_missing", false, [], "fnox does not know a granted secret.",
-        "Define the key in fnox.toml for the active profile (FNOX_PROFILE), or remove the grant.";
+    "scope_denied", false, [], "The checkout cannot be resolved within this MCP server's `--scope`, the directory changed or the call selects shared resources.",
+        "Use an existing checkout inside the registered directory and omit fleet selectors. Scoped servers do not offer machine-wide or shared snapshot operations.";
+    "secret_import_invalid", false, [], "A secret value or dotenv input is malformed, contains a NUL byte, is outside UTF-8 or exceeds a size or count limit. No keys changed.",
+        "Fix the line the details name (KEY=value, optional `export `, quotes, # comments) and run `stack secrets import` again.";
+    "secret_missing", false, [], "A key is absent from the store on removal, or a requested key could not be found in the store or resolved by fnox.",
+        "Store it with `stack secrets set <KEY>` or `stack secrets import <file>`, define it in fnox.toml, or remove the grant.";
+    "secret_store_invalid", false, [], "Stack could not verify the location, ownership, permissions, format or project scope of the secret store.",
+        "Fix what the message names (`chmod 700` the directory, `chmod 600` its files, or set STACK_STATE_DIR outside the repository), or remove the store file.";
     "secret_unavailable", true, [], "fnox could not be run or could not resolve the secrets.",
         "Run `stack doctor`, then `fnox env --json --describe` in the project to see fnox's own message.";
-    "secret_unsupported", false, [], "A granted secret cannot be injected or redacted safely.",
-        "Use `stack exec -- fnox exec -- <command>` for file secrets and leases, or a longer secret value.";
+    "secret_unsupported", false, [], "A secret cannot be injected or redacted safely, or an ad-hoc MCP command requested a built-in key.",
+        "Use a declared task for built-in keys over MCP, a longer value for captured output, or `fnox exec` for files and leases.";
     "service_unavailable", false, [UP], "A required service did not verify, so the command was not run.",
         "Run `stack up` (or `stack restart <service>`), then retry.";
     "session_busy", true, [], "Commands are still running in the session.",
@@ -442,8 +448,8 @@ codes! {
         "Run `stack up` once so the service is configured and check free disk space, then retry the snapshot command.";
     "snapshot_incompatible", false, [], "The snapshot holds a different service kind or major version than this checkout pins.",
         "Restore it in a checkout that pins the same version, or save a new snapshot with `stack snapshot save <name>`.";
-    "snapshot_invalid", false, [], "A snapshot's metadata cannot be read.",
-        "Remove it with `stack snapshot rm <name>` and save it again.";
+    "snapshot_invalid", false, [], "A snapshot's metadata is unreadable or unsupported, or its stored data no longer matches its manifest.",
+        "Use a compatible version of Stack or save a new snapshot from known-good data.";
     "snapshot_not_found", false, [], "This project has no snapshot of that name.",
         "Run `stack snapshot list` to see the names, or save one with `stack snapshot save <name>`.";
     "snapshot_unsupported", false, [], "The service or its data directory cannot be snapshotted (only postgres and redis data in real directories on one filesystem, with no mount inside).",
@@ -454,8 +460,8 @@ codes! {
         "Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again.";
     "state_invalid", false, [], "A Stack state file is unreadable or corrupt.",
         "For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry.";
-    "stop_unconfirmed", true, [], "Services did not stop in time, or a command Stack started for the checkout is still running.",
-        "Retry `stack down` (or `stack restart`); details list the processes still alive. A detail with kind \"command\" is a command Stack started and never stops: wait for it or end it first.";
+    "stop_unconfirmed", true, [], "Stack could not confirm that services or readiness probes stopped, or a command Stack started for the checkout is still running.",
+        "Retry `stack down` (or `stack restart`). For a `probe_group` detail, retry when the process table is readable. For kind \"command\", wait for the command to finish or end it yourself. Stack never stops those commands.";
     "store_failed", true, [], "Stack could not download, unpack or publish a tool in its store.",
         "Check the error message and network access, then run `stack install` again.";
     "store_refused", false, [], "A tool's archive or its lock entry breaks a store rule, so Stack did not install it.",
@@ -477,7 +483,7 @@ codes! {
     "unknown_tool", false, [], "The MCP server has no tool with that name.",
         "Call `tools/list` and use one of the tools it returns.";
     "unlocked_service", false, [], "A service uses a preset Stack cannot lock.",
-        "Use a supported preset (cockroachdb, nats, postgres, redis or spicedb) or a custom `run` service.";
+        "Use cockroachdb, mailpit, meilisearch, nats, postgres, qdrant, redis, spicedb or temporal, or give the service a `run` command.";
     "unsupported_platform", false, [], "`stack setup --gc-agent` knows no user service manager on this platform.",
         "Run `stack gc --watch` under your own supervisor instead.";
     "usage", false, [], "The arguments are invalid.",

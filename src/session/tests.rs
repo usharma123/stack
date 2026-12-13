@@ -58,6 +58,8 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
             skills_dir: None,
             artifact_policy: Default::default(),
             default_ttl_secs: None,
+            security: Default::default(),
+            clean_env: false,
             native_lock: None,
             lock_digest: String::new(),
             config_digest: Default::default(),
@@ -105,16 +107,97 @@ fn an_interrupted_warm_keeps_the_completed_install_step() {
     assert_eq!(recorded.as_array().unwrap().len(), 2);
 }
 
+fn warm_commands(probe: &str, helper: &str) -> (tempfile::TempDir, supervisor::ServiceSpec) {
+    let (dir, env) = fake_client("postgres", probe);
+    fs::copy(dir.path().join("postgres"), dir.path().join("initdb")).unwrap();
+    let spec = supervisor::ServiceSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), helper.into()],
+        managed: None,
+        endpoint_grants: IndexMap::new(),
+        env,
+        secrets: Vec::new(),
+        secret_socket: None,
+        cwd: dir.path().into(),
+        port: 5432,
+        ready: supervisor::Ready::Spawned,
+        stop_signal: libc::SIGINT,
+        data_dir: None,
+        retries: 0,
+        want: false,
+        start_seq: 0,
+        store_leases: Vec::new(),
+    };
+    (dir, spec)
+}
+
+#[test]
+fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'", r#"echo "$0" > budget; echo '{"status":"skipped","reason":"miss"}'"#);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _deadline = crate::process::deadline_scope(Some(deadline));
+    let _hook = crate::process::on_next_spawn(Box::new(|_| sleep(Duration::from_millis(150))));
+    let (result, _) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+    assert_eq!(result, Ok(crate::pgtemplate::Warmed::Skipped { reason: "miss".into() }));
+    let budget = fs::read_to_string(dir.path().join("budget")).unwrap();
+    let (ms, parent) = budget.trim().strip_prefix(supervisor::WARM_ARG).unwrap().split_once(',').unwrap();
+    assert_eq!(parent, std::process::id().to_string());
+    assert!((1..=9850).contains(&ms.parse::<u64>().unwrap()), "{budget}");
+    assert_eq!(crate::process::deadline(), Some(deadline));
+}
+
+#[test]
+fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_start_a_helper() {
+    use crate::process;
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe\nexec sleep 30", "touch helper");
+    for cancel in [false, true] {
+        let call = process::Cancel::new();
+        let _cancel = process::cancellation_scope(Some(call.clone()));
+        let deadline = Instant::now() + Duration::from_secs(if cancel { 10 } else { 1 });
+        let _deadline = process::deadline_scope(Some(deadline));
+        let probe = dir.path().join("probe");
+        let _hook = cancel.then(|| {
+            // Fire the cancellation only once the version has definitely been written.
+            let started = probe.clone();
+            let cancel = call.clone();
+            process::on_next_spawn(Box::new(move |_| {
+                while !started.exists() && Instant::now() < deadline {
+                    sleep(Duration::from_millis(5));
+                }
+                cancel.cancel();
+            }))
+        });
+        let started = Instant::now();
+        let (result, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        assert!(started.elapsed() < Duration::from_secs(8), "the stalled probe was not stopped promptly");
+        let reason = if cancel { "cancellation" } else { "deadline" };
+        assert!(matches!(result, Err(Unwarmed::Failed(ref why)) if why.contains(reason)), "{result:?}");
+        assert!(cleanup.unwrap().cleanup.confirmed());
+        assert_eq!(call.is_cancelled(), cancel);
+        if !cancel {
+            assert_eq!(process::deadline(), Some(deadline), "the call's deadline is restored");
+        }
+        let pid = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        assert!(crate::procinfo::process(pid).is_none(), "version probe {pid} is still running");
+        fs::remove_file(&probe).unwrap();
+        let (_, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        assert!(cleanup.is_none() && !probe.exists(), "nothing else starts after cancellation or expiry");
+        assert!(!dir.path().join("helper").exists());
+    }
+}
+
 #[test]
 fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
-    let unverifiable = WarmCleanup { cleanup: crate::process::Cleanup::Unverifiable { reason: "the session helper was unavailable".into(), pids: vec![4242] }, reap_error: None };
+    let unverifiable = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Unverifiable { reason: "the session helper was unavailable".into(), pids: vec![4242] }, reap_error: None };
     let (entry, warnings) = warm_entry("postgres", Err(Unwarmed::Unknown("ended by signal 9".into())), Some(&unverifiable));
     assert_eq!(entry["status"], "skipped");
     assert_eq!(entry["cleanup"], json!({ "status": "unverifiable", "reason": "the session helper was unavailable", "pids": [4242] }));
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert_eq!(warnings[0], "postgres template for postgres: outcome unknown (ended by signal 9); it may or may not have been built, and the first `stack up` that makes its data directory checks it or builds it if it can, and otherwise initialises the directory with initdb");
     assert_eq!(warnings[1], "postgres template for postgres: its warm's cleanup could not be confirmed for pids [4242] (the session helper was unavailable); its initdb may still be running");
-    let reaped = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
+    let probe = WarmCleanup { job: WarmJob::Probe, ..unverifiable };
+    let (_, warnings) = warm_entry("postgres", Err(Unwarmed::Failed("version probe timed out".into())), Some(&probe));
+    assert!(warnings[1].ends_with("its version probe may still be running"), "{warnings:?}");
+    let reaped = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Confirmed, reap_error: Some("ECHILD".into()) };
     let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&reaped));
     assert!(entry.get("cleanup").is_none());
     assert_eq!(entry["reap_error"], "ECHILD");
@@ -124,7 +207,7 @@ fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
     assert_eq!(entry, json!({ "status": "skipped", "reason": "exit status 1: stack: LOCPATH is set" }));
     assert_eq!(warnings, ["postgres template for postgres: not built (exit status 1: stack: LOCPATH is set); the first `stack up` that makes its data directory uses a template already there or builds one if it can, and otherwise initialises the directory with initdb"]);
     // Confirmed: nothing added.
-    let confirmed = WarmCleanup { cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
+    let confirmed = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
     let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&confirmed));
     assert_eq!(entry, json!({ "status": "cached", "dir": "/t" }));
     assert!(warnings.is_empty());
@@ -460,6 +543,46 @@ fn an_expired_startup_reports_timed_out_with_the_cut_short_step_and_its_progress
 }
 
 #[test]
+fn a_setup_with_no_time_left_never_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nsetup='touch setup-ran'\nrun='true'\n").unwrap();
+    let report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    let error = run_setups(&ctx, &report, &IndexMap::new(), &["db".into()]).unwrap_err();
+    assert_eq!(error.code, "timed_out");
+    assert!(error.message.contains("before db's setup"), "{error}");
+    assert!(!ctx.root.join("setup-ran").exists());
+}
+
+#[test]
+fn a_wave_first_seen_ready_after_the_deadline_cannot_release_its_dependents() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nrun='true'\n[services.api]\nrun='true'\ndepends_on=['db']\n").unwrap();
+    let mut report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    // The last listing already shows a running service, listening on its assigned port.
+    // Hold the listener ourselves so the very same verification can run on either side
+    // of the deadline without timing a process suspension.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    report.ports["db"] = port;
+    let live = supervisor::Proc::observe(std::process::id()).unwrap();
+    let state = json!({
+        "supervisor": live,
+        "services": { "db": { "process": live, "status": "running", "port": port, "stop_signal": libc::SIGTERM } }
+    });
+    let path = supervisor_dir(&ctx);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("state.json"), state.to_string()).unwrap();
+    let check = || await_readiness(&ctx, &report, &IndexMap::new(), &["db".into()]);
+    check().unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    let error = check().unwrap_err();
+    assert!(error.message.contains("db") && error.message.contains("deadline"), "{error}");
+}
+
+#[test]
 fn a_startup_timeout_too_long_to_track_is_refused_not_lifted() {
     let ten_minutes = startup_deadline(DEFAULT_STARTUP_TIMEOUT).unwrap();
     assert!(ten_minutes > Instant::now() + Duration::from_secs(590));
@@ -534,6 +657,8 @@ fn lease_expiry() {
 #[test]
 fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
     let check = |ready: bool, port: Option<u16>, endpoints: &[(&str, &str)]| Check {
+        binding: None,
+        uds: false,
         service: "db".into(),
         ready,
         port,
@@ -553,6 +678,9 @@ fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
     // URLs when there are any; the rest are the same address spelled for one client.
     assert_eq!(check(true, Some(41000), &pg).endpoint_lines(), ["DATABASE_URL=postgresql://app:***@127.0.0.1:41000/app"]);
     assert_eq!(check(true, Some(41000), &pg[1..]).endpoint_lines(), ["PGHOST=127.0.0.1", "PGPORT=41000"]);
+    // Temporal's UI is a separate listener. Keep the client address visible too.
+    let jobs = [("TEMPORAL_ADDRESS", "127.0.0.1:41000"), ("TEMPORAL_UI_URL", "http://127.0.0.1:41001"), ("TEMPORAL_UI_PORT", "41001")];
+    assert_eq!(check(true, Some(41000), &jobs).endpoint_lines(), ["TEMPORAL_ADDRESS=127.0.0.1:41000", "TEMPORAL_UI_URL=http://127.0.0.1:41001"]);
     // Not verified: nothing, whatever the map holds.
     assert!(check(false, Some(41000), &pg).endpoint_lines().is_empty());
     assert_eq!(check(true, Some(41000), &[]).port_label(), "41000");
@@ -621,6 +749,7 @@ fn concurrently_never_exceeds_its_limit() {
 #[test]
 fn only_a_launch_found_unchanged_is_saved_without_waiting_for_the_disk() {
     let record = |pid: u32, verified_at: u64| ServiceRecord {
+        uds: false,
         port: 20001,
         pid: Some(pid),
         data_dir: Some("/data/pg".into()),
@@ -715,6 +844,8 @@ fn dependencies_start_first_and_restarting_one_restarts_what_depends_on_it() {
 #[test]
 fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     let check = |data_dir: &str| Check {
+        binding: None,
+        uds: false,
         service: "postgres".into(),
         ready: true,
         port: Some(1),
@@ -733,18 +864,20 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     // A host name: not a URL Stack asks over the wire, so psql is asked (see `wire`).
     let (_dir, mut env) = fake_client("psql", r#"test "$1" = -X && test "$4" = 'show server_encoding' && echo SQL_ASCII"#);
     env.insert("DATABASE_URL".into(), "postgresql://postgres@localhost:1/postgres".into());
-    let warning = encoding_warning(&env, &check("/data/pg")).expect("SQL_ASCII is warned about");
+    let warning = encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false).expect("SQL_ASCII is warned about");
     assert!(warning.starts_with("postgres: the cluster in /data/pg uses encoding SQL_ASCII"), "{warning}");
     assert!(warning.contains("kept as it is") && warning.contains("C.UTF-8") && warning.contains("pg_dumpall"), "{warning}");
+    let hidden = encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), true, false).unwrap();
+    assert!(!hidden.contains("SQL_ASCII") && hidden.contains("output withheld"), "{hidden}");
     let (_dir, mut env) = fake_client("psql", "echo UTF8");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
     // A query that fails, or no URL, warns about nothing.
     let (_dir, mut env) = fake_client("psql", "exit 2");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
     env.shift_remove("DATABASE_URL");
-    assert_eq!(encoding_warning(&env, &check("/data/pg")), None);
+    assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
 }
 
 /// A Postgres on a free port that reports `data_dir` for every query, to each connection
@@ -795,6 +928,17 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
     assert_eq!(code, ReasonCode::WrongInstance);
     assert!(why.contains("data dir '/data/another-checkout', expected '/data/this-checkout'"), "{why}");
+    // A granted service may have returned its launch-time secret in either a reply or
+    // a client diagnostic, even after the store has changed.
+    let granted = Service { secrets: vec!["TOKEN".into()], ..service.clone() };
+    let (code, why) = verify_one(root, &granted, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
+    assert_eq!(code, ReasonCode::WrongInstance);
+    assert!(!why.contains("/data/another-checkout") && why.contains("output withheld"), "{why}");
+    let (_dir, mut failing) = fake_client("psql", "echo fake-launch-time-value >&2; exit 2");
+    failing.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
+    let (code, why) = verify_one(root, &granted, Some(port), Some(&status(port, "/data/this-checkout")), &failing, None).unwrap_err();
+    assert_eq!(code, ReasonCode::ProbeFailed);
+    assert!(!why.contains("fake-launch") && why.contains("output withheld"), "{why}");
     // A URL Stack does not read itself goes to psql, run without ~/.psqlrc.
     let (_dir, mut with_psql) = fake_client("psql", r#"test "$1" = -X && echo /data/this-checkout"#);
     with_psql.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
@@ -810,7 +954,7 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
 #[test]
 fn run_probe_returns_client_output() {
     let (_dir, env) = fake_client("psql", r#"echo "$PGCONNECT_TIMEOUT $1""#);
-    assert_eq!(run_probe(&env, "psql", &["arg"]).unwrap(), "3 arg\n");
+    assert_eq!(run_probe(&env, "psql", &["arg"], &IndexSet::new(), false).unwrap(), "3 arg\n");
 }
 
 #[cfg(unix)]
@@ -821,7 +965,7 @@ fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
         "echo 'psql: error: refused' >&2; echo more >&2; exit 2",
     );
     assert_eq!(
-        run_probe(&env, "psql", &[]).unwrap_err(),
+        run_probe(&env, "psql", &[], &IndexSet::new(), false).unwrap_err(),
         "psql failed: psql: error: refused"
     );
 }
@@ -833,7 +977,7 @@ fn run_probe_rejects_oversized_output_instead_of_reading_its_tail() {
         "redis-cli",
         "head -c 100000 /dev/zero; echo; echo /expected/dir",
     );
-    let err = run_probe(&env, "redis-cli", &[]).unwrap_err();
+    let err = run_probe(&env, "redis-cli", &[], &IndexSet::new(), false).unwrap_err();
     assert!(err.contains("printed more than"), "{err}");
 }
 
@@ -882,6 +1026,7 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
         args: Vec::new(),
         env: IndexMap::new(),
         removed: Vec::new(),
+        clean_env: false,
         checks: Vec::new(),
         execution: None,
         secrets: Vec::new(),
@@ -891,6 +1036,27 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
         dir: None,
         command: None,
         store_leases: Vec::new(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_refused_launch_reports_that_nothing_ran() {
+    let cache = tempfile::tempdir().unwrap();
+    let timeout = Some(Duration::from_secs(10));
+    for script in [false, true] {
+        let plan = plan_running(cache.path(), script);
+        let start = |error| {
+            let mut once = Some(error);
+            plan.start(cache.path(), timeout, "raise --timeout", |_, _| Err::<(), _>(once.take().expect("unexpected retry")))
+        };
+        let refused = std::io::Error::new(std::io::ErrorKind::TimedOut, crate::process::LaunchExpired);
+        let e = start(refused).unwrap_err();
+        assert_eq!(e.code, "timed_out");
+        assert!(e.message.contains("nothing ran"));
+        // A real I/O timeout may belong to a command that ran. Keep it intact.
+        let e = start(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)).unwrap().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ETIMEDOUT));
     }
 }
 

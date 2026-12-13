@@ -1,10 +1,11 @@
 [package]
 name = "stack"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
-description = "Reusable, agent-safe development stacks"
+description = "Reusable development stacks for people and agents"
 publish = false
+exclude = ["spikes/"]
 
 [lib]
 path = "src/lib.rs"
@@ -14,6 +15,9 @@ name = "stack"
 path = "src/main.rs"
 
 [dependencies]
+# Use the same provider as rustls for the native SCRAM handshake.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 flate2 = "1"
@@ -22,20 +26,27 @@ indexmap = { version = "2", features = ["serde"] }
 js-semver = "1.0.2"
 libc = "0.2"
 percent-encoding = "2"
+rustix = { version = "1", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 tar = "0.4"
 tempfile = { version = "3", default-features = false }
 toml = { version = "1.2", features = ["preserve_order"] }
-ureq = "~3.5.2"
+# Stack uses unversioned connectors. Check transport changes at each minor bump.
+ureq = "~3.6.0"
 url = "2"
 # Bun ships as ZIP. Inflate only, through the flate2 above; 9.8 needs Rust 1.89.
 zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Check loopback ports without enabling SO_REUSEADDR.
-rustix = { version = "1", features = ["net"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keep session enumeration and all procfs lookups on the same directory descriptor.
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 strip = true
+
+# macOS can reject a stripped proc-macro dylib with a misaligned LINKEDIT
+# string pool. Keep build tools loadable while still stripping the shipped CLI.
+[profile.release.build-override]
+strip = "none"

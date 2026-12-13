@@ -1,6 +1,6 @@
 use super::*;
 use std::cell::Cell;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 
 thread_local! {
     /// Treat every install as settled (fake installs are made seconds before they are keyed).
@@ -13,6 +13,9 @@ thread_local! {
     static BETWEEN_READS: std::cell::RefCell<Option<(u8, ReadHook)>> = std::cell::RefCell::new(None);
     /// Run on a fresh copy before the identity edit.
     static BEFORE_EDIT: std::cell::RefCell<Option<CopyHook>> = std::cell::RefCell::new(None);
+    /// Leave a wrong byte outside the WAL header after a successful file transfer.
+    #[cfg(not(target_os = "macos"))]
+    static DAMAGE_WAL_COPY: Cell<bool> = const { Cell::new(false) };
 }
 
 type CopyHook = Box<dyn FnOnce(&Path)>;
@@ -34,6 +37,19 @@ pub(super) fn before_edit(data: &Path) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) fn after_transfer(to: &Path) {
+    if to.ends_with("pg_wal/000000010000000000000001") && DAMAGE_WAL_COPY.replace(false) {
+        use std::os::unix::fs::FileExt;
+        let file = fs::File::options().read(true).write(true).open(to).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, len - 1).unwrap();
+        file.write_all_at(&[!byte[0]], len - 1).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), len);
+    }
+}
+
 struct Settled;
 
 impl Settled {
@@ -51,43 +67,114 @@ impl Drop for Settled {
 
 // ---- real Postgres -------------------------------------------------------------------------
 
-fn has_tools(dir: &Path) -> bool {
-    ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"].iter().all(|b| dir.join(b).is_file())
+const PG_TOOLS: &[&str] = &["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
+
+#[derive(Clone, Debug)]
+struct PgBin {
+    path: PathBuf,
+    major: u32,
 }
 
-/// One Postgres `bin` directory per installed major (the newest release of each): from
-/// `STACK_TEST_PG_BIN` alone when set, else Stack's store (see
-/// [`crate::runtime::testutil::store_bins`]), else the first on PATH with a verified layout and a supported install tree. Empty skips the
-/// real-Postgres tests, which say so.
-fn pg_bins() -> Vec<PathBuf> {
-    if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN").map(PathBuf::from).filter(|d| has_tools(d)) {
-        return vec![dir.canonicalize().unwrap()];
+impl std::ops::Deref for PgBin {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
     }
-    let mut by_major: std::collections::BTreeMap<u32, (Vec<u32>, PathBuf)> = Default::default();
-    let tools = ["initdb", "postgres", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
-    for (parts, bin) in crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", &tools).into_iter().filter(|(p, _)| p.len() >= 2) {
-        let slot = by_major.entry(parts[0]).or_insert_with(|| (Vec::new(), bin.clone()));
-        if parts > slot.0 {
-            *slot = (parts, bin);
+}
+
+/// Pin the majors independently of LAYOUTS. Losing a layout must break a real test.
+fn pg_bin(dir: &Path) -> Result<PgBin, String> {
+    let path = dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))?;
+    for name in PG_TOOLS {
+        let program = path.join(name);
+        if !fs::metadata(&program).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
+            return Err(format!("{} is missing or not executable", program.display()));
         }
     }
-    let mut bins: Vec<PathBuf> = by_major.into_values().map(|(_, b)| b.canonicalize().unwrap()).collect();
-    if bins.is_empty() {
-        // An unrelated system Postgres can run initdb but cannot exercise cloning.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        bins.extend(std::env::split_paths(&path).filter(|d| has_tools(d)).filter_map(|d| d.canonicalize().ok()).find(|d| {
-            let version = major(d);
-            LAYOUTS.iter().any(|l| l.major == version) && d.parent().is_some_and(|root| install_snapshot(root).is_ok())
-        }));
+    install_snapshot(path.parent().ok_or("no Postgres install directory")?)?;
+    let postgres = path.join("postgres");
+    let mut command = std::process::Command::new(&postgres);
+    command.arg("--version").env("LC_ALL", "C");
+    let run = crate::process::capture(&mut command, Duration::from_secs(10), 4096)
+        .map_err(|e| format!("{} --version: {e}", postgres.display()))?;
+    let version = run.stdout.strip_prefix("postgres (PostgreSQL) ").and_then(|s| s.split_ascii_whitespace().next());
+    let major = match version.and_then(|v| v.split_once('.')) {
+        Some((major @ ("17" | "18"), minor)) if run.exit_code == Some(0) && !run.stdout_truncated
+            && !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()) => major.parse().unwrap(),
+        _ => return Err(format!("{} --version: expected PostgreSQL 17 or 18, got {:?} (exit {:?}, timed out: {})",
+            postgres.display(), run.stdout.trim(), run.exit_code, run.timed_out)),
+    };
+    Ok(PgBin { path, major })
+}
+
+/// An explicit bin directory is authoritative. CI must name one. For local discovery,
+/// take the newest usable release per major from the store, else the first on PATH.
+fn pg_bins() -> Result<Vec<PgBin>, String> {
+    if let Some(dir) = std::env::var_os("STACK_TEST_PG_BIN") {
+        return pg_bin(Path::new(&dir)).map(|bin| vec![bin]).map_err(|why| format!("STACK_TEST_PG_BIN: {why}"));
     }
-    bins
+    if std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some() {
+        return Err("set STACK_TEST_PG_BIN to the PostgreSQL bin directory to test".into());
+    }
+    let mut by_major = std::collections::BTreeMap::new();
+    let installed = crate::runtime::testutil::store_bins(&crate::runtime::data_dir(), "postgres", PG_TOOLS);
+    for (parts, dir) in installed.into_iter().rev() {
+        if parts.len() < 2 || by_major.contains_key(&parts[0]) {
+            continue;
+        }
+        let Ok(bin) = pg_bin(&dir) else { continue };
+        if bin.major == parts[0] {
+            by_major.insert(bin.major, bin);
+        }
+    }
+    if !by_major.is_empty() {
+        return Ok(by_major.into_values().collect());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).find_map(|dir| pg_bin(&dir).ok()).map(|bin| vec![bin])
+        .ok_or_else(|| "no template-compatible PostgreSQL 17 or 18 in Stack's store or on PATH".into())
+}
+
+fn real_postgres() -> Option<Vec<PgBin>> {
+    static BINS: std::sync::OnceLock<Result<Vec<PgBin>, String>> = std::sync::OnceLock::new();
+    match BINS.get_or_init(pg_bins) {
+        Ok(bins) => Some(bins.clone()),
+        Err(why) if std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some() => panic!("STACK_REQUIRE_PGTEMPLATE is set: {why}"),
+        Err(why) => {
+            eprintln!("skipping: {why}");
+            None
+        }
+    }
+}
+
+/// The recipe and the real initdb must see the same locale data. When the runner
+/// redirects glibc, run only this test with the system locales. Never edit the
+/// process environment shared with the other tests.
+#[cfg(target_os = "linux")]
+fn rerun_with_system_locales() -> bool {
+    let overrides: Vec<_> = std::env::vars_os().filter(|(name, value)| !value.is_empty() && locale_data_var(name)).collect();
+    if overrides.is_empty() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env("LC_ALL", "C");
+    for (name, _) in overrides {
+        command.env_remove(name);
+    }
+    let run = crate::process::capture(&mut command, Duration::from_secs(360), 1 << 20).unwrap();
+    print!("{}", run.stdout);
+    eprint!("{}", run.stderr);
+    assert!(run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"), "{name} did not pass with system locales");
+    true
 }
 
 macro_rules! pg_or_skip {
     () => {{
-        let bins = pg_bins();
-        if bins.is_empty() {
-            eprintln!("skipping: no template-compatible Postgres in Stack's store or on PATH");
+        let Some(bins) = real_postgres() else { return };
+        #[cfg(target_os = "linux")]
+        if rerun_with_system_locales() {
             return;
         }
         bins
@@ -102,11 +189,6 @@ fn env_for(bin: &Path) -> Env {
     env
 }
 
-fn major(bin: &Path) -> u32 {
-    let out = std::process::Command::new(bin.join("postgres")).arg("--version").output().unwrap();
-    crate::supervisor::parse_major(&String::from_utf8_lossy(&out.stdout)).unwrap().parse().unwrap()
-}
-
 fn control(bin: &Path, data: &Path, field: &str) -> String {
     let out = std::process::Command::new(bin.join("pg_controldata")).arg(data).env("LC_ALL", "C").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -117,66 +199,19 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
     std::process::Command::new(bin.join(name)).args(args).env("LC_ALL", "C").output().unwrap()
 }
 
-/// A server this test started, stopped with `SIGINT` when dropped (a killed Postgres leaks its
-/// System V shared memory segment).
-struct Server(std::process::Child);
+#[path = "../../tests/support/child.rs"]
+mod child;
+#[path = "../../tests/support/postmaster.rs"]
+mod postmaster;
+use postmaster::{psql, Server};
 
 impl Server {
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let child = std::process::Command::new(bin.join("postgres"))
-            .args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let server = Self(child);
-        let until = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < until, "postgres in {} did not listen", data.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        (server, port)
-    }
-
-    fn stop(mut self) {
-        self.halt(libc::SIGINT);
-    }
-
-    fn halt(&mut self, signal: i32) {
-        // SAFETY: signals only the child this test started, not yet reaped.
-        unsafe { libc::kill(self.0.id() as i32, signal) };
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until {
-            if self.0.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            self.halt(libc::SIGINT);
-        }
-    }
-}
-
-fn psql(bin: &Path, port: u16, sql: &str) -> String {
-    let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        let out = std::process::Command::new(bin.join("psql")).args(["-X", &url, "-Atc", sql]).output().unwrap();
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!((err.contains("starting up") || err.contains("recovery")) && Instant::now() < until, "{sql}: {err}");
-        std::thread::sleep(Duration::from_millis(30));
+        let mut command = std::process::Command::new(bin.join("postgres"));
+        command.args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""]);
+        let log = data.with_extension("postmaster.log");
+        (Self::launch(&mut command, data, port, &log), port)
     }
 }
 
@@ -201,11 +236,11 @@ fn recipe_for(bin: &Path) -> Recipe {
     Recipe::new(&bin.join("initdb"), &env_for(bin)).unwrap()
 }
 
-fn marker(bin: &Path) -> String {
-    format!("postgres:{}", major(bin))
+fn marker(bin: &PgBin) -> String {
+    format!("postgres:{}", bin.major)
 }
 
-fn make(root: &Path, bin: &Path, target: &Path) -> Result<String, Failure> {
+fn make(root: &Path, bin: &PgBin, target: &Path) -> Result<String, Failure> {
     initialise(root, &recipe_for(bin), &bin.join("initdb"), &marker(bin), target, &env_for(bin))
 }
 
@@ -273,25 +308,46 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         server.stop();
         let (server, port) = Server::start(&bin, &second);
         assert_eq!(psql(&bin, port, "select count(*) from t"), "2");
+        let major = psql(&bin, port, "show server_version_num").parse::<u32>().unwrap() / 10_000;
+        assert_eq!(major, bin.major);
         server.stop();
         let record = read_any_record(template.parent().unwrap()).unwrap();
         assert_eq!(tree_digest(&template).unwrap().0, record.digest, "the template was never touched");
         assert!(record.full_flush, "macOS and Linux flush a template fully before publishing it");
+        // One write to the CI log even when another test's initdb is writing to it.
+        let proof = format!("pgtemplate: PostgreSQL {major} clone and restart verified\n");
+        eprint!("{proof}");
     }
 }
 
-/// The SysV shared memory id a postmaster recorded in its `postmaster.pid` (line 7).
-fn shm_id(data: &Path) -> Option<String> {
-    let pid = fs::read_to_string(data.join("postmaster.pid")).ok()?;
-    pid.lines().nth(6)?.split_whitespace().nth(1).map(str::to_string)
-}
+/// A killed postmaster cannot remove its SysV segment. Read its ID from
+/// line 7 of the same pid file used for readiness. Wait for the old backends
+/// to detach before starting another postmaster on these files.
+fn crash(mut server: Server, data: &Path) {
+    use std::os::unix::process::ExitStatusExt;
+    let record = fs::read_to_string(data.join("postmaster.pid")).unwrap();
+    let pid = server.pid() as libc::pid_t;
+    assert_eq!(record.lines().next().unwrap().parse::<libc::pid_t>().unwrap(), pid);
+    let segment = record.lines().nth(6).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let status = server.halt(libc::SIGKILL).unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "expected a real postmaster crash: {status}");
 
-fn shm_attached(id: &str) -> Option<u32> {
-    let out = std::process::Command::new("ipcs").args(["-m", "-o"]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        let cols: Vec<&str> = l.split_whitespace().collect();
-        (cols.len() > 6 && cols[0] == "m" && cols[1] == id).then(|| cols[6].parse().ok()).flatten()
-    })
+    child::poll(Instant::now() + Duration::from_secs(20), || {
+        // SAFETY: IPC_STAT fills the zeroed descriptor for this segment.
+        let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
+        if unsafe { libc::shmctl(segment, libc::IPC_STAT, &mut info) } < 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EIDRM)), "shmctl: {e}");
+            return Some(());
+        }
+        assert_eq!(info.shm_cpid, pid, "segment {segment} belongs to another process");
+        if info.shm_nattch != 0 {
+            return None;
+        }
+        // SAFETY: only this postmaster's unattached segment. IPC_RMID ignores the pointer.
+        assert_eq!(unsafe { libc::shmctl(segment, libc::IPC_RMID, std::ptr::null_mut()) }, 0, "shmctl: {}", std::io::Error::last_os_error());
+        Some(())
+    }).expect("Postgres backends still attached to the crashed postmaster's segment");
 }
 
 #[test]
@@ -301,20 +357,13 @@ fn a_clone_recovers_from_a_crash_through_its_edited_wal() {
         let root = tmp.path().join("templates");
         let data = tmp.path().join("d");
         make(&root, &bin, &data).unwrap();
-        let (mut server, port) = Server::start(&bin, &data);
+        // The startup message is no longer on stderr when the collector is on.
+        writeln!(fs::OpenOptions::new().append(true).open(data.join("postgresql.auto.conf")).unwrap(), "logging_collector = on").unwrap();
+        let (server, port) = Server::start(&bin, &data);
+        assert_eq!(psql(&bin, port, "show logging_collector"), "on");
         // No checkpoint before the crash: redo starts in the first segment, the edited one.
         psql(&bin, port, "create table t (x int); insert into t select generate_series(1, 20000)");
-        let id = shm_id(&data);
-        // The one deliberate kill: this test's own postmaster.
-        server.halt(libc::SIGKILL);
-        if let Some(id) = &id {
-            let until = Instant::now() + Duration::from_secs(20);
-            while shm_attached(id).is_some_and(|n| n > 0) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // Its segment, which the kill leaked; only this test's.
-            let _ = std::process::Command::new("ipcrm").args(["-m", id]).status();
-        }
+        crash(server, &data);
         let (server, port) = Server::start(&bin, &data);
         assert_eq!(psql(&bin, port, "select count(*) from t"), "20000", "{}", bin.display());
         let id_now = control(&bin, &data, "Database system identifier");
@@ -473,17 +522,100 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
 // ---- without a server ----------------------------------------------------------------------
 
 #[test]
-fn a_coarse_template_is_cloned_only_once_settle_has_passed_since_its_newest_entry() {
+fn only_plain_copies_are_read_back_even_in_a_mixed_tree() {
+    use crate::cow::Cloned::{Copied, Shared};
+    let tmp = tempfile::tempdir().unwrap();
+    let (from, to) = (tmp.path().join("source"), tmp.path().join("copy"));
+    let mut buffer = None;
+    // Neither path exists: even opening a shared file for comparison would fail.
+    check_transfer(&from, &to, Shared, &mut buffer).unwrap();
+
+    fs::write(&from, b"").unwrap();
+    fs::write(&to, b"").unwrap();
+    check_transfer(&from, &to, Copied(0), &mut buffer).unwrap();
+    fs::write(&to, b"x").unwrap();
+    assert_eq!(check_transfer(&from, &to, Copied(0), &mut buffer).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+    fs::remove_file(&from).unwrap();
+    fs::remove_file(&to).unwrap();
+    check_transfer(&from, &to, Shared, &mut buffer).unwrap();
+    assert_eq!(check_transfer(&from, &to, Copied(0), &mut buffer).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_refused_file_clone_counts_even_an_empty_copy_but_does_not_affect_a_tree_clone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("template"), tmp.path().join("data"));
+    fs::create_dir_all(src.join("base")).unwrap();
+    fs::write(src.join("base/empty"), b"").unwrap();
+    let _copy = crate::cow::deny(&[crate::cow::Step::FileClone]);
+    let how = clone_tree(&src, &dst).unwrap();
+    assert_eq!(how, if cfg!(target_os = "macos") { "clonefile" } else { "copy" });
+    assert_eq!(fs::metadata(dst.join("base/empty")).unwrap().len(), 0);
+}
+
+#[test]
+fn plain_copies_must_match_every_chunk_and_the_original_length() {
+    use std::os::unix::fs::FileExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (from, to) = (tmp.path().join("source"), tmp.path().join("copy"));
+    let len = 256 * 1024 + 1;
+    let source = fs::File::create(&from).unwrap();
+    source.set_len(len).unwrap();
+    source.write_all_at(b"last", len - 4).unwrap();
+    let copy = fs::File::create(&to).unwrap();
+    copy.set_len(len).unwrap();
+    copy.write_all_at(b"last", len - 4).unwrap();
+    let mut buffer = None;
+    let mut check = || check_transfer(&from, &to, crate::cow::Cloned::Copied(len), &mut buffer);
+    check().unwrap();
+    // A changed byte in the hole, then one in the final short chunk.
+    copy.write_all_at(b"x", 128 * 1024).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    copy.write_all_at(&[0], 128 * 1024).unwrap();
+    check().unwrap();
+    copy.write_all_at(b"x", len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    copy.set_len(len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    source.set_len(len - 1).unwrap();
+    assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData, "both shorter than the length at copy time");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sparse_template_copy_is_verified_through_the_last_byte_of_a_trailing_hole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("template");
+    let wal = "pg_wal/000000010000000000000001";
+    fs::create_dir_all(src.join("pg_wal")).unwrap();
+    fs::write(src.join(wal), b"header").unwrap();
+    let len = (2 << 20) + 1;
+    fs::File::options().write(true).open(src.join(wal)).unwrap().set_len(len).unwrap();
+    let _copy = crate::cow::deny(&[crate::cow::Step::FileClone]);
+    let dst = tmp.path().join("good");
+    assert_eq!(clone_tree(&src, &dst).unwrap(), "copy");
+    assert_eq!(fs::metadata(dst.join(wal)).unwrap().len(), len);
+    DAMAGE_WAL_COPY.set(true);
+    let err = clone_tree(&src, &tmp.path().join("bad")).unwrap_err();
+    assert!(!DAMAGE_WAL_COPY.get());
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("copied bytes differ"), "{err}");
+}
+
+#[test]
+fn only_the_builder_can_clone_a_coarse_template_before_settle() {
     let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let at = |age: Duration| newest + age;
     let tick = Duration::from_nanos(1);
     // Refused until SETTLE has passed, and while the newest entry is from a time not yet past.
-    assert!(unsettled(newest, newest - Duration::from_secs(1)), "from the future");
-    assert!(unsettled(newest, newest - tick), "from the future");
-    assert!(unsettled(newest, at(Duration::ZERO)), "age 0");
-    assert!(unsettled(newest, at(SETTLE - tick)), "just below SETTLE");
-    assert!(!unsettled(newest, at(SETTLE)), "exactly SETTLE");
-    assert!(!unsettled(newest, at(SETTLE + tick)), "just above SETTLE");
+    assert!(unsettled(newest, newest - Duration::from_secs(1), false), "from the future");
+    assert!(unsettled(newest, newest - tick, false), "from the future");
+    assert!(unsettled(newest, at(Duration::ZERO), false), "age 0");
+    assert!(unsettled(newest, at(SETTLE - tick), false), "just below SETTLE");
+    assert!(!unsettled(newest, at(SETTLE), false), "exactly SETTLE");
+    assert!(!unsettled(newest, at(SETTLE + tick), false), "just above SETTLE");
+    assert!(!unsettled(newest, at(Duration::ZERO), true), "the builder holds the lock");
 }
 
 /// A minimal `pg_control` of `layout` (system identifier `id`, its checksum at the layout's
@@ -569,6 +701,81 @@ fn fake_install(at: &Path, initdb_script: &str) -> PathBuf {
     fs::write(at.join("share/postgres.bki"), "bki").unwrap();
     fs::write(at.join("share/extension/plpgsql.control"), "control").unwrap();
     bin.canonicalize().unwrap()
+}
+
+fn fake_pg_bin(at: &Path, version: &str) -> PathBuf {
+    let bin = fake_install(at, "#!/bin/sh\nexit 1\n");
+    fs::write(bin.join("postgres"), format!("#!/bin/sh\necho 'postgres (PostgreSQL) {version}'\n")).unwrap();
+    for tool in ["psql", "pg_controldata", "pg_checksums", "pg_waldump"] {
+        fs::copy(bin.join("initdb"), bin.join(tool)).unwrap();
+    }
+    bin
+}
+
+#[test]
+fn the_template_fixture_requires_a_supported_server_and_every_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_pg_bin(tmp.path(), "18.7");
+    assert_eq!(pg_bin(&bin).unwrap().major, 18);
+    for script in [
+        "echo 'postgres (PostgreSQL) 14.8'",
+        "echo 'unrelated tool 17.12'",
+        "echo 'postgres (PostgreSQL) 18.1beta1'",
+        "echo 'postgres (PostgreSQL) 17.12'; exit 1",
+    ] {
+        fs::write(bin.join("postgres"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        assert!(pg_bin(&bin).is_err(), "{script}");
+    }
+    fs::write(bin.join("postgres"), "#!/bin/sh\necho 'postgres (PostgreSQL) 17.12 (test build)'\n").unwrap();
+    assert_eq!(pg_bin(&bin).unwrap().major, 17);
+    fs::set_permissions(bin.join("pg_waldump"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(pg_bin(&bin).unwrap_err().contains("pg_waldump is missing or not executable"));
+}
+
+#[test]
+fn the_required_template_fixture_never_substitutes_the_server_on_path() {
+    const CHILD: &str = "STACK_TEST_PGTEMPLATE_DISCOVERY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let bins = pg_or_skip!();
+        if cfg!(target_os = "linux") {
+            assert!(!process_env().keys().any(|name| locale_data_var(name)));
+            assert_eq!(std::env::var("LOCALE_ARCHIVEX").unwrap(), "kept");
+        }
+        eprintln!("selected PostgreSQL {} at {}", bins[0].major, bins[0].display());
+        return;
+    }
+
+    // Give the test a complete 17 on PATH even when the explicitly chosen 18 is broken.
+    let tmp = tempfile::tempdir().unwrap();
+    let fallback = fake_pg_bin(&tmp.path().join("fallback"), "17.12");
+    let selected = fake_pg_bin(&tmp.path().join("selected"), "18.7");
+    let run = |bin: Option<&Path>, required: bool, success: bool, message: &str| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "pgtemplate::tests::the_required_template_fixture_never_substitutes_the_server_on_path", "--nocapture"])
+            .env_clear().env(CHILD, "1").env("STACK_DATA_DIR", tmp.path()).env("PATH", &fallback)
+            .env("LOCPATH", "/test").env("LOCALE_ARCHIVE", "/test").env("LOCALE_ARCHIVE_9_99", "/test").env("LOCALE_ARCHIVEX", "kept");
+        if let Some(bin) = bin {
+            child.env("STACK_TEST_PG_BIN", bin);
+        }
+        if required {
+            child.env("STACK_REQUIRE_PGTEMPLATE", "1");
+        }
+        let out = crate::process::capture(&mut child, Duration::from_secs(30), 1 << 20).unwrap();
+        let expected = if success { 0 } else { 101 };
+        assert!(out.exit_code == Some(expected) && out.stderr.contains(message), "expected {message}: {}\n{}", out.stdout, out.stderr);
+    };
+    run(None, false, true, "selected PostgreSQL 17");
+    // Local discovery prefers the newest usable store entry whose server matches its label.
+    let store = tmp.path().join("store/postgres");
+    fake_pg_bin(&store.join("18.1/older"), "18.1");
+    let current = fake_pg_bin(&store.join("18.7/current"), "18.7");
+    fake_pg_bin(&store.join("18.8/mislabelled"), "17.12");
+    run(None, false, true, &format!("selected PostgreSQL 18 at {}", current.display()));
+    run(Some(&selected), true, true, &format!("selected PostgreSQL 18 at {}", selected.display()));
+    run(None, true, false, "STACK_REQUIRE_PGTEMPLATE is set");
+    fs::remove_file(selected.join("pg_checksums")).unwrap();
+    run(Some(&selected), false, true, "skipping: STACK_TEST_PG_BIN");
+    run(Some(&selected), true, false, "pg_checksums is missing");
 }
 
 fn path_env(bin: &Path) -> Env {
@@ -890,8 +1097,28 @@ impl Published {
     }
 }
 
+/// A concurrent test's fork can keep the build or retirement lock open until exec.
+/// Run the whole sequence alone so the first attempt after each release is meaningful.
+fn rerun_retirement_alone() -> bool {
+    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
+    if std::env::var_os(ISOLATED).is_some() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
+    let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
+    assert!(!run.timed_out && run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"),
+        "{name} failed in isolation\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    true
+}
+
 #[test]
 fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
+    if rerun_retirement_alone() {
+        return;
+    }
     let _settled = Settled::new();
     let p = Published::new();
     p.damage_wal();
@@ -922,15 +1149,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
 
 #[test]
 fn retire_reports_what_became_of_the_template() {
-    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
-    if std::env::var_os(ISOLATED).is_none() {
-        // A concurrent fork in this test binary can briefly inherit the flock descriptor, and
-        // `retire` reacquires the lock at once after each outcome, so run the sequence alone.
-        let name = "pgtemplate::tests::retire_reports_what_became_of_the_template";
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
-        let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
-        assert!(run.exit_code == Some(0) && run.stdout.contains("1 passed"), "stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    if rerun_retirement_alone() {
         return;
     }
     let _settled = Settled::new();
@@ -1122,6 +1341,36 @@ fn a_failure_writing_the_copy_keeps_a_good_template() {
     assert!(notes[0].contains("No space left on device") && notes[0].contains("passes the check, so it was kept"), "{notes:?}");
     assert!(p.dir.join(RECORD).exists());
     assert!(p.make("c").unwrap()[0].contains("initialised from the template"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_wrong_byte_in_a_plain_copy_discards_the_copy_and_keeps_the_template() {
+    use crate::cow::{deny, Step};
+    let _settled = Settled::new();
+    let p = Published::new();
+    let record = p.record();
+    DAMAGE_WAL_COPY.set(true);
+    let result = {
+        let _copy = deny(&[Step::FileClone]);
+        p.initialise("bad", Duration::ZERO)
+    };
+    assert!(!DAMAGE_WAL_COPY.get(), "the transfer was damaged");
+    let Err(Failure::Fallback(why)) = result else { panic!("{result:?}") };
+    assert!(why.contains("000000010000000000000001") && why.contains("differ"), "{why}");
+    assert!(!p.tmp.path().join("staging/bad").exists());
+    assert_eq!(p.record(), record);
+    assert_eq!(tree_digest(&p.dir.join("data")).unwrap().0, record.digest);
+
+    // Also force the read/write loop and take the fallback through the preset.
+    let _manual = deny(&[Step::FileClone, Step::KernelCopy]);
+    DAMAGE_WAL_COPY.set(true);
+    let notes = p.make("fallback").unwrap();
+    assert!(notes[0].contains("running initdb for this data directory") && notes[0].contains("differ"), "{notes:?}");
+    let wal = "pg_wal/000000010000000000000001";
+    assert_eq!(fs::read(p.tmp.path().join("staging/fallback").join(wal)).unwrap(), fs::read(p.good.join(wal)).unwrap());
+    let note = p.initialise("retry", Duration::ZERO).unwrap();
+    assert!(note.contains("(copy,") && !note.contains("built now"), "{note}");
 }
 
 #[test]
@@ -1459,6 +1708,61 @@ fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
     assert!(removed.iter().any(|u| u.reason.contains("changed")) && removed.iter().any(|u| u.reason.contains("gone")) && removed.iter().any(|u| u.reason.contains("days")) && removed.iter().any(|u| u.reason.contains("restarted")) && removed.iter().any(|u| u.reason.contains("another format")));
     assert_eq!(dirs_in(&root), vec![".build-gggg-1-1", "aaaa", "iiii", "jjjj"]);
     assert!(kept.join(RECORD).exists());
+}
+
+#[test]
+fn a_read_only_warm_needs_a_settled_install_verified_layout_and_current_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("install");
+    let bin = fake_install(&install, "#!/bin/sh\nexit 1\n");
+    let root = tmp.path().join("templates");
+    let env = path_env(&bin);
+    let recipe = Recipe::new(&bin.join("initdb"), &env).unwrap();
+    let dir = fake_template(&root, &recipe.key, &install, None, &|r| r.recipe.clone_from(&recipe.text));
+    let lookup = || cached(&root, "postgres:17", &env);
+    assert_eq!(lookup(), None, "a matching record cannot bypass settling");
+    let _settled = Settled::new();
+    let hit = Some(Warmed::Cached { dir: dir.clone() });
+    assert_eq!(lookup(), hit);
+    assert_eq!(cached(&root, "postgres:16", &env), None, "unverified layout");
+    assert_eq!(cached(&root, "postgres:17", &vars(&bin, &[("TZ", "UTC")])), None);
+    #[cfg(target_os = "linux")]
+    for key in ["LOCPATH", "LOCALE_ARCHIVE", "LOCALE_ARCHIVE_2_27"] {
+        for value in ["", "/locales"] {
+            assert_eq!(cached(&root, "postgres:17", &vars(&bin, &[(key, value)])), None, "{key}={value:?}");
+        }
+    }
+    let record = read_any_record(&dir).unwrap();
+    let saved = tmp.path().join("saved");
+    fs::rename(dir.join(RECORD), &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, dir.join(RECORD)).unwrap();
+    assert_eq!(lookup(), None, "only regular records can be read in-process");
+    fs::remove_file(dir.join(RECORD)).unwrap();
+    let edit = |change: &dyn Fn(&mut Record)| {
+        let mut r = record.clone();
+        change(&mut r);
+        fs::write(dir.join(RECORD), serde_json::to_vec(&r).unwrap()).unwrap();
+    };
+    edit(&|r| r.format.push_str("-other"));
+    assert_eq!(lookup(), None);
+    edit(&|r| r.recipe.push_str("different settings"));
+    assert_eq!(lookup(), None);
+    edit(&|r| { r.full_flush = false; r.boot = Some("another boot".into()); });
+    assert_eq!(lookup(), None);
+    if let Some(boot) = crate::procinfo::boot_id() {
+        edit(&|r| { r.full_flush = false; r.boot = Some(boot.clone()); });
+        assert_eq!(lookup(), hit);
+    }
+    // A replacement after the read must fail the second directory identity check.
+    let replaced = dir.clone();
+    BETWEEN_READS.with(|h| *h.borrow_mut() = Some((2, Box::new(move || {
+        fs::rename(&replaced, replaced.with_extension("old")).unwrap();
+        fs::create_dir(&replaced).unwrap();
+    }))));
+    edit(&|_| {});
+    assert_eq!(lookup(), None);
+    assert!(dir.with_extension("old").exists());
+    assert!(!root.join(format!("{}.lock", recipe.key)).exists(), "no build lock on a miss");
 }
 
 #[test]

@@ -342,6 +342,38 @@ fn compiles_git_bundle_with_services_files_and_pinned_commit() {
 }
 
 #[test]
+fn bundle_names_keep_spaces_punctuation_and_unicode_through_a_locked_compile() {
+    let sb = Sandbox::new();
+    let repo = sb.bundle("labels", r#"
+[bundle]
+name = "Équipe A / 工具"
+[tools]
+"Compiler ++" = "system"
+[env]
+WELCOME = "hello\nworld"
+[services."Base de données"]
+run = "true"
+init = ["seed:テスト"]
+[services."api.v2"]
+run = "true"
+depends_on = ["Base de données"]
+[tasks."seed:テスト"]
+run = "true"
+services = ["Base de données"]
+"#);
+    let root = sb.project(&use_git(&repo, "v1"));
+    for mode in [Mode::UseLock, Mode::Frozen] {
+        let report = sb.compile(&root, mode).unwrap();
+        assert_eq!(report.bundles[0].name, "Équipe A / 工具");
+        assert_eq!(report.stack.tools["Compiler ++"].origin, "bundle:Équipe A / 工具");
+        assert_eq!(report.stack.env["WELCOME"].value, "hello\nworld");
+        assert_eq!(report.stack.services["api.v2"].value.depends_on, ["Base de données"]);
+        assert_eq!(report.init["Base de données"].value, ["seed:テスト"]);
+        assert_eq!(report.stack.tasks["seed:テスト"].value.services.as_ref().unwrap(), &["Base de données"]);
+    }
+}
+
+#[test]
 fn the_lock_names_the_stack_that_wrote_it_without_ever_going_stale_for_it() {
     let sb = Sandbox::new();
     let root = sb.project("");
@@ -1114,7 +1146,10 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
 #[test]
 fn service_names_colliding_with_preset_secondary_ports_are_rejected() {
     let sb = Sandbox::new();
-    for (preset, role) in [("cockroachdb", "http"), ("nats", "monitor"), ("spicedb", "http"), ("spicedb", "metrics")] {
+    for (preset, role) in [
+        ("cockroachdb", "http"), ("mailpit", "http"), ("nats", "monitor"), ("qdrant", "grpc"),
+        ("spicedb", "http"), ("spicedb", "metrics"), ("temporal", "http"), ("temporal", "ui"), ("temporal", "metrics"),
+    ] {
         let root = sb.project(&format!(
             "[services.db]\npreset = \"{preset}\"\n[services.\"db.{role}\"]\nrun = \"true\"\n"
         ));

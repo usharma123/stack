@@ -27,7 +27,7 @@ fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
 type SeamHook = Box<dyn FnMut(&str)>;
 
 thread_local! {
-    /// Run at each named point of a recovering shutdown (see `seam`).
+    /// Run at each named point in a supervisor update (see `seam`).
     static EVIDENCE_SEAM: RefCell<Option<SeamHook>> = RefCell::new(None);
 }
 
@@ -43,6 +43,8 @@ pub(super) fn at_evidence_seam(at: &'static str) {
 /// process (if any) and the supervisor's as given, and the state naming its checkout.
 fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<Proc>, applied: u64) -> (Spec, State) {
     let service = ServiceSpec {
+        managed: None,
+        endpoint_grants: IndexMap::new(),
         argv: vec!["true".into()],
         env: IndexMap::new(),
         cwd: PathBuf::from("/"),
@@ -53,10 +55,13 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: Vec::new(),
     };
     let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
     let instance = Instance {
+        generation: None,
         status: if process.is_some() { "running" } else { "stopped" }.into(),
         group: process.as_ref().map(|p| p.pid),
         process,
@@ -68,6 +73,8 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
         restarts: 0,
     };
     let state = State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor,
         applied,
         services: IndexMap::from([("web".to_string(), instance)]),
@@ -99,6 +106,147 @@ fn stop(mut child: std::process::Child) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     alive
+}
+
+/// Release the shell without waiting for EOF: a sibling fork may hold a copy of
+/// the writer. Keep our own writer open too, and observe the exit without reaping.
+fn release_probe_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap_or_else(|e| panic!("releasing probe child {pid}: {e}"));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_exited(pid) {
+        assert!(Instant::now() < until, "probe child {pid} did not exit after release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(child_state(pid), ChildState::Exited), "probe child {pid} was already reaped");
+}
+
+#[test]
+fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::process::{Command, Stdio};
+
+    // Two direct children let us control both exits and reaps. Keep the member alive after
+    // the leader is reaped, as if its SIGKILL had not yet taken effect.
+    let dir = tempfile::tempdir().unwrap();
+    // Linux truncates the name at 15 bytes, halfway through the final character.
+    let helper = dir.path().join("probe-worker-0é");
+    std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
+    let mut leader = Command::new("sh").args(["-c", "read line && exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let group = leader.id();
+    // On Linux spawn can return before exec has published the new comm. A byte
+    // from the shell proves it is running under the helper's name.
+    let (mut ready, signal) = UnixStream::pair().unwrap();
+    ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut member = Command::new(helper)
+        .args(["-c", "printf + && read line && exit 17"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(signal))
+        .process_group(group as i32)
+        .spawn()
+        .unwrap();
+    let mut ack = [0];
+    ready.read_exact(&mut ack).unwrap_or_else(|e| panic!("probe member {} did not signal readiness after exec: {e}", member.id()));
+    assert_eq!(ack, *b"+", "unexpected readiness byte from probe member {}", member.id());
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", member.id()));
+        assert!(
+            stat.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData),
+            "expected a truncated non-UTF-8 comm for ready member {}: {stat:?}", member.id()
+        );
+    }
+    release_probe_child(&mut leader);
+    let mut probes = ProbeGroups::default();
+    let status = probes.finish_with(group, |pid, signal| {
+        assert_eq!((pid, signal), (group, libc::SIGKILL));
+        assert!(matches!(child_state(pid), ChildState::Exited), "only signal while the leader pins its group");
+    });
+    assert_eq!(status, Some(0));
+    assert_eq!(leader.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    assert!(!probes.poll(true), "shutdown completed with a live group member");
+    let state = State { unconfirmed_probe_groups: probes.groups.clone(), ..State::default() };
+    // After a reboot this number can belong to an unrelated group that has also
+    // lost its leader. A known older boot proves none of its members were ours.
+    let mut earlier: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    earlier["probe_groups_boot"] = "an-earlier-boot".into();
+    fs::write(state_path(dir.path()), serde_json::to_vec(&earlier).unwrap()).unwrap();
+    wait_gone(dir.path(), None).unwrap();
+    let cleared: serde_json::Value = serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none() && cleared.get("probe_groups_boot").is_none());
+    assert!(member.try_wait().unwrap().is_none());
+    // Absence of boot evidence is not evidence of a reboot.
+    write_state(dir.path(), &state).unwrap();
+    assert_eq!(state.unconfirmed_probe_groups, [group]);
+    let err = wait_gone(dir.path(), None).unwrap_err();
+    assert_eq!(err.code, "stop_unconfirmed");
+    assert_eq!(err.details[0]["probe_group"], group);
+    assert!(!forget(dir.path()), "the recovery record is still needed");
+    let same_boot = State { probe_groups_boot: procinfo::boot_id(), ..state };
+    write_state(dir.path(), &same_boot).unwrap();
+    assert_eq!(wait_gone(dir.path(), None).unwrap_err().code, "stop_unconfirmed");
+    release_probe_child(&mut member);
+    assert!(probes.poll(true) && probes.groups.is_empty(), "an unreaped zombie delayed shutdown");
+    wait_gone(dir.path(), None).unwrap();
+    let cleared = read_state(dir.path()).unwrap().unwrap();
+    assert!(cleared.unconfirmed_probe_groups.is_empty() && cleared.probe_groups_boot.is_none(), "a successful recheck left stale group evidence");
+    assert_eq!(member.wait().unwrap().code(), Some(17), "the observer signalled the group after reaping its leader");
+}
+
+#[test]
+fn shutdown_never_signals_or_waits_for_a_reused_probe_group() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut replacement = Command::new("sh").args(["-c", "read line && exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    // The old leader was reaped. A process with its PID now leads an unrelated group.
+    let state = State { unconfirmed_probe_groups: vec![replacement.id()], ..State::default() };
+    write_state(dir.path(), &state).unwrap();
+    shutdown(dir.path()).unwrap();
+    assert!(read_state(dir.path()).unwrap().unwrap().unconfirmed_probe_groups.is_empty());
+    release_probe_child(&mut replacement);
+    assert_eq!(replacement.wait().unwrap().code(), Some(17), "the replacement was signalled");
+}
+
+#[test]
+fn an_unavailable_probe_group_scan_is_retried_then_reported_without_blocking() {
+    let mut probes = ProbeGroups { groups: vec![123, 456], ..ProbeGroups::default() };
+    let unavailable = || Err(std::io::Error::from_raw_os_error(libc::EMFILE).to_string());
+    let now = Instant::now();
+    assert!(!probes.can_exit(false, unavailable(), now));
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_secs(10)));
+    assert!(!probes.can_exit(true, Ok(()), now + Duration::from_secs(20)), "a live group still blocks shutdown");
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_secs(21)));
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_millis(21_999)));
+    assert!(probes.can_exit(true, unavailable(), now + Duration::from_secs(22)));
+    assert_eq!(probes.groups, [123, 456], "retain both groups as unconfirmed for the caller");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_or_partial_proc_listing_cannot_confirm_probe_groups_empty() {
+    use std::os::fd::AsRawFd;
+
+    // Change the descriptor limit only in a fresh process running this one test.
+    const CHILD: &str = "STACK_TEST_PROBE_NOFILE";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!("{}::a_failed_or_partial_proc_listing_cannot_confirm_probe_groups_empty", module_path!().split_once("::").unwrap().1);
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([&name, "--exact", "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    // With one free descriptor /proc can be listed but its mount cannot be verified.
+    // With none even the initial namespace check fails.
+    let first_free = fs::File::open("/dev/null").unwrap().as_raw_fd() as libc::rlim_t;
+    for max in [first_free + 1, 0] {
+        let limit = libc::rlimit { rlim_cur: max, rlim_max: max };
+        // SAFETY: setrlimit reads one initialized limit in this isolated process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut groups = vec![u32::MAX];
+        assert!(procinfo::retain_probe_groups(&mut groups).is_err());
+        assert_eq!(groups, [u32::MAX]);
+    }
 }
 
 fn mine() -> (Vec<String>, PathBuf) {
@@ -163,7 +311,7 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     assert_eq!(plain["schema_version"], 1);
     assert!(plain["services"]["web"].get("store_leases").is_none());
     let state_written: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
-    assert_eq!(state_written["schema_version"], 1, "a state never needs more");
+    assert_eq!(state_written["schema_version"], 1, "plain state must stay readable by older releases");
     // With leases: a version a reader of version 1 (Stack 0.1.25 to 0.1.28, and this one before
     // leases) refuses, so its supervisor never applies, or acknowledges, the change.
     spec.services["web"].store_leases = vec![crate::runtime::store::LeaseTarget {
@@ -182,6 +330,143 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     check_schema_upto(&path, &plain, 1).unwrap();
     // This Stack reads both.
     assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+}
+
+#[test]
+fn pending_probe_groups_require_a_reader_that_rechecks_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_path(dir.path());
+    let mut state = State { unconfirmed_probe_groups: vec![123, 456], ..State::default() };
+    let bytes = record_bytes(&state);
+    let pending: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // Stack 0.2.0 would otherwise confirm shutdown and discard the only remaining evidence.
+    assert_eq!(check_schema_upto(&path, &pending, 2).unwrap_err().code, "state_invalid");
+    assert_eq!(pending["schema_version"], 3);
+    assert_eq!(parse_record::<State>(&path, &bytes).unwrap(), state);
+
+    state.unconfirmed_probe_groups.clear();
+    let cleared: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    check_schema_upto(&path, &cleared, 1).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none());
+}
+
+#[test]
+fn endpoint_generations_do_not_hide_service_grants_or_pending_probe_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, mut state) = record("/checkouts/mine", "mine-token", None, None, 3);
+    spec.services["web"].secrets = vec!["API_KEY".into()];
+    let generation = "a".repeat(64);
+    spec.services["web"].endpoint_grants.insert("redis".into(), generation.clone());
+    state.services["web"].generation = Some(generation);
+    state.unconfirmed_probe_groups = vec![123, 456];
+    state.probe_groups_boot = procinfo::boot_id();
+
+    for (path, bytes) in [(spec_path(dir.path()), record_bytes(&spec)), (state_path(dir.path()), record_bytes(&state))] {
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["schema_version"], 5);
+        assert_eq!(check_schema_upto(&path, &value, 4).unwrap_err().code, "state_invalid");
+    }
+    assert_eq!(parse_record::<Spec>(&spec_path(dir.path()), &record_bytes(&spec)).unwrap(), spec);
+    assert_eq!(parse_record::<State>(&state_path(dir.path()), &record_bytes(&state)).unwrap(), state);
+
+    spec.services["web"].endpoint_grants.clear();
+    state.services["web"].generation = None;
+    assert_eq!(spec.schema_version(), 4);
+    assert_eq!(state.schema_version(), 3);
+    state.unconfirmed_probe_groups.clear();
+    state.probe_groups_boot = None;
+    assert_eq!(state.schema_version(), 1);
+}
+
+#[test]
+fn a_service_grant_requires_a_supervisor_that_understands_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 3);
+    spec.services["web"].secrets = vec!["API_KEY".into()];
+    let bytes = record_bytes(&spec);
+    let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(grant["schema_version"], 4);
+    let path = spec_path(dir.path());
+    // Version 3 checks unresolved probe groups but ignores service grants.
+    assert_eq!(check_schema_upto(&path, &grant, 3).unwrap_err().code, "state_invalid");
+    assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+    let mut command = std::process::Command::new("true");
+    let err = grants::receive(&spec.services["web"], &mut command, Default::default()).unwrap_err();
+    assert!(err.to_string().contains("grant unavailable"));
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn a_grant_is_single_use_and_never_applies_an_incomplete_or_unsafe_answer() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::Builder::new().prefix("stack-grant-test-").tempdir_in("/tmp").unwrap();
+    let socket = tmp.path().join("grant");
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let service = &mut spec.services["web"];
+    service.secret_socket = Some(socket.clone());
+    let fake = "fake-private-value";
+    for (keys, answer) in [
+        (vec!["API_KEY"], format!("[[\"API_KEY\",\"{fake}")),
+        (vec!["API_KEY"], format!("[[\"OTHER\",\"{fake}\"]]")),
+        (vec!["API_KEY", "OTHER"], format!("[[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY", "API_KEY"], format!("[[\"API_KEY\",\"{fake}\"],[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"short\"]]".into()),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"redacted\"]]".into()),
+        (vec!["PATH"], format!("[[\"PATH\",\"{fake}\"]]")),
+        (vec!["PORT"], format!("[[\"PORT\",\"{fake}\"]]")),
+    ] {
+        service.secrets = keys.into_iter().map(String::from).collect();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(answer.as_bytes()).unwrap();
+        });
+        let mut command = std::process::Command::new("true");
+        let err = grants::receive(service, &mut command, Default::default()).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(command.get_envs().count(), 0);
+        assert!(!err.to_string().contains(fake));
+        // A socket inode left behind by a dead sender is not a grant.
+        assert!(grants::receive(service, &mut command, Default::default()).is_err());
+        fs::remove_file(&socket).unwrap();
+    }
+}
+
+#[test]
+fn a_grant_for_a_kept_service_expires_when_the_request_finishes() {
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let keys = vec!["API_KEY".to_string()];
+    spec.services["web"].secrets = keys.clone();
+    let set = vec![(keys[0].clone(), "fake-private-value".to_string())];
+    let grant = crate::secrets::Resolved {
+        keys, redactor: crate::process::Redactor::granted(&set), set, remove: vec![], warnings: vec![],
+    };
+    let delivery = grants::Delivery::prepare(&mut spec.services, IndexMap::from([("web".into(), grant)])).unwrap();
+    let socket = spec.services["web"].secret_socket.as_deref().unwrap();
+    assert!(socket.exists());
+    assert!(!String::from_utf8(record_bytes(&spec)).unwrap().contains("fake-private-value"));
+    drop(delivery);
+    assert!(!socket.exists() && !socket.parent().unwrap().exists());
+    let mut command = std::process::Command::new("true");
+    assert!(grants::receive(&spec.services["web"], &mut command, Default::default()).is_err());
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn service_redaction_streams_complete_lines_without_waiting_for_another_write() {
+    let set = vec![("API_KEY".into(), "fake-grant-001".into()), ("MULTI".into(), "fake\nmultiline".into())];
+    let redactor = crate::process::Redactor::granted(&set);
+    let mut stream = redactor.stream();
+    assert_eq!(stream.push(b"ready\n"), b"ready\n");
+    assert_eq!(stream.push(b"v=fake-"), b"v=");
+    assert_eq!(stream.push(b"grant-001\n"), b"[redacted:API_KEY]\n");
+    assert_eq!(stream.push(b"fake\n"), b"");
+    assert_eq!(stream.push(b"multiline\n"), b"[redacted:MULTI]\n");
+    let mut raw = vec![b'x'; LOG_RECORD_BYTES - 3];
+    raw.extend_from_slice(b"fake-grant-001 fake\nmultiline");
+    let mut safe = Vec::new();
+    redactor.reader(&raw[..]).read_to_end(&mut safe).unwrap();
+    assert_eq!(&safe[LOG_RECORD_BYTES - 3..], b"[redacted:API_KEY] [redacted:MULTI]");
 }
 
 #[test]
@@ -445,6 +730,103 @@ fn found(path: &Path) -> Bad {
 }
 
 #[test]
+fn an_expired_up_reports_only_waves_it_did_not_publish() {
+    // The call's Cancel makes its deadline pass immediately at a chosen point.
+    // A supervisor that never acknowledges lets us test both sides of the rename.
+    for (point, grant) in ["before_wave", "start_staged", "apply_poll"].into_iter().flat_map(|p| [(p, false), (p, true)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ctx = crate::project::Ctx {
+            root: root.join("app"), state: root.join("state"), cache: root.join("cache"), data: root.join("data"),
+        };
+        fs::create_dir(&ctx.root).unwrap();
+        let keys = if grant {
+            crate::secrets::store::set(&ctx.state, &ctx.root, "API_KEY", "fake-web-secret".into()).unwrap();
+            "secrets = ['API_KEY']"
+        } else {
+            ""
+        };
+        fs::write(ctx.root.join("stack.toml"), format!("\
+[services.api]
+run = 'true'
+depends_on = ['web']
+[services.web]
+{keys}
+setup = 'touch setup-ran'
+run = 'true'
+[services.worker]
+run = 'true'
+depends_on = ['api']
+")).unwrap();
+        ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+        let supervisor = child(true);
+        let (mut spec, state) = record(ctx.root.to_str().unwrap(), "test", None, Proc::observe(supervisor.id()), 3);
+        spec.services["web"].want = false;
+        let original = serde_json::to_vec(&spec).unwrap();
+        let path = super::dir(&ctx.state, &ctx.root);
+        let target = path.clone();
+        let cancel = crate::process::Cancel::new();
+        let _call = crate::process::cancellation_scope(Some(cancel.clone()));
+        let at_start = cancel.clone();
+        let _progress = crate::progress::scope(Some(std::sync::Arc::new(move |step, phase| {
+            if (step, phase) == ("start", "started") {
+                fs::create_dir_all(&target).unwrap();
+                write(&target, &(spec.clone(), state.clone()));
+                if point == "before_wave" {
+                    at_start.cancel();
+                }
+            }
+        })));
+        let target = path.clone();
+        let expire = move || {
+            if point == "start_staged" {
+                let staged = fs::read_dir(&target).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".tmp")).unwrap();
+                let new: Spec = read_record(&staged.path()).unwrap().unwrap();
+                assert_eq!(new.revision, 4);
+                assert_eq!(new.services["web"].start_seq, 2);
+                assert!(new.services["web"].want);
+                assert_eq!(new.services["web"].secret_socket.as_ref().is_some_and(|socket| socket.exists()), grant);
+                assert_eq!(read_spec(&target).unwrap().unwrap().revision, 3);
+            }
+            cancel.cancel();
+        };
+        let result = at_seam(point, 1, expire, || {
+            crate::session::up(&ctx, Default::default(), crate::session::DEFAULT_STARTUP_TIMEOUT)
+        });
+        assert!(stop(supervisor));
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "timed_out", "{point}: {error:?}");
+        let published = point == "apply_poll";
+        let expected = if published { serde_json::json!(["api", "worker"]) } else { serde_json::json!(["web", "api", "worker"]) };
+        assert_eq!(error.details[0]["cause"]["details"][0]["not_started"], expected, "{point}: {error:?}");
+        assert_eq!(ctx.root.join("setup-ran").exists(), point != "before_wave", "{point}");
+        if published {
+            let sent = read_spec(&path).unwrap().unwrap();
+            assert_eq!(sent.revision, 4);
+            assert_eq!(sent.services["web"].start_seq, 2);
+            let socket = &sent.services["web"].secret_socket;
+            assert_eq!(socket.is_some(), grant);
+            assert!(!socket.as_ref().is_some_and(|p| p.exists()));
+        } else {
+            assert!(fs::read(spec_path(&path)).unwrap() == original, "{point}: the stored spec changed");
+        }
+        assert_eq!(read_state(&path).unwrap().unwrap().applied, 3);
+        assert!(fs::read_dir(&path).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp")));
+    }
+}
+
+#[test]
+fn expiry_does_not_prevent_publishing_a_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    shutdown(dir.path()).unwrap();
+    let spec = read_spec(dir.path()).unwrap().unwrap();
+    assert!(spec.shutdown && !spec.services["web"].want);
+    assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 2);
+}
+
+#[test]
 fn a_state_that_becomes_unreadable_while_a_change_is_applied_is_never_taken_for_a_dead_supervisor() {
     for (kind, bad, code) in unreadable() {
         // A live supervisor that never acknowledges (it ignores the SIGHUP), so the change is
@@ -638,6 +1020,70 @@ fn presets_export_what_the_0_1_presets_exported() {
 }
 
 #[test]
+fn single_binary_presets_use_private_working_directories_and_reserved_health_routes() {
+    let own: Secondary = [("http", 21002), ("grpc", 21003), ("ui", 21004), ("metrics", 21005)]
+        .into_iter().map(|(key, port)| (key.to_string(), port)).collect();
+    let data = Path::new("/checkout data");
+    let exe = std::env::current_exe().unwrap();
+    for (preset, probe_port, path) in [
+        (Preset::Mailpit, 21002, "/readyz"),
+        (Preset::Meilisearch, 21001, "/health"),
+        (Preset::Qdrant, 21001, "/readyz"),
+        (Preset::Temporal, 21002, "/api/v1/namespaces"),
+    ] {
+        let server = Server { preset, binary: Path::new("/release").join(preset.server()) };
+        assert_eq!(server.command().get_current_dir(), Some(Path::new("/release")));
+        let cmd = server.server_command(data, 21001, &own);
+        assert_eq!(cmd.get_current_dir(), Some(data));
+        let ready = Ready::Command { command: http_probe_command(&exe, probe_port, path) };
+        assert_eq!(preset_ready(preset, 21001, &own).unwrap(), ready);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        match preset {
+            Preset::Mailpit => assert!(args.contains(&"--disable-version-check")),
+            Preset::Meilisearch => assert!(args.contains(&"--no-analytics") && args.contains(&"127.0.0.1:21001")),
+            Preset::Qdrant => {
+                let env: IndexMap<_, _> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+                assert_eq!(env["QDRANT__SERVICE__HOST"], "127.0.0.1");
+                assert_eq!(env["QDRANT__SERVICE__HTTP_PORT"], "21001");
+                assert_eq!(env["QDRANT__SERVICE__GRPC_PORT"], "21003");
+                assert!(args.contains(&"--disable-telemetry"));
+            }
+            Preset::Temporal => {
+                for pair in [["--ip", "127.0.0.1"], ["--ui-ip", "127.0.0.1"], ["--port", "21001"], ["--http-port", "21002"],
+                    ["--ui-port", "21004"], ["--metrics-port", "21005"]] {
+                    assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+                }
+                assert!(args.contains(&"--disable-config-file") && args.contains(&"--disable-config-env"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn single_binary_presets_recognize_their_own_versions_before_touching_data() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("entry 8.8.8 compiled with something");
+    let data = root.path().join("data");
+    for (preset, output, version) in [
+        (Preset::Mailpit, "entry 8.8.8 compiled with something/mailpit v1.35.0 compiled with go1.27.5 on darwin/arm64", "1.35.0"),
+        (Preset::Meilisearch, "meilisearch 1.60.1", "1.60.1"),
+        (Preset::Qdrant, "qdrant 1.20.3", "1.20.3"),
+        (Preset::Temporal, "temporal version 1.10.2 (Server 1.32.3, UI 2.56.4)", "1.10.2"),
+    ] {
+        let server = fake_server(&bin, preset.name(), preset.server(), output);
+        assert_eq!(preset_marker(&server, Some(version)).unwrap(), marker_for(preset.name(), version, false));
+        assert_eq!(server_release(preset, "some other binary 1.35.0"), None);
+        assert!(init_data(&server, &data, Some("1.99.0"), None).unwrap_err().contains("stack.lock pins 1.99.0"));
+        write_probe_script(&server.binary, &format!("#!/bin/sh\necho '{output}'\nexit 3\n"));
+        assert!(init_data(&server, &data, Some(version), None).unwrap_err().contains("version probe failed"));
+        assert!(!data.exists());
+    }
+    assert_eq!(server_release(Preset::Temporal, "temporal version dev (Server 1.32.3, UI 2.56.4)"), None);
+    assert_eq!(server_release(Preset::Mailpit, "bin 1.34.1 mailpit dev compiled with go1.27.4"), None);
+}
+
+#[test]
 fn existing_data_is_kept_only_for_the_same_major_version() {
     let root = tempfile::tempdir().unwrap();
     let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
@@ -662,12 +1108,24 @@ fn existing_data_is_kept_only_for_the_same_major_version() {
 
 /// The preset `name` with a "server" that prints `version_output`, in `dir`.
 fn fake_server(dir: &Path, name: &str, server: &str, version_output: &str) -> Server {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
     let script = dir.join(server);
-    fs::write(&script, format!("#!/bin/sh\necho '{version_output}'\n")).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    write_probe_script(&script, &format!("#!/bin/sh\necho '{version_output}'\n"));
     Server { preset: Preset::find(name).unwrap(), binary: script }
+}
+
+/// Open the executable for writing only in a child. Otherwise a concurrent test can
+/// fork with the writer open and keep Linux from executing the script (ETXTBSY)
+/// even after this thread closes it.
+fn write_probe_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh", script])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "writing {} failed: {status}", path.display());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// What is in `dir` with each file's contents (a directory's are empty), to show nothing
@@ -824,6 +1282,8 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     let target = store_entry(&store);
     let started = tmp.path().join("started");
     let spec = |leases: Vec<crate::runtime::store::LeaseTarget>| ServiceSpec {
+        managed: None,
+        endpoint_grants: IndexMap::new(),
         argv: vec!["sh".into(), "-c".into(), format!("touch '{}'; exec sleep 30", started.display())],
         env: IndexMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]),
         cwd: tmp.path().to_path_buf(),
@@ -834,6 +1294,8 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: leases,
     };
     let logs = tmp.path().join("sup");
@@ -842,7 +1304,7 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     // An entry that is not installed: nothing is started, and why names it.
     let mut missing = target.clone();
     missing.version = "9.9.9".into();
-    let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![target.clone(), missing]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("tool/9.9.9/") && e.contains("is not installed") && e.contains("run `stack install`"), "{e}");
     assert!(released(&target), "the lease taken before the refusal is dropped");
     // A target naming another store, or a relative one: refused, and no lease file is made
@@ -852,14 +1314,14 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     let other_lease = other_store.join(format!("tool/1.0.0/.lease-{}", target.name));
     fs::remove_file(&other_lease).unwrap();
     let foreign = crate::runtime::store::LeaseTarget { store: other_store.clone(), ..target.clone() };
-    let e = launch("web", &spec(vec![foreign.clone()]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![foreign.clone()]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not this supervisor's"), "{e}");
     assert!(!other_lease.exists(), "nothing made in the other store");
     let relative = crate::runtime::store::LeaseTarget { store: PathBuf::from("store"), ..target.clone() };
-    let e = launch("web", &spec(vec![relative]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![relative]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not this supervisor's"), "{e}");
     // A supervisor not told its store leases nothing.
-    let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), None, Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("not told where Stack's store is"), "{e}");
     assert!(released(&target));
     // Told only an absolute path, once, at its start.
@@ -870,13 +1332,13 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     // A target that is not a store entry's name: refused, nothing started.
     let mut traversal = target.clone();
     traversal.name = "../../etc".into();
-    let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web"), Some(&store)).map(|_| ()).unwrap_err();
+    let e = launch("web", &spec(vec![traversal]), writers.sender(&logs, "web"), Some(&store), Default::default()).map(|_| ()).unwrap_err();
     assert!(e.contains("cannot be leased"), "{e}");
     std::thread::sleep(Duration::from_millis(100));
     assert!(!started.exists(), "no process was spawned");
 
     // Leased before it runs, held while it runs, released once it is reaped and dropped.
-    let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store)).unwrap();
+    let (process, _output, leases) = launch("web", &spec(vec![target.clone()]), writers.sender(&logs, "web"), Some(&store), Default::default()).unwrap();
     assert_eq!(leases.len(), 1);
     assert!(leased(&target), "a collection cannot take the lease while the service runs");
     signal_group(process.pid, libc::SIGKILL);
@@ -891,7 +1353,7 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
     assert!(released(&target));
 
     // A spec without leases starts as before, and one from an older Stack reads with none.
-    let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store)).unwrap();
+    let (process, _output, leases) = launch("web", &spec(Vec::new()), writers.sender(&logs, "web"), Some(&store), Default::default()).unwrap();
     assert!(leases.is_empty());
     signal_group(process.pid, libc::SIGKILL);
     while !has_exited(process.pid) {
@@ -912,6 +1374,7 @@ fn a_listing_reads_only_files_and_start_times() {
     let dir = tempfile::tempdir().unwrap();
     let me = procinfo::process(std::process::id()).unwrap();
     let instance = |status: &str, process: Option<Proc>| Instance {
+        generation: None,
         status: status.into(),
         process,
         group: None,
@@ -925,6 +1388,8 @@ fn a_listing_reads_only_files_and_start_times() {
     let live = Proc { pid: me.pid, started: me.started, boot: procinfo::boot_id() };
     let reused = Proc { pid: me.pid, started: me.started + 1, boot: procinfo::boot_id() };
     let state = State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor: Some(live.clone()),
         applied: 1,
         services: [("a".to_string(), instance("running", Some(live.clone()))), ("b".to_string(), instance("running", Some(reused.clone())))].into_iter().collect(),
@@ -950,7 +1415,7 @@ fn a_listing_reads_only_files_and_start_times() {
     for boot in [Some("another-boot".to_string()), None] {
         let elsewhere = Proc { boot, ..live.clone() };
         assert!(!elsewhere.alive());
-        let state = State { supervisor: Some(elsewhere.clone()), applied: 1, services: [("a".to_string(), instance("running", Some(elsewhere)))].into_iter().collect(), project: None, token: None };
+        let state = State { supervisor: Some(elsewhere.clone()), applied: 1, services: [("a".to_string(), instance("running", Some(elsewhere)))].into_iter().collect(), project: None, token: None, ..State::default() };
         write_state(dir.path(), &state).unwrap();
         assert_eq!((daemons(dir.path(), &[])[0].status.as_str(), daemons(dir.path(), &[])[0].pid), ("stopped", None));
         assert!(unresolved(dir.path()).is_empty(), "nothing of another boot is a candidate");
@@ -1110,7 +1575,7 @@ fn the_writer_notes_dropped_output_in_the_log() {
     assert!(s.send(b"1 ................\n".to_vec(), Duration::ZERO));
     assert!(!s.send(b"2 lost one\n".to_vec(), Duration::ZERO));
     drop(s);
-    write_log(&q, dir.path(), "svc");
+    write_log(&q, dir.path(), "svc", false);
     let text = fs::read_to_string(&path).unwrap();
     // A file the writer made begins with its header, then the records.
     assert!(header_generation(text.as_bytes()).is_some(), "{text}");
@@ -1140,7 +1605,7 @@ fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
     assert!(!log.exists());
     let writing = {
         let (q, dir) = (q.clone(), dir.path().to_path_buf());
-        std::thread::spawn(move || write_log(&q, &dir, "web"))
+        std::thread::spawn(move || write_log(&q, &dir, "web", false))
     };
     output.recv_timeout(Duration::from_secs(10)).expect("acknowledged once written");
     let text = fs::read_to_string(&log).unwrap();
@@ -1246,7 +1711,7 @@ fn a_log_is_read_and_written_only_as_a_file_of_the_checkouts_own_log_directory()
     let s = q.sender();
     assert!(s.send(b"2 a dummy record\n".to_vec(), Duration::ZERO));
     drop(s);
-    write_log(&q, dir.path(), "web");
+    write_log(&q, dir.path(), "web", false);
     assert_eq!(fs::read_to_string(&outside).unwrap(), "1 dummy line of another checkout\n", "written through the link");
     fs::remove_file(logs.join("web.log")).unwrap();
     symlink(&outside, logs.join("web.log.1")).unwrap();
@@ -1290,7 +1755,7 @@ fn a_record_left_cut_in_the_log_is_ended_before_the_note_of_what_was_dropped() {
     assert!(!s.send(b"4 dropped\n".to_vec(), Duration::ZERO));
     drop(s);
     // The record that was kept is written; the one dropped after it is noted at the end.
-    write_log(&q, dir.path(), "svc");
+    write_log(&q, dir.path(), "svc", false);
     let text = fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[..3], ["1 first", "2 cut sho", "3 kept"], "{text}");
@@ -1301,12 +1766,12 @@ fn a_record_left_cut_in_the_log_is_ended_before_the_note_of_what_was_dropped() {
 
     // A write that fails with nothing written leaves the file as it was: no line is ended
     // that was not cut.
-    let mut out = LogOut::open(dir.path(), "svc").unwrap();
+    let mut out = LogOut::open(dir.path(), "svc", false).unwrap();
     assert!(!out.cut);
     out.file = fs::File::open(&path).unwrap();
     assert!(out.append(b"5 never\n").is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
-    let mut again = LogOut::open(dir.path(), "svc").unwrap();
+    let mut again = LogOut::open(dir.path(), "svc", false).unwrap();
     again.append(b"6 after\n").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{text}6 after\n"));
 }
@@ -1487,7 +1952,7 @@ fn the_writer_heads_every_file_it_makes_with_a_generation_of_its_own() {
     let generation = |path: &Path| header_generation(&fs::read(path).unwrap());
     // What a crash between making a file and renaming it into place leaves is replaced.
     fs::write(dir.path().join("logs/svc.log.new"), "junk").unwrap();
-    let mut out = LogOut::open(dir.path(), "svc").unwrap();
+    let mut out = LogOut::open(dir.path(), "svc", false).unwrap();
     let first = generation(&path).expect("a header");
     assert!(!dir.path().join("logs/svc.log.new").exists());
     assert_eq!((out.len, out.cut), (HEADER_LEN as u64, false));
@@ -1498,12 +1963,12 @@ fn the_writer_heads_every_file_it_makes_with_a_generation_of_its_own() {
     assert_ne!(first, second);
     drop(out);
     // Opened again (a restart): the file is kept, header and all.
-    let mut again = LogOut::open(dir.path(), "svc").unwrap();
+    let mut again = LogOut::open(dir.path(), "svc", false).unwrap();
     again.append(b"2 b\n").unwrap();
     assert_eq!(generation(&path), Some(second));
     // An empty file in its place (cut by hand, or an older writer's) is given one.
     fs::write(&path, "").unwrap();
-    LogOut::open(dir.path(), "svc").unwrap();
+    LogOut::open(dir.path(), "svc", false).unwrap();
     assert!(generation(&path).is_some_and(|g| g != second));
     // Readers never see a header as a record, at the start of a window or of a read.
     fs::write(&path, [log_header(9), b"3 c\n4 d\n".to_vec()].concat()).unwrap();
@@ -1799,8 +2264,7 @@ fn http_probe_command_reaches_its_executable_through_sh() {
     let odd = dir.path().join("it's a $HOME dir");
     fs::create_dir(&odd).unwrap();
     let exe = odd.join("stack");
-    fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n").unwrap();
-    fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_probe_script(&exe, "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n");
     let out = std::process::Command::new("/bin/sh").args(["-c", &http_probe_command(&exe, 21001, PROBE_PATH)]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}\n{HTTP_PROBE}\n21001\n{PROBE_PATH}\n", exe.display()));
@@ -1831,4 +2295,46 @@ fn http_probe_ignores_proxy_variables() {
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     server.join().unwrap();
     assert!(!asked_for_the_check(&proxy));
+}
+
+#[test]
+fn only_records_requiring_authenticated_endpoints_need_schema_five() {
+    use crate::manifest::LocalEndpoints;
+    use crate::security::Kind;
+    let (mut spec, mut state) = record("/example", "checkout", None, None, 1);
+    assert_eq!(spec.schema_version(), 1);
+    assert_eq!(state.schema_version(), 1);
+    spec.services["web"].endpoint_grants.insert("db".into(), "generation".into());
+    assert_eq!(spec.schema_version(), AUTH_SCHEMA_VERSION);
+    spec.services["web"].endpoint_grants.clear();
+    spec.services["web"].managed = Some(Managed { kind: Kind::Redis, mode: LocalEndpoints::Uds });
+    state.services["web"].generation = Some("generation".into());
+    for bytes in [record_bytes(&spec), record_bytes(&state)] {
+        let value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(check_schema_upto(Path::new("record"), &value, 4).unwrap_err().code, "state_invalid");
+        check_schema(Path::new("record"), &value).unwrap();
+    }
+    state.services = settled(&state.services);
+    assert_eq!(state.schema_version(), 1);
+}
+
+#[test]
+fn private_log_rotation_and_a_hard_link_in_the_staging_slot() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("logs")).unwrap();
+    let preserved = dir.join("other");
+    fs::write(&preserved, b"keep").unwrap();
+    let staging = dir.join("logs/db.log.new");
+    fs::hard_link(&preserved, &staging).unwrap();
+    assert!(LogOut::open(dir, "db", true).is_err());
+    assert_eq!(fs::read(&preserved).unwrap(), b"keep");
+    fs::remove_file(staging).unwrap();
+    let mut log = LogOut::open(dir, "db", true).unwrap();
+    log.append(b"1234 fixture\n").unwrap();
+    let _log = log.rotate(dir, "db").unwrap();
+    for name in ["db.log", "db.log.1"] {
+        assert_eq!(fs::metadata(dir.join("logs").join(name)).unwrap().mode() & 0o777, 0o600);
+    }
 }

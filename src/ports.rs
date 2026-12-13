@@ -1,4 +1,5 @@
-//! Machine-wide port reservations, so independent checkouts never collide.
+//! Checkouts sharing a state directory share a port registry. A reservation holds no
+//! socket, so `up` must still check for listeners, including Stack in another state directory.
 //!
 //! Ports come from a stack-owned range rather than service defaults: a project can never
 //! silently reach some other Postgres that happens to be listening on 5432.
@@ -56,6 +57,10 @@ struct Registry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "StoredReservation")]
 pub struct Reservation {
+    /// A logical number only. Even without a session, fleet checks must
+    /// never contact a different program using the same TCP port.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uds: bool,
     pub port: u16,
     pub project: PathBuf,
     pub service: String,
@@ -69,6 +74,8 @@ pub struct Reservation {
 // serde doesn't build a temporary map of mount evidence for every service.
 #[derive(Deserialize)]
 struct StoredReservation {
+    #[serde(default)]
+    uds: bool,
     port: u16,
     project: PathBuf,
     service: String,
@@ -79,6 +86,7 @@ struct StoredReservation {
 impl From<StoredReservation> for Reservation {
     fn from(row: StoredReservation) -> Self {
         Self {
+            uds: row.uds,
             port: row.port,
             project: row.project,
             service: row.service,
@@ -208,9 +216,35 @@ fn assign_outside(
     reassign: bool,
     ephemeral: &RangeInclusive<u16>,
 ) -> Result<IndexMap<String, u16>> {
+    assign_with_transport(state, project, requests, reassign, ephemeral, |_| false)
+}
+
+pub(crate) fn assign_project(
+    state: &Path,
+    project: &Path,
+    requests: &[Request],
+    reassign: bool,
+    uds: impl Fn(&str) -> bool,
+) -> Result<IndexMap<String, u16>> {
+    assign_with_transport(state, project, requests, reassign, &ephemeral(), uds)
+}
+
+fn assign_with_transport(
+    state: &Path,
+    project: &Path,
+    requests: &[Request],
+    reassign: bool,
+    ephemeral: &RangeInclusive<u16>,
+    uds: impl Fn(&str) -> bool,
+) -> Result<IndexMap<String, u16>> {
     let (file, lock) = paths(state);
     crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
-        let (ports, changed) = reg.assign(project, requests, reassign, ephemeral)?;
+        let (ports, mut changed) = reg.assign(project, requests, reassign, ephemeral)?;
+        for r in reg.reservations.iter_mut().filter(|r| r.project == project) {
+            let unix = uds(&r.service);
+            changed |= r.uds != unix;
+            r.uds = unix;
+        }
         Ok((ports, changed || !file.exists()))
     })
 }
@@ -283,7 +317,7 @@ impl Registry {
                 previous.port = port;
                 previous.project_at = project_at;
             } else {
-                self.reservations.push(Reservation { port, project: project.to_path_buf(), service: req.service.clone(), project_at: at.clone() });
+                self.reservations.push(Reservation { uds: false, port, project: project.to_path_buf(), service: req.service.clone(), project_at: at.clone() });
                 changed = true;
             }
             out.insert(req.service.clone(), port);
@@ -312,11 +346,11 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
     let mut moved = Vec::new();
     for service in services {
         let mine = |r: &Reservation| r.project == project && &r.service == service;
-        let Some(old) = reg.reservations.iter().find(|r| mine(r)).map(|r| r.port) else { continue };
+        let Some((old, uds)) = reg.reservations.iter().find(|r| mine(r)).map(|r| (r.port, r.uds)) else { continue };
         let new = find_free(&reg, project, service, ephemeral, &surrendered)?;
         let project_at = reg.reservations.iter().find(|r| mine(r)).map_or_else(|| crate::checkout::Recorded::of(project), |r| crate::checkout::Recorded::adopted(project, &r.project_at));
         reg.reservations.retain(|r| !mine(r));
-        reg.reservations.push(Reservation { port: new, project: project.to_path_buf(), service: service.clone(), project_at });
+        reg.reservations.push(Reservation { uds, port: new, project: project.to_path_buf(), service: service.clone(), project_at });
         moved.push((service.clone(), old, new));
     }
     // Nothing failed: every move is written at once (a failure above writes none of them).
@@ -367,8 +401,8 @@ pub fn lookup(state: &Path, project: &Path) -> Result<IndexMap<String, u16>> {
         .collect())
 }
 
-/// Every reservation on the machine, read without taking the registry lock (writes replace the
-/// file atomically). For reports only: nothing is pruned.
+/// Every reservation in this state directory. Read without taking the registry lock
+/// because writes replace the file atomically. For reports only, so nothing is pruned.
 pub fn all(state: &Path) -> Result<Vec<Reservation>> {
     Ok(read_json::<Registry>(&paths(state).0)?.reservations)
 }
@@ -608,7 +642,7 @@ mod tests {
             let (state, project, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (state, project) = (state.path(), project.path());
             let held = (RANGE_START..RANGE_START + blocked)
-                .map(|port| Reservation { port, project: other.path().to_path_buf(), service: format!("s{port}"), project_at: Default::default() })
+                .map(|port| Reservation { uds: false, port, project: other.path().to_path_buf(), service: format!("s{port}"), project_at: Default::default() })
                 .collect();
             write_json(&paths(state).0, &Registry { reservations: held }).unwrap();
             let before = assign_outside(state, project, &requests(&[("web", None), ("db", None)]), false, &ephemeral).unwrap();
@@ -651,7 +685,7 @@ mod tests {
             reservations: ["db", "pinned"]
                 .iter()
                 .zip([40758, 40759])
-                .map(|(service, port)| Reservation { port, project: project.path().to_path_buf(), service: service.to_string(), project_at: Default::default() })
+                .map(|(service, port)| Reservation { uds: false, port, project: project.path().to_path_buf(), service: service.to_string(), project_at: Default::default() })
                 .collect(),
         };
         write_json(&paths(state.path()).0, &old).unwrap();
@@ -787,7 +821,7 @@ mod tests {
             let mut history = Vec::new();
             for (on, c, service, port) in [(seed % 2 == 1, 0, "db", RANGE_START + 100), (seed % 4 >= 2, 1, "web", pin)] {
                 if on {
-                    history.push(Reservation { port, project: roots[c].clone(), service: service.into(), project_at: Default::default() });
+                    history.push(Reservation { uds: false, port, project: roots[c].clone(), service: service.into(), project_at: Default::default() });
                     given[c].insert(service.into(), port);
                 }
             }

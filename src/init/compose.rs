@@ -39,23 +39,30 @@ fn read_images(tree: &Tree, database_setup: bool) -> Vec<Image> {
 }
 
 pub(super) fn conflicts(tree: &Tree, report: &Report, out: &mut Vec<String>) {
-    if !["postgres", "redis"].iter().any(|name| report.stack.services.contains_key(*name)) {
+    // `init --detect --service db=postgres` keeps the Compose image but names its
+    // replacement db. Only one PostgreSQL preset is allowed in a stack.
+    let postgres = report.stack.services.iter().find(|(_, s)| s.value.preset.as_deref() == Some("postgres"));
+    if postgres.is_none() && !report.stack.services.contains_key("redis") {
         return;
     }
     // A custom setup or init task can create the requested database. It cannot
     // add missing binaries to the preset's sealed release.
-    let setup = report.stack.services.get("postgres").is_some_and(|s| s.value.setup.is_some())
-        || report.stack.init.get("postgres").is_some_and(|tasks| !tasks.value.is_empty());
+    let setup = postgres.is_some_and(|(name, s)| {
+        s.value.setup.is_some() || report.stack.init.get(name).is_some_and(|tasks| !tasks.value.is_empty())
+    });
     for image in read_images(tree, setup) {
         let Some(proposed) = &image.proposed else { continue };
         let preset = super::service_preset(proposed);
-        // Only compare the default service that detection would have written.
-        let Some(service) = report.stack.services.get(preset) else { continue };
+        let name = match (preset, postgres) {
+            ("postgres", Some((name, _))) => name.as_str(),
+            _ => preset,
+        };
+        let Some(service) = report.stack.services.get(name) else { continue };
         if service.value.preset.as_deref() != Some(preset) {
             continue;
         }
         for issue in &image.unsupported {
-            out.push(format!("{} image {} differs from services.{preset}. {issue}", image.source, image.image));
+            out.push(format!("{} image {} differs from services.{name}. {issue}", image.source, image.image));
         }
     }
 }
@@ -112,14 +119,22 @@ impl<'a> Service<'a> {
             "postgres" | "postgresql" | "postgis" | "pgvector" => "postgres",
             "redis" | "redis-stack" | "redis-stack-server" | "valkey" => "redis",
             "cockroach" | "cockroachdb" => "cockroachdb",
+            "mailpit" => "mailpit",
+            "meilisearch" => "meilisearch",
             "nats" => "nats",
+            "qdrant" => "qdrant",
             "spicedb" => "spicedb",
             _ => {
                 result.unsupported.push("No matching preset. Add a custom service with its own run command.".into());
                 return Some(result);
             }
         };
-        let tag = tag.trim_start_matches("pg").trim_start_matches('v');
+        // In `0.8.1-pg17-bookworm` the first version belongs to the extension.
+        let tag = if repo == "pgvector" {
+            tag.split('-').find_map(|part| part.strip_prefix("pg")).unwrap_or_default()
+        } else {
+            tag.trim_start_matches("pg").trim_start_matches('v')
+        };
         let major = tag.split_at(tag.bytes().take_while(u8::is_ascii_digit).count()).0;
         let numeric = !major.is_empty() && major.len() <= 4 && !tag[major.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
         let versioned = numeric && repo != "valkey" && (preset != "redis" || matches!(major, "7" | "8"));
@@ -129,7 +144,7 @@ impl<'a> Service<'a> {
         }
         let gaps = &mut result.unsupported;
         match repo.as_str() {
-            "pgvector" => gaps.push("The PostgreSQL preset lacks pgvector (CREATE EXTENSION vector). Use a server that includes it.".into()),
+            "pgvector" => gaps.push(crate::runtime::preset::PGVECTOR_HINT.into()),
             "postgis" => gaps.push("The PostgreSQL preset lacks PostGIS. Use a server that includes it.".into()),
             "redis-stack" | "redis-stack-server" => gaps.push(format!("The redis preset runs Valkey {VALKEY_LINE}.x without the Redis Stack modules.")),
             "redis" if numeric => {

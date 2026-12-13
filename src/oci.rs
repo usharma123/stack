@@ -29,7 +29,7 @@ use std::io::{self, Read};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use ureq::http::{Request, Response, StatusCode, Uri};
@@ -79,6 +79,10 @@ pub const EXTRACT_LIMITS: ExtractLimits = ExtractLimits {
 
 /// Tar headers, long names and padding allowed per entry beyond file contents.
 const ENTRY_OVERHEAD: u64 = 8 * 1024;
+
+/// Bytes in a pulled entry's normalized path relative to the bundle root. Individual
+/// components are left to the filesystem (macOS can accept more than 255 UTF-8 bytes).
+const MAX_ENTRY_PATH_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference {
@@ -256,9 +260,7 @@ impl Client {
 pub(crate) fn bounded_connector() -> impl Connector<()> {
     BoundedConnector(
         ()
-            .chain(BoundedConnectProxyConnector::new(
-                ConnectProxyConnector::default(),
-            ))
+            .chain(ConnectProxyConnector::default())
             .chain(BoundedTcpConnector::new(TcpConnector::default()))
             .chain(RustlsConnector::default())
             .chain(WireCapConnector),
@@ -412,11 +414,8 @@ fn remaining_duration(start: UreqInstant, limit: Duration, now: UreqInstant) -> 
 
 /// Remaining connection budget at `details.current_time()`, failing immediately once spent.
 ///
-/// ureq 3.5.2's `TcpConnector` calls `NextTimeout::not_zero()`, which turns a zero budget into
-/// one second and continues past address-specific errors without re-checking elapsed time.
-/// Checking the clock before connecting and before each address prevents expired-budget and
-/// multi-address overruns. (ureq's `TcpConnector` still enforces an internal 10 ms minimum on a
-/// single positive-budget socket connect.)
+/// Stack splits the budget between single-address calls to ureq and checks the
+/// deadline again before starting each one, including time spent in DNS.
 fn remaining_timeout(
     details: &ConnectionDetails,
 ) -> std::result::Result<(UreqInstant, NextTimeout), ureq::Error> {
@@ -431,149 +430,6 @@ fn remaining_timeout(
     }
     timeout.after = remaining.into();
     Ok((now, timeout))
-}
-
-/// Wraps `ConnectProxyConnector` so the proxy tunnel's `CONNECT` writes and fragmented response
-/// reads share the original connect deadline, then releases that cap once the tunnel opens.
-///
-/// ureq 3.5.2's `ConnectProxyConnector` re-arms a fresh relative timeout after proxy DNS/TCP
-/// setup and passes the same relative timeout to each response read, allowing slow or fragmented
-/// proxy replies to overrun both the connect and global budgets.
-#[derive(Debug, Default)]
-struct BoundedConnectProxyConnector<C = ConnectProxyConnector> {
-    inner: C,
-}
-
-impl<C> BoundedConnectProxyConnector<C> {
-    fn new(inner: C) -> Self {
-        Self { inner }
-    }
-}
-
-struct ClearConnectDeadline(Arc<AtomicBool>);
-
-impl Drop for ClearConnectDeadline {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-struct ConnectDeadlineTransport {
-    inner: Box<dyn Transport>,
-    active: Arc<AtomicBool>,
-    started: UreqInstant,
-    budget: NextTimeout,
-    current_time: Arc<dyn Fn() -> UreqInstant + Send + Sync + 'static>,
-}
-
-impl std::fmt::Debug for ConnectDeadlineTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConnectDeadlineTransport")
-            .field("inner", &self.inner)
-            .field("active", &self.active.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
-impl ConnectDeadlineTransport {
-    fn bound_timeout(
-        &self,
-        mut timeout: NextTimeout,
-    ) -> std::result::Result<NextTimeout, ureq::Error> {
-        if !self.active.load(Ordering::Acquire) {
-            return Ok(timeout);
-        }
-        let UreqDuration::Exact(limit) = self.budget.after else {
-            return Ok(timeout);
-        };
-        let remaining = remaining_duration(self.started, limit, (self.current_time)());
-        if remaining.is_zero() {
-            return Err(ureq::Error::Timeout(self.budget.reason));
-        }
-        let remaining = UreqDuration::Exact(remaining);
-        if remaining < timeout.after {
-            timeout.after = remaining;
-            timeout.reason = self.budget.reason;
-        }
-        Ok(timeout)
-    }
-}
-
-impl Transport for ConnectDeadlineTransport {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        self.inner.buffers()
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: NextTimeout,
-    ) -> std::result::Result<(), ureq::Error> {
-        let timeout = self.bound_timeout(timeout)?;
-        self.inner.transmit_output(amount, timeout)
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
-        let timeout = self.bound_timeout(timeout)?;
-        self.inner.await_input(timeout)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.inner.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        self.inner.is_tls()
-    }
-}
-
-impl<In: Transport, C: Connector<In>> Connector<In> for BoundedConnectProxyConnector<C> {
-    type Out = C::Out;
-
-    fn connect(
-        &self,
-        details: &ConnectionDetails,
-        chained: Option<In>,
-    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
-        if chained.is_some() || details.config.proxy().is_none() {
-            return self.inner.connect(details, chained);
-        }
-        let (started, budget) = remaining_timeout(details)?;
-        let active = Arc::new(AtomicBool::new(true));
-        let _clear = ClearConnectDeadline(active.clone());
-        let orig_run = details.run_connector.clone();
-        let current_time = details.current_time.clone();
-        let active_for_transport = active.clone();
-        let run_connector = Arc::new(move |proxy_details: &ConnectionDetails| {
-            let transport = (orig_run)(proxy_details)?;
-            Ok(Box::new(ConnectDeadlineTransport {
-                inner: transport,
-                active: active_for_transport.clone(),
-                started,
-                budget,
-                current_time: current_time.clone(),
-            }) as Box<dyn Transport>)
-        });
-        let mut addrs = details.resolver.empty();
-        for addr in &details.addrs {
-            if addrs.try_push(*addr).is_err() {
-                break;
-            }
-        }
-        let wrapped = ConnectionDetails {
-            uri: details.uri,
-            addrs,
-            config: details.config,
-            request_level: details.request_level,
-            resolver: details.resolver,
-            now: started,
-            timeout: budget,
-            current_time: details.current_time.clone(),
-            run_connector,
-            register_shutdown: details.register_shutdown.clone(),
-        };
-        self.inner.connect(&wrapped, None)
-    }
 }
 
 #[derive(Debug)]
@@ -594,6 +450,7 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
                 break;
             }
         }
+        let run_connector = details.run_connector.clone();
         let bounded = ConnectionDetails {
             uri: details.uri,
             addrs,
@@ -603,10 +460,25 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             now,
             timeout,
             current_time: details.current_time.clone(),
-            run_connector: details.run_connector.clone(),
+            // ureq 3.6 deducts proxy setup time on each CONNECT read and write.
+            // Refuse a late proxy connection here, before even asking the transport
+            // to write the first byte with a zero timeout.
+            run_connector: if details.config.proxy().is_some() {
+                Arc::new(move |proxy| {
+                    let transport = run_connector(proxy)?;
+                    remaining_timeout(proxy)?;
+                    Ok(transport)
+                })
+            } else {
+                run_connector
+            },
             register_shutdown: details.register_shutdown.clone(),
         };
-        self.0.connect(&bounded, chained)
+        let result = self.0.connect(&bounded, chained);
+        // CONNECT or TLS can finish on a final read that returns late. Once the
+        // chain returns, the next request phase no longer checks the connect limit.
+        remaining_timeout(&bounded)?;
+        result
     }
 }
 
@@ -637,39 +509,20 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             return self.inner.connect(details, None).map(|t| t.map(Either::B));
         }
 
-        // Preserve ureq's geometric series shares from the original budget and address count so
-        // address-specific failures keep the current weight, while accounting for ureq 3.5.2's
-        // single-address `TcpConnector::try_connect_with` policy: every positive timeout is
-        // truncated to whole milliseconds and clamped up to `MIN_PER_ADDRESS_TIMEOUT` (10 ms).
+        // Keep ureq's geometric shares and give each funded attempt a 10 ms slot.
+        // A fast refusal leaves time to try more addresses. With less than 20 ms
+        // left, give the current attempt all remaining time. ureq 3.6 caps even
+        // its 10 ms minimum socket timeout at the remaining budget.
         //
-        // Within `remaining` time, at most `floor(remaining / 10 ms)` stalled attempts can fit:
-        // - Only `fundable_after = min(remaining_after, max_slots - 1)` later addresses can be
-        //   guaranteed a 10 ms slot after the current attempt. `floor_reserve` reserves 10 ms
-        //   per fundable later address instead of pretending a tight budget can be split into
-        //   sub-10 ms slices. When `fundable_after == 0` (`remaining < 20 ms`, or this is the
-        //   last address), the current attempt gets the full `remaining` budget so we do not
-        //   carve out an unfunded sub-10 ms tail. Fast failures (e.g. immediate ECONNREFUSED)
-        //   leave `remaining` intact and can still reach later addresses; stalled attempts stop
-        //   once `remaining` hits zero, leaving any unfunded addresses untried.
-        // - Whenever `remaining >= 10 ms`, we clamp `per_addr` up to `MIN_PER_ADDRESS_TIMEOUT`
-        //   so the passed cap matches ureq's effective minimum rather than passing sub-10 ms
-        //   values that ureq silently raises to 10 ms.
-        // - Tradeoff on a positive remainder under 10 ms: we still pass that remainder to ureq
-        //   rather than failing early so a fast peer can connect within the deadline; if it
-        //   stalls, ureq's 10 ms minimum can extend that final socket wait by up to 10 ms past
-        //   the deadline before the post-attempt `remaining_timeout` check returns `Timeout`.
+        // Protect later fallbacks (#76). Reserve their shares of the original budget
+        // even after a refusal. With four addresses and 30 s, a refusal at 15 s leaves
+        // 9 / 4 / 2 s. Recomputing the reserve from time left gives the last address
+        // only 819 ms and loses a connection that takes 1.5 s.
         //
-        // The later addresses' reserve is a share of the *original* budget, so an earlier address
-        // that overruns its cap (a refusal or timeout that comes back late) takes the shortfall
-        // out of the next address while that address's cap has room above the 10 ms floor; the
-        // addresses after it keep their shares only that far. A larger overrun shrinks later caps
-        // too: a1 back at 900 ms leaves a2 the 10 ms floor and, once a2 stalls, a3 23.3 ms of its
-        // 133.3 ms share. Rebalancing that shortfall was evaluated for #76 and not adopted: it
-        // is zero-sum, so any redistribution times out a later fallback that connects today. With
-        // 4 addresses and 1 s, a1 back at 750 ms leaves a2 50 ms and a3 133 ms; an a3 that needs
-        // 120 ms connects at 920 ms, which spreading the shortfall over a2 and a3 (92 ms each)
-        // would time out. `bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address`
-        // records this behavior.
+        // A late return costs the next address time first, down to its floor. Only
+        // then does the shortfall reach later addresses. With four addresses and 1 s,
+        // a timeout back at 750 ms leaves about 50 / 133 / 67 ms. Leveling the first
+        // two of those at 92 ms would lose a third address that needs 120 ms.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -726,7 +579,11 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                 register_shutdown: details.register_shutdown.clone(),
             };
 
-            match self.inner.connect(&attempt, None) {
+            let result = self.inner.connect(&attempt, None);
+            // A socket can succeed or refuse after its timer expires. Accept a
+            // working connection past its share only while the shared budget lasts.
+            remaining_timeout(details)?;
+            match result {
                 Ok(Some(transport)) => return Ok(Some(Either::B(transport))),
                 Ok(None) => continue,
                 Err(ureq::Error::Io(e)) if is_addr_specific_error(&e) => {
@@ -734,7 +591,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
                     continue;
                 }
                 Err(ureq::Error::Timeout(_)) => {
-                    remaining_timeout(details)?;
                     last_err = Some(ureq::Error::Timeout(ureq::Timeout::Connect));
                     weight /= 2.0;
                 }
@@ -1667,9 +1523,10 @@ fn remove_tree(path: &Path) {
 }
 
 /// Unpack only regular files and directories, within `limits`, refusing any entry that would
-/// land outside `into`, inside a directory the content hash excludes, or under a non-UTF-8 name. The whole gzip stream is then read through the same budget: its length
-/// and CRC must check out, anything after the tar end marker must be zero padding, and nothing
-/// may follow the single gzip member.
+/// land outside `into`, inside a directory the content hash excludes, or under an overlong or
+/// non-UTF-8 path. The whole gzip stream is then read through the same budget: its length and
+/// CRC must check out, anything after the tar end marker must be zero padding, and nothing may
+/// follow the single gzip member.
 fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
     let into = into
         .canonicalize()
@@ -1722,7 +1579,16 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         let path = entry.path().map_err(invalid)?;
         let mut relative = std::path::PathBuf::new();
         for part in path.components() {
+            let prefix = relative.as_os_str().len();
             match part {
+                // Count only the separators between normal components. Check before folding
+                // or copying a long name, and before tar can build an error naming the full
+                // destination or create any of its parents.
+                std::path::Component::Normal(part) if prefix + usize::from(prefix != 0) + part.len() > MAX_ENTRY_PATH_BYTES => {
+                    let shown = shown_archive_display(&path.display());
+                    return Err(malformed(&format!("entry {shown} is longer than {MAX_ENTRY_PATH_BYTES} bytes"))
+                        .hint("shorten the path inside the bundle and publish it again"));
+                }
                 // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
                     // Both pieces share the one limit; the directory is short unless padded

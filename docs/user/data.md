@@ -6,6 +6,11 @@ A new checkout starts with empty databases. Two things get it to a usable one:
 - **Snapshots** copy a migrated, seeded database from one checkout so other checkouts of the
   same project can start from it instead of running init again.
 
+With [authenticated local endpoints](local-endpoints.md), a physical PostgreSQL copy
+can contain the salted SCRAM verifier in the role catalog and WAL. Restrict access to
+snapshots, moved data and backups. Stack installs a fresh verifier before serving an
+authenticated restore. Starting the same data in legacy mode allows trusted connections.
+
 ## Worked example
 
 ```toml
@@ -63,11 +68,11 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 `resumed_after` when it continued an earlier attempt.
 
 - **Once per database.** Stack records completion per checkout and service, in its machine
-  state (never inside the data directory). The record names the data directory as Stack's data
-  record does (where it resolved and which directory it is: device and inode), and a digest of
-  the init list and the definitions of its tasks. A data directory that is deleted and
-  recreated is a new database, so init runs again. `up` against a database that completed init
-  never runs it again.
+  state (never inside the data directory). Stack records the resolved path, device, inode
+  and, where available, creation time, along with a digest of the init list and task
+  definitions. When a preset starts with a missing or empty data directory, Stack treats it
+  as a new database even if the filesystem reuses an inode. Older records without creation
+  times still apply to existing databases.
 - **Purge and move.** `stack down --purge` forgets the record of each service whose data it
   removed, so the next `up` initialises the new database; data it kept keeps its record.
   `stack gc --reclaim-data` does the same for a deleted checkout. `stack mv` carries the
@@ -159,21 +164,25 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   services if they run, and the services that `depends_on` them, and confirm they are gone, as
   `stack restart` does. They check that the supervisor agrees, copy, then start them again (each
   service's `setup` first, dependencies before dependents) and verify each one, reporting every
-  step. Services that were not running are left stopped. A stale or half-finished session is refused with
-  `session_stale` (run `stack up` first), and running commands with `session_busy`.
+  step. Restart and verification get a fresh 10 minutes even if the copy took longer or
+  failed. An incomplete restore (`restore_incomplete`) leaves the affected services stopped
+  until recovery. Services that were not running stay stopped. A stale or half-finished
+  session is refused with `session_stale` (run `stack up` first), and running commands with
+  `session_busy`.
 - **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
   APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
   copied service reports how in its `copy` field: `clonefile` or `reflink` when the filesystem
   accepted a clone of every file (on macOS also when the directory could not be cloned at
   once but each file could), or `copy`. A clone shares the original's blocks, though a
-  filesystem may still keep a very small file's data inline rather than share it (Btrfs). A `copy` wrote some or all of the files again, taking
-  their time and space; it adds a warning naming the service and the logical size of the files
-  copied rather than cloned (their length in bytes, not the disk space the copies take;
-  `warnings` in `--json`, `warning:` lines on stderr otherwise). Files that had to be copied
-  are never handed to a routine that might clone them quietly, so a file counted as copied
-  was; on macOS they keep their extended attributes and modification times. Sparse files are
-  written out in full by a copy (a clone keeps their holes). A data directory must be one
-  filesystem: a mount nested inside it is refused (see above), never copied or left out. A clone cannot cross volumes, so
+  filesystem may still keep a very small file's data inline rather than share it (Btrfs).
+  A `copy` adds a warning naming the service and the total length in bytes of the files
+  copied without cloning (`warnings` in `--json`, `warning:` lines on stderr otherwise).
+  Stack counts a file as copied only when the transfer cannot clone it. The logical size
+  includes holes in sparse files. On Linux and macOS, Stack keeps holes
+  where the filesystems support it, so a copy can take less space than the warning reports.
+  Otherwise it writes the holes as zeroes. On macOS copies also keep extended attributes
+  and modification times. Stack refuses a mount nested inside a data directory (see
+  above). A clone cannot cross volumes, so
   keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
   `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
   `postmaster.opts`) are left out.
@@ -231,9 +240,32 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   name never hides, or has removed, a valid generation set aside; a read or rename that fails
   is reported, with what was set aside kept. A staging directory whose owning process still
   runs is never removed.
+- **Checking the stored copy.** As it counts files and bytes, `save` records the staged
+  files and directories in a separate `manifest.json`. Each service's entries are sorted by
+  raw relative path bytes. Paths are UTF-8 strings or, for other byte sequences, objects
+  with a `hex` field. The service directory itself is `.`. Each entry records its kind, size,
+  permission and special mode bits, and modification time to the nanosecond.
+  `meta.json` stays at format 1 and includes `manifest_digest`, the SHA-256 of the exact
+  manifest bytes. `snapshot list` reads only the summary metadata.
+
+  Both `snapshot restore` and `up --from-snapshot` check the digest and the stored trees
+  before copying anything, including services that `up` would skip. A missing, changed or
+  linked manifest, a mismatch in the stored data, or an unsupported format fails with
+  `snapshot_invalid`. No service data is restored. Older format-1 snapshots without a
+  digest still restore without this check.
+
+  This catches accidental changes without reading database files for checksums. An edit
+  that keeps the same size, mode and modification time can go undetected, and someone
+  who can rewrite the metadata can replace the digest. Moving the store to a filesystem
+  with coarser timestamps can invalidate a snapshot. Stack compares times in the store
+  only, since a Linux restore can change them on the new copy.
 - **Compatibility.** A snapshot records each service's preset and the exact release
   `stack.lock` pinned. Restoring into a different preset or major version fails with
   `snapshot_incompatible` before anything stops.
+
+  Stack 0.1.27 can list, copy and remove an indexed snapshot. It recognises only the
+  older service version marker, so it cannot restart a service whose restored data has
+  only `.stack-daemon-version`. Use Stack 0.2 to start that data.
 - **Init: restored data replays what its source would have.** A snapshot records the init state
   of each service's data when it was saved, and a restore gives the restored data that state,
   never more:
@@ -255,8 +287,9 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
 `stack up --from-snapshot <name>` restores each snapshotted service whose data directory does
 not exist yet, before the service first starts, and then starts and verifies as usual. A
 service that already has data keeps it (the `restore_snapshot` step lists it under `skipped`),
-so the same command can run every time a checkout is created. A missing or incompatible
-snapshot fails before anything starts (`snapshot_not_found`, `snapshot_incompatible`).
+so the same command can run every time a checkout is created. A missing, incompatible or
+damaged snapshot fails before anything starts (`snapshot_not_found`, `snapshot_incompatible`
+or `snapshot_invalid`).
 
 ### Which checkouts share snapshots
 
@@ -266,6 +299,8 @@ project rather than by checkout path:
 - In Git, the project is the repository's common directory (shared by a clone and all its
   worktrees) plus the path of `stack.toml` inside the checkout, so two Stack projects in one
   repository keep separate snapshots. Separate clones of the same remote are separate projects.
+  If Git fails or times out, Stack checks the local Git directories to recover the same
+  identity for a regular repository or linked worktree.
 - Outside Git, the project is the checkout directory itself.
 
 `stack snapshot list` shows the project identity it used.
@@ -334,6 +369,10 @@ directory is a copy of it, made in milliseconds. On APFS, Btrfs and XFS the copy
 template's blocks until either is written, so a new database takes almost no space at first
 (`stack ps` still counts each one in full). On macOS a data directory on another volume than
 Stack's state directory, or on a filesystem that cannot clone, is made by `initdb` as before.
+On Linux, when the filesystem cannot share a file's blocks, Stack keeps sparse regions
+where possible and compares the entire copy with the template byte for byte, including
+those regions. If the comparison fails, Stack discards the copy and runs
+`initdb` for that database.
 
 - `stack install` builds the template ahead of time; otherwise the first start that needs it
   does, and checkouts starting at the same time wait for that one build instead of each running
@@ -374,6 +413,7 @@ Stack's state directory, or on a filesystem that cannot clone, is made by `initd
 | `snapshot_not_found` | No snapshot of that name for this project; the hint lists the ones there are |
 | `snapshot_exists` | `save` to a name in use; pick another, `rm` it, or `--force` |
 | `snapshot_incompatible` | The snapshot's preset or major version differs from this checkout's |
+| `snapshot_invalid` | Stack cannot read the snapshot's metadata, its format is unsupported, or its manifest or stored data failed verification |
 | `snapshot_unsupported` | A service that is not a postgres or redis preset, or data holding links or special files |
 | `snapshot_failed` | The supervisor reports no data directory, Stack has no record of it for this checkout, it is not the recorded directory or lacks this checkout's marker, or a service has no data yet (run `stack up`); or a restore failed and every service was put back (details list each as `unchanged` or `rolled_back`) |
 | `restore_incomplete` | A restore could not put every service back, could not be recorded, or was interrupted and cannot be undone; details list each service (`manual_recovery` with `old_data`), its services stay stopped, and `up` and `restart` refuse until it is resolved |

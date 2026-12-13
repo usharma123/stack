@@ -46,12 +46,14 @@ impl Supervisor {
         })
     }
 
-    /// Write `services` as the spec (one revision more) and tell a running supervisor.
+    /// Write a revision above both the last request and the last acknowledgment, as Stack does.
     fn spec(&self, services: Value, shutdown: bool) {
-        self.revision.set(self.revision.get() + 1);
+        self.revision.set(self.revision.get().max(self.state()["applied"].as_u64().unwrap_or(0)) + 1);
         fs::create_dir_all(self.path()).unwrap();
         let spec = json!({ "revision": self.revision.get(), "shutdown": shutdown, "token": self.token(), "services": services });
-        fs::write(self.path().join("spec.json"), spec.to_string()).unwrap();
+        let staged = self.path().join("spec.tmp");
+        fs::write(&staged, spec.to_string()).unwrap();
+        fs::rename(staged, self.path().join("spec.json")).unwrap();
         self.wake();
     }
 
@@ -172,7 +174,12 @@ impl Supervisor {
 
     fn shutdown(&self) {
         self.spec(json!({}), true);
-        self.until(20, "the supervisor exits", |s| s["supervisor"].is_null());
+        self.until_shutdown(20);
+    }
+
+    /// A missing state indexes as a null supervisor too. Require the shutdown revision.
+    fn until_shutdown(&self, secs: u64) -> Value {
+        self.until(secs, "the supervisor publishes shutdown", |s| s["applied"] == self.revision.get() && s.get("supervisor") == Some(&Value::Null))
     }
 }
 
@@ -264,7 +271,7 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     let (pg_pid, stubborn_pid) = (sup.pid("pg").unwrap(), sup.pid("stubborn").unwrap());
     let started = Instant::now();
     sup.spec(json!({}), true);
-    let state = sup.until(25, "the supervisor exits", |s| s["supervisor"].is_null());
+    let state = sup.until_shutdown(25);
     assert!(sup.dir.path().join("int").exists(), "pg got SIGINT");
     assert!(!alive(pg_pid) && !alive(child), "the group went with its leader");
     assert!(!alive(stubborn_pid));
@@ -430,17 +437,20 @@ fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     sup.shutdown();
 }
 
-/// A helper a service starts in a session of its own, keeping the service's output open (as a
-/// short-lived helper of a real service does) after the service ends; its pid in
-/// `$OUT/helper-<n>`. Python, whose environment macOS shows (see [`STUBBORN`]).
-const HELPER: &str = r#""$PY" -c 'import os,sys,time; os.setsid(); open(os.environ["OUT"]+"/helper-"+sys.argv[1],"w").write(str(os.getpid())); time.sleep(60)'"#;
+/// The helper keeps the service's output open in a session of its own. It exits when
+/// the fixture directory disappears, even if setup failed before we saw its PID.
+const HELPER: &str = r#""$PY" -c 'import os,sys,time
+os.setsid()
+out = os.environ["OUT"]
+with open(out+"/helper-"+sys.argv[1], "w") as ready:
+    print(os.getpid(), file=ready)
+deadline = time.monotonic()+60
+while os.path.isdir(out) and time.monotonic() < deadline:
+    time.sleep(0.05)'"#;
 
-/// The helpers' pids, ended when dropped.
-struct Helpers(Vec<u32>);
-
-impl Drop for Helpers {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|pid| end(*pid));
+fn wait_for_helpers(sup: &Supervisor, count: usize) {
+    for i in 0..count {
+        sup.file_pid(&format!("helper-{i}"));
     }
 }
 
@@ -453,7 +463,7 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
     let services: serde_json::Map<String, Value> = (0..17).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & exec sleep 600")))).collect();
     sup.spec(Value::Object(services), false);
     sup.start();
-    let _helpers = Helpers((0..17).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    wait_for_helpers(&sup, 17);
     sup.until(10, "every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
     let asked = Instant::now();
     sup.shutdown();
@@ -465,11 +475,18 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
 #[test]
 fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
     let sup = Supervisor::new();
-    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & sleep 0.5; exit 1")))).collect();
+    // Let every helper detach before any service exits. A slow Python startup
+    // otherwise leaves it in the service group when the supervisor reaps it.
+    let gate = r#"exec "$PY" -c 'import os,sys,time
+while not os.path.exists(os.environ["OUT"]+"/exit-now"):
+    time.sleep(0.01)
+sys.exit(1)'"#;
+    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & {gate}")))).collect();
     sup.spec(Value::Object(services), false);
     sup.start();
-    let _helpers = Helpers((0..6).map(|i| sup.file_pid(&format!("helper-{i}"))).collect());
+    wait_for_helpers(&sup, 6);
     let started = Instant::now();
+    fs::write(sup.dir.path().join("exit-now"), "").unwrap();
     sup.until(20, "every exit is recorded", |s| (0..6).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
     assert!(started.elapsed() < Duration::from_secs(4), "the exits took {:?} to be recorded", started.elapsed());
     sup.shutdown();
@@ -531,7 +548,7 @@ fn one_held_pipe_does_not_cost_another_exit_its_output() {
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
     sup.until_file(10, "a-ready", "a handles SIGUSR1");
     sup.until_file(10, "b-ready", "b handles SIGUSR1");
-    let _helpers = Helpers(vec![sup.file_pid("helper-0")]);
+    wait_for_helpers(&sup, 1);
     let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
     let pid = |s: &str| state["services"][s]["process"]["pid"].as_u64().unwrap() as i32;
     let supervisor = sup.supervisor_pid() as i32;
@@ -553,8 +570,8 @@ fn end(pid: u32) {
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }
 
-/// A child the supervisor must leave alone. Stop it even if an assertion times out,
-/// but only while the PID still belongs to the process we observed.
+/// Stop a process left behind on failure, but only while the PID still belongs to the
+/// process we observed.
 struct Survivor(stack::procinfo::Process);
 
 impl Drop for Survivor {
@@ -639,11 +656,21 @@ fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdow
     a["ready"] = json!({ "kind": "command", "command": "echo $$ >\"$OUT/probe\"; sh -c 'echo $$ >\"$OUT/probe-child\"; exec sleep 600' & exec sleep 600" });
     sup.spec(json!({ "a": a }), false);
     sup.start();
-    let probe = sup.file_pid("probe");
-    let probe_child = sup.file_pid("probe-child");
+    // The probe can write both files before the first state is published.
+    sup.until(10, "the service is starting", |s| s["applied"] == sup.revision.get() && s["services"]["a"]["status"] == "starting");
+    let probe = Survivor(stack::procinfo::process(sup.file_pid("probe")).expect("running probe"));
+    let child = Survivor(stack::procinfo::process(sup.file_pid("probe-child")).expect("running child"));
+    assert_eq!((probe.0.parent, probe.0.group), (sup.supervisor_pid(), probe.0.pid));
+    assert_eq!((child.0.parent, child.0.group), (probe.0.pid, probe.0.pid));
     sup.spec(json!({}), true);
-    sup.until(15, "the supervisor exits", |s| s["supervisor"].is_null());
-    assert!(!alive(probe) && !alive(probe_child), "a readiness probe outlived the shutdown");
+    let stopped = sup.until_shutdown(15);
+    assert!(stopped["unconfirmed_probe_groups"].is_null(), "{stopped}");
+    // Check at publication, without giving either process extra time to exit.
+    assert_eq!(probe.0.current(), None, "the probe outlived shutdown");
+    assert_eq!(child.0.current(), None, "the probe's child outlived shutdown");
+    let left = stack::procinfo::in_group(probe.0.pid);
+    assert!(left.is_empty(), "live members left in the probe group: {left:?}");
+    sup.until_no_supervisor();
 }
 
 // ---- publishing the state (council item 3) ---------------------------------------------------

@@ -49,47 +49,88 @@ fn read_bounded_file(path: &Path, limit: u64) -> Option<String> {
 const SMALL_GIT_FILE: u64 = 4 * 1024;
 const PACKED_REFS_LIMIT: u64 = 4 * 1024 * 1024;
 
+/// One path as Git writes it. Preserve spaces in the path and reject a bad
+/// pointer instead of interpreting a usable-looking first line on its own.
+fn git_path(file: &Path, prefix: &str) -> Option<PathBuf> {
+    let text = read_bounded_file(file, SMALL_GIT_FILE)?;
+    let path = text.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
+    (!path.is_empty() && !path.contains(['\r', '\n', '\0'])).then(|| PathBuf::from(path))
+}
+
 /// The Git directories of the worktree holding `start` (canonical), searching upward for `.git`
 /// as Git does. `None` outside Git or when what `.git` holds cannot be read or is not a valid
 /// Git directory.
 pub fn locate(start: &Path) -> Option<GitDirs> {
-    let mut dir = start;
-    loop {
+    for dir in start.ancestors() {
         let dot = dir.join(".git");
-        if let Ok(meta) = fs::metadata(&dot) {
-            let git_dir = if meta.is_dir() {
-                dot
-            } else if meta.is_file() {
-                let text = read_bounded_file(&dot, SMALL_GIT_FILE)?;
-                let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-                if target.is_empty() {
-                    return None;
-                }
-                dir.join(target)
-            } else {
-                return None;
-            };
-            let git_dir = fs::canonicalize(&git_dir).ok()?;
-            // Validate that the resolved directory actually looks like a Git directory.
-            if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
-                return None;
-            }
-            let common = match read_bounded_file(&git_dir.join("commondir"), SMALL_GIT_FILE) {
-                Some(text) if !text.trim().is_empty() => git_dir.join(text.trim()),
-                _ => git_dir.clone(),
-            };
-            let common_dir = fs::canonicalize(common).ok()?;
-            if !common_dir.is_dir() {
-                return None;
-            }
-            return Some(GitDirs {
-                toplevel: fs::canonicalize(dir).ok()?,
-                git_dir,
-                common_dir,
-            });
+        // Only an absent .git permits looking in the parent. An unreadable
+        // directory or a broken pointer must not select an enclosing repository.
+        let meta = match fs::symlink_metadata(&dot) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(meta) => meta,
+        };
+        let meta = if meta.is_symlink() { fs::metadata(&dot).ok()? } else { meta };
+        let git_dir = if meta.is_dir() {
+            dot
+        } else if meta.is_file() {
+            dir.join(git_path(&dot, "gitdir: ")?)
+        } else {
+            return None;
+        };
+        let git_dir = fs::canonicalize(&git_dir).ok()?;
+        // Validate that the resolved directory actually looks like a Git directory.
+        if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
+            return None;
         }
-        dir = dir.parent()?;
+        let pointer = git_dir.join("commondir");
+        let common = match fs::symlink_metadata(&pointer) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+            Ok(_) => git_dir.join(git_path(&pointer, "")?),
+            Err(_) => return None,
+        };
+        let common_dir = fs::canonicalize(common).ok()?;
+        if !common_dir.is_dir() {
+            return None;
+        }
+        return Some(GitDirs {
+            toplevel: fs::canonicalize(dir).ok()?,
+            git_dir,
+            common_dir,
+        });
     }
+    None
+}
+
+/// A local identity suitable for sharing snapshots when the Git command
+/// failed. A HEAD file alone (enough to show a branch in `ps`) cannot establish
+/// that this is a repository. Linked worktrees must also point back here.
+pub(crate) fn repository(start: &Path) -> Option<GitDirs> {
+    let dirs = locate(start)?;
+    let common = &dirs.common_dir;
+    if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
+        return None;
+    }
+    let head = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE)?;
+    let head = head.trim_end_matches(['\r', '\n']);
+    if object_name(head).is_none() {
+        let name = head.strip_prefix("ref: refs/")?;
+        if name.contains("..") || name.contains("@{") || name.ends_with('.')
+            || name.split('/').any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+            || name.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
+        {
+            return None;
+        }
+    }
+    if dirs.git_dir != *common {
+        let backlink = git_path(&dirs.git_dir.join("gitdir"), "")?;
+        if dirs.git_dir.parent()? != common.join("worktrees")
+            || fs::canonicalize(dirs.git_dir.join(backlink)).ok()? != dirs.toplevel.join(".git")
+        {
+            return None;
+        }
+    }
+    Some(dirs)
 }
 
 /// What `HEAD` names: the branch (without `refs/heads/`; `None` when detached) and the commit,
@@ -214,6 +255,7 @@ mod tests {
         git(&repo, &["init", "-q"]);
         // No commit yet: the branch is known, the commit is not.
         let dirs = locate(&repo).unwrap();
+        assert_eq!(repository(&repo).as_ref(), Some(&dirs), "an unborn branch still has a repository");
         assert_eq!(head(&dirs), Head { branch: Some("main".into()), commit: None });
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
         let sha = git(&repo, &["rev-parse", "HEAD"]);
@@ -230,6 +272,7 @@ mod tests {
         let wt = repo.parent().unwrap().join("wt");
         git(&repo, &["worktree", "add", "-q", "-b", "feature/x", wt.to_str().unwrap()]);
         let wdirs = locate(&wt).unwrap();
+        assert_eq!(repository(&wt).as_ref(), Some(&wdirs));
         assert_eq!(wdirs.common_dir, common, "one common directory for every worktree");
         assert_ne!(wdirs.git_dir, dirs.git_dir);
         assert_eq!(head(&wdirs), Head { branch: Some("feature/x".into()), commit: Some(sha[..7].to_string()) });
@@ -244,6 +287,7 @@ mod tests {
 
         // Detached: no branch, the commit from HEAD itself.
         git(&wt, &["checkout", "-q", "--detach", &sha]);
+        assert_eq!(repository(&wt).as_ref(), Some(&wdirs), "a detached worktree shares the repository");
         assert_eq!(head(&wdirs), Head { branch: None, commit: Some(sha[..7].to_string()) });
 
         // The porcelain listing names both worktrees.
@@ -258,6 +302,46 @@ mod tests {
             assert_eq!(locate(&lone), None);
             assert!(worktrees(&lone).is_empty());
         }
+        // A copied worktree pointer does not grant another checkout the same identity.
+        fs::copy(wt.join(".git"), lone.join(".git")).unwrap();
+        assert_eq!(repository(&lone), None);
+    }
+
+    #[test]
+    fn a_broken_inner_repository_never_selects_the_enclosing_snapshot_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().canonicalize().unwrap();
+        git(&outer, &["init", "-q"]);
+        let inner = outer.join("inner");
+        let dot = inner.join(".git");
+        fs::create_dir(&inner).unwrap();
+        let outer_git = outer.join(".git");
+        for text in ["gitdir:../.git\n", "gitdir: ../.git\nextra\n", "gitdir: missing\n"] {
+            fs::write(&dot, text).unwrap();
+            assert_eq!(repository(&inner), None, "{text:?}");
+        }
+        fs::remove_file(&dot).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(inner.join("missing"), &dot).unwrap();
+            assert_eq!(repository(&inner), None);
+            fs::remove_file(&dot).unwrap();
+        }
+        fs::create_dir(&dot).unwrap();
+        fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(repository(&inner), None, "HEAD alone is not a repository");
+        fs::create_dir(dot.join("objects")).unwrap();
+        fs::create_dir(dot.join("refs")).unwrap();
+        for head in ["not a commit", "ref: ../outside", "ref: refs/heads/../main", "ref: refs/heads/main\nother"] {
+            fs::write(dot.join("HEAD"), head).unwrap();
+            assert_eq!(repository(&inner), None, "{head:?}");
+        }
+        fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        for pointer in ["", "missing", "../../.git", "../../.git\nextra"] {
+            fs::write(dot.join("commondir"), pointer).unwrap();
+            assert_eq!(repository(&inner), None, "{pointer:?}");
+        }
+        assert_eq!(repository(&outer).unwrap().common_dir, outer_git);
     }
 
     #[test]

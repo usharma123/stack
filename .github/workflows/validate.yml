@@ -73,7 +73,7 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'
@@ -187,7 +187,7 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'
@@ -478,21 +478,64 @@ jobs:
           scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"
           echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"
           cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle
+      - name: Authenticated TCP and Unix endpoints with the packaged binary
+        timeout-minutes: 15
+        env:
+          STACK_TEST_BINARY: ${{ github.workspace }}/dist-bin/stack
+          STACK_REQUIRE_M1: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          set -o pipefail
+          scripts/ci/prepare-m1.sh
+          cargo +1.93.1 test --locked --no-run --test security_m1
+          cargo +1.93.1 test --locked --test security_m1 -- --nocapture --test-threads=2 2>&1 | tee "$RUNNER_TEMP/security-m1.log"
+          grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8' "$RUNNER_TEMP/security-m1.log"
       - name: Compile the Linux namespace tests
         if: runner.os == 'Linux'
         timeout-minutes: 10
         env: *test-debug
         run: cargo +1.93.1 test --locked --no-run --test linux_namespaces
+      # Stack publishes 17. Keep this test-only 18 tree off PATH and out of STACK_TEST_RELEASES.
+      # Unpack before the full library run so its install timestamps have time to settle.
+      - name: Prepare the PostgreSQL 18 library fixture
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x86_64 sha=53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4 ;;
+            aarch64) arch=aarch64 sha=6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf ;;
+            *) exit 1 ;;
+          esac
+          scripts/ci/fetch-verified.sh "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-$arch-unknown-linux-gnu.tar.gz" "$sha" "$RUNNER_TEMP/pg18.tgz"
+          mkdir "$RUNNER_TEMP/pg18"
+          tar -xzf "$RUNNER_TEMP/pg18.tgz" --strip-components=1 -C "$RUNNER_TEMP/pg18"
+      # In both runs require the selected installation and positive evidence from the restarted
+      # server. Cargo exits successfully even if a filter stops matching every real-server test.
       - name: Library tests against the real PostgreSQL 17 and Valkey 8
         timeout-minutes: 15
-        env: *test-debug
+        env:
+          STACK_REQUIRE_PGTEMPLATE: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           pg_bin=$(echo "$STACK_TEST_RELEASES"/postgres/17.*/bin)
           valkey_bin=$(echo "$STACK_TEST_RELEASES"/valkey/8.*/bin)
-          test -x "$pg_bin/postgres" && test -x "$valkey_bin/redis-server"
+          test -x "$pg_bin/postgres"
+          test -x "$valkey_bin/redis-server"
           set -o pipefail
           STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"
           if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi
+          grep -Fq 'pgtemplate: PostgreSQL 17 clone and restart verified' "$RUNNER_TEMP/lib-tests.log"
+      - name: Postgres template library tests against PostgreSQL 18
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        env:
+          STACK_REQUIRE_PGTEMPLATE: '1'
+          STACK_TEST_PG_BIN: ${{ runner.temp }}/pg18/bin
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          set -o pipefail
+          cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"
+          grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"
       # This build's binary, not the packaged one: the releases are served from a loopback origin
       # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.
       - name: Real multi-worktree isolation
@@ -626,7 +669,7 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'
@@ -676,7 +719,7 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'

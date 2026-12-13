@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -180,14 +181,36 @@ class Artifacts(unittest.TestCase):
 
     def test_origin_counts_requests_and_answers_404(self):
         artifact = rc.Artifact('demo')
-        origin = rc.Origin([artifact])
+        with mock.patch('socket.getfqdn', side_effect=AssertionError('reverse DNS during origin startup')):
+            origin = rc.Origin([artifact])
         try:
-            self.assertEqual(urllib.request.urlopen(origin.url + artifact.path()).read(), artifact.data())
-            with self.assertRaises(urllib.error.HTTPError):
+            self.assertEqual((origin.server.server_name, origin.server.server_port), origin.server.socket.getsockname())
+            with urllib.request.urlopen(origin.url + artifact.path()) as response:
+                self.assertEqual(response.read(), artifact.data())
+            with self.assertRaises(urllib.error.HTTPError) as missing:
                 urllib.request.urlopen(origin.url + '/missing')
+            with missing.exception as response:
+                self.assertEqual(response.code, 404)
+                self.assertEqual(response.read(), b'')
             self.assertEqual(origin.requests, [artifact.path(), '/missing'])
         finally:
             origin.close()
+
+
+class Ledger(unittest.TestCase):
+    def test_starting_and_reference_apps_listen_without_reverse_dns(self):
+        # Each app has to stand alone in a trial checkout. Stop at the real listening socket
+        # without installing clients or opening any database connections.
+        for tree in ('fixtures', 'oracles'):
+            with (self.subTest(tree=tree), mock.patch.dict(os.environ, PORT='0', REDIS_URL='redis://127.0.0.1'),
+                  mock.patch.dict(sys.modules, redis=mock.Mock(), psycopg=mock.Mock()),
+                  mock.patch('socket.getfqdn', side_effect=AssertionError('reverse DNS during ledger startup')),
+                  mock.patch('socketserver.BaseServer.serve_forever', autospec=True) as serve):
+                runpy.run_path(str(HERE / tree / 'ledger' / 'app.py'))
+                serve.assert_called_once()
+                with serve.call_args.args[0] as server:
+                    self.assertEqual(server.server_name, '127.0.0.1')
+                    self.assertEqual((server.server_name, server.server_port), server.socket.getsockname())
 
 
 class Shims(unittest.TestCase):

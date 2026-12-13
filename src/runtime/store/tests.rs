@@ -965,6 +965,15 @@ fn snapshot(dir: &Path) -> Vec<(String, u32)> {
 }
 
 #[test]
+fn store_corruption_reports_a_path_that_is_not_utf8() {
+    let path = Path::new(OsStr::from_bytes(b"/data-\xff/store"));
+    for error in [not_a_store_directory(path), not_a_store_file(path), corrupted_at("demo", "1.0.0", path, "missing receipt")] {
+        assert_eq!(error.code, "artifact_mismatch");
+        assert_eq!(error.details[0]["path"], "/data-\u{fffd}/store");
+    }
+}
+
+#[test]
 fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
     // The root is given as the store's directory, with a trailing `/` or `/.` that would make
     // the system resolve a link there before Stack looked at it.
@@ -1652,6 +1661,20 @@ fn lease_file(entry: &Entry) -> PathBuf {
     entry.dir.with_file_name(entry_lease(&entry.dir.file_name().unwrap().to_string_lossy()))
 }
 
+/// A concurrent test can fork while we hold a lock. Its child keeps the open file
+/// description until exec, even with FD_CLOEXEC. Require the last copy to be gone
+/// before testing the collector's next decision. Never retry the collection itself.
+fn wait_for_release(path: &Path) {
+    let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !try_exclusive(&file, path).unwrap() {
+        assert!(Instant::now() < deadline, "still locked after release: {}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A concurrent fork can also inherit this probe's temporary exclusive lock.
+    FileExt::unlock(&file).unwrap();
+}
+
 #[test]
 fn cancellation_interrupts_store_waits_without_a_deadline() {
     fn check(path: &Path, wait: impl FnOnce() -> Result<()> + Send) {
@@ -1795,11 +1818,14 @@ fn an_entry_in_use_is_kept_and_its_lookup_is_under_the_lease() {
     drop(lease);
 
     // An install or a removal holding its lock: kept.
-    let lock = open_lock(&entry.dir.with_file_name(entry_lock(&entry.dir.file_name().unwrap().to_string_lossy()))).unwrap();
+    wait_for_release(&lease_file(&entry));
+    let path = entry.dir.with_file_name(entry_lock(&entry.dir.file_name().unwrap().to_string_lossy()));
+    let lock = open_lock(&path).unwrap();
     lock.lock_exclusive().unwrap();
     assert_eq!(kept(&collect(&aged(root.path(), 15), &nothing, false)), [Keep::Locked]);
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
     drop(lock);
+    wait_for_release(&path);
 
     assert_eq!(collect(&aged(root.path(), 15), &nothing, false).removed.len(), 1);
     assert!(fs::symlink_metadata(&entry.dir).is_err());
@@ -2058,6 +2084,7 @@ fn a_lease_by_target_keeps_the_entry_past_fourteen_days_and_is_not_inherited() {
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
     drop(lease);
 
+    wait_for_release(&lease_file(&entry));
     let c = collect(&entries_aged(root.path(), 60), &nothing, false);
     assert_eq!(c.removed.len(), 1, "collected once the lease is let go: {:?}", kept(&c));
     // Gone, or never there: no lease, and nothing made.
@@ -2088,6 +2115,7 @@ fn a_command_and_a_supervisor_hand_an_entry_over_without_a_gap() {
     set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
     assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased], "the supervisor alone holds it");
     drop(supervisor);
+    wait_for_release(&lease_file(&entry));
     assert_eq!(collect(&entries_aged(root.path(), 60), &nothing, false).removed.len(), 1);
     cleanup(root);
 }

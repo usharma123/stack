@@ -10,8 +10,12 @@
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
-| `stack exec [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
+| `stack run [--clean-env] [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
+| `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
+| `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
+| `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
+| `stack secrets list` | List stored names in sorted order |
+| `stack secrets rm NAME` | Remove a key from the project's shared store |
 | `stack logs [service...] [--tail N] [--since-start] [--since D] [--grep TEXT [-i]] [--follow \| --project[=PATH] \| --label K=V]` | Show services' recent output (default 100 lines each) |
 | `stack env [--shell bash\|zsh\|fish]` | Print the environment `exec` would give a command, for `eval` |
 | `stack hook direnv` | Print an `.envrc` snippet that loads `stack env` |
@@ -25,9 +29,9 @@
 | `stack setup` | Nothing to set up: says that Stack installs tools into its store when a command needs them |
 | `stack setup --gc-agent [--print \| --remove] [--enable]` | Write a launchd agent or systemd user unit that runs `gc --watch` |
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
-| `stack doctor` | Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact |
+| `stack doctor` | Check the machine, project and declared secrets, then verify installed tools and presets |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
-| `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
+| `stack mcp [--profile core] [--scope DIR \| --allow-host-purge]` | Serve over stdio. `--scope DIR` restricts checkout selection and disables fleet and shared snapshot operations. `--profile core` offers the daily loop. `--allow-host-purge` lets an unscoped server purge checkouts selected by label. See [coding agents](agents.md) |
 
 Some flags are accepted and ignored until Stack 0.3.0, where they are removed: `down
 --keep-supervisor` and `--stop-supervisor`, `inspect --all-skills`, `gc --stop-orphans` and `setup
@@ -55,7 +59,7 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 | 0 | Success |
 | 1 | `status` found a service unhealthy in a started checkout (`ok: true, passed: false`) |
 | 2 | Usage error: bad arguments or flag values (`usage`) |
-| 70 | Any other Stack error (`ok: false`); `error.code` says which. Also a `--json` result that could not be written to stdout: no envelope then, see below |
+| 70 | Any other Stack error (`ok: false`), or a result that could not be written to stdout (see below) |
 | 124 | Stack's own deadline passed (`timed_out`) |
 | 128 + N | Signal N cancelled Stack, or ended the command `exec` or `run` ran |
 | any | `exec` and `run` exit with the command's own code |
@@ -63,6 +67,14 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 A command run by `exec` or `run` can itself exit 1, 2, 70 or 124, so the exit code alone
 cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: false` is the
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
+
+**Text output.** If the reader of a pipe stops early, as with `stack ps | head -1`, Stack
+stops printing silently and keeps the command's status. For other stdout errors, Stack
+attempts one `error[io]` diagnostic on stderr. Commands whose result is the text itself
+(such as `env`, `logs` or `completions`) then exit 70 if they otherwise succeeded. Losing
+a summary of work such as `up` or `down` leaves its exit code intact. Help and version
+output keep their usual behavior. Programs you run handle their own streams.
+Stack's own diagnostics are best effort and [bounded](guarantees.md).
 
 **Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
 `hook`, `completions` or `errors --markdown`, which print text, and not `stack mcp`, which
@@ -137,8 +149,8 @@ stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=re
 | `rust-toolchain.toml` (a numeric `channel`), `rust-toolchain`, `Cargo.toml` | `rust` |
 | `go.mod` | `go`, at its `go` directive |
 | `.mise.toml` (or `mise.toml`) `[tools]`, `.tool-versions` | each plain pin (not `system`, a template or a backend such as `npm:`) |
-| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, NATS or SpiceDB, at the image tag's major version when it starts with one |
-| `.env.example`, `.env.sample` | `postgres`, `redis` or `nats` for a `DATABASE_URL`, `REDIS_URL` or `NATS_URL` with that scheme |
+| `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | a preset service for each `image:` of Postgres (and pgvector, PostGIS), Redis (and Valkey), CockroachDB, Mailpit, Meilisearch, NATS, Qdrant or SpiceDB, at the image tag's major version when it starts with one |
+| `.env.example`, `.env.sample` | `postgres`, `redis` or `nats` for a `DATABASE_URL`, `REDIS_URL` or `NATS_URL` with that scheme. HTTP(S) values of `MAILPIT_URL`, `MEILI_URL` or `QDRANT_URL` suggest their corresponding presets |
 
 A version file wins over a manifest, and a found version over none. `--tool` and `--service`
 win over a detected entry of the same name, which is then not listed. Detection only reads
@@ -156,7 +168,11 @@ image even if you override it. Detection reads simple service entries, without e
 variables, following includes or importing containers. Check these common differences.
 
 - The PostgreSQL preset uses the `postgres` database. It does not import `POSTGRES_DB`
-  or include pgvector or PostGIS. Keep a custom service if you need those extensions.
+  or include pgvector or PostGIS. For `pgvector/pgvector:0.8.1-pg17` the proposal is plain
+  `postgres@17`. If you need vector support, keep a custom service with a PostgreSQL build
+  that ships pgvector. Only then can `CREATE EXTENSION vector` enable it in a database.
+- Choose `--service temporal` explicitly. Stack pins the Temporal CLI, whose version differs
+  from a Temporal server image tag. A generic `SMTP_URL` alone never selects Mailpit.
 - A requested PostgreSQL major must have a published build. Stack keeps the requested major
   and fails compilation if it cannot supply it. Check the available majors before changing it.
 - The `redis` preset uses Valkey 8.1.x. Redis Stack modules and Redis 7.4 field expiry
@@ -180,7 +196,7 @@ version lookup failures together. A transport or integrity failure stops further
 - A plain `compile` resolves only new or changed requests. `--update` re-resolves everything
   and reports what moved. `--locked` resolves nothing and fails with `lock_outdated` if
   `stack.lock` is missing or stale. `up`, `exec` and `status` behave like `--locked`.
-- `--reassign-ports` gives this checkout new ports, after a `port_conflict`.
+- `--reassign-ports` gives this checkout new numbers for all unpinned ports.
 - `system` and `path:` tools name no release: they are locked as such and nothing is verified.
   `ref:`, `prefix:` and backend-prefixed tools (`npm:...`) are refused; see
   [tools](bundles.md#tools).
@@ -234,11 +250,16 @@ it ends before it could report, the warning says the outcome is unknown, since a
 published by one rename that may have just happened, and that first `up` checks the template
 or builds it. A signal that stops it stops `install` with `cancelled`: the `install` step is
 still reported completed, with what it installed, and the interrupted warm is a failed
-`postgres_template` step. If Stack cannot confirm the build's processes stopped, the entry
-carries `cleanup` (as a setup's does) and a warning says its `initdb` may still be running. As
-root nothing is built.
-A stack without such a service is unchanged. With one, a cached `install` takes about 20 ms
-more per Postgres service (one helper process: the version probe and the template lookup).
+`postgres_template` step. If Stack cannot confirm the processes stopped, the entry
+carries `cleanup` (as a setup's does) and a warning names the version probe or `initdb`
+that may still be running. As root nothing is built.
+
+A cached `install` still checks the installed files and runs `postgres --version` in the
+service's environment and working directory. When the pinned server matches and the
+template record is valid for that environment, Stack can report `cached` without starting
+the template helper. Linux keeps the helper for wrapper scripts and servers using
+`LD_PRELOAD` or `LD_AUDIT` so it can stop their workers if `install` dies. The first
+`up` still checks the cluster when it clones it.
 
 ## up
 
@@ -257,19 +278,29 @@ as usual.
   `owner_not_found`, listing the ancestors it saw, and starts nothing. With neither flag, a
   project's `[session] default_ttl` (in `stack.toml`, e.g. `default_ttl = "30m"`) is the TTL;
   without that, the session lives until `stack down`. See [leases](#leases).
-- **Timeout.** The default is 10 minutes, covering downloads, installs and readiness. On
-  expiry you get `timed_out` (exit 124). Services may still be starting: check `status`, retry
-  `up`, or run `down` before fixing a service that will never become ready. A service whose
-  `ready_cmd` does not pass is named in the hint with how it answers (`web's ready_cmd exits 7
-  (curl: (7) Failed to connect …)`), and `details` keep its exit status and last output lines
-  under `readiness`; the same goes for a failed `restart`.
-- **Port conflicts.** If another program is listening on one of this checkout's ports, `up`
-  fails with `port_conflict`, naming the port and, where it can, the program. Pass
-  `up --reassign-ports`, which gives only the conflicting services new ports and carries on;
-  the result lists each move under `reassigned_ports` (`service`, `old`, `new`). Or run
-  `stack compile --reassign-ports` (new ports for every service) and `up` again. A port the
-  project pins in `[override.services]` is never moved. Stack never kills the other program,
-  and without the flag never reassigns ports on its own.
+- **Timeout.** The default is 10 minutes, including downloads, installs and readiness.
+  Stack checks the deadline before each group of services in dependency order and again
+  after preparing the group's start request, just before publishing it to the supervisor.
+  Once Stack sees that time has run out, it starts no new group and discards any unpublished
+  request. The supervisor can still finish a request already published.
+  On expiry you get `timed_out` (exit 124). If the start step times out before Stack
+  requests every service, `error.details[0].cause.details[].not_started` lists those it
+  skipped. They may already be running from a previous call. Check `status`, retry `up`,
+  or run `down` before fixing a service that will never become ready. For services this
+  call requested, the hint names a failing `ready_cmd` and its answer (`web's ready_cmd
+  exits 7 (curl: (7) Failed to connect …)`). The `readiness` details keep the exit status
+  and last output lines, including on a failed `restart`.
+- **Port conflicts.** Use the same `STACK_STATE_DIR` across your checkouts on one host.
+  Separate registries can reserve the same port between `compile` and `up`.
+  If another program is already listening when `up` checks a port, `port_conflict`
+  names the port and, where possible, the program. Stack leaves both the program
+  and the assignment alone. `up --reassign-ports` moves only the conflicting ports
+  and retries once. The result lists each move under `reassigned_ports` (`service`,
+  `old`, `new`). For a preset's additional ports, `service` includes the role in both
+  the error and the result. For example, moving `queue.monitor` leaves the NATS
+  client port unchanged, even if the project pins it. If a pinned port itself
+  conflicts, change the pin in `stack.toml` or free the port before retrying.
+  To replace every unpinned port, run `stack compile --reassign-ports` and then `up`.
 - **Other checkouts.** `up` first reclaims expired sessions and those of deleted checkouts,
   machine-wide, but never waits for another checkout: a session another command holds locked
   (a long `up` in another worktree, say) is skipped and listed under the `gc` step's
@@ -374,20 +405,40 @@ stale or did not finish starting. The result carries a [`lease`](#leases) object
 
 ### Endpoints
 
-A service that verifies lists, under `endpoints`, the connection variables commands get for it,
-with the values they get (in `up`'s and `restart`'s checks too): Postgres's `DATABASE_URL`,
-`PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`; Redis's `REDIS_URL`; CockroachDB's
-`COCKROACH_URL`, `COCKROACH_HOST` and `CRDB_HTTP_PORT`; NATS's `NATS_URL`, `NATS_MONITOR_PORT`
-and `NATS_MONITORING_URL`; SpiceDB's `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT` and
-`SPICEDB_METRICS_PORT`; and `<NAME>_URL` and `<NAME>_PORT` of a service of your own. A project's
-`[env]` override appears only when the address names the port reserved for that variable.
-Stack omits SpiceDB's preshared key and URL fragments and masks passwords with `***`.
+A verified service lists public connection variables under `endpoints` in
+`status`, `up` and `restart`.
+
+| Service | Connection variables |
+|---|---|
+| Postgres | `DATABASE_URL`, `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` |
+| Redis | `REDIS_URL` |
+| CockroachDB | `COCKROACH_URL`, `COCKROACH_HOST`, `CRDB_HTTP_PORT` |
+| Mailpit | `SMTP_URL`, `SMTP_HOST`, `SMTP_PORT` for sending mail. `MAILPIT_URL` and `MAILPIT_HTTP_PORT` for the UI and API |
+| Meilisearch | `MEILI_URL`, `MEILI_HTTP_ADDR` (`host:port`), `MEILI_PORT` |
+| NATS | `NATS_URL`, `NATS_MONITOR_PORT`, `NATS_MONITORING_URL` |
+| Qdrant | `QDRANT_URL`, `QDRANT_PORT` for HTTP and `QDRANT_GRPC_PORT` for gRPC |
+| SpiceDB | `SPICEDB_ENDPOINT`, `SPICEDB_HTTP_PORT`, `SPICEDB_METRICS_PORT` |
+| Temporal | `TEMPORAL_ADDRESS` (`host:port` for gRPC), `TEMPORAL_HTTP_URL`, `TEMPORAL_HTTP_PORT`, `TEMPORAL_UI_URL`, `TEMPORAL_UI_PORT`, `TEMPORAL_METRICS_PORT` |
+| Custom | `<NAME>_URL`, `<NAME>_PORT` |
+
+A project's `[env]` override appears only when it selects the local listener reserved for
+that variable. Stack matches `SMTP_HOST` and `SMTP_PORT` together, independently of `SMTP_URL`.
+An explicit external SMTP relay or web UI stays available when Mailpit stops. A local URL
+that selects Mailpit's port is withheld even when the port has leading zeros.
+Stack omits SpiceDB's preshared key and URL fragments and masks legacy passwords with `***`.
+
+For [authenticated local endpoints](local-endpoints.md), Stack builds the public URLs
+without password fields. Both `local_endpoints = "auth"` and `"uds"` require a password.
+`uds: true` means TCP is disabled. The number selects the PostgreSQL socket and remains
+reserved for Valkey. Use `stack exec --require postgres -- psql -X -w` with the generated
+`PG*` environment. Use `redis-cli -s "$REDIS_SOCKET"` inside an authorized command for
+Valkey on Unix sockets. It reads `REDISCLI_AUTH`. Keep private URLs out of arguments.
 A service that fails verification lists its variables under `withheld` and has no `endpoints`.
 
-Without `--json`, `up`, `restart` and `status` print a verified service's endpoints under its
-line, the same masked values: its URLs, or every variable when it has none. A service without an
-assigned port shows `port -`. A service that does not verify shows its reason and the variables
-withheld from commands, never an address.
+Without `--json`, `up`, `restart` and `status` show each verified service's URLs and addresses
+(including `TEMPORAL_ADDRESS`), with the same masking. Services with no such variables show
+every endpoint. A service without an assigned port shows `port -`. A service that fails
+verification shows its reason and the variables withheld from commands.
 
 ### Reason codes
 
@@ -423,7 +474,8 @@ repository. See [service data](data.md#snapshots).
 ## restart
 
 Stops the named services (all when none are named), waits until they are gone, starts them
-again and verifies the whole stack. Other services keep running. Fails with `no_session`
+again and verifies the whole stack. Other services keep running. The [startup deadline](#up)
+applies here too, including time spent stopping services. Fails with `no_session`
 before `up`, `session_stale` when the configuration changed since `up` (run `up`), and
 `session_busy` while commands are running in the session. `session_busy` (from `up` too)
 lists each Stack process running a command (`details[].pid` and `command`). `down` is not
@@ -452,22 +504,25 @@ you pass `-C`. `STACK_PROJECT` always names the project directory, and `STACK_CO
 marks the command as this checkout's (see [`down`](#commands-still-running)); `stack env` sets
 neither mark, and `[env]` cannot set it.
 
+When the command receives [managed endpoint passwords](local-endpoints.md), Stack
+filters them from stdout and stderr even in plain mode. Both outputs then use pipes.
+Programs that check for a terminal may disable prompts or buffer their output.
+
 - Services that do not verify keep their variables, but with the host replaced by
   `unverified.stack.invalid`, so an app that falls back to `localhost` fails loudly instead of
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
-  budget. Without `--json`, the deadline is checked again just before launch: if it has run out
-  (including while a warning waited on a blocked stderr), the requested command does not start
-  and Stack exits 124 (`timed_out`, "nothing ran"), though preparation such as `--up` or
-  `--install` may already have run. With `--json` (and over MCP) there is no such last check, so
-  a deadline spent just before spawn can still launch the command, which the first wait check
-  then ends. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
-  after the deadline; the first wait check then ends the command, unless it is already seen to
-  have exited, in which case its own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
-  controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
-  still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
+- `--timeout` starts when planning begins. Planning, spawn and macOS helper setup all spend the same
+  budget. Stack checks the deadline again just before launch, including with `--json` and
+  over MCP. If it has run out, including while a warning waited on a blocked stderr, the
+  requested command does not start. Stack reports `timed_out` ("nothing ran", CLI exit 124),
+  though preparation such as `--up` or `--install` may already have run. Once launch begins,
+  the synchronous spawn and macOS helper handshake can finish after the deadline. The
+  first wait check then ends the command unless it has already exited, in which case its
+  own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
+  controlling terminal (opening `/dev/tty` returns `ENXIO`). Inherited stdout and stderr can
+  still be TTYs unless Stack filters managed passwords. When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
   moved to (a command, or anything it starts, can move to a group of its own), and exits 124 (`timed_out`). For captured timeouts
   after command start (`--json` and MCP), `error.details[0].cleanup` reports the cleanup status
@@ -502,12 +557,16 @@ neither mark, and `[env]` cannot set it.
   `error.details[0].cleanup` when the captured command fails after it started (`timed_out`,
   `exec_failed`), and plain CLI writes the diagnostic to stderr best effort. When a signal arrives while an eligible user command
   overlaps one of Stack's own non-passing provider commands (for example over MCP), Stack closes
-  new admissions, defers its default termination action for a cooperative retirement wait (bounded
-  at 17 seconds from when the dispatcher claims shutdown, including a bounded best-effort stderr
-  flush that is skipped if its writer thread cannot start, or a generic unconfirmed-cleanup warning
-  if the process registry cannot be snapshotted before the cutoff), and terminates with that signal — or
+  new admissions and waits for user commands to retire. A cooperative 17-second budget starts
+  at first dispatch or when the exit path first sees a pending signal. It includes registry access
+  and up to 500 ms for best-effort stderr diagnostics. Stack attempts a generic warning if the
+  registry stays busy. The warning can be lost if time runs out or the writer cannot start.
+  Scheduling delays, system calls and a final wait of up to 10 ms can delay exit beyond this
+  budget. Stack terminates with that signal or
   exits `128 + signal` without a stdio flush if raising the default signal returns (for example as
-  Linux PID 1). Over MCP, `notifications/cancelled` sweeps the command's session when received
+  Linux PID 1). When only user commands are running over MCP, Stack lets their calls reply
+  within the same 17-second budget and exits `128 + signal`. A blocked output stream can
+  leave replies incomplete. Over MCP, `notifications/cancelled` sweeps the command's session when received
   before the retirement decision closes, produces no JSON-RPC response, and attempts a bounded
   best-effort stderr warning if cleanup was unconfirmed and deferred signal shutdown did not take
   ownership of that command's report (at most one cancelled-call stderr writer runs at a time;
@@ -519,7 +578,7 @@ neither mark, and `[env]` cannot set it.
   terminal and gets Ctrl-C and SIGHUP directly, while Stack takes its immediate default action on
   SIGINT or SIGHUP), and a SIGTERM sent to Stack alone is passed on to the command's leader
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
-- `--secret KEY` (repeatable) grants a named fnox secret. See [secrets](secrets.md).
+- `--secret KEY` (repeatable) grants one key from the built-in store or pinned fnox. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. It also runs pending
   init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
@@ -532,6 +591,34 @@ neither mark, and `[env]` cannot set it.
 - `--install` installs pinned tools that are missing, as `stack install` would, instead of
   failing with `tools_not_installed`. It is listed under `prepared` too (`step` `install`,
   with the `missing` pins), only when it ran.
+
+### Clean command environments
+
+Use `stack exec --clean-env -- python -V` or `stack run --clean-env test` to drop ambient
+variables such as cloud tokens, `SSH_AUTH_SOCK`, `FNOX_PROFILE` and libpq routing overrides.
+To require this for the checkout, add the following to `stack.toml`.
+
+```toml
+[security]
+clean_env = true
+```
+
+The default is ordinary inheritance. Clean mode keeps only `HOME`, `TMPDIR`, `USER`, `LOGNAME`,
+`SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `CI`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `TZ`,
+`XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `STACK_STATE_DIR`,
+`STACK_CACHE_DIR` and `STACK_DATA_DIR`. Other locale categories such as `LC_NUMERIC` are dropped.
+Stack builds the normal `PATH` including the caller's search path and applies tool settings,
+project `[env]`, verified endpoints, Stack's own variables and explicitly granted secrets.
+Use a trusted `PATH` and home directory. A program can still read files and use the network.
+
+Endpoint checks, client fallback and fnox resolution use the filtered environment before
+the command runs. When `--up` needs to start services, it also filters setup, new service
+processes, probes and init tasks. The filter also applies to PostgreSQL template warming
+during `exec --install`. Existing processes keep their original environment.
+The project setting applies to service startup and verification even outside `--up`.
+Stack itself and its trusted Git, registry and artifact installation helpers still use the
+operator's configuration and credentials. `stack env` describes a shell overlay and cannot
+clear your shell. It checks endpoints with the shell's ambient settings.
 
 ## run
 
@@ -618,13 +705,27 @@ differences:
   start when that fails: `stack run` exits 70 with Stack's error (`store_failed`, say), and
   `stack_run` returns `isError: true`.
 
+## secrets
+
+`stack secrets import .env` reads the file once. Linked worktrees of this project can then
+use the keys without copying the file. `import -` and `set NAME` take non-terminal stdin.
+`list` shows names and `rm NAME` affects every worktree sharing the store. Only these CLI
+commands manage the store. Stack stores values in plaintext outside the repository.
+See [secret grants](secrets.md) for location, modes, limits and fnox fallback.
+
 ## logs
+
+In an authenticated session the supervisor filters the exact passwords granted to each
+service from stdout and stderr before storing, splitting or truncating records. It writes
+private logs, including rotations. An old cursor still reads filtered records after a
+restart or `down`. Existing log contents from older sessions are unchanged.
 
 Prints up to `--tail` lines (default 100, at most 10000) that the supervisor kept for a
 service. With no service named, or several, it shows each one with lines prefixed
 `<service> | `; with `--json` the result is `{services: {<name>: {lines, ...}}, errors}`, where
 `errors` lists services whose output could not be read. One named service keeps the
-single-service result.
+single-service result. The supervisor redacts a service's literal [granted
+values](secrets.md#redaction-in-captured-output) before writing its output to disk.
 
 - `--since-start` keeps only the current process's output, which helps after a restart. The
   supervisor stamps each line with the millisecond it was read, so the cut is exact.
@@ -688,6 +789,11 @@ a TTL lease as `exec` does, but records no command as running. A
 comment, and a line on stderr, names each unverified service and what was withheld.
 `--json` returns `{env, unset, withheld, skipped}`.
 
+For [managed connections](local-endpoints.md), CLI JSON and MCP `stack_env` give
+password-free URLs and include the managed password keys in `unset`. Shell output
+loads the live passwords from private files when evaluated. Disable shell tracing
+and treat the resulting environment as sensitive. Use `exec` for fresh verification.
+
 A variable whose name a shell cannot export is left out (`skipped`).
 
 The output is a snapshot. Unlike `exec`, which checks services every time, a shell keeps these
@@ -724,6 +830,12 @@ service's process group (Postgres with `SIGINT`, the rest with `SIGTERM`, `SIGKI
 later) and exits; `supervisor` is then `{"stopped": true, "state_dir": "<its directory>"}`. A
 supervisor that was killed is not needed: `down` stops what it left by the recorded pid, start
 time and process group. A checkout without services gets no `supervisor` field.
+
+The supervisor also stops readiness commands and waits for live children in their process
+groups. If the supervisor exits before it can verify that a group stopped, `down` checks
+again. A `stop_unconfirmed` error with a `probe_group` number means that check also failed.
+Retry `stack down` when Stack can read the process table again. Group numbers can be reused,
+so do not use the number to stop processes yourself.
 
 A session started by Stack 0.1.23 or earlier ran its services under a supervisor this Stack no
 longer runs, so `down` (like `up`, `restart`, `status`, `logs` and `snapshot restore`) refuses it with
@@ -907,8 +1019,11 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 ## gc
 
 Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
-once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped (with `--json`, one object per
-pass; after `--max-passes`, the exit code is 70 if the last pass failed; the watch ends with 70 at once if a pass's line cannot be written to stdout). Stack runs nothing in the background on its own. For unattended cleanup, run
+once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped.
+After `--max-passes`, the exit code is 70 if the last pass failed. Collection continues
+even if a text summary cannot be printed. With `--json`, each pass produces one object
+and the watch ends with 70 at once if its line cannot be written to stdout.
+Stack runs nothing in the background on its own. For unattended cleanup, run
 [`stack setup --gc-agent`](#doctor-and-setup), or run `gc --watch` under your own supervisor or
 agent runner.
 
@@ -1056,6 +1171,9 @@ shown to be gone and no session of it is left, so gc releases its ports and repo
 `--reclaim-data` removes where it is safe. `totals` adds it all up, with the data of reclaimable
 checkouts in `reclaimable_bytes`.
 
+For `uds: true`, `ps` checks only the PID. It reports `port_accepting: false` and
+omits the TCP endpoint even when another process listens at that number.
+
 The checks are liveness only, and the field names say so: `pid_alive` (a process with the
 recorded pid exists) and `port_accepting` (something accepts connections on the port, which may
 be another program). `ps` never checks identity; `stack status` in the checkout does. It takes
@@ -1152,28 +1270,57 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 `doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
 project, that it compiles against `stack.lock` without writing anything (a lock that needs
 `stack compile` is said in the `project` check, and an older lock version fails it with
-`lock_outdated`). When the stack pins fnox, it checks fnox's store entry and the declared secret
-names, without reading any values. It does not verify other installed tools. Its
-`stack` check names this release and binary, and warns when another `stack` comes first on
+`lock_outdated`).
+
+For tools and presets pinned for this machine, `doctor` compares each installed entry with
+its manifest, including each file's SHA-256. An available release that hasn't been installed
+yet passes with a reminder to run `stack install`. A damaged entry or a release with no
+build for this machine fails the check. The `store` checks skip `system` and `path:` tools.
+Stack checks [declared secrets](secrets.md#diagnosis) against the built-in store. When a
+pinned fnox is needed, Stack verifies its installation and asks for a description of the
+remaining keys without requesting values. These checks never download or repair a release.
+
+The `stack` check names this release and binary, and warns when another `stack` comes first on
 `PATH` (which hooks, agents and `stack mcp` registrations run) or when `stack.lock` was last
 written by another release. `stack.lock` records that release as `written_by`; it is not part
 of what the lock pins, so it never makes the lock outdated, and `compile` changes it only when
 it rewrites the lock anyway (and otherwise warns when it differs).
 
-Its `storage` check is advisory and never fails. It clones a tiny file in a scratch directory
-inside this project's snapshot store (removed again; nothing is written outside
-`$STACK_STATE_DIR`) to see whether snapshots there can clone copy-on-write. Before the first
-`snapshot save` the store does not exist, so it probes the nearest directory inside the state
-directory that the store will be made in. If that directory is a link leading out of the state
-directory, it is not probed and `cow` is `unknown` (the paths are checked once, before the
-probe: this covers links that are there, not a path swapped while `doctor` runs). It also flags any of this checkout's recorded data
-directories on another volume (device) than the store, since clones cannot cross volumes. In
-`--json` it adds `storage`: `cow` (`yes`, `no`, or `unknown` when the probe could not run, such
-as a read-only directory), `clone` (`clonefile` or `reflink`, when it clones), `probed` (the
-directory probed) and `cross_volume` (each flagged `service` and `data_dir`). Paths there are
-text for display: bytes that are not UTF-8 are shown as the Unicode replacement character. The `state_dir`
-check runs first and creates the state directory if its parent is writable, so a state
-directory that was missing is usually probed as created.
+The advisory `security` check observes Linux pidfds, the Landlock ABI, seccomp and user
+namespaces, or the deprecated Seatbelt launcher on macOS. The check writes no files, runs
+no subprocess, opens no network connection and creates no namespace or filter. It never
+fails `doctor`. Its `ok: true` means the report ran. Stack applies no OS containment
+(`stack_enforcing: false`).
+
+In `--json`, each capability includes a `reason`, kernel or OS `support`, observed host
+`policy` for this process and an overall `status`. A successful query is `available`, an
+absent or denied feature is `unavailable`, an inconclusive probe is `unknown`, and one for
+another OS is `not_applicable`. A positive namespace quota cannot establish permission to
+create one. Finding `/usr/bin/sandbox-exec` does not establish permission to use it. Both
+leave policy unknown. `enforcement` records `external` for an observed outer seccomp filter
+or strict mode, `none` when no enforcement is observed or the feature is a process handle,
+`unknown` when it cannot be determined, or `not_applicable`. Availability alone says
+nothing about whether a checkout or service is protected.
+
+The advisory `storage` check never fails. It checks whether this project's snapshot
+store supports copy-on-write clones. Before the first `snapshot save`, it checks the
+nearest existing parent of the store within `$STACK_STATE_DIR`, including the state
+directory itself. The earlier `state_dir` check creates the state directory if needed
+and checks write access. Stack holds that directory open so a replacement link cannot
+redirect the probe outside it. A link to a store outside the state directory gives
+`unknown`.
+
+On Linux, Stack tries a reflink between two unnamed files. If the filesystem cannot
+create unnamed files, the result is `unknown`. On macOS, Stack checks write access
+and asks the volume whether it supports `clonefile`. Neither check creates named
+scratch files. Individual snapshot files can still require a plain copy. Stack flags
+recorded data directories for this checkout on a different volume (device) because
+clones cannot cross volumes.
+
+With `--json`, the check adds a `storage` object with `cow` (`yes`, `no` or `unknown` when
+the check could not run), `clone` (`clonefile` or `reflink` when supported), `probed` (the
+directory checked) and `cross_volume` (each flagged `service` and `data_dir`). Paths are
+for display. Bytes that are not UTF-8 appear as the Unicode replacement character.
 
 `setup` has nothing to set up: Stack installs tools into its store when a command needs them.
 It prints that and exits 0 (`--json`: `{runtime: "native", installed: false, detail}`).
@@ -1199,10 +1346,13 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 ## Errors
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
-codes](errors.md); `stack errors` prints the same list. Malformed `stack.toml` and `bundle.toml` errors name the file, line and column, and show the
-line with a caret. A `stack.lock` written by a newer Stack fails with `lock_invalid`; upgrade
-Stack. One written by Stack 0.1 (version 1 to 3) fails with `lock_outdated`; run `stack
-compile`.
+codes](errors.md). `stack errors` prints the same list. For syntax errors in `stack.toml` or
+`bundle.toml`, Stack names the file, line and column and shows the line with a caret. For a
+[name that breaks the bundle rules](bundles.md#names-in-a-bundle), Stack identifies the
+source, file and field.
+
+Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`). If Stack 0.1 wrote
+the lock (version 1 to 3), run `stack compile` to update it (`lock_outdated`).
 
 ## Artifact checksums
 
@@ -1213,6 +1363,11 @@ bytes, or the install fails naming the tool. Stack checks the size and digest of
 before it unpacks a byte, then seals the unpacked entry in its store read-only. The checksum is
 the one the upstream publishes where it publishes one (`checksum = "upstream"`); otherwise
 Stack hashes the download itself when it locks (`checksum = "computed"`).
+
+Temporal publishes `checksums.txt`. Mailpit, Meilisearch and Qdrant lack separate checksum
+files, so the first compile and `compile --update` download each listed platform's build
+to hash it. Meilisearch 1.60.1 alone totals about 1 GB for the three default platforms.
+For local-only use, `platforms = ["current"]` limits the download to this machine's build.
 
 ```toml
 # stack.toml, project only (a bundle cannot set it)

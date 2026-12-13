@@ -9,6 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/child.rs"]
+mod child;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "runtime/interrupted.rs"]
+mod interrupted;
+
 #[path = "support/python.rs"]
 mod python;
 #[path = "support/servers.rs"]
@@ -75,7 +81,7 @@ fn fixture_ports_cannot_overlap_before_the_services_bind() {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     for port in [client, monitor] {
-        assert!(!sandbox::FixturePorts::default().hold([port]));
+        assert_eq!(sandbox::FixturePorts::default().hold([port]), Err(port));
     }
 }
 
@@ -118,7 +124,7 @@ impl Fixture {
         if !pins.is_empty() {
             lock_tools(&fixture, pins);
         }
-        fixture.ports.compile(&["compile", "--json"], |args| json_result(&fixture.ok(args))["data"].take());
+        fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
         fixture
     }
 
@@ -832,36 +838,8 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     fixture.ok(&["down"]);
 }
 
-/// What `command` wrote and how it ended, as `Command::output` gives them, but bounded: a
-/// command still running after `limit` is killed and reaped, and fails the test. Its output
-/// (and `input`, if any) goes through files named `what` in `dir`, so nothing that outlives it
-/// can hold a read open.
-fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &str, limit: Duration) -> Output {
-    let file = |kind: &str| dir.join(format!("{what}.{kind}"));
-    match input {
-        Some(input) => {
-            fs::write(file("in"), input).unwrap();
-            command.stdin(fs::File::open(file("in")).unwrap());
-        }
-        None => {
-            command.stdin(Stdio::null());
-        }
-    }
-    let mut child = command.stdout(fs::File::create(file("out")).unwrap()).stderr(fs::File::create(file("err")).unwrap()).spawn().unwrap();
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let shown = |kind: &str| fs::read_to_string(file(kind)).unwrap_or_default();
-            panic!("{what} did not end within {limit:?}; killed\nstdout:\n{}\nstderr:\n{}", shown("out"), shown("err"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    Output { status, stdout: fs::read(file("out")).unwrap(), stderr: fs::read(file("err")).unwrap() }
+fn output_within(command: &mut Command, input: Option<&str>, what: &str, limit: Duration) -> Output {
+    child::output(command, input, limit).unwrap_or_else(|e| panic!("{what}: {e}"))
 }
 
 /// A command that cannot start releases its execution at once, so no other process can be
@@ -872,22 +850,28 @@ fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &
 /// [`cannot_start_cannot_record_holder`], in the fixture's environment.
 #[test]
 fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
-    let fixture = Fixture::new();
-    fixture.ok(&["up"]);
+    // Start before the fixture's usual compile, so setup and teardown have the same bound.
+    let fixture = Fixture::checkout("[bundle]\nname='test'\n");
+    let limit = Duration::from_secs(60);
+    let ok = |action| {
+        let out = output_within(&mut fixture.command(&[action]), None, action, limit);
+        assert!(out.status.success(), "{action}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    };
+    ok("compile");
+    ok("up");
     let index = fixture.session_paths().pop().unwrap();
     // No completion record can be written: where they go is a file.
     fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // Unrecorded or not, both routes report that it cannot start. Every process this test
-    // starts from here on is given a bound: a release that never returned fails the test.
-    let (scratch, limit) = (fixture.dir.path(), Duration::from_secs(60));
-    let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, scratch, "cli-exec", limit);
+    // Unrecorded or not, both routes report that it cannot start.
+    let scratch = fixture.dir.path();
+    let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, "cli-exec", limit);
     let error = json_result(&out)["error"].clone();
     assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
     // One call, then the end of its input: the server answers and exits.
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{
         "dir": scratch.join("app"), "command": [missing]}}});
-    let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), scratch, "mcp-exec", limit);
+    let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), "mcp-exec", limit);
     let answers = String::from_utf8_lossy(&out.stdout).into_owned();
     let answer = answers.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|answer| answer["id"] == 1);
     let error = answer.unwrap_or_else(|| panic!("the server never answered: {answers}"))["result"]["structuredContent"]["error"].clone();
@@ -908,25 +892,34 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
         .env("CANNOT_RECORD_REPORT", &report);
-    let out = output_within(&mut holder, None, scratch, "holder", limit);
-    let shown = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && report.exists(), "the holder failed ({:?}):\n{shown}", out.status);
+    // The holder publishes the error and waits on stdin. Run the competing up here,
+    // so a timeout or a panic cannot leave a nested up behind when the holder dies.
+    let mut holder = child::Group::spawn(holder.stdin(Stdio::piped()).stdout(Stdio::null())).unwrap();
+    child::poll(Instant::now() + limit, || {
+        assert!(!holder.exited().unwrap(), "the lock holder exited before the up check");
+        report.is_file().then_some(())
+    }).expect("the holder did not report its error");
     let reported = read_value(&report);
+    let up = output_within(&mut fixture.command(&["--json", "up"]), None, "up while recorded", limit);
+    assert!(!holder.exited().unwrap(), "the lock holder exited during up");
+    assert!(!up.status.success());
+    assert_eq!(json_result(&up)["error"]["code"], "session_busy", "{}", String::from_utf8_lossy(&up.stdout));
+    holder.close_stdin();
+    assert!(holder.wait_until(Instant::now() + limit).unwrap().success());
     // The error that kept it from starting stands, with the warning beside it.
     let error = &reported["error"];
     assert_eq!(error["code"], "exec_failed", "{reported}");
     assert!(error["message"].as_str().unwrap().contains(missing), "{reported}");
     let warning = error["details"][0]["warnings"][0].as_str().unwrap_or_else(|| panic!("{reported}"));
     assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{warning}");
-    // Nothing claims it finished: the session stayed busy while that process lived.
-    assert_eq!(reported["up_while_alive"]["error"]["code"], "session_busy", "{reported}");
+    // Nothing claimed it finished while the process was still alive.
     assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
-    fixture.ok(&["down"]);
+    ok("down");
 }
 
 /// The process of the test above that plans the command, takes the project lock and only then
 /// runs the command: its release cannot have the lock, whatever the scheduler does. It reports
-/// the command's error, and what `up` says while it still lives, to `CANNOT_RECORD_REPORT`.
+/// the command's error atomically, then stays alive until the test closes the gate.
 #[test]
 #[ignore = "a helper process of a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error"]
 fn cannot_start_cannot_record_holder() {
@@ -938,15 +931,12 @@ fn cannot_start_cannot_record_holder() {
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
     let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
-    let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
-    // Bounded well inside the wait the test gives this process, which so never leaves it behind.
-    let scratch = Path::new(&var("CANNOT_RECORD_REPORT")).parent().unwrap().to_path_buf();
-    let up = output_within(Command::new(stack).arg("-C").arg(&app).args(["--json", "up"]), None, &scratch, "holder-up", Duration::from_secs(20));
-    let report = json!({
-        "error": { "code": error.code, "message": error.message, "details": error.details },
-        "up_while_alive": json_result(&up),
-    });
-    fs::write(var("CANNOT_RECORD_REPORT"), report.to_string()).unwrap();
+    let report = json!({ "error": { "code": error.code, "message": error.message, "details": error.details } });
+    let path = std::path::PathBuf::from(var("CANNOT_RECORD_REPORT"));
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, report.to_string()).unwrap();
+    fs::rename(tmp, path).unwrap();
+    assert_eq!(std::io::Read::read(&mut std::io::stdin(), &mut [0]).unwrap(), 0);
 }
 
 /// Record `token` as executing for this (live) test process, in both session files.
@@ -2100,6 +2090,45 @@ fn gc_fails_when_an_expired_session_cannot_be_stopped() {
     assert!(paths.iter().all(|p| p.exists()), "ownership kept for a retry");
 }
 
+/// Expire the budget after a successful plan, before the shared JSON/MCP runner takes it.
+/// This exercises the gap a zero timeout on the command line cannot reach.
+#[test]
+fn a_captured_command_expiring_after_planning_never_starts_and_releases_its_registration() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.probe]\nrun='''#!/bin/sh\ntouch ran\n'''\n");
+    fixture.ok(&["up"]);
+    let base = fixture.dir.path();
+    let ctx = stack::project::Ctx {
+        root: base.join("app").canonicalize().unwrap(),
+        state: base.join("state"),
+        cache: base.join("cache"),
+        data: base.join("data"),
+    };
+    let index = fixture.session_paths().pop().unwrap();
+    for raise in ["raise --timeout", "raise timeout_secs"] {
+        for task in [false, true] {
+            let mut plan = if task {
+                stack::session::plan_task(&ctx, "probe", &[], true).unwrap()
+            } else {
+                stack::session::plan_exec(&ctx, &["touch".into(), "ran".into()], &stack::session::Require::Nothing).unwrap()
+            };
+            assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
+            assert_eq!(stack::commands::listed(&ctx.state, &ctx.root).unwrap().0.len(), 1);
+            let expired = stack::process::deadline_scope(Some(Instant::now()));
+            let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(12), raise).unwrap_err();
+            drop(expired);
+            assert_eq!(error.code, "timed_out", "{error:?}");
+            assert!(error.message.contains("did not start within 12s; nothing ran"), "{error:?}");
+            assert!(error.hint.as_deref().is_some_and(|h| h.starts_with(raise) && h.contains("planning")), "{error:?}");
+            assert!(error.details.is_empty(), "no started command or cleanup: {error:?}");
+            assert!(!ctx.root.join("ran").exists());
+            assert_eq!(read_value(&index)["active_executions"], json!({}));
+            let (commands, unknown) = stack::commands::listed(&ctx.state, &ctx.root).unwrap();
+            assert!(commands.is_empty() && unknown.is_none());
+        }
+    }
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn exec_json_reports_the_command_in_one_object_and_keeps_its_exit_code() {
     let fixture = Fixture::new();
@@ -2187,7 +2216,7 @@ fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
 }
 
 /// Run `args` with stdout `out`, returning the exit status and what Stack said on stderr.
-fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
+fn run_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> std::io::Result<()>>) -> (std::process::ExitStatus, String) {
     use std::os::unix::process::CommandExt;
     let mut command = fixture.command(args);
     command.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
@@ -2201,28 +2230,158 @@ fn json_result_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn
     (run.status, said)
 }
 
+fn gone_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+fn read_only() -> Stdio {
+    fs::File::open("/dev/null").unwrap().into()
+}
+
+#[test]
+fn text_output_stdout_cannot_take_never_panics() {
+    let fixture = Fixture::new();
+    for args in [
+        &["hook", "direnv"][..], &["completions", "bash"], &["completions", "fish"], &["errors"],
+        &["errors", "--markdown"], &["--json", "errors", "--markdown"], &["ps"], &["status"],
+        &["inspect"], &["snapshot", "list"], &["setup", "--gc-agent", "--print"],
+    ] {
+        let healthy = fixture.ok(args);
+        assert!(!healthy.stdout.is_empty(), "{args:?}");
+        // A reader that stopped early (head, grep -q) is normal.
+        let (status, gone) = run_into(&fixture, args, gone_pipe(), None);
+        assert_eq!(status.code(), Some(0), "{args:?}: {gone}");
+        assert_eq!(gone.as_bytes(), healthy.stderr, "{args:?}");
+        // EBADF is hidden by std's stdout. The text was the whole result.
+        let (status, said) = run_into(&fixture, args, read_only(), None);
+        assert_eq!(status.code(), Some(70), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
+    }
+    // Nonblocking backpressure is also a delivery error.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let filled = fill(&mut writer);
+    let (status, said) = run_into(&fixture, &["errors"], writer.into(), None);
+    assert_eq!(status.code(), Some(70), "{said}");
+    assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1);
+    assert_eq!(unread(&reader), filled);
+
+    // Once work was done, losing its summary cannot undo it or change its status.
+    for args in [&["up"][..], &["down"]] {
+        let (status, said) = run_into(&fixture, args, read_only(), None);
+        assert_eq!(status.code(), Some(0), "{args:?}: {said}");
+        assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
+        assert_eq!(fixture.index_files(), usize::from(args[0] == "up"));
+    }
+}
+
+#[test]
+fn env_with_a_closed_combined_output_keeps_its_status() {
+    let fixture = Fixture::with_bundle(WEB);
+    let healthy = fixture.ok(&["env"]);
+    assert!(String::from_utf8_lossy(&healthy.stderr).contains("not verified"));
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = fixture.command(&["env"]).stdout(writer.try_clone().unwrap()).stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn clap_output_keeps_clap_colour_choice() {
+    let fixture = Fixture::new();
+    for (force, no_color, styled) in [(None, None, false), (Some("1"), None, true), (Some("0"), None, true), (Some("1"), Some("1"), false)] {
+        for (args, on_stderr) in [(&["--help"][..], false), (&["help", "exec"], false), (&["no-such-command"], true)] {
+            let mut command = fixture.command(args);
+            for name in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"] {
+                command.env_remove(name);
+            }
+            if let Some(force) = force {
+                command.env("CLICOLOR_FORCE", force);
+            }
+            if let Some(no_color) = no_color {
+                command.env("NO_COLOR", no_color);
+            }
+            let out = command.output().unwrap();
+            let (text, empty) = if on_stderr { (&out.stderr, &out.stdout) } else { (&out.stdout, &out.stderr) };
+            assert_eq!(out.status.code(), Some(if on_stderr { 2 } else { 0 }));
+            assert!(!text.is_empty() && empty.is_empty(), "{args:?}");
+            assert_eq!(text.contains(&0x1b), styled, "force={force:?}, no_color={no_color:?}, {args:?}");
+        }
+    }
+    for args in [&["--help"][..], &["help", "exec"], &["--version"]] {
+        let (status, said) = run_into(&fixture, args, gone_pipe(), None);
+        assert!(status.success() && said.is_empty(), "{args:?}: {said}");
+    }
+}
+
+fn expire_fixture_lease(fixture: &Fixture) {
+    fixture.ok(&["up", "--ttl", "1s"]);
+    let mut session = fixture.session();
+    session["lease"]["renewed_at"] = json!(0);
+    for path in fixture.session_paths() {
+        fs::write(path, session.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn gc_dry_run_warnings_reach_stderr_after_stdout_stops() {
+    let fixture = Fixture::new();
+    expire_fixture_lease(&fixture);
+    let ports = fixture.dir.path().join("state/ports.json");
+    fs::write(&ports, "{not json").unwrap();
+    let healthy = fixture.ok(&["gc", "--dry-run"]);
+    assert!(String::from_utf8_lossy(&healthy.stdout).contains("would stop"));
+    assert!(String::from_utf8_lossy(&healthy.stderr).contains("warning:"));
+    let (status, said) = run_into(&fixture, &["gc", "--dry-run"], gone_pipe(), None);
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(said.as_bytes(), healthy.stderr);
+}
+
+#[test]
+fn a_lost_text_summary_does_not_stop_gc_watch_after_one_pass() {
+    let fixture = Fixture::new();
+    expire_fixture_lease(&fixture);
+    let index = index_record(&fixture);
+    let expired = fs::read(&index).unwrap();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    set_nonblocking(&reader, true);
+    let child = fixture.command(&["gc", "--watch", "--interval", "1s", "--max-passes", "2"])
+        .env_remove("STACK_TIMINGS").stdout(read_only()).stderr(writer).spawn().unwrap();
+    // Install a new candidate only after the first pass has removed the old one and its
+    // summary has failed. The second pass must run without a second write or diagnostic.
+    let mut said = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !take(&mut reader, &mut said) && !said.contains(&b'\n') && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let removed = !index.exists() && !said.is_empty();
+    let restored = fs::write(&index, expired);
+    let (status, rest) = exit_within(child, Some(&mut reader), Duration::from_secs(15));
+    said.extend(rest);
+    let said = String::from_utf8_lossy(&said);
+    assert!(removed, "the first pass did not run: {said}");
+    restored.unwrap();
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{said}");
+    assert!(!index.exists(), "the second pass left a reclaimable session");
+}
+
 #[test]
 fn an_unwritable_json_result_is_never_reported_as_success() {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
-    let closed = || {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        Stdio::from(writer)
-    };
     // A call that otherwise succeeded exits 70 and says why on stderr.
     for args in [&["--json", "errors"][..], &["--json", "exec", "--", "true"]] {
-        let (status, said) = json_result_into(&fixture, args, closed(), None);
+        let (status, said) = run_into(&fixture, args, gone_pipe(), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
     }
     // A call that already failed keeps its own code: the command's, or the timeout's.
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], gone_pipe(), None);
     assert_eq!(status.code(), Some(7), "{said}");
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], gone_pipe(), None);
     assert_eq!(status.code(), Some(124), "{said}");
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], closed(), None);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], gone_pipe(), None);
     assert_eq!(status.code(), Some(124), "{said}");
 
     // A file that takes only part of the result: a short write, not success.
@@ -2243,17 +2402,15 @@ fn an_unwritable_json_result_is_never_reported_as_success() {
         }
         Ok(())
     };
-    let (status, said) = json_result_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
+    let (status, said) = run_into(&fixture, &["--json", "errors"], Stdio::from(fs::File::create(&file).unwrap()), Some(limited));
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
     assert_eq!(fs::metadata(&file).unwrap().len(), 64, "the fragment the limit let through");
 
     // A full pipe that will not wait for its reader (non-blocking): nothing written, not success.
     let (_reader, mut writer) = std::io::pipe().unwrap();
-    // SAFETY: fcntl on a descriptor this test owns.
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) | libc::O_NONBLOCK) };
-    while writer.write(&[b'x'; 4096]).is_ok() {}
-    let (status, said) = json_result_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
+    fill(&mut writer);
+    let (status, said) = run_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
 }
@@ -2304,7 +2461,7 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
         let (code, result) = one_json_object(&fixture, &args);
         assert_eq!((code, &result["ok"]), (Some(0), &json!(true)), "{args:?}: {result}");
         // Open, but for reading only: every write fails with EBADF, which std's stdout hides.
-        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n", "{args:?}");
@@ -2312,7 +2469,7 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
     // A call that failed anyway keeps its own code.
     for (command, code) in [(&["exec", "--", "sh", "-c", "exit 7"][..], 7), (&["exec", "--timeout", "0s", "--", "true"], 124), (&["run", "missing"], 70), (&["status", "--nope"], 2)] {
         let args = [&["--json"][..], command].concat();
-        let (status, said) = json_result_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
+        let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
         assert_eq!(status.code(), Some(code), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
     }
@@ -2323,7 +2480,9 @@ fn set_nonblocking(fd: &impl std::os::fd::AsRawFd, on: bool) {
     // SAFETY: fcntl on a descriptor this test owns.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK });
+        assert_ne!(flags, -1);
+        let wanted = if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+        assert_eq!(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, wanted), 0);
     }
 }
 
@@ -2362,15 +2521,19 @@ fn take(reader: &mut std::io::PipeReader, into: &mut Vec<u8>) -> bool {
     }
 }
 
-/// Wait for `child` for at most `limit`, taking what it writes to `stderr` (non-blocking) so it
+/// Wait for `child` for at most `limit`, optionally taking what it writes to `stderr` (non-blocking) so it
 /// is never held by it. Past the limit the child is killed and reaped, and the test fails.
-fn exit_within(mut child: std::process::Child, stderr: &mut std::io::PipeReader, limit: Duration) -> (std::process::ExitStatus, Vec<u8>) {
+fn exit_within(mut child: std::process::Child, mut stderr: Option<&mut std::io::PipeReader>, limit: Duration) -> (std::process::ExitStatus, Vec<u8>) {
     let started = Instant::now();
     let mut said = Vec::new();
     loop {
-        take(stderr, &mut said);
+        if let Some(reader) = stderr.as_deref_mut() {
+            take(reader, &mut said);
+        }
         if let Some(status) = child.try_wait().unwrap() {
-            take(stderr, &mut said);
+            if let Some(reader) = stderr {
+                take(reader, &mut said);
+            }
             return (status, said);
         }
         if started.elapsed() > limit {
@@ -2380,129 +2543,6 @@ fn exit_within(mut child: std::process::Child, stderr: &mut std::io::PipeReader,
         }
         thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// The shutdown flush that once followed a failed result: stdout is a full non-blocking pipe
-/// with room for part of the result, emptied only after Stack has begun writing, while a full
-/// stderr keeps Stack from exiting until stdout has been emptied.
-///
-/// The test process never blocks on a pipe (its ends are non-blocking and sized from what the
-/// pipe actually took), and both waits are bounded: 60 s for the first bytes, 60 s for the exit
-/// (killed and reaped past that), so about 2 minutes at worst and well under a second normally.
-/// Whether Stack reaches its failed write before the pipe is emptied cannot be observed, so both
-/// outcomes are accepted and checked: the whole result with exit 0, or exit 70 and nothing
-/// written after stdout was emptied. A slow run can only take the first; it cannot fail.
-#[test]
-fn nothing_follows_a_json_result_that_failed_once_stdout_recovers() {
-    let fixture = Fixture::new();
-    let (mut out_reader, mut out_writer) = std::io::pipe().unwrap();
-    set_nonblocking(&out_reader, true);
-    let filled = fill(&mut out_writer);
-    // Room for part of the result only (`errors` is some 24 kB), whatever the pipe's size.
-    let free = filled.min(4096);
-    let mut filler = Vec::new();
-    while filler.len() < free {
-        use std::io::Read;
-        let mut chunk = vec![0; free - filler.len()];
-        let n = out_reader.read(&mut chunk).expect("the pipe holds this much");
-        filler.extend_from_slice(&chunk[..n]);
-    }
-    // Stack's stderr is full and blocking: with a failure to report, it cannot exit yet.
-    let (mut err_reader, mut err_writer) = std::io::pipe().unwrap();
-    set_nonblocking(&err_reader, true);
-    let err_filled = fill(&mut err_writer);
-    set_nonblocking(&err_writer, false);
-    let mut command = fixture.command(&["--json", "errors"]);
-    let child = command.stdin(Stdio::null()).stdout(out_writer).stderr(err_writer).spawn().unwrap();
-    // The command holds the pipes' write ends until it is dropped.
-    drop(command);
-    // Stack has started writing once the pipe holds more than was left in it.
-    let started = Instant::now();
-    while unread(&out_reader) == filled - free && started.elapsed() < Duration::from_secs(60) {
-        thread::sleep(Duration::from_millis(5));
-    }
-    // Time for the write after it, which finds the pipe full.
-    thread::sleep(Duration::from_millis(300));
-    // Make room: whatever Stack still held back could be written from now on.
-    let mut before = Vec::new();
-    take(&mut out_reader, &mut before);
-    let before = before.split_off((filled - free).min(before.len()));
-    // Then let Stack say what it has to and exit.
-    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
-    let said = String::from_utf8_lossy(&said[err_filled.min(said.len())..]).into_owned();
-    let mut after = Vec::new();
-    assert!(take(&mut out_reader, &mut after), "stdout is still open after Stack exited");
-    assert!(!said.contains("panicked"), "{said}");
-    let all = [&before[..], &after[..]].concat();
-    match status.code() {
-        Some(0) => assert!(all.ends_with(b"\n") && serde_json::from_slice::<Value>(&all).is_ok(), "exit 0 without its result: {said}"),
-        Some(70) => {
-            assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
-            assert!(after.is_empty(), "written after the failure was reported: {}", String::from_utf8_lossy(&after));
-            assert!(!all.contains(&b'\n'), "a terminated line with exit 70");
-        }
-        other => panic!("exit {other:?}: {said}"),
-    }
-}
-
-/// What a file limited to `room` bytes received from `args`, and how Stack exited.
-fn result_into_a_file_limited_to(fixture: &Fixture, args: &[&str], room: usize) -> (Option<i32>, Vec<u8>, String) {
-    use std::os::unix::process::CommandExt;
-    let path = fixture.dir.path().join("capped.json");
-    let mut command = fixture.command(args);
-    command.stdin(Stdio::null()).stdout(fs::File::create(&path).unwrap()).stderr(Stdio::piped());
-    let pre = move || {
-        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: plain getrlimit, setrlimit and signal calls in the child before exec.
-        unsafe {
-            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            limit.rlim_cur = room as libc::rlim_t;
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Ignored, so the write fails with EFBIG instead of ending Stack by the signal.
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        }
-        Ok(())
-    };
-    // SAFETY: `pre` only makes the async-signal-safe calls above.
-    unsafe { command.pre_exec(pre) };
-    let run = command.output().unwrap();
-    (run.status.code(), fs::read(&path).unwrap(), String::from_utf8_lossy(&run.stderr).into_owned())
-}
-
-/// No pipes and no timing: a regular file takes exactly the object and refuses its newline.
-#[test]
-fn a_json_result_whose_newline_alone_was_refused_is_not_a_terminated_line() {
-    let fixture = Fixture::new();
-    let args = ["--json", "errors"];
-    // The object's length can differ by a digit of `duration_ms` between two calls, so the room
-    // is measured again until a call fills it exactly. Whatever the room, exit 0 goes with a
-    // whole terminated line and exit 70 with an unterminated one.
-    let mut newline_alone = false;
-    for _ in 0..20 {
-        let control = fixture.command(&args).stdin(Stdio::null()).output().unwrap();
-        let object = control.stdout.len() - 1;
-        let (code, got, said) = result_into_a_file_limited_to(&fixture, &args, object);
-        assert!(!said.contains("panicked"), "{said}");
-        let whole = serde_json::from_slice::<Value>(&got).is_ok();
-        match code {
-            Some(0) => assert!(got.ends_with(b"\n") && whole, "exit 0 without a terminated result"),
-            Some(70) => {
-                assert!(!got.contains(&b'\n'), "a terminated line with exit 70");
-                assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
-                // Every byte of the object and not its newline: it parses, and is still no result.
-                newline_alone |= whole && got.len() == object;
-            }
-            other => panic!("exit {other:?}: {said}"),
-        }
-        if newline_alone {
-            break;
-        }
-    }
-    assert!(newline_alone, "never refused the newline alone");
 }
 
 #[test]
@@ -2519,7 +2559,7 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
     let mut command = fixture.command(&["--json", "gc", "--watch", "--interval", "1h", "--max-passes", "2"]);
     let child = command.stdin(Stdio::null()).stdout(writer).stderr(err_writer).spawn().unwrap();
     drop(command);
-    let (status, said) = exit_within(child, &mut err_reader, Duration::from_secs(60));
+    let (status, said) = exit_within(child, Some(&mut err_reader), Duration::from_secs(60));
     let said = String::from_utf8_lossy(&said);
     assert_eq!(status.code(), Some(70), "{said}");
     assert!(said.contains("cannot write the JSON result to stdout") && !said.contains("panicked"), "{said}");
@@ -2527,40 +2567,77 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
 
 #[test]
 fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
     let fixture = Fixture::new();
     let marker = fixture.dir.path().join("ran");
-    // A stderr pipe already full: Stack's pre-run note blocks until it is drained.
     let (mut reader, mut writer) = std::io::pipe().unwrap();
-    // SAFETY: fcntl on a descriptor this test owns.
-    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    let mut filled = 0;
-    while let Ok(n) = writer.write(&[b'x'; 4096]) {
-        filled += n;
-    }
-    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
-    let script = format!("touch {}", marker.display());
+    let filled = fill(&mut writer);
+    set_nonblocking(&writer, false);
+    set_nonblocking(&reader, true);
     let mut child = fixture
-        .command(&["exec", "--up", "--timeout", "4s", "--", "sh", "-c", &script])
+        .command(&["exec", "--up", "--timeout", "1s", "--", "touch"])
+        .arg(&marker)
+        .env_remove("STACK_TIMINGS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(writer)
         .spawn()
         .unwrap();
-    // Planning (an `up` with no services) has 4 s to reach the blocked note; drained after 5 s.
-    thread::sleep(Duration::from_secs(5));
-    assert!(child.try_wait().unwrap().is_none(), "Stack did not block on its full stderr");
-    let mut prefill = vec![0; filled];
-    reader.read_exact(&mut prefill).unwrap();
-    let mut said = String::new();
-    reader.read_to_string(&mut said).unwrap();
-    let status = child.wait().unwrap();
+
+    // Registration is inside the budget, after --up. Leave the pre-launch note blocked for
+    // a full command timeout from then, within stderr's independent two-second allowance.
+    let session = fixture.dir.path().join("app/.stack/session.json");
+    let until = Instant::now() + Duration::from_secs(20);
+    let registered = || fs::read(&session).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["active_executions"].as_object().is_some_and(|a| !a.is_empty()));
+    while !registered() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no execution registered before the pre-launch note");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(1100));
+    let (status, bytes) = exit_within(child, Some(&mut reader), Duration::from_secs(10));
+    let said = String::from_utf8_lossy(&bytes[filled..]);
     assert!(said.contains("ran `stack up` first"), "planning did not finish before the block: {said}");
     assert_eq!(status.code(), Some(124), "{said}");
-    assert!(said.contains("did not start within 4s; nothing ran"), "{said}");
+    assert!(said.contains("did not start within 1s; nothing ran"), "{said}");
     assert!(!marker.exists(), "the command ran after its deadline");
+    assert_eq!(read_value(&session)["active_executions"], json!({}));
+}
+
+#[test]
+fn a_full_stderr_nobody_reads_does_not_hold_a_commands_exit_or_change_fd_flags() {
+    use std::os::fd::AsRawFd;
+    let fixture = Fixture::new();
+    for (args, code) in [
+        (&["exec", "--timeout", "1s", "--", "sleep", "30"][..], 124),
+        (&["run", "missing"], 70),
+        (&["--no-such-flag"], 2), // clap's own diagnostic
+        (&["exec", "--up", "--timeout", "15s", "--", python::python().to_str().unwrap(), "-I", "-c",
+            "import os,sys; sys.exit(7 if os.get_blocking(2) else 8)"], 7),
+        (&["--json", "exec", "--", "sh", "-c", "exit 9"], 9), // result delivery also fails
+    ] {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let filled = fill(&mut writer);
+        set_nonblocking(&writer, false);
+        // Keep the same open file description as Stack and its command.
+        // SAFETY: F_GETFL only inspects a live file descriptor.
+        let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
+        let original = flags();
+        assert!(original >= 0 && original & libc::O_NONBLOCK == 0);
+        let mut command = fixture.command(args);
+        if code == 7 {
+            command.env("STACK_TIMINGS", "1"); // many diagnostics, one wait budget
+        }
+        let stdout = if code == 9 { Stdio::from(fs::File::open("/dev/null").unwrap()) } else { Stdio::null() };
+        let child = command.stdin(Stdio::null()).stdout(stdout).stderr(writer.try_clone().unwrap()).spawn().unwrap();
+        let (status, _) = exit_within(child, None, Duration::from_secs(10));
+        assert_eq!(status.code(), Some(code), "{args:?}: {status:?}");
+        assert_eq!(flags(), original, "{args:?}: changed inherited flags");
+        assert_eq!(unread(&reader), filled, "{args:?}: the pipe stayed full");
+    }
 }
 
 #[test]
@@ -4277,37 +4354,39 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
 fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&["--ttl", "2s"]);
-    // Renewed throughout: the watcher must not reclaim it.
-    let watcher = fixture
-        .command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--max-passes", "4", "--json"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _ in 0..8 {
-        fixture.ok(&["renew"]);
-        thread::sleep(Duration::from_millis(500));
-    }
-    let out = watcher.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let passes: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(passes.len(), 4, "one JSON object per pass");
+    let watch = || {
+        let mut command = fixture.command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--max-passes", "4", "--json"]);
+        let out = output_within(&mut command, None, "gc --watch", Duration::from_secs(30));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "gc --watch: {}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+        let passes: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(passes.len(), 4, "one JSON object per pass: {passes:?}");
+        assert!(passes.iter().all(|p| p["command"] == "gc" && p["passed"] == true && p["data"]["pass"].is_u64()), "{passes:?}");
+        passes
+    };
+
+    // Setup can consume the original lease, and gc sleeps for the interval
+    // between passes however long each takes. Renew from before launch until exit.
+    fixture.ok(&["renew"]);
+    let passes = thread::scope(|scope| {
+        let watcher = scope.spawn(watch);
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            if watcher.is_finished() {
+                break watcher.join().unwrap();
+            }
+            fixture.ok(&["renew"]);
+        }
+    });
     assert!(passes.iter().all(|p| p["ok"] == true && p["data"]["reclaimed"] == json!([])), "{passes:?}");
-    assert!(passes.iter().all(|p| p["command"] == "gc" && p["passed"] == true && p["data"]["pass"].is_u64()), "{passes:?}");
     assert_eq!(fixture.index_files(), 1);
 
     // Left idle, it expires and is collected by the next pass, with no `stack up`.
     let mut running = running;
     drop(running.listener.take());
     fixture.supervisor_tracks(running.service.0, running.port);
-    let out = fixture
-        .command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--max-passes", "4", "--json"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-    let reclaimed: Vec<Value> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .flat_map(|l| serde_json::from_str::<Value>(l).unwrap()["data"]["reclaimed"].as_array().unwrap().clone())
-        .collect();
+    let passes = watch();
+    let reclaimed: Vec<_> = passes.iter().flat_map(|p| p["data"]["reclaimed"].as_array().unwrap()).collect();
     assert_eq!(reclaimed.len(), 1, "{reclaimed:?}");
     assert_eq!(reclaimed[0]["stopped"], true);
     assert!(reclaimed[0]["reason"].as_str().unwrap().contains("lease expired"));
@@ -4814,8 +4893,23 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
     fs::write(&sick, "").unwrap();
+    // The fake may time a lookup in the background once the monitor listens. A lookup
+    // on the startup path would otherwise take the whole readiness budget on some Macs.
+    fs::write(fixture.dir.path().join("sitecustomize.py"), r#"
+import os, socket, threading
+from pathlib import Path
+root = Path(os.environ["REVIEW_FIXTURE"])
+def lookup(host):
+    if threading.current_thread() is threading.main_thread() or not (root / "nats-monitor-listening").exists():
+        raise AssertionError("reverse DNS during startup: " + host)
+    (root / "nats-background-lookup").touch()
+    return host
+socket.getfqdn = lookup
+"#).unwrap();
     let spawned = Instant::now();
-    let up = fixture.command(&["up", "--timeout", "30s", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    let up = fixture.command(&["up", "--timeout", "30s", "--json"])
+        .env("PYTHONPATH", fixture.dir.path())
+        .stdout(Stdio::piped()).spawn().unwrap();
     // Its check answered 503 and it is still starting: api is not started.
     // queue's (pid, status) each time it changed, for a failure to show.
     let timeline = std::cell::RefCell::new(Vec::<String>::new());
@@ -4828,10 +4922,12 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
         }
     };
     wait_until(
-        "queue's check failed while it was starting",
+        "queue's check failed while it was starting and the lookup ran in the background",
         || {
             observe();
-            fixture.dir.path().join("nats-503-served").exists() && supervised_status(&fixture, "queue").as_deref() == Some("starting")
+            fixture.dir.path().join("nats-503-served").exists()
+                && fixture.dir.path().join("nats-background-lookup").exists()
+                && supervised_status(&fixture, "queue").as_deref() == Some("starting")
         },
         || nats_diagnostics(&fixture, ports, spawned, &timeline.borrow()),
     );
@@ -4848,12 +4944,67 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     fixture.ok(&["down"]);
 }
 
+/// Compile a separate service without starting it. Stack keeps the gate outside
+/// the ephemeral range and the fixture lock reserves it while no listener exists.
+struct ReadyPort {
+    port: u16,
+    _reservation: Fixture,
+}
+
+impl ReadyPort {
+    fn reserve() -> Self {
+        let reservation = Fixture::with_bundle(WEB);
+        Self { port: assigned_port(&reservation, "web"), _reservation: reservation }
+    }
+
+    /// Bind after exec so a sibling test's fork cannot keep the listener alive.
+    /// Dropping the group signals and reaps the owner even if that fork holds
+    /// a copy of the stdin writer. EOF is only a fallback if the harness dies.
+    fn listen(&self) -> child::Group {
+        use std::io::Read;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        const LISTENER: &str = r#"
+import os, socket, sys
+with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as listener:
+    os.write(1, b"+")
+    os.read(0, 1)
+"#;
+        let (mut ready, signal) = UnixStream::pair().unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let listener = child::Group::spawn(
+            Command::new(python::python())
+                .args(["-I", "-S", "-c", LISTENER, &self.port.to_string()])
+                .stdin(Stdio::piped())
+                .stdout(OwnedFd::from(signal)),
+        ).unwrap();
+        let mut ack = [0];
+        ready.read_exact(&mut ack).expect("ready_port listener did not report binding");
+        assert_eq!(ack, *b"+");
+        listener
+    }
+}
+
+#[test]
+fn a_closed_ready_port_remains_reserved_between_listeners() {
+    let gate = ReadyPort::reserve();
+    assert!((stack::ports::RANGE_START..=stack::ports::RANGE_END).contains(&gate.port));
+    let other = sandbox::FixturePorts::default();
+    for _ in 0..2 {
+        assert_eq!(other.hold([gate.port]), Err(gate.port));
+        assert!(!accepts(gate.port));
+        let _listener = gate.listen();
+        assert!(accepts(gate.port));
+    }
+}
+
 /// A preset's declared `ready_port` is its readiness, checked when `up` comes back to it: a
 /// running preset whose `ready_port` no longer accepts holds back what depends on it.
 #[test]
 fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed() {
-    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gate_port = gate.local_addr().unwrap().port();
+    let gate = ReadyPort::reserve();
+    let gate_port = gate.port;
+    let listener = gate.listen();
     let fixture = Fixture::with_pins(
         &format!("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\nready_port={gate_port}\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\nsetup='test -f setup-ok'\n"),
         &[nats_pin("queue", "2.10.1")],
@@ -4874,7 +5025,7 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
 
     // queue still runs, but its ready_port no longer accepts.
-    drop(gate);
+    drop(listener);
     fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
     let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
@@ -4884,12 +5035,12 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert_eq!(state["services"]["queue"]["process"]["pid"], queue, "queue was restarted: {state}");
     assert!(state["services"].get("api").is_none(), "up started api while queue's ready_port was closed: {state}");
 
-    let gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
+    let listener = gate.listen();
     fixture.ok(&["up", "--timeout", "20s"]);
     let api = fixture.supervisor_state()["services"]["api"]["process"]["pid"].clone();
     assert!(api.is_u64());
     // Restarting api alone checks what it depends on first, the same way, and stops nothing.
-    drop(gate);
+    drop(listener);
     let out = fixture.command(&["restart", "api", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert_eq!(result["error"]["code"], "dependency_not_ready", "{result}");
@@ -4956,20 +5107,16 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
 /// the dependent not started. The wave keeps running and turns ready in place, and nothing
 /// starts the dependent then. `up` again starts it.
 ///
-/// The wave is held not ready until `up` returned, so nothing here races the deadline. This
-/// does not cover a wave that turns ready between the deadline and `up`'s last look at it.
-/// There, as on main for every service, `up` goes on to the next wave. Whether that start gets
-/// through depends on what the passed deadline refuses (a provider call or setup it needs).
-/// `up` returns `timed_out` if anything after that fails.
+/// The wave is held not ready until `up` returns. The session tests also cover a wave
+/// that passes its check on the last look, after the deadline.
 #[test]
 fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_ready_port() {
     for kind in ["ready_port", "preset"] {
-        let gate_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let queue = match kind {
-            "preset" => "preset='nats'\nversion='2.10.1'\n".to_string(),
-            _ => format!("run='''{LISTEN}'''\nready_port={gate_port}\n"),
+        let gate = (kind == "ready_port").then(ReadyPort::reserve);
+        let (queue, pins) = match &gate {
+            Some(gate) => (format!("run='''{LISTEN}'''\nready_port={}\n", gate.port), vec![]),
+            None => ("preset='nats'\nversion='2.10.1'\n".to_string(), vec![nats_pin("queue", "2.10.1")]),
         };
-        let pins = if kind == "preset" { vec![nats_pin("queue", "2.10.1")] } else { Vec::new() };
         let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[services.queue]\n{queue}[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"), &pins);
         servers::install_nats(&fixture.dir.path().join("bin"));
         let compiled = json_result(&fixture.ok(&["compile", "--json"]));
@@ -4989,7 +5136,7 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
         assert_eq!(cause["details"], json!([{ "not_started": ["api"] }]), "{kind}: {result}{}", explain());
 
         fs::remove_file(&sick).unwrap();
-        let _gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
+        let _listener = gate.as_ref().map(ReadyPort::listen);
         wait_until(
             "queue is ready",
             || supervised_status(&fixture, "queue").as_deref() == Some("running"),
@@ -5479,6 +5626,116 @@ fn a_pinned_port_held_by_another_program_points_at_the_override() {
     assert!(result["error"].get("next").is_none(), "{result}");
 }
 
+fn queue_with_pinned_client() -> (Fixture, u16, u16) {
+    let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
+    let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
+    // Pin just the client. The preset's monitoring port remains automatic.
+    fs::write(
+        fixture.dir.path().join("app/stack.toml"),
+        format!("{}[[use]]\nbundle='path:../bundle'\n[override.services.queue]\npreset='nats'\nversion='2.10.1'\nport={client}\n", sandbox::lock_table()),
+    )
+    .unwrap();
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["compile", "--json"]))), (client, monitor));
+    (fixture, client, monitor)
+}
+
+#[test]
+fn a_foreign_listener_on_a_preset_port_moves_only_that_reservation_on_request() {
+    let (fixture, client, monitor) = queue_with_pinned_client();
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    let out = fixture.command(&["up", "--timeout", "10s", "--json"]).output().unwrap();
+    let refused = json_result(&out);
+    let recorded = fixture.dir.path().join("app/.stack/session.json").exists();
+    if recorded {
+        fixture.ok(&["down"]);
+    }
+    assert!(!out.status.success());
+    assert_eq!(refused["error"]["code"], "port_conflict", "{refused}");
+    let conflict = &refused["error"]["details"][0];
+    assert_eq!(conflict["service"], "queue.monitor");
+    assert_eq!(conflict["port"], monitor);
+    assert_eq!(conflict["pinned"], false);
+    assert!(refused["error"]["hint"].as_str().unwrap().contains("--reassign-ports"));
+    let progress = refused["error"]["details"].as_array().unwrap().last().unwrap();
+    assert_eq!(progress["changed"], false);
+    assert_eq!(progress["steps"].as_array().unwrap().last().unwrap()["step"], "ports");
+    assert!(!recorded);
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))), (client, monitor));
+    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    assert!(status["data"]["checks"][0]["reason"].as_str().unwrap().contains(&monitor.to_string()), "{status}");
+
+    // A conflict on the pin as well must block the whole move.
+    let pinned = std::net::TcpListener::bind(("127.0.0.1", client)).unwrap();
+    let blocked = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
+    assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
+    assert_eq!(blocked["error"]["details"][0]["pinned"], true);
+    assert_eq!(blocked["error"]["details"][1]["service"], "queue.monitor");
+    assert!(blocked["error"].get("next").is_none());
+    assert!(!blocked["error"]["hint"].as_str().unwrap().contains("--reassign-ports"));
+    assert_eq!(nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))), (client, monitor));
+    drop(pinned);
+
+    let started = json_result(&fixture.ok(&["up", "--reassign-ports", "--json"]));
+    let (same, moved) = nats_ports(&json_result(&fixture.ok(&["inspect", "--json"])));
+    let env = compiled_env(&fixture);
+    let kept = json_result(&fixture.ok(&["up", "--json"]));
+    fixture.ok(&["down"]);
+    assert_eq!(same, client);
+    assert_ne!(moved, monitor);
+    assert_eq!(started["data"]["reassigned_ports"], json!([{"service": "queue.monitor", "old": monitor, "new": moved}]));
+    assert_eq!(env["NATS_MONITOR_PORT"], moved.to_string());
+    let pid = started["data"]["checks"][0]["pid"].as_u64().unwrap();
+    assert_eq!(kept["data"]["checks"][0]["pid"], pid, "{kept}");
+    assert!(accepts(monitor), "the foreign listener survived startup and shutdown");
+}
+
+#[test]
+fn a_kept_primary_does_not_grant_ownership_of_a_recompiled_preset_port() {
+    let (fixture, client, monitor) = queue_with_pinned_client();
+    fixture.ok(&["up"]);
+    fixture.ok(&["compile", "--reassign-ports"]);
+    let compiled = fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
+    let moved = compiled["secondary_ports"]["queue.monitor"].as_u64().unwrap() as u16;
+    assert_eq!(compiled["ports"]["queue"], client);
+    assert_ne!(moved, monitor);
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", moved)).unwrap();
+    let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
+    let result = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    fixture.ok(&["down"]);
+    assert_eq!(result["error"]["code"], "port_conflict", "{result}");
+    assert_eq!(result["error"]["details"][0]["port"], moved);
+    assert_eq!(status["data"]["stale"], true, "{status}");
+    assert_eq!(status["data"]["checks"][0]["ready"], false);
+    assert!(status["data"]["checks"][0]["endpoints"].get("NATS_MONITOR_PORT").is_none());
+    assert!(accepts(moved));
+}
+
+#[test]
+fn recovering_a_preset_port_keeps_a_running_prerequisite() {
+    let fixture = Fixture::with_pins(
+        &format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n[services.queue]\npreset='nats'\nversion='2.10.1'\ndepends_on=['web']\nsetup='test -f setup-ok'\n"),
+        &[nats_pin("queue", "2.10.1")],
+    );
+    let before = json_result(&fixture.ok(&["compile", "--json"]));
+    let (_, monitor) = nats_ports(&before);
+    // Leave web running while queue has yet to start.
+    let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
+    let web = service_pid(&fixture);
+    let _foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
+    let blocked = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    let recovered = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
+    let after = json_result(&fixture.ok(&["inspect", "--json"]));
+    fixture.ok(&["down"]);
+    assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["data"]["checks"][0]["pid"], web, "{recovered}");
+    assert_eq!(after["data"]["ports"], before["data"]["ports"]);
+    assert_ne!(nats_ports(&after).1, monitor);
+    assert!(accepts(monitor));
+}
+
 #[test]
 fn stacks_own_running_service_on_its_port_is_not_a_conflict() {
     let fixture = Fixture::with_bundle(WEB);
@@ -5766,6 +6023,35 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     fixture.ok(&["up", "--timeout", "30s"]);
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
     fixture.ok(&["down"]);
+}
+
+#[test]
+fn an_implicit_up_shares_the_command_deadline_but_the_next_queued_up_gets_its_own() {
+    let fixture = Fixture::with_bundle(
+        "[bundle]\nname='test'\n\
+         [services.db]\nrun='true'\nsetup='if test -f attempted; then exit 42; fi; touch attempted; exec sleep 30'\n\
+         [services.api]\nrun='true'\ndepends_on=['db']\nready_cmd='touch api-probed; exit 1'\n",
+    );
+    let results = fixture.mcp(&[
+        ("stack_exec", json!({ "command": ["touch", "ran"], "up": true, "timeout_secs": 3 })),
+        ("stack_up", json!({ "timeout": "2s" })),
+        ("stack_down", json!({})),
+    ], &[]);
+    let command = &results[0]["structuredContent"]["error"];
+    let startup = &command["details"][0]["cause"];
+    assert_eq!(command["code"], "timed_out", "{command}");
+    assert_eq!(startup["code"], "timed_out", "{command}");
+    let details = startup["details"][0]["cause"]["details"].as_array().unwrap();
+    assert!(details.iter().any(|d| d["not_started"] == json!(["db", "api"])), "{command}");
+    // The second call spent more than its entire timeout in the queue. It still
+    // reaches setup with time left, so it reports the actual failure.
+    let retry = &results[1]["structuredContent"]["error"];
+    assert_eq!(retry["code"], "setup_failed", "{retry}");
+    assert_eq!(retry["details"][0]["exit_code"], 42, "{retry}");
+    assert_eq!(results[2]["isError"], false, "{}", results[2]);
+    let app = fixture.dir.path().join("app");
+    assert!(!app.join("ran").exists());
+    assert!(!app.join("api-probed").exists(), "a probe ran for a wave that was never requested");
 }
 
 #[test]
@@ -6084,6 +6370,67 @@ fn json_run(fixture: &Fixture, args: &[&str]) -> (Value, String, Output) {
 
 fn fnox_log(fixture: &Fixture) -> Vec<String> {
     fs::read_to_string(fixture.dir.path().join("fnox.log")).unwrap_or_default().lines().map(String::from).collect()
+}
+
+#[test]
+fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs() {
+    let fnox = fnox_tool();
+    let bundle = format!("[bundle]\nname='test'\n[tools]\n{}[services.events]\npreset='nats'\nversion='2.10.1'\n", fnox.declaration());
+    let fixture = Fixture::with_pins(&bundle, &[fnox, nats_pin("events", "2.10.1")]);
+    fixture.ok(&["install"]);
+    let manifest = fixture.dir.path().join("app/stack.toml");
+    let project = fs::read_to_string(&manifest).unwrap();
+    let task = |key: &str| format!("{project}[tasks.publish]\nrun='true'\nservices=[]\nsecrets=['{key}']\n");
+
+    // The grant is checked against the composed services, even when the task needs none.
+    fs::write(&manifest, task("NATS_MONITORING_URL")).unwrap();
+    let (compile, _, compile_out) = json_run(&fixture, &["compile", "--locked"]);
+    assert!(!compile_out.status.success(), "{compile}");
+    assert_eq!(compile["error"]["details"][0]["task"], "publish", "{compile}");
+    // A similar name that the preset does not export remains available.
+    fs::write(&manifest, task("NATS_TOKEN")).unwrap();
+    fixture.ok(&["compile", "--locked"]);
+    let (exec, _, exec_out) = json_run(&fixture, &["exec", "--secret", "NATS_MONITORING_URL", "--", "true"]);
+    assert!(!exec_out.status.success(), "{exec}");
+    for result in [compile, exec] {
+        assert_eq!(result["error"]["code"], "invalid_secret", "{result}");
+        let detail = &result["error"]["details"][0];
+        assert_eq!(detail["key"], "NATS_MONITORING_URL");
+        assert_eq!(detail["operation"], "declare");
+        assert!(detail["reason"].as_str().unwrap().contains("service 'events'"), "{detail}");
+    }
+    // A stored primary endpoint is still protected when the service came from a
+    // bundle. Drive the actual command planner, without a simulated exclusion list.
+    let key = "NATS_URL";
+    let value = "fake-nats-url-0119";
+    let root = fixture.dir.path();
+    stack::secrets::store::set(&root.join("state"), &root.join("app"), key, value.into()).unwrap();
+    let (exec, all, _) = json_run(&fixture, &["exec", "--secret", key, "--", "true"]);
+    assert_eq!(exec["error"]["code"], "invalid_secret", "{exec}");
+    assert_eq!(exec["error"]["details"][0]["key"], key);
+    assert_eq!(exec["error"]["details"][0]["operation"], "declare");
+    assert!(!all.contains(value));
+    assert!(fnox_log(&fixture).is_empty());
+}
+
+#[test]
+fn a_secret_cannot_replace_a_variable_added_only_when_planning_the_command() {
+    // A path tool sets GOROOT in the planned environment. No preset, prefix or [env]
+    // protects it at compile time, so this exercises the resolver's environment check.
+    let fixture = secrets_fixture("go = 'path:.'\n[tasks.deploy]\nrun = 'touch ran'\nsecrets = ['GOROOT']\n");
+    assert!(compiled_env(&fixture).contains_key("GOROOT"));
+    let root = fixture.dir.path();
+    fs::write(root.join("fnox-describe-mode"), "file").unwrap();
+    fs::write(root.join("fnox-describe.json"), r#"{"schema":1,"keys":[{"key":"GOROOT","injectable":{"exec":true}}]}"#).unwrap();
+    answer_keys(&fixture, json!({ "GOROOT": DEPLOY_VALUE }));
+    let (result, text, out) = json_run(&fixture, &["run", "deploy"]);
+    assert!(!out.status.success(), "{result}");
+    assert_eq!(result["error"]["code"], "invalid_secret", "{result}");
+    assert_eq!(result["error"]["details"][0]["key"], "GOROOT");
+    assert_eq!(result["error"]["details"][0]["operation"], "set");
+    assert!(fnox_log(&fixture).iter().any(|call| call.contains("--keys GOROOT|")));
+    assert!(!root.join("app/ran").exists());
+    assert_no_leak(&text, "planned environment");
 }
 
 #[test]
@@ -6742,7 +7089,7 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
     };
     let fnox = fnox_tools();
     let fnox = fnox.as_str();
-    // A bundle may declare names; the project provides fnox.
+    // The project pins the fallback even if the bundle only declares names.
     let ok = compile(fnox, "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["data"]["stack"]["tasks"]["deploy"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
@@ -6752,7 +7099,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         (format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['lower']\n"), "", "lower"),
         (format!("{fnox}[env]\nAPP_KEY='1'\n[tasks.t]\nrun='x'\nsecrets=['APP_KEY']\n"), "", "APP_KEY"),
         (format!("{fnox}[override.tasks.t]\nrun='x'\nsecrets=['STACK_SESSION']\n"), "[tasks.t]\nrun='y'\n", "STACK_SESSION"),
-        ("[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         ("[tools]\nfnox='system'\n[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY']\n".to_string(), "", "DEPLOY_KEY"),
         (fnox.to_string(), "[tasks.t]\nrun='x'\nsecrets=['DEPLOY_KEY', 'DEPLOY_KEY']\n", "DEPLOY_KEY"),
     ] {
@@ -6760,6 +7106,26 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(failed["error"]["code"], "invalid_secret", "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["key"], key, "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["operation"], "declare");
+    }
+    // An override cannot hide unsafe names in a fetched bundle. The diagnostic never
+    // repeats the untrusted token, even when it looks like an accidental assignment.
+    for token in ["PORT", "STACK_SESSION", "API_KEY=fake-bundle-value"] {
+        let bundle = format!("[services.api]\nrun='x'\nsecrets=[{}]\n", json!(token));
+        let failed = compile(&format!("{fnox}[override.services.api]\nrun='y'\n"), &bundle);
+        assert_eq!(failed["error"]["code"], "invalid_secret", "{failed}");
+        assert_eq!(failed["error"]["details"][0]["service"], "api");
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("fake-bundle-value") && !message.chars().any(char::is_control), "{message:?}");
+    }
+    // The bundle reader checks decoded labels before grant validation.
+    // A control character must not cause a pasted assignment to be echoed.
+    for kind in ["services", "tasks"] {
+        let bundle = format!("[{kind}.api]\nrun='x'\nsecrets=[{}]\n", json!("API_KEY=fake-bundle-value\u{1b}[31m"));
+        let failed = compile(&format!("{fnox}[override.{kind}.api]\nrun='y'\n"), &bundle);
+        assert_eq!(failed["error"]["code"], "bundle_invalid", "{failed}");
+        assert_eq!(failed["error"]["details"][0]["field"], format!("{kind}.<name>.secrets"));
+        assert!(!failed.to_string().contains("fake-bundle-value"));
+        assert!(!failed["error"]["message"].as_str().unwrap().chars().any(char::is_control));
     }
     // Two layers that disagree on a task's secrets conflict, as on any other field.
     let conflict = compile(&format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['A_KEY']\n"), "[tasks.t]\nrun='x'\nsecrets=['B_KEY']\n");
@@ -6771,6 +7137,11 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(envelope["error"]["code"], "invalid_secret", "{key}: {envelope}");
     }
     assert!(!fixture.dir.path().join("fnox-ls.log").exists());
+    // Drop the pinned tool last. A bundle may declare both kinds of grant with only
+    // the built-in store, without resolving a new artifact or needing a provider.
+    let builtin = compile("", "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n[services.api]\nrun = 'x'\nsecrets = ['API_KEY']\n");
+    assert_eq!(builtin["ok"], true, "{builtin}");
+    assert_eq!(builtin["data"]["stack"]["services"]["api"]["value"]["secrets"], json!(["API_KEY"]));
     assert!(fnox_log(&fixture).is_empty());
 }
 
@@ -6974,7 +7345,7 @@ fn a_task_can_time_out_behind_another_checkouts_install_and_retry() {
     wait_until("the first installer is downloading jq", || stall.accepted() > 0, String::new);
 
     let mut run = waiter.command(&["--json", "run", "--timeout", "1s", "q"]);
-    let out = output_within(&mut run, None, waiter.dir.path(), "waiting-install", Duration::from_secs(10));
+    let out = output_within(&mut run, None, "waiting-install", Duration::from_secs(10));
     let error = &json_result(&out)["error"];
     assert_eq!(out.status.code(), Some(124), "{error}");
     assert_eq!(error["code"], "timed_out", "{error}");
@@ -7096,12 +7467,12 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         let start = Instant::now();
         let error = match route {
             "cli" => {
-                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "2s", "q"]), None, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stdout));
                 json_result(&out)["error"].clone()
             }
             "terminal" => {
-                let out = output_within(&mut stalled(&["run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["run", "--timeout", "2s", "q"]), None, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stderr));
                 assert!(String::from_utf8_lossy(&out.stderr).contains("timed_out"), "{route}");
                 json!({ "code": "timed_out", "details": [{ "cause": {} }] })
@@ -7907,6 +8278,85 @@ impl Fixture {
         }
         pid
     }
+}
+
+#[test]
+fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
+    // Start a real supervisor through the CLI. Use the snapshot operation's callback
+    // to spend its internal budget deterministically, without a ten-minute copy.
+    let run = format!(r#"export REVIEW_FIXTURE=. REVIEW_PYTHON="{}"; {LISTEN}"#, python::python().display());
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.db]\nrun='''{run}'''\n[services.api]\nrun='''{run}'''\ndepends_on=['db']\n"
+    ));
+    let dir = fixture.dir.path();
+    let ctx = stack::project::Ctx {
+        root: dir.join("app").canonicalize().unwrap(), state: dir.join("state"), cache: dir.join("cache"), data: dir.join("data"),
+    };
+    fixture.ok(&["up"]);
+    let supervisor = fixture.supervisor_dir();
+    let state = || stack::supervisor::read_state(&supervisor).unwrap().unwrap();
+    let names = ["db", "api"];
+    for outcome in ["ok", "snapshot_failed", "restore_incomplete"] {
+        let before = state();
+        let running = names.map(|name| {
+            let service = &before.services[name];
+            (name, service.live().unwrap(), service.port)
+        });
+        let copy = stack::session::with_stopped(&ctx, &["db".into()], |_, statuses, _| {
+            assert!(statuses.iter().all(|s| s.pid.is_none()));
+            for (name, process, port) in &running {
+                assert!(!process.alive(), "{outcome}: {name} still runs at copy time");
+                assert!(!accepts(*port), "{outcome}: {name}'s port is still open at copy time");
+            }
+            // Replace the copy's deadline until with_stopped restores its caller's.
+            std::mem::forget(stack::process::deadline_scope(Some(Instant::now())));
+            match outcome {
+                "ok" => Ok(json!({})),
+                code => Err(stack::error::StackError::new(code, "synthetic copy failure")),
+            }
+        });
+        assert!(stack::process::deadline().is_none());
+        match outcome {
+            "ok" => assert_eq!(copy.unwrap().restarted, ["db", "api"]),
+            code => {
+                let err = copy.unwrap_err();
+                assert_eq!(err.code, code, "{err:?}");
+                assert!(err.details.iter().all(|d| d.get("restart_error").is_none()), "{err:?}");
+                if code == "restore_incomplete" {
+                    assert_eq!(err.details.last().unwrap()["left_stopped"], json!(["db", "api"]));
+                }
+            }
+        }
+        if outcome == "restore_incomplete" {
+            let spec = stack::supervisor::read_spec(&supervisor).unwrap().unwrap();
+            for name in names {
+                assert!(!spec.services[name].want, "{name} was requested after an incomplete restore");
+            }
+            // Both processes must be gone at copy time. The supervisor can still be
+            // draining their output after reaping them, before it publishes stopped.
+            wait_until("the supervisor publishes both stops", || {
+                let current = state();
+                let mut pending = false;
+                for name in names {
+                    let service = &current.services[name];
+                    assert!(service.live().is_none(), "{name} restarted: {current:?}");
+                    match service.status.as_str() {
+                        "stopping" => pending = true,
+                        "stopped" => assert!(service.process.is_none() && service.group.is_none(), "{current:?}"),
+                        _ => panic!("{outcome}: {current:?}"),
+                    }
+                }
+                !pending
+            }, || format!(": {:?}", state()));
+        } else {
+            let current = state();
+            for name in names {
+                assert_eq!(current.services[name].status, "running", "{outcome}: {current:?}");
+                assert!(current.services[name].live().is_some(), "{outcome}: {current:?}");
+            }
+        }
+    }
+    fixture.ok(&["down"]);
 }
 
 /// Council item 4: no data is replaced while a server a dead supervisor left still runs, even

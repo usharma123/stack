@@ -135,6 +135,7 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let probed = project::probed_services(&stack)?;
     let wanted_secondary = project::secondary_keys(&stack)?;
     project::check_single_instance_presets(&stack)?;
+    crate::security::validate(project.security, &stack)?;
     let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
     let wanted = requests(&stack, artifacts, opts.mode)?;
 
@@ -180,6 +181,9 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     }
     let selected = if opts.mode == Mode::Frozen { current } else { new_lock.as_ref() };
     let versions = versions(&wanted, &stack, selected, &previous);
+    if selected.is_some() {
+        crate::security::validate_pins(project.security, &stack, &versions)?;
+    }
     if opts.write && opts.mode != Mode::Frozen {
         warnings.extend(relocked_warnings(&versions, &previous));
     }
@@ -199,7 +203,9 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
             (true, Some(lock)) => Some(v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?),
             _ => None,
         };
-        let ports = ports::assign(&opts.state, &opts.root, &requests, opts.reassign_ports)?;
+        let ports = ports::assign_project(&opts.state, &opts.root, &requests, opts.reassign_ports, |name| {
+            stack.services.get(name).is_some_and(|entry| project.security.uds(&entry.value))
+        })?;
         let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;
         if let Some(text) = text {
             project::write_if_changed(&output, &text)?;
@@ -254,6 +260,8 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         skills: None,
         provider_skills: None,
         default_ttl_secs: project.default_ttl_secs()?,
+        security: project.security,
+        clean_env: project.security.clean_env,
         skills_dir: project.skills.map(|s| s.dir),
     })
 }
@@ -487,7 +495,7 @@ fn check_preset_version(name: &str, preset: Preset, version: &str, origin: &str)
             .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
             .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
     };
-    preset.recipe().check_request(version).map_err(refused)
+    preset.recipe().check_service_version(version, None).map_err(refused)
 }
 
 /// Keep single errors intact. For several invalid entries, report each fix with
@@ -526,6 +534,12 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
     }
     for (name, e) in &stack.services {
         let Some(preset) = e.value.preset.as_deref() else { continue };
+        if preset == "pgvector" {
+            errors.push(StackError::new("unlocked_service", format!("services.{name} ({}): pgvector is a PostgreSQL extension and cannot run as a standalone service", e.origin))
+                .hint(crate::runtime::preset::PGVECTOR_HINT)
+                .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
+            continue;
+        }
         let Some(preset) = Preset::find(preset) else {
             if mode == Mode::Frozen {
                 errors.push(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version"))

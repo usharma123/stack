@@ -57,28 +57,22 @@ done
 
 # Short /tmp names, as native.sh's own: Postgres' sockets must fit sun_path. The state
 # directory's path is as long as native.sh's own.
-top='' work_a='' work_b='' a_pid='' b_pid='' a_printer='' b_printer='' stopping=''
+top='' work_a='' work_b='' a_pid='' b_pid='' stopping=''
 running() { [ -n "$1" ] && jobs -r -p | grep -qx "$1"; }
-# signal_shards SIGNAL: to each shard still running, and to everything in its process group.
-signal_shards() {
-  local pid
-  for pid in "$a_pid" "$b_pid"; do
-    running "$pid" || continue
-    kill "-$1" -- "-$pid" 2>/dev/null || kill "-$1" "$pid" 2>/dev/null || true
-  done
-}
+# A persistent cancellation request also covers a signal during launch.
+request_stop() { if [ -n "$top" ]; then : >"$top/stop"; fi; }
 stop() {
   stopping=$1
   echo "native-shards: $1, stopping both shards" >&2
-  signal_shards TERM
+  request_stop
 }
 finish() {
   local status=$? pid
   trap - INT TERM
   # Never remove anything a shard may still use.
   if running "$a_pid" || running "$b_pid"; then
-    signal_shards TERM
-    for pid in "$a_pid" "$b_pid" "$a_printer" "$b_printer"; do
+    request_stop
+    for pid in "$a_pid" "$b_pid"; do
       if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
     done
   fi
@@ -105,34 +99,77 @@ mkfifo "$top/A.out" "$top/B.out"
 : >"$top/A.jsonl"
 : >"$top/B.jsonl"
 
-# start LABEL ROLE WORK SCENARIO...: one native.sh in a process group of its own, its output
-# prefixed with LABEL; sets started (its PID) and printer (the prefixer's).
+if [ -n "$stopping" ]; then request_stop; fi
+
+# start LABEL ROLE WORK SCENARIO...: the printer stays outside the shard group.
+# Its EOF tells the group leader that even the last inherited writer has closed.
 start() {
   local label=$1 role=$2 work=$3
   shift 3
   echo "[$label] scenarios: $*"
-  awk -v prefix="[$label] " '{ print prefix $0; fflush() }' <"$top/$label.out" &
-  printer=$!
   STACK_E2E_STATE_DIR="$top/state" STACK_E2E_WORK_DIR="$work" STACK_E2E_RESULTS="$top/$label.jsonl" \
     STACK_E2E_GATE="$top/gate" STACK_E2E_GATE_ROLE="$role" STACK_E2E_EXCLUSIVE="${exclusive[*]}" \
-    perl -e 'setpgrp(0, 0) or die "setpgrp: $!\n"; exec @ARGV or die "exec $ARGV[0]: $!\n"' \
-    bash "$native" "$binary" "$@" </dev/null >"$top/$label.out" 2>&1 &
+    perl - "$top" "$label" bash "$native" "$binary" "$@" <<'PERL' &
+use strict;
+use warnings;
+use POSIX qw(:sys_wait_h);
+my ($top, $label) = splice @ARGV, 0, 2;
+my $fifo = "$top/$label.out";
+$SIG{CHLD} = "DEFAULT";
+my $printer = fork() // die "fork printer: $!\n";
+if (!$printer) {
+    open STDIN, "<", $fifo or die "read $fifo: $!\n";
+    exec "awk", "-v", "prefix=[$label] ", '{ print prefix $0; fflush() }' or die "awk: $!\n";
+}
+open my $out, ">", $fifo or die "write $fifo: $!\n";
+setpgrp(0, 0) or die "setpgrp: $!\n";
+my $child = fork() // die "fork shard: $!\n";
+if (!$child) {
+    open STDIN, "<", "/dev/null" or die "stdin: $!\n";
+    open STDOUT, ">&", $out or die "stdout: $!\n";
+    open STDERR, ">&", $out or die "stderr: $!\n";
+    exec @ARGV or die "exec $ARGV[0]: $!\n";
+}
+close $out;
+# Only the group leader ignores its own TERM. The child inherited the default.
+$SIG{TERM} = "IGNORE";
+my ($status, $drained, $sent);
+until (defined $status && $drained) {
+    my $pid = waitpid(-1, WNOHANG);
+    next if $pid < 0 && $!{EINTR};
+    die "waitpid: $!\n" if $pid < 0;
+    if ($pid == $printer) { $drained = 1; next; }
+    if ($pid == $child) {
+        $status = WIFSIGNALED($?) ? 128 + WTERMSIG($?) : WEXITSTATUS($?);
+        # Release A at the end of B, even if its output has yet to drain.
+        if ($label eq "B") { open my $done, ">", "$top/gate/done" or die "done: $!\n"; }
+        next;
+    }
+    # TERM can race a fork. Let native.sh run its cleanup, then catch any
+    # remaining writers. Group zero always means our own live process group,
+    # never a numeric ID that Bash could already have reaped and reused.
+    if ((!$sent || defined $status) && -e "$top/stop") {
+        kill "TERM", 0;
+        $sent = 1;
+    }
+    select undef, undef, undef, 0.1;
+}
+exit $status;
+PERL
   started=$!
 }
 start A lead "$work_a" "${shard_a[@]}"
-a_pid=$started a_printer=$printer
+a_pid=$started
 start B follow "$work_b" "${shard_b[@]}"
-b_pid=$started b_printer=$printer
-# Release A even if B exited before setting up its cleanup trap. A signal can interrupt
-# wait, so check that each process has ended before collecting its status.
+b_pid=$started
+# Also release A if the launcher itself failed. A signal can interrupt wait,
+# so check that each process has ended before collecting its status.
 while running "$b_pid"; do sleep 0.2; done
 : >"$top/gate/done"
 while running "$a_pid"; do sleep 0.2; done
 a_status=0 b_status=0
 wait "$a_pid" || a_status=$?
 wait "$b_pid" || b_status=$?
-wait "$a_printer" || true
-wait "$b_printer" || true
 echo "shard A: exit $a_status; shard B: exit $b_status"
 
 results=${STACK_E2E_RESULTS:-$top/results.jsonl}

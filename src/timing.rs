@@ -52,12 +52,7 @@ impl Drop for Timings {
 }
 
 fn report(label: &str, phase: &str, elapsed: Duration) {
-    use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr(),
-        "stack: timing {label}.{phase} {:.1}ms",
-        elapsed.as_secs_f64() * 1000.0
-    );
+    crate::diagnostic!("stack: timing {label}.{phase} {:.1}ms", elapsed.as_secs_f64() * 1000.0);
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ preset = "postgres"
 version = "17"
 
 [tasks.seed]
-run = "psql \"$DATABASE_URL\" -f {{bundle_dir}}/fixtures/seed.sql"
+run = "psql -X -w -f {{bundle_dir}}/fixtures/seed.sql"
 services = ["postgres"]
 
 [paths]
@@ -96,10 +96,11 @@ is not verified has its endpoints withheld from the task, as `stack exec --requi
 them. A layer that omits `services` and one that sets `services = []` define different tasks, so
 they conflict until `[override.tasks.<name>]` decides.
 
-A task can also list `secrets = ["DEPLOY_KEY"]`: names of fnox secrets `stack run` grants it.
-Bundles may declare names (never values); the stack must list `fnox` in `[tools]`, and a name
-may not be a service endpoint, an `[env]` key or a variable stack reserves. See
-[secret grants](secrets.md).
+A task or service can list `secrets = ["API_KEY"]`. Put only names in the bundle. Stack
+grants them to that task or service from the project's private store, with an optional
+pinned fnox for missing keys. It rejects names that conflict with service endpoints,
+`[env]` or reserved variables. Review grants before using a bundle because linked worktrees
+share the same stored values. See [secret grants](secrets.md).
 
 `[env]` values are literal text. Only `{{bundle_dir}}` (in a bundle) and `{{project_root}}` (the
 checkout's root) are expanded; any other `{{`, `{%` or `{#` fails `stack compile` with
@@ -107,10 +108,26 @@ checkout's root) are expanded; any other `{{`, `{%` or `{#` fails `stack compile
 the shell in a task instead. `STACK_SESSION` and `STACK_COMMAND_MARK` are Stack's own and are
 refused in `[env]` (`invalid_env`).
 
+## Names in a bundle
+
+In `bundle.toml`, names must contain a non-whitespace character and have at most 200 Unicode
+characters (scalar values) after TOML decoding. Spaces, punctuation and non-ASCII text keep
+their spelling. For example, `[services."Base de données"]` and `[tasks."seed:テスト"]` are
+valid. Control characters (including tabs, newlines and escape), Unicode line and paragraph
+separators and bidirectional formatting controls are refused, even when written as TOML escapes.
+
+This applies to `bundle.name`, the keys in `[tools]`, `[env]`, `[services]` and `[tasks]`, service
+`preset`, `depends_on` and `init` names, and task `services` and `secrets` names. Individual fields
+keep their other rules, such as one path component per service name and upper-case variable
+names for secrets. Commands, descriptions and environment values can still span lines.
+
+Stack checks these names when publishing and when loading a Git, OCI or local bundle, before
+applying project overrides. A violation is `bundle_invalid`. Rename the offending entry and
+update references to it. The rule leaves names in the project's own `stack.toml` unchanged.
+
 ## Services
 
-A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of
-your own. Stack's own supervisor runs both, one per checkout (see
+A service is a preset or a command of your own. Stack's supervisor runs both, one per checkout (see
 [worktrees](worktrees.md#services-and-the-supervisor)), from releases Stack installs in its
 store.
 
@@ -119,12 +136,53 @@ store.
 | `postgres` | PostgreSQL | Stack's own builds, from [`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) |
 | `redis` | Valkey 8.1 | Stack's own builds, from `usharma123/stack-binaries` |
 | `cockroachdb` | CockroachDB | CockroachDB's releases |
+| `mailpit` | Mailpit SMTP inbox, web UI and API | [Mailpit releases](https://github.com/axllent/mailpit/releases) |
+| `meilisearch` | Meilisearch search engine | [Meilisearch releases](https://github.com/meilisearch/meilisearch/releases) |
 | `nats` | NATS server | NATS's GitHub releases |
+| `qdrant` | Qdrant vector database | [Qdrant releases](https://github.com/qdrant/qdrant/releases) |
 | `spicedb` | SpiceDB | SpiceDB's GitHub releases |
+| `temporal` | Temporal CLI's development server | [Temporal CLI releases](https://github.com/temporalio/cli/releases) |
+
+For a local test inbox, run `stack init --service mail=mailpit` in a new project, or add
+the following to `stack.toml`. Run `stack compile` and `stack up`, point your app at
+`SMTP_URL` and open the `MAILPIT_URL` printed by `stack status`.
+
+```toml
+[services.mail]
+preset = "mailpit"
+version = "1.35.0"
+```
+
+Mailpit, Meilisearch, Qdrant and Temporal use stable numeric releases. You can omit `version`,
+use `latest` or a numeric prefix such as `1.35`, or pin `major.minor.patch`. The Temporal
+version selects the CLI release, which bundles its own server and UI. Each service keeps
+its files under a private data directory for this checkout. `stack down` keeps the directory.
+`stack down --purge` removes it. Review upstream data migration requirements before changing
+versions. These [experimental presets](guarantees.md#scope) have no Stack snapshots.
+
+| Preset | Minimum | Main listener | Additional ports | Readiness request | Data |
+|---|---|---|---|---|---|
+| `mailpit` | 1.27.6 | SMTP | `.http` for UI and API | `GET /readyz` on HTTP | `mailpit.db` |
+| `meilisearch` | 1.0.0 | HTTP | None | `GET /health` | `data.ms/` |
+| `qdrant` | 1.8.0 | HTTP | `.grpc` | `GET /readyz` | `storage/` and `snapshots/` |
+| `temporal` | 1.8.0 | gRPC | `.http`, `.ui` and `.metrics` | `GET /api/v1/namespaces` on HTTP | `temporal.db` |
+
+See [endpoints](commands.md#endpoints) for the variables applications receive. Stack runs
+each of these servers away from the project's configuration files. It strips the server's
+own `MP_*`, `MEILI_*`, `QDRANT_*` (also `RUN_MODE`) or `TEMPORAL_*` settings from its
+environment, including during the version check. Application commands keep their settings.
+Mailpit accepts any or no SMTP credentials over plaintext. Use test credentials only.
+Stack disables Mailpit's release checks, Meilisearch analytics, Qdrant telemetry and
+Temporal UI news fetching. Temporal also chooses ephemeral loopback ports for internal use.
+
+Meilisearch requires glibc on Linux. Its 1.60.1 binaries require glibc 2.39 or newer on
+both x64 and arm64. Check your host before pinning a release.
 
 Stack's PostgreSQL and Valkey builds cover `macos-arm64`, `linux-x64` and `linux-arm64`; the
 Linux ones need glibc 2.28 or newer, and there is no musl build. Postgres takes `latest`, a major
-(`17`) or an exact release (`17.12`).
+(`17`) or an exact release (`17.12`). The build lacks pgvector. If you need it, use a custom
+service running PostgreSQL with the extension installed and enable it in each target database
+with `CREATE EXTENSION vector`.
 
 The `redis` preset runs [Valkey](https://valkey.io) 8.1, a Redis-compatible server under the
 BSD-3-Clause licence: it speaks the Redis 7.2 protocol and commands, so `REDIS_URL`, `redis-cli`
@@ -135,6 +193,13 @@ all meaning the newest Valkey 8.1 release; any other version is `version_unavail
 wrote is never opened by Valkey: `up` refuses to start that service and leaves the data as it
 was, with a hint to reset it (`stack down --purge`, then `stack up`) or to convert it by hand
 with the Redis release that wrote it.
+
+In a project's `[security]` table, `local_endpoints = "auth"` requires passwords for
+PostgreSQL and Valkey on loopback. `"uds"` requires passwords on private Unix sockets
+and disables TCP. Both modes reserve the presets' client settings and limit what a service
+receives to verified direct dependencies. See [authenticated local endpoints](local-endpoints.md)
+for supported pins and client examples. `clean_env = true` separately
+[filters inherited variables](commands.md#clean-command-environments).
 
 Use each preset at most once per stack. Every service of a preset exports the same variable
 names (`DATABASE_URL` and `PG*` for every Postgres service, `REDIS_URL` for every Redis one),
@@ -160,8 +225,8 @@ watch = ["index.html"]
 | `version` | `latest` | Preset services only |
 | `run` | the preset's | Shell command (`/bin/sh -c`) the supervisor starts, in a process group of its own. It gets `$PORT`, the port stack assigned; the app gets it as `$<NAME>_PORT`, and a service without a preset also as `$<NAME>_URL` (`http://127.0.0.1:<port>`) |
 | `ready_cmd` | none | Command the supervisor runs (`sh -c`, `sh` from the stack's PATH) until it succeeds before it reports the service running. Stack runs it the same way where it checks readiness itself; one it cannot run does not pass, and the error says why |
-| `ready_port` | none (postgres and redis: the assigned port) | A port the supervisor waits to accept connections before it reports the service running |
-| `port` | `"auto"` | `"auto"` takes a free port from this machine's registry (20000-29999), stable per checkout; a number pins it, in the project's `stack.toml` or `[override.services]` only (`bundle_fixed_port` in a bundle) |
+| `ready_port` | none (assigned port for TCP presets) | A TCP port to check before reporting the service running. Refused on a Unix-only preset |
+| `port` | `"auto"` | `"auto"` takes a free port (20000-29999) from the [registry in Stack's state directory](guarantees.md), stable per checkout. A number pins it in the project's `stack.toml` or `[override.services]` only (`bundle_fixed_port` in a bundle) |
 | `identity` | none | An [identity probe](identity-probes.md): without one a custom service is verified for liveness only |
 | `watch` | `[]` | Files whose change after start `status`, `exec` and `run` report, with a `stack restart` hint |
 | `setup` | none | Command run before each start of the service (migrations, seeding, `uv sync --frozen`): `sh -c` in the project, with the stack's tools and environment and `$PORT`, once the services it `depends_on` verified. Not run when `up` keeps a running service. A failure is `setup_failed` with its exit status and last lines, and the service is not started. A signal sent to Stack meanwhile is passed on to the setup and cancels the start (`cancelled`), however the setup exits |
@@ -190,10 +255,11 @@ mytool = "path:tools/mytool"                   # a local directory, unverified
 ```
 
 **Catalog tools.** Stack knows how to find, download and check these: `bun`, `fnox`, `go`, `jq`,
-`node`, `pnpm`, `python`, `rust` and `uv` (and, for services, `cockroach`, `nats-server`,
-`postgres`, `spicedb` and `valkey`). A request is `latest`, a prefix such as `3.13` or `22`, or
-an exact release. Checksums come from what each upstream publishes; only where it publishes none
-(pnpm) does Stack hash the download itself when it locks.
+`node`, `pnpm`, `python`, `rust` and `uv` (and, for services, `cockroach`, `mailpit`,
+`meilisearch`, `nats-server`, `postgres`, `qdrant`, `spicedb`, `temporal` and `valkey`).
+A request is `latest`, a prefix such as `3.13` or `22`, or an exact release. Stack uses upstream
+[checksums](commands.md#artifact-checksums) where available and hashes the download at lock
+time for pnpm, Mailpit, Meilisearch and Qdrant.
 
 Node also accepts npm ranges such as `node = ">=20 <23"`. Stack locks the newest matching
 stable release. Pair this with an exact manager pin such as `pnpm = "9.15.9"` if your

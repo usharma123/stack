@@ -22,8 +22,9 @@ The installer checks the binary against the package's SHA-256 and refuses to ove
 existing path. The copy runs without npm and stays at that version across npm upgrades. For
 an upgrade, install to a new path and switch the worker to it.
 
-Postgres and Redis are the generally available service presets; CockroachDB, NATS and SpiceDB
-are experimental, and services listen on loopback without authentication. See
+Postgres and Redis are generally available. The [other service presets](bundles.md#services)
+are experimental. The defaults trust the local host. PostgreSQL and Valkey can
+[require passwords](local-endpoints.md) on loopback or on private Unix sockets. See
 [scope and security model](guarantees.md#scope) before running Stack on a shared host.
 
 Tools go into Stack's store, `$STACK_DATA_DIR/store` (by default
@@ -33,8 +34,11 @@ size and SHA-256 against `stack.lock` before unpacking anything, and seals the u
 read-only before any command can use it. An entry is keyed by everything that shapes it (tool,
 version, platform and the exact artifacts), so two checkouts pinning the same release share one
 entry and different pins never collide. There is no setup step: `stack setup` without
-`--gc-agent` only says so. `stack doctor` checks the machine and, inside a project, that it
-compiles, that the detected tool and service requirements match, and that a pinned fnox is installed intact.
+`--gc-agent` only says so. Inside a project, [`stack doctor`](commands.md#doctor-and-setup)
+checks the machine, the project configuration and detected requirements. It verifies installed
+tools and presets against their manifests and reports any that still need `stack install`.
+It also checks [declared secrets](secrets.md#diagnosis) against the built-in store and
+uses the pinned fnox when needed.
 
 ### Platforms for services
 
@@ -43,8 +47,10 @@ The Postgres and Redis presets run Stack's own builds of PostgreSQL and
 [`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) with a SHA-256 beside
 each archive. They are built for `macos-arm64`, `linux-x64` and `linux-arm64`; the Linux builds
 need glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and later). There is no musl build, so
-on Alpine and other musl distributions a stack with either preset cannot be installed. CockroachDB,
-NATS and SpiceDB come from their projects' own releases.
+on Alpine and other musl distributions a stack with either preset cannot be installed.
+The [experimental presets](bundles.md#services) come from their projects' own releases.
+Mailpit, Qdrant and Temporal use static Linux binaries. Meilisearch needs glibc and its
+minimum depends on the release. For example, Meilisearch 1.60.1 needs glibc 2.39 or newer.
 
 ### Hosted runners that start as root
 

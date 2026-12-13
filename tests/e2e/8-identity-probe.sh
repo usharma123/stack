@@ -11,6 +11,12 @@ echo 'A custom service with an identity probe verifies as its own instance'
 # settings are shown to point at appF; every probe after that asks through Stack's environment.
 bundle="$W/webid-probe-override"
 cp -r "$EX/bundles/webid" "$bundle"
+# Keep the example's handler and swap only the listener in this test's copy. Don't let
+# importing it write __pycache__ into the locked path bundle.
+cp "$E2E_HTTP" "$bundle/"
+edit 's/^run = "exec python3 /run = "exec python3 -B /' "$bundle/bundle.toml"
+edit 's/^http\.server\.ThreadingHTTPServer\(/from loopback_http import ThreadingHTTPServer\nThreadingHTTPServer(/' "$bundle/server.py"
+grep -qxF 'from loopback_http import ThreadingHTTPServer' "$bundle/server.py" || fail "webid's server changed; update the loopback listener"
 cat >"$bundle/probe-override.sh" <<'EOF'
 # The probe runs in the checkout: prefer the port in its `probe-port` file, if any.
 if [ -s probe-port ]; then WEB_PORT=$(cat probe-port); export WEB_PORT; fi

@@ -313,12 +313,16 @@ pub fn hold(entry: &Entry) -> Found {
 
 #[cfg(unix)]
 pub use imp::{exchange, named_mount_point, nested_mount_below, remove_tree, Held, Nested, Swapped};
+#[cfg(unix)]
+pub(crate) use imp::{inspect_below, open_regular};
 #[cfg(all(unix, test))]
 pub(crate) use imp::{named_mount_point_within, nested_mount_below_within, NO_EXCHANGE};
-/// How data removal learns which mount a directory is on, for tests to stand in for the kernel.
-#[cfg(all(unix, test))]
+/// How data walks learn which mount an entry is on.
+#[cfg(unix)]
 pub(crate) mod imp_boundary {
-    pub(crate) use super::imp::{Boundary, Kernel, Mount};
+    pub(crate) use super::imp::{Boundary, Kernel};
+    #[cfg(test)]
+    pub(crate) use super::imp::Mount;
 }
 
 #[cfg(unix)]
@@ -472,7 +476,7 @@ mod imp {
         pub(crate) fn size_within(&self, boundary: &dyn Boundary) -> u64 {
             let Ok(st) = fstat(&self.dir) else { return 0 };
             let Ok(mount) = boundary.mount(&self.dir, &st) else { return 0 };
-            walk(&self.dir, Walk::Size, &Within { mount, boundary }, Path::new(""), None).unwrap_or(0)
+            walk(&self.dir, Walk::Size, &Within { mount, boundary }, Path::new(""), None, None).unwrap_or(0)
         }
 
         /// Remove everything in the held directory, then the directory and the `suffix` file
@@ -505,8 +509,8 @@ mod imp {
             }
             let within = Within { mount, boundary };
             let root = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity };
-            walk(&self.dir, Walk::Check, &within, Path::new(""), Some(root))?;
-            let bytes = walk(&self.dir, Walk::Remove, &within, Path::new(""), Some(root))?;
+            walk(&self.dir, Walk::Check, &within, Path::new(""), Some(root), None)?;
+            let bytes = walk(&self.dir, Walk::Remove, &within, Path::new(""), Some(root), None)?;
             let now = stat_at(&self.parent, &self.name)?;
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced while it was being removed; what replaced it is left alone"));
@@ -696,7 +700,7 @@ mod imp {
         /// [`Held::nested_mount`], learning which mount each directory is on from `boundary`.
         pub(crate) fn nested_mount_within(&self, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
             let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
-            nested(&self.dir, &Within { mount, boundary }, Path::new(""))
+            nested(&self.dir, &Within { mount, boundary }, Path::new(""), None)
         }
 
         /// Whether `location`, reached from the root with no link followed, still names the
@@ -771,7 +775,31 @@ mod imp {
     }
 
     pub(crate) fn nested_mount_below_within(root: &Path, below: &Path, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
-        let mut dir = open_at(None, &cstring(root.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
+        let dir = open_at(None, &cstring(root.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
+        inspect_below(dir, root, below, boundary, None)
+    }
+
+    /// Open a regular file named directly in a held directory, on that directory's mount.
+    /// Check before opening (a device or FIFO must not be read), and again as opened.
+    pub(crate) fn open_regular(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary) -> io::Result<std::fs::File> {
+        let mount = boundary.mount(dir, &fstat(dir)?)?;
+        let st = stat_at(dir, name)?;
+        if !is(&st, libc::S_IFREG) || !boundary.entry_mount(dir, name, &st)?.same(&mount) {
+            return Err(io::Error::other("expected a regular file on the same mount as the snapshot"));
+        }
+        let file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        let opened = fstat(&file)?;
+        if id(&opened) != id(&st) || !is(&opened, libc::S_IFREG) || !boundary.mount(&file, &opened)?.same(&mount) {
+            return Err(io::Error::other("the file changed while it was opened"));
+        }
+        Ok(file.into())
+    }
+
+    type Visitor<'a> = dyn FnMut(&Path, &libc::stat) -> io::Result<()> + 'a;
+
+    /// The mount check from a held root. A visitor sees the directory at `below` and
+    /// its descendants, relative to `root`, using the very stats checked by the walk.
+    pub(crate) fn inspect_below(mut dir: OwnedFd, root: &Path, below: &Path, boundary: &dyn Boundary, mut visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
         let within = Within { mount: boundary.mount(&dir, &fstat(&dir)?)?, boundary };
         let mut at = std::path::PathBuf::new();
         for part in below.components() {
@@ -799,13 +827,16 @@ mod imp {
             }
             dir = child;
         }
-        nested(&dir, &within, &at)
+        if let Some(record) = &mut visit {
+            record(&at, &fstat(&dir)?)?;
+        }
+        nested(&dir, &within, &at, visit)
     }
 
     /// The first entry under `dir` (`at` below the directory walked from) on another mount than
     /// `within`'s, or `None`.
-    fn nested(dir: &OwnedFd, within: &Within, at: &Path) -> io::Result<Option<Nested>> {
-        match walk(dir, Walk::Check, within, at, None) {
+    fn nested(dir: &OwnedFd, within: &Within, at: &Path, visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
+        match walk(dir, Walk::Check, within, at, None, visit) {
             Ok(_) => Ok(None),
             Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Nested>()) => Ok(e.into_inner().and_then(|inner| inner.downcast::<Nested>().ok()).map(|n| *n)),
             Err(e) => Err(e),
@@ -993,7 +1024,7 @@ mod imp {
     /// directory looked at, and on the walk's mount; every other entry is checked on the walk's
     /// mount as named in the directory held open (a file mounted over is not), just before it
     /// is removed. A directory is removed only while its name still is the directory emptied.
-    fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>) -> io::Result<u64> {
+    fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>, mut visit: Option<&mut Visitor<'_>>) -> io::Result<u64> {
         let entries = within.boundary.list(dir)?;
         // A mount or replacement at the name leaves an open directory unchanged.
         // Check the name after listing and before descending, on both passes.
@@ -1010,7 +1041,7 @@ mod imp {
         let mut bytes = 0;
         for name in entries {
             let st = match stat_at(dir, &name) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
             let directory = is(&st, libc::S_IFDIR);
@@ -1038,7 +1069,7 @@ mod imp {
                     return Err(refuse(&mount));
                 }
                 let named = (mode != Walk::Size).then_some(NamedDir { parent: dir, name: &name, identity: id(&opened) });
-                bytes += walk(&child, mode, within, &shown, named)?;
+                bytes += walk(&child, mode, within, &shown, named, visit.as_deref_mut())?;
                 if mode == Walk::Remove {
                     match stat_at(dir, &name) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1049,7 +1080,7 @@ mod imp {
                 }
             } else {
                 let mount = match within.boundary.entry_mount(dir, &name, &st) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
                     other => other?,
                 };
                 if !mount.same(&within.mount) {
@@ -1061,6 +1092,9 @@ mod imp {
                 if is(&st, libc::S_IFREG) {
                     bytes += u64::try_from(st.st_size).unwrap_or(0);
                 }
+            }
+            if let Some(record) = &mut visit {
+                record(&shown, &st)?;
             }
             if mode == Walk::Remove {
                 let flag = if directory { libc::AT_REMOVEDIR } else { 0 };

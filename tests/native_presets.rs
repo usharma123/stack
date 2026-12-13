@@ -87,10 +87,14 @@ fn postgres_payload(version: &str) -> Payload {
 
 /// [`postgres_payload`] without the files at `missing` (paths under the top directory).
 fn postgres_payload_without(version: &str, missing: &[&str]) -> Payload {
+    postgres_with_server(version, missing, server("postgres", &format!("postgres (PostgreSQL) {version}")))
+}
+
+fn postgres_with_server(version: &str, missing: &[&str], program: String) -> Payload {
     let top = format!("postgresql-{version}-{}", native::platform());
-    let initdb = "#!/bin/sh\n# initdb -D <dir> ...\nwhile test $# -gt 0; do case \"$1\" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done\nmkdir -p \"$dir\" && chmod 700 \"$dir\" && echo 17 >\"$dir/PG_VERSION\"\n";
+    let initdb = "#!/bin/sh\n# initdb -D <dir> ...\nif test -n \"$WARM_TRACE\"; then echo \"${NATIVE_WORK+inherited}\" >\"$WARM_TRACE\"; fi\nwhile test $# -gt 0; do case \"$1\" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done\nmkdir -p \"$dir\" && chmod 700 \"$dir\" && echo 17 >\"$dir/PG_VERSION\"\n";
     let files = vec![
-        ("bin/postgres", server("postgres", &format!("postgres (PostgreSQL) {version}")), 0o755),
+        ("bin/postgres", program, 0o755),
         ("bin/initdb", initdb.to_string(), 0o755),
         ("bin/psql", "#!/bin/sh\necho 'psql: not in this fixture' >&2\nexit 2\n".to_string(), 0o755),
         ("lib/plpgsql.so", "not a library\n".to_string(), 0o644),
@@ -160,7 +164,7 @@ impl Fixture {
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("stack.toml"), format!("{}{stack_toml}", native::lock_table())).unwrap();
         self.sandbox.write_lock(dir);
-        self.ports.compile(&["--json", "compile"], |args| self.sandbox.ok_at(dir, args)["data"].take());
+        self.ports.compile(&self.sandbox.state(), || self.sandbox.ok_at(dir, &["--json", "compile"])["data"].take());
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -317,6 +321,122 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
         assert_eq!(fs::read_to_string(cache.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
     }
     f.sandbox.assert_untouched();
+}
+
+/// A release whose version probe can be controlled from outside the sealed store entry.
+fn cached_postgres() -> (Fixture, PathBuf) {
+    use stack::pgtemplate::{self, Env, Recipe, Record};
+    let probe = r#"#!/bin/sh
+test "$1" = --version || exit 2
+echo "$PPID|$PWD|${PATH%%:*}|$LC_ALL|$LANG|$TZ|${STACK_STATE_DIR-unset}" >> "$NATIVE_WORK/probes"
+cat version || exit 1
+if test -f hold; then
+  sleep 20 &
+  echo "$$ $!" > probe.pid
+  wait "$!"
+fi
+if test -f fail; then exit 9; fi
+"#;
+    let mut tool = postgres("db", "17.12", "17");
+    tool.payload = postgres_with_server("17.12", &[], probe.into());
+    let f = Fixture::new(vec![tool], "[env]\nLANG = 'C'\nTZ = 'Pacific/Honolulu'\n[services.db]\npreset = 'postgres'\nversion = '17'\n");
+    let version = f.repo.join("version");
+    fs::write(&version, "postgres (PostgreSQL) 17.12\n").unwrap();
+    // Install the synthetic release. Its initdb cannot make a real cluster, so provide
+    // just the matching record a warm checks. A clone would also check the tree digest.
+    f.ok(&["--json", "install"]);
+    assert_eq!(fs::read_to_string(f.sandbox.work().join("probes")).unwrap().lines().count(), 1, "a cold install probes only in the helper");
+    let bin = f.sandbox.entries("postgres", "17.12")[0].join("bin");
+    let env = Env::from([
+        ("PATH".into(), bin.as_os_str().into()),
+        ("LC_ALL".into(), "C.UTF-8".into()),
+        ("LANG".into(), "C".into()),
+        ("TZ".into(), "Pacific/Honolulu".into()),
+    ]);
+    let recipe = Recipe::new(&bin.join("initdb"), &env).unwrap();
+    let dir = pgtemplate::root(&f.sandbox.state()).join(&recipe.key);
+    fs::create_dir_all(&dir).unwrap();
+    let record = Record {
+        format: pgtemplate::FORMAT.into(), recipe: recipe.text, digest: String::new(), coarse: false, newest_ms: 0,
+        install: recipe.install, install_snapshot: recipe.install_snapshot, built_at: 0, full_flush: true, boot: None,
+    };
+    fs::write(dir.join("template.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    (f, dir)
+}
+
+/// A cache hit runs the release's own version probe. Changing only what it
+/// reports must invalidate the hit, even within the same major.
+#[test]
+fn a_cached_install_probes_the_pinned_server_in_the_service_environment() {
+    let (f, dir) = cached_postgres();
+    let bin = f.sandbox.entries("postgres", "17.12")[0].join("bin");
+    let probes = f.sandbox.work().join("probes");
+    fs::write(&probes, "").unwrap();
+    let child = f.sandbox.command_at(&f.repo, &["--json", "install"])
+        .env("LC_ALL", "C").env("LANG", "POSIX").env("TZ", "UTC")
+        .stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let pid = child.id();
+    let installed = json_of(&child.wait_with_output().unwrap());
+    assert_eq!(step(&installed, "install")["detail"]["postgres_template"]["db"], json!({"status": "cached", "dir": dir}), "{installed}");
+    let seen = fs::read_to_string(&probes).unwrap();
+    let (parent, settings) = seen.split_once('|').unwrap();
+    assert_eq!(settings, format!("{}|{}|C.UTF-8|C|Pacific/Honolulu|unset\n", f.repo.display(), bin.display()));
+    // macOS can stop the whole group if install dies. A script on Linux must
+    // keep the helper for that. The real server takes the direct path on both.
+    assert_eq!(parent == pid.to_string(), cfg!(target_os = "macos"), "{seen}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let changed = f.sandbox.command_at(&f.repo, &["--json", "install"]).env("LOCALE_ARCHIVE_2_27", "/untracked").output().unwrap();
+        let changed = json_of(&changed);
+        let warm = &step(&changed, "install")["detail"]["postgres_template"]["db"];
+        assert_eq!(warm["status"], "skipped", "{changed}");
+        assert!(warm["reason"].as_str().unwrap().contains("LOCALE_ARCHIVE_2_27 is set"), "{changed}");
+    }
+    fs::write(f.repo.join("fail"), "").unwrap();
+    let failed = f.ok(&["--json", "install"]);
+    let warm = &step(&failed, "install")["detail"]["postgres_template"]["db"];
+    assert_eq!(warm["status"], "skipped", "{failed}");
+    let reason = warm["reason"].as_str().unwrap();
+    assert!(reason.contains("version probe") && reason.contains('9'), "{failed}");
+    fs::remove_file(f.repo.join("fail")).unwrap();
+    fs::write(f.repo.join("version"), format!("{}postgres (PostgreSQL) 17.12\n", " ".repeat(65536))).unwrap();
+    let truncated = f.ok(&["--json", "install"]);
+    assert_eq!(step(&truncated, "install")["detail"]["postgres_template"]["db"]["status"], "skipped", "{truncated}");
+    fs::write(f.repo.join("version"), "postgres (PostgreSQL) 17.11\n").unwrap();
+    let mismatch = f.ok(&["--json", "install"]);
+    let warm = &step(&mismatch, "install")["detail"]["postgres_template"]["db"];
+    assert_eq!(warm["status"], "skipped", "{mismatch}");
+    assert!(warm["reason"].as_str().unwrap().contains("version 17.11, but stack.lock pins 17.12"), "{mismatch}");
+    assert_eq!(mismatch["data"]["warnings"].as_array().unwrap().len(), 1);
+    assert!(dir.join("template.json").is_file());
+}
+
+#[test]
+fn a_stalled_version_probe_and_its_worker_die_with_the_install_on_a_cache_hit() {
+    let (f, dir) = cached_postgres();
+    fs::write(f.repo.join("hold"), "").unwrap();
+    let mut install = f.sandbox.command_at(&f.repo, &["--json", "install"]).spawn().unwrap();
+    let started = || {
+        let pids = fs::read_to_string(f.repo.join("probe.pid")).ok()?;
+        let (probe, worker) = pids.trim().split_once(' ')?;
+        Some((stack::procinfo::process(probe.parse().ok()?)?, stack::procinfo::process(worker.parse().ok()?)?))
+    };
+    eventually("the version probe never started", || started().is_some());
+    let (probe, worker) = started().unwrap();
+    install.kill().unwrap();
+    install.wait().unwrap();
+    eventually("the version probe or its worker outlived a killed install", || probe.current().is_none() && worker.current().is_none());
+    assert_eq!(worker.parent, probe.pid);
+    assert!(dir.join("template.json").is_file());
+}
+
+#[test]
+fn clean_exec_install_filters_the_postgres_warm_too() {
+    let f = Fixture::new(both(), &format!("{BOTH}\n[env]\nWARM_TRACE = 'warm-trace'\n"));
+    let result = f.ok(&["--json", "exec", "--clean-env", "--install", "--", "true"]);
+    assert_eq!(result["data"]["prepared"][0]["step"], "install", "{result}");
+    assert_eq!(fs::read_to_string(f.repo.join("warm-trace")).unwrap(), "\n");
 }
 
 /// A running service holds a lease on its store entry, which only its supervisor can (the

@@ -147,8 +147,8 @@ pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
 /// included: telling a Tera tag from shell text is not reliably possible (`${##}` is both), and
 /// a body Stack 0.1.x would have rewritten must never run with a different meaning. Every body
 /// this refuses either failed or was rewritten by 0.1.x, so no task that worked is broken.
-/// Temporary: kept through 0.2.0, so that upgrades from 0.1.28 meet this migration error, and
-/// removed in Stack 0.3.0, tracked in issue #69.
+/// Keep the migration error for upgrades from 0.1.28 throughout the 0.2 series.
+/// Remove it in Stack 0.3.0.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
     let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
     Err(StackError::new(

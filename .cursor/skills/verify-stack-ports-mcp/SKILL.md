@@ -1,6 +1,6 @@
 ---
 name: verify-stack-ports-mcp
-description: Model-check Stack's machine-wide port registry across checkouts (compile, compile/up --reassign-ports, pins including one configured over a port the checkout was given, the ephemeral range, down --purge, gc, checkouts out of reach or deleted, interleaved compiles) and the stdio MCP server's admission (worker and waiting bounds, the reader's bounded queue, per-checkout order, independent work, cancellation, batches, signals against admission, input ending), with Rust state machines for log cursors (file generations, recycled inodes), --follow and CLI parsing. Use when changing src/ports.rs, src/project.rs port requests, up's port check or --reassign-ports, src/mcp/server.rs, src/logs.rs, src/supervisor.rs log reading, or src/main.rs's run and --project parsing.
+description: Model-check Stack's port registry across checkouts sharing a state directory (compile, compile/up --reassign-ports, pins including one configured over a port the checkout was given, the ephemeral range, down --purge, gc, checkouts out of reach or deleted, interleaved compiles) and the stdio MCP server's admission (worker and waiting bounds, the reader's bounded queue, per-checkout order, independent work, cancellation, batches, signals against admission, input ending), with Rust state machines for log cursors (file generations, recycled inodes), --follow and CLI parsing. Use when changing src/ports.rs, src/project.rs port requests, up's port check or --reassign-ports, src/mcp/server.rs, src/logs.rs, src/supervisor.rs log reading, or src/main.rs's run and --project parsing.
 ---
 
 From the repository root, run `.cursor/skills/verify-stack-ports-mcp/check.sh`, or `verification/check.sh ports-mcp`. It needs bash, Java 11+, git, curl, sha256sum or shasum, and Cargo. The runner downloads the TLA+ v1.7.4 jar to `target/verification/tla2tools.jar` and checks its SHA-256 on every run, a cached copy included. It checks `PortAndMcpContract.tla` under every config in `expected.tsv`, then runs the Rust tests in `rust-tests.txt`. The list names library tests by path, integration tests as `tests/<crate>.rs <name>`, the binary's own as `src/main.rs <name>`. Set `VERIFY_SKIP_RUST=1` to check the model only, `CARGO="cargo +1.93.1"` to choose the toolchain and `CARGO_BUILD_JOBS` to bound the build. Evidence (each TLC log, `summary.tsv`, `rust.log`, `source.log`) stays under the printed `target/verification/ports-mcp.*` directory. Read every TLC result, a pass or a counterexample, with pstack `/statechart`.
@@ -51,6 +51,12 @@ registry. That check places the unchanged plan before or after a concurrent repl
 A stale plan gets one retry from a new snapshot, then starts over under the lock.
 A proposed change goes directly to the locked path.
 Reports use `lookup` and `all` without taking the lock.
+
+Each service in the port model stands for one reservation. Rust tests also cover a preset
+with several reservations. The supervisor tracks one process by its primary port, while
+each additional port has its own `<service>.<role>` key for conflict reporting and recovery.
+The tests check that changing a role's port invalidates the old launch and that recovery
+keeps a running prerequisite when the affected service has yet to start.
 
 Rust tests pause a reader while a writer commits, then check that the reader uses the
 replacement. Another test starts two writers from the same snapshot. The model covers

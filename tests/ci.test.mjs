@@ -17,7 +17,7 @@
 // other change fails until the same change is made here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -455,7 +455,7 @@ const linux = platform => platform.startsWith('linux-');
 // so the test's diff shows the same change as the workflow's.
 const script = (...lines) => `${lines.join('\n')}\n`;
 const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
-const SETUP_NODE_ACTION = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1';
+const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce';
 const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
 // Test and debug builds keep line tables only; never set for the release builds.
@@ -549,7 +549,22 @@ const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { S
 ) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
 // The steps only Linux legs run; every leg runs every other step of its job.
 const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: TEST_DEBUG, run: 'cargo +1.93.1 test --locked --no-run --test linux_namespaces' };
-const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES];
+const PREPARE_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 5, run: script(
+  'case "$(uname -m)" in',
+  '  x86_64) arch=x86_64 sha=53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4 ;;',
+  '  aarch64) arch=aarch64 sha=6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf ;;',
+  '  *) exit 1 ;;',
+  'esac',
+  'scripts/ci/fetch-verified.sh "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-$arch-unknown-linux-gnu.tar.gz" "$sha" "$RUNNER_TEMP/pg18.tgz"',
+  'mkdir "$RUNNER_TEMP/pg18"',
+  'tar -xzf "$RUNNER_TEMP/pg18.tgz" --strip-components=1 -C "$RUNNER_TEMP/pg18"',
+) };
+const TEST_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_PGTEMPLATE: '1', STACK_TEST_PG_BIN: '${{ runner.temp }}/pg18/bin', ...TEST_DEBUG }, run: script(
+  'set -o pipefail',
+  'cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"',
+  `grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"`,
+) };
+const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES, PREPARE_PG18, TEST_PG18];
 // darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
 const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
@@ -628,15 +643,26 @@ const STEPS = {
       'echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"',
       'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle',
     ) },
+    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_M1: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
+      'set -o pipefail',
+      'scripts/ci/prepare-m1.sh',
+      'cargo +1.93.1 test --locked --no-run --test security_m1',
+      'cargo +1.93.1 test --locked --test security_m1 -- --nocapture --test-threads=2 2>&1 | tee "$RUNNER_TEMP/security-m1.log"',
+      "grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8' \"$RUNNER_TEMP/security-m1.log\"",
+    ) },
     COMPILE_NAMESPACES,
-    { 'timeout-minutes': 15, env: TEST_DEBUG, run: script(
+    PREPARE_PG18,
+    { 'timeout-minutes': 15, env: { STACK_REQUIRE_PGTEMPLATE: '1', ...TEST_DEBUG }, run: script(
       'pg_bin=$(echo "$STACK_TEST_RELEASES"/postgres/17.*/bin)',
       'valkey_bin=$(echo "$STACK_TEST_RELEASES"/valkey/8.*/bin)',
-      'test -x "$pg_bin/postgres" && test -x "$valkey_bin/redis-server"',
+      'test -x "$pg_bin/postgres"',
+      'test -x "$valkey_bin/redis-server"',
       'set -o pipefail',
       'STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"',
       `if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi`,
+      `grep -Fq 'pgtemplate: PostgreSQL 17 clone and restart verified' "$RUNNER_TEMP/lib-tests.log"`,
     ) },
+    TEST_PG18,
     { 'timeout-minutes': 15, env: { STACK_REQUIRE_WORKTREE_ISOLATION: '1', ...TEST_DEBUG }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' },
     { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
     { 'timeout-minutes': 10, env: { STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
@@ -1092,6 +1118,55 @@ test('each services job proves the packaged binary works before installing Rust'
     const installed = index('scripts/ci/service-releases.sh dist-bin/stack');
     assert.ok(installed < index('STACK_TEST_PG_BIN='));
     assert.ok(installed < index('--test worktree_isolation -- --nocapture'));
+  }
+});
+
+test('Services needs a successful library run and a verified clone on the requested PostgreSQL major', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-pg-ci-'));
+  try {
+    for (const binary of ['postgres/17.1/bin/postgres', 'valkey/8.1.1/bin/redis-server']) {
+      mkdirSync(path.dirname(path.join(dir, binary)), { recursive: true });
+      writeFileSync(path.join(dir, binary), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+    const steps = validate.jobs['services-linux-x64'].steps;
+    const proof = major => `pgtemplate: PostgreSQL ${major} clone and restart verified`;
+    for (const major of [17, 18]) {
+      const step = steps.find(s => s.run?.includes(proof(major)));
+      const run = (output, code = 0) => {
+        const result = spawnSync('/bin/bash', ['-ec', `
+          cargo() { echo "$OUTPUT"; return "$CODE"; }
+          ${step.run}
+        `], {
+          env: { ...step.env, PATH: '/usr/bin:/bin', RUNNER_TEMP: dir, STACK_TEST_RELEASES: dir, OUTPUT: output, CODE: String(code) },
+          timeout: 10000, killSignal: 'SIGKILL', encoding: 'utf8',
+        });
+        assert.ifError(result.error);
+        return result.status;
+      };
+      assert.equal(run(proof(major)), 0);
+      assert.notEqual(run('test result: ok. 0 passed'), 0);
+      assert.notEqual(run(proof(major === 17 ? 18 : 17)), 0);
+      assert.notEqual(run(proof(major), 101), 0, 'tee must preserve Cargo failure');
+      if (major === 17) assert.notEqual(run(`${proof(major)}\nskipping: no redis-server`), 0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('packaged M1 is required after service installation on both Linux musl legs and macOS arm64', () => {
+  for (const platform of ['linux-x64', 'linux-arm64', 'darwin-arm64']) {
+    const steps = validate.jobs[`services-${platform}`].steps;
+    const installed = steps.findIndex(s => s.run?.includes('scripts/ci/service-releases.sh dist-bin/stack'));
+    const m1 = steps.findIndex(s => s.run?.includes('--test security_m1 --'));
+    assert.ok(installed >= 0 && installed < m1, platform);
+    const gate = steps[m1];
+    assert.equal(gate.if, undefined);
+    assert.equal(gate['continue-on-error'], undefined);
+    assert.equal(gate.env.STACK_TEST_BINARY, '${{ github.workspace }}/dist-bin/stack');
+    assert.equal(gate.env.STACK_REQUIRE_M1, '1');
+    assert.match(gate.run, /^scripts\/ci\/prepare-m1\.sh$/m);
+    assert.match(gate.run, /grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8'/);
   }
 });
 

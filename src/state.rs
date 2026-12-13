@@ -10,17 +10,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Resolve a relative setting once, before the supervisor changes directory to
+/// `/` and a preset changes directory again to open its own data.
 pub fn default_state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STACK_STATE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join("stack");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local").join("state").join("stack")
+    let dir = if let Some(dir) = std::env::var_os("STACK_STATE_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(dir).join("stack")
+    } else {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        home.join(".local/state/stack")
+    };
+    std::path::absolute(&dir).unwrap_or(dir)
 }
 
 pub fn now() -> u64 {

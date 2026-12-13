@@ -1,7 +1,7 @@
 # Recorded upstream responses for the resolver tests (see src/runtime/resolve/tests.rs).
 # `get` bodies are files next to this one, trimmed to the lines the tests need plus decoys.
-# `size` is the Content-Length a HEAD request returned. `digest` entries are synthetic: they
-# stand in for downloading and hashing artifacts that publish no checksum.
+# `size` is the Content-Length a HEAD request returned. `digest` entries record downloaded files
+# (synthetic values for pnpm) for releases that have no separate checksum file.
 
 [get]
 "https://binaries.cockroachdb.com/cockroach-v25.4.16.darwin-11.0-arm64.tgz.sha256sum" = "cockroach/cockroach-v25.4.16.darwin-11.0-arm64.tgz.sha256sum"
@@ -17,6 +17,7 @@
 "https://github.com/nats-io/nats-server.git/info/refs?service=git-upload-pack" = "nats-server/info-refs.txt"
 "https://github.com/nats-io/nats-server/releases/download/v2.15.3/SHA256SUMS" = "nats-server/v2.15.3/SHA256SUMS"
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/SHASUMS256.txt" = "bun/bun-v1.4.5/SHASUMS256.txt"
+"https://github.com/temporalio/cli/releases/download/v1.10.2/checksums.txt" = "temporal/v1.10.2/checksums.txt"
 "https://github.com/usharma123/stack-binaries.git/info/refs?service=git-upload-pack" = "stack-binaries/info-refs.txt"
 "https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz.sha256" = "stack-binaries/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz.sha256"
 "https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-x64.tar.gz.sha256" = "stack-binaries/postgres-17.12/postgresql-17.12-linux-x64.tar.gz.sha256"
@@ -60,6 +61,10 @@
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-aarch64.zip" = 51133631
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip" = 51336091
 "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip" = 51336055
+"https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_darwin_amd64.tar.gz" = 39329817
+"https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_darwin_arm64.tar.gz" = 36976756
+"https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_amd64.tar.gz" = 38469468
+"https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_arm64.tar.gz" = 35193124
 "https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-arm64.tar.gz" = 33019613
 "https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-linux-x64.tar.gz" = 32942947
 "https://github.com/usharma123/stack-binaries/releases/download/postgres-17.12/postgresql-17.12-macos-arm64.tar.gz" = 28679536
@@ -87,11 +92,27 @@
 
 [location]
 "https://github.com/astral-sh/uv/releases/latest" = "https://github.com/astral-sh/uv/releases/tag/0.13.13"
+"https://github.com/axllent/mailpit/releases/latest" = "https://github.com/axllent/mailpit/releases/tag/v1.35.0"
+"https://github.com/meilisearch/meilisearch/releases/latest" = "https://github.com/meilisearch/meilisearch/releases/tag/v1.60.1"
+"https://github.com/qdrant/qdrant/releases/latest" = "https://github.com/qdrant/qdrant/releases/tag/v1.20.3"
+"https://github.com/temporalio/cli/releases/latest" = "https://github.com/temporalio/cli/releases/tag/v1.10.2"
 
 [digest]
+"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-amd64.tar.gz" = { sha256 = "a0d94ea13e8aefa3981dfd3a73fbdb49891d9b43e4e40b42b610b96a91ad8509", size = 11280280 }
+"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-arm64.tar.gz" = { sha256 = "fe06e41ba3d4d91687377236a05c3d11adc2736c7576d52fb0debcc9dedc1b76", size = 10536590 }
+"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-linux-amd64.tar.gz" = { sha256 = "5e1aa072d22fbd7a171a1cd55ae98ae6b9f237dee90ad9c9779c48e11674f130", size = 11284043 }
+"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-linux-arm64.tar.gz" = { sha256 = "506ae5fe69ccbc01b6c55fa346b9ee5da5b2c7a88d544619907c9133dcc37f6a", size = 10305672 }
+"https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-aarch64" = { sha256 = "c5a527e4b6eef3e1e31d557439388669711a4443f978899349cb50d8a47772a1", size = 349433272 }
+"https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-linux-amd64" = { sha256 = "26c0be1309175050ce9b4d86b0f7653575af77595c1c4504a9892c1d1ecf7a27", size = 355871784 }
+"https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-macos-amd64" = { sha256 = "cb73fb03d2ccb913f0ca4ca5f2c0fe4afbd46666cd4f8d578511caf4a8265c2d", size = 349802152 }
+"https://github.com/meilisearch/meilisearch/releases/download/v1.60.1/meilisearch-macos-apple-silicon" = { sha256 = "e800373fab30225177a40a86196d9ec00cce4009f9c83207d4a735eec1c49c6a", size = 347158928 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-arm64" = { sha256 = "0828a948a6e6599f83ff78919a0acefa5bf3923156d532ff1e6e0f9c15bac73b", size = 60000016 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-linux-x64" = { sha256 = "998e9bead32b3c00591f3239bc25827f39f1b97c7cc090ca0487bf682ffc0f9f", size = 60000014 }
 "https://github.com/pnpm/pnpm/releases/download/v10.34.9/pnpm-macos-arm64" = { sha256 = "98282e4542c80a70a60ffaa505a527103d755038820cfa406d5c909d904e1a37", size = 60000016 }
 "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-darwin-arm64.tar.gz" = { sha256 = "85ddee262558648fae29ab0d229ce7b150c6bf9f3a163c4b8ee6c7b7f1efba73", size = 60000024 }
 "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz" = { sha256 = "93688a181779fa5085f95e4c328771faaa7a88659a4c3cdc2ab9389a9ee174a7", size = 60000023 }
 "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-x64.tar.gz" = { sha256 = "3d413e7af6a37626822ba5e23aff8b41dafae20f87b2ab3fbb2856de9bbb17f9", size = 60000021 }
+"https://github.com/qdrant/qdrant/releases/download/v1.20.3/qdrant-aarch64-apple-darwin.tar.gz" = { sha256 = "aa68b0cfeb32a042b12af06de72f30c550e3407c851156693b0edd64b9db9729", size = 29865233 }
+"https://github.com/qdrant/qdrant/releases/download/v1.20.3/qdrant-aarch64-unknown-linux-musl.tar.gz" = { sha256 = "d6e2c5b7f2bd4a35a9aca8ca810bb22cae4a1eee4038cb92b458cac346c4bf41", size = 32292006 }
+"https://github.com/qdrant/qdrant/releases/download/v1.20.3/qdrant-x86_64-apple-darwin.tar.gz" = { sha256 = "e8d1f84d8791e5e08b5920a1a968924dda3add6d3391ed84b22e905197faad73", size = 33542560 }
+"https://github.com/qdrant/qdrant/releases/download/v1.20.3/qdrant-x86_64-unknown-linux-musl.tar.gz" = { sha256 = "3d0dc4b50492afa37fb4657a605211e86c8e4c9ba53f31161f72ed5c60fc24a2", size = 35530362 }

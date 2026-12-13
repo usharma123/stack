@@ -1,15 +1,12 @@
 #![cfg(unix)]
-//! `stack doctor` and MCP `stack_doctor` on Stack's own runtime: no
-//! provider check, a native compile, and fnox checked in the store. Every command runs with a
-//! failing sentinel for each program of the provider Stack 0.1.x ran first on PATH, which logs
-//! any run; no test may leave a log or any of that provider's files (see `support/retired.rs`). Artifacts come from a loopback HTTP fixture. Each case
-//! runs on the CLI and over MCP, which must give the same payload.
+//! `stack doctor` and MCP `stack_doctor` check pinned releases in the store. Artifacts come
+//! from loopback. Failing sentinels for the retired programs come first on PATH and log any
+//! invocation. No test may leave a log or any of the old provider's files.
 
-#[path = "support/retired.rs"]
-mod retired;
-#[path = "support/tree.rs"]
-mod tree;
+#[path = "support/native.rs"]
+mod native;
 
+use native::{retired, tree, Payload, Sandbox, Tool};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -259,6 +256,100 @@ fn assert_native(payload: &Value) {
 }
 
 #[test]
+fn doctor_finds_changed_tools_and_presets_without_installing_or_running_them() {
+    let script = "#!/bin/sh\necho 1 >> \"$NATIVE_WORK/ran\"\n";
+    let sandbox = Sandbox::serving(vec![
+        Tool::artifact("demo", "1.0.0", Payload::tar_gz("demo", script)),
+        // A service name can coincide with the tool that has its own check.
+        Tool::service("fnox", "nats-server", "2.11.0", Payload::tar_gz("nats-server", script)),
+    ]);
+    let app = sandbox.work().join("app");
+    fs::create_dir(&app).unwrap();
+    let manifest = format!("{}[tools]\n{}\n[services.fnox]\npreset = 'nats'\n", native::lock_table(), sandbox.declarations());
+    fs::write(app.join("stack.toml"), manifest).unwrap();
+    sandbox.write_lock(&app);
+    sandbox.ok_at(&app, &["--json", "doctor"]);
+    assert_eq!(sandbox.served(), 0);
+    assert!(!sandbox.data().join("store").exists());
+    sandbox.ok_at(&app, &["--json", "install"]);
+    let healthy = sandbox.ok_at(&app, &["--json", "doctor"]);
+    assert_eq!(checks(&healthy).iter().filter(|c| c["name"] == "store").count(), 2, "{healthy}");
+
+    // Same size, permissions and receipt. Only a full comparison with the manifest can tell.
+    for tool in sandbox.tools() {
+        let file = sandbox.entries(&tool.name, &tool.version)[0].join("bin").join(&tool.name);
+        let mode = fs::metadata(&file).unwrap().permissions();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&file, script.replace("echo 1", "echo 2")).unwrap();
+        fs::set_permissions(&file, mode).unwrap();
+    }
+    let cli = sandbox.error_at(&app, &["--json", "doctor"]);
+    let mcp = sandbox.mcp(&app, &[("stack_doctor", json!({}))]).remove(0);
+    assert_eq!(cli["code"], "doctor_failed", "{cli}");
+    assert_eq!(cli, mcp["error"]);
+    let failed: Vec<_> = cli["details"].as_array().unwrap().iter().filter(|c| c["ok"] == false).collect();
+    assert_eq!(failed.len(), 2, "{cli}");
+    for tool in sandbox.tools() {
+        let changed = format!("bin/{} was changed", tool.name);
+        let check = failed.iter().find(|c| c["detail"].as_str().unwrap().contains(&changed)).unwrap_or_else(|| panic!("{cli}"));
+        assert_eq!(check["name"], "store", "{check}");
+        assert!(check["hint"].as_str().unwrap().contains("stack install"), "{check}");
+    }
+
+    // A second project uses only local tools, even though it shares this damaged store.
+    let other = sandbox.work().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("stack.toml"), "[tools]\nsh = 'system'\ndemo = 'path:.'\n").unwrap();
+    sandbox.ok_at(&other, &["--json", "compile"]);
+    let local = sandbox.ok_at(&other, &["--json", "doctor"]);
+    assert!(checks(&local).iter().all(|c| c["name"] != "store"), "{local}");
+    assert!(!sandbox.work().join("ran").exists());
+    assert_eq!(sandbox.served(), 2, "only install downloads the two entries");
+    sandbox.assert_untouched();
+}
+
+#[test]
+fn doctor_checks_a_store_entry_shared_by_two_services_once() {
+    let server = |name| Tool::service(name, "nats-server", "2.11.0", Payload::tar_gz("nats-server", "#!/bin/sh\nexit 1\n"));
+    let sandbox = Sandbox::serving(vec![server("one"), server("two")]);
+    let app = sandbox.work().join("app");
+    fs::create_dir(&app).unwrap();
+    let manifest = format!("{}[services.one]\npreset = 'nats'\n[services.two]\npreset = 'nats'\n", native::lock_table());
+    fs::write(app.join("stack.toml"), manifest).unwrap();
+    sandbox.write_lock(&app);
+    sandbox.ok_at(&app, &["--json", "install"]);
+    let report = sandbox.ok_at(&app, &["--json", "doctor"]);
+    assert_eq!(checks(&report).iter().filter(|c| c["name"] == "store").count(), 1, "{report}");
+    assert!(check(&report, "store")["detail"].as_str().unwrap().contains("nats-server 2.11.0"), "{report}");
+    assert_eq!(sandbox.served(), 1);
+    sandbox.assert_untouched();
+}
+
+#[test]
+fn doctor_distinguishes_an_uninstalled_release_from_one_without_a_host_build() {
+    let sandbox = Sandbox::serving(vec![Tool::catalog("jq", "1.8.2", Payload::raw("jq", "#!/bin/sh\nexit 1\n"))]);
+    let app = sandbox.work().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("stack.toml"), "[lock]\nplatforms = ['current']\n[tools]\njq = '1.8.2'\n").unwrap();
+    let host = native::platform();
+    let lock = app.join("stack.lock");
+    fs::write(&lock, sandbox.lock_covering(&[&host], &[])).unwrap();
+    let cold = sandbox.ok_at(&app, &["--json", "doctor"]);
+    fs::write(&lock, sandbox.lock_covering(&[&host], &[("jq", &host)])).unwrap();
+    let missing = sandbox.error_at(&app, &["--json", "doctor"]);
+    assert_eq!(missing["code"], "doctor_failed", "{missing}");
+    let mcp = sandbox.mcp(&app, &[("stack_doctor", json!({}))]).remove(0);
+    assert_eq!(missing, mcp["error"]);
+    let detail = check(&mcp, "store");
+    assert_eq!(detail["ok"], false, "{detail}");
+    assert!(detail["detail"].as_str().unwrap().contains(&host), "{detail}");
+    assert!(check(&cold, "store")["detail"].as_str().unwrap().contains("not installed"), "{cold}");
+    assert_eq!(sandbox.served(), 0);
+    assert!(!sandbox.data().join("store").exists());
+    sandbox.assert_untouched();
+}
+
+#[test]
 fn without_a_lock_fnox_is_not_locked_yet() {
     let f = Fixture::new(&["DEPLOY_KEY"]);
     fs::remove_file(f.app().join("stack.lock")).unwrap();
@@ -352,6 +443,7 @@ fn a_changed_file_in_the_store_entry_fails_the_check_and_nothing_from_it_runs() 
     let (payload, text) = f.doctor();
     assert_eq!(payload["error"]["code"], "doctor_failed", "{text}");
     assert_native(&payload);
+    assert!(checks(&payload).iter().all(|c| c["name"] != "store"), "fnox has its own check: {payload}");
     let fnox = check(&payload, "fnox");
     assert_eq!(fnox["ok"], false, "{fnox}");
     let detail = fnox["detail"].as_str().unwrap();
@@ -418,4 +510,23 @@ fn an_error_kind_stack_does_not_recognise_is_never_echoed() {
         }
     }
     f.assert_untouched();
+}
+
+#[test]
+fn clean_fnox_uses_project_env_for_both_calls_and_drops_the_ambient_profile() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    let manifest = f.app().join("stack.toml");
+    let mut project = fs::read_to_string(&manifest).unwrap();
+    project.push_str("\n[env]\nREVIEW_FIXTURE = '{{project_root}}/..'\n");
+    fs::write(manifest, project).unwrap();
+    f.ok(&["--json", "install"]);
+    let output = f.command(&["--json", "exec", "--clean-env", "--secret", "DEPLOY_KEY", "--", "sh", "-c",
+        r#"test -z "$FNOX_PROFILE" && test -n "$DEPLOY_KEY" && printf %s "$DEPLOY_KEY""#])
+        .env("FNOX_PROFILE", "stack-test-canary")
+        .env_remove("REVIEW_FIXTURE")
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let runs = f.fnox_runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(json_of(&output)["data"]["stdout"], "[redacted:DEPLOY_KEY]");
 }

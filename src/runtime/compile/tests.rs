@@ -846,6 +846,38 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
 }
 
 #[test]
+fn a_task_or_service_cannot_claim_any_preset_export_as_a_secret() {
+    let offline = Recorded::offline();
+    for preset in Preset::ALL {
+        // Ask the command environment for the names, including any auxiliary ports. The
+        // service name must not accidentally protect the preset's own names.
+        let ports = preset.roles().iter().enumerate()
+            .map(|(i, (role, _))| (format!("my-service.{role}"), 24001 + i as u16)).collect();
+        let keys: Vec<_> = crate::runtime::env::service_urls("my-service", Some(preset.name()), 24000, &ports)
+            .into_iter().map(|(key, _)| key).collect();
+        for (kind, grant) in [
+            ("task", "[tasks.deploy]\nrun = 'true'\nservices = []"),
+            ("service", "[services.deploy]\nrun = 'true'"),
+        ] {
+            let c = Checkout::new(&format!(
+                "[services.my-service]\npreset = '{}'\n{grant}\nsecrets = {keys:?}\n", preset.name()
+            ));
+            let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "invalid_secret", "{preset:?}: {e:?}");
+            assert_eq!(e.details.len(), keys.len(), "{preset:?}: {e:?}");
+            for (detail, key) in e.details.iter().zip(&keys) {
+                assert_eq!(detail["key"], *key, "{preset:?}: {detail}");
+                assert_eq!(detail["operation"], "declare");
+                assert_eq!(detail[kind], "deploy");
+                assert!(detail["reason"].as_str().unwrap().starts_with("protected:"), "{detail}");
+            }
+            assert!(!c.root.join(LOCK_FILE).exists());
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
 fn a_preset_version_is_checked_alike_by_every_mode() {
     let offline = Recorded::offline();
     for (preset, bad, good) in [("postgres", "prefix:17", "17"), ("postgres", "18beta1", "17"), ("postgres", "17.12.1", "17"), ("nats", "ref:main", "2.15"), ("redis", "8.1.12", "8")] {
@@ -862,6 +894,53 @@ fn a_preset_version_is_checked_alike_by_every_mode() {
         fs::write(c.root.join("stack.toml"), manifest(bad)).unwrap();
         for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
             assert_eq!(c.run(mode, write, &offline, &linux()).unwrap_err().code, "version_unavailable", "{preset} {bad:?} {mode:?}");
+        }
+    }
+    assert!(offline.log.borrow().is_empty());
+}
+
+#[test]
+fn an_aliased_postgres_with_setup_still_lacks_pgvector() {
+    let c = Checkout::new("[services.db]\npreset = 'postgres'\nversion = '17'\nsetup = 'true'\n");
+    fs::write(c.root.join("compose.yaml"), "services:\n  db: {image: pgvector/pgvector:0.8.1-pg17, environment: {POSTGRES_DB: test}}\n").unwrap();
+    let report = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
+    let issues = crate::init::conflicts(&c.root, &report);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("services.db") && issues[0].contains("lacks the pgvector extension"));
+    let c = Checkout::new("[services.db]\npreset = 'pgvector'\n");
+    let e = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
+    assert_eq!(e.code, "unlocked_service");
+    assert!(e.effective_hint().unwrap().contains("custom service"));
+    assert!(!c.root.join(LOCK_FILE).exists());
+}
+
+#[test]
+fn mailpit_rejects_unsupported_requests_and_pins_before_any_download() {
+    let offline = Recorded::offline();
+    for version in ["1.26", "1.27.5", "v1.27.5", "1.27.5-rc.1"] {
+        let c = Checkout::new(&format!("[tools]\njq = '1.8.2'\n[services.inbox]\npreset = 'mailpit'\nversion = '{version}'\n"));
+        c.write_lock("version = 4\n");
+        for mode in [Mode::UseLock, Mode::Update, Mode::Frozen] {
+            let e = c.run(mode, false, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "version_unavailable", "{e:?}");
+            assert!(e.message.contains("services.inbox") && e.message.contains("1.27.6"), "{e}");
+        }
+    }
+
+    let c = Checkout::new("[services.inbox]\npreset = 'mailpit'\n");
+    let fresh = Recorded::load();
+    c.run(Mode::UseLock, true, &fresh, &linux()).unwrap();
+    let lock = c.lock();
+    c.run(Mode::Frozen, false, &offline, &linux()).unwrap();
+    for version in ["1.27.5", "v1.27.5", "1.27.5-rc.1", "1.28"] {
+        let old = format!("version = 3\n[[service]]\nname = 'inbox'\ntool = 'mailpit'\nrequested = 'latest'\nresolved = '{version}'\n");
+        for stale in [lock.replace("1.35.0", version), old] {
+            c.write_lock(&stale);
+            let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+            assert!(e.message.contains("1.27.6") && e.effective_hint().unwrap().contains("stack compile --update"), "{e:?}");
+            assert_eq!(c.lock(), stale);
+            c.run(Mode::Update, true, &fresh, &linux()).unwrap();
+            assert_eq!(c.lock(), lock);
         }
     }
     assert!(offline.log.borrow().is_empty());

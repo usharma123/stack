@@ -307,15 +307,15 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
 /// Lines for people, prefixed with the service when several are shown. Fails when stdout
 /// does, such as a pipe whose reader is gone.
 pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    for line in lines {
-        match width {
-            Some(w) => writeln!(out, "{service:<w$} | {line}")?,
-            None => writeln!(out, "{line}")?,
+    crate::out::with_stdout(|out| {
+        for line in lines {
+            match width {
+                Some(w) => writeln!(out, "{service:<w$} | {line}")?,
+                None => writeln!(out, "{line}")?,
+            }
         }
-    }
-    out.flush()
+        out.flush()
+    })
 }
 
 /// Lines of `cur` written after the ones `prev` ended with. Both are windows of one output, and
@@ -349,21 +349,25 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     // Where each service's log was read to.
     let mut pos: IndexMap<String, LogPos> = IndexMap::new();
     let mut from = crate::state::now();
-    for name in &names {
-        let report = match session::logs_since(ctx, name, MAX_LINES, q.since_start, q.since()) {
-            Ok(r) => Some(r),
+    for (index, name) in names.iter().enumerate() {
+        let (report, project) = match session::logs_since_with_project(ctx, name, MAX_LINES, q.since_start, q.since()) {
+            Ok(r) => r,
             Err(e) if e.code == "logs_failed" && names.len() > 1 => {
-                eprintln!("# {name}: {}", e.message);
-                None
+                crate::diagnostic!("# {name}: {}", e.message);
+                continue;
             }
             Err(e) => return Err(e),
         };
-        let raw = report.as_ref().map(|r| r.lines.clone()).unwrap_or_default();
-        let shown: Vec<String> = raw.iter().filter(|l| q.matches(l)).cloned().collect();
+        let shown: Vec<String> = report.lines.into_iter().filter(|l| q.matches(l)).collect();
         if print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]).is_err() {
+            // Preserve the normal order of output and errors. Once stdout is gone,
+            // validate the rest against this project without opening any more logs.
+            for other in &names[index + 1..] {
+                session::check_service(&project, other)?;
+            }
             return Ok(());
         }
-        if let Some(p) = report.and_then(|r| r.pos) {
+        if let Some(p) = report.pos {
             pos.insert(name.clone(), p);
         }
     }
@@ -374,7 +378,7 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
             // Every line since the last read, in as many reads as a burst takes.
             while let Ok(step) = poll(&dir, name, pos.get(name).copied(), from * 1000) {
                 if let Some(gap) = step.gap {
-                    eprintln!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
+                    crate::diagnostic!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
                 }
                 let fresh: Vec<String> = step.lines.into_iter().filter(|l| q.matches(l)).collect();
                 if print_lines(name, width, &fresh).is_err() {

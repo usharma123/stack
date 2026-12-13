@@ -148,6 +148,50 @@ pub fn in_group(group: u32) -> Vec<Process> {
     imp::pids().into_iter().filter(|pid| *pid != me).filter_map(process).filter(|p| p.group == group).collect()
 }
 
+/// Keep the readiness probe groups that still have a live member. Their leaders have
+/// been reaped, so this is observation only. A partial listing cannot prove a group empty.
+/// Check group membership before reading status, and scan once for the whole batch.
+pub(crate) fn retain_probe_groups(groups: &mut Vec<u32>) -> Result<(), String> {
+    let (pids, mut incomplete) = imp::try_pids_verified()?;
+    let wanted: std::collections::HashSet<u32> = groups.iter().copied().collect();
+    let mut live = std::collections::HashSet::new();
+    for pid in pids.into_iter().filter(|&pid| pid > 1) {
+        // SAFETY: getpgid only reads the group of a listed process.
+        let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+        if group < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                incomplete.get_or_insert_with(|| format!("cannot read the group of process {pid} ({err})"));
+            }
+            continue;
+        }
+        let group = group as u32;
+        if !wanted.contains(&group) || live.contains(&group) {
+            continue;
+        }
+        // A name in /proc can end mid-character. Only the ASCII fields after it matter.
+        #[cfg(target_os = "linux")]
+        let dead = std::fs::read(format!("/proc/{pid}/stat")).ok().and_then(|stat| parse_linux_stat_is_dead_zombie(&String::from_utf8_lossy(&stat)));
+        #[cfg(not(target_os = "linux"))]
+        let dead = imp::zombie(pid);
+        match dead {
+            Some(false) => {
+                live.insert(group);
+            }
+            Some(true) => {}
+            None => {
+                incomplete.get_or_insert_with(|| format!("cannot verify whether process {pid} exited"));
+            }
+        }
+    }
+    if let Some(why) = incomplete {
+        // Retry while a member is known live, even with an incomplete listing.
+        return if live.is_empty() { Err(why) } else { Ok(()) };
+    }
+    groups.retain(|group| live.contains(group));
+    Ok(())
+}
+
 fn classify_getsid_result(pid: u32, rc: libc::pid_t, last_error: impl FnOnce() -> std::io::Error) -> Result<Option<u32>, String> {
     if rc > 0 {
         return Ok(u32::try_from(rc).ok());
@@ -275,6 +319,9 @@ fn scan_session_with(
     Ok(scan)
 }
 
+#[cfg(target_os = "linux")]
+mod linux_session;
+
 /// Every live process seen in `session` (other than this one), bounded by `deadline` when
 /// given. A zombie is no process. Returns `Err` when the process table cannot be read or does
 /// not match this PID namespace, or `deadline` elapsed. When `/proc` matches this PID namespace
@@ -285,18 +332,26 @@ pub fn in_session_before(session: u32, deadline: Option<std::time::Instant>) -> 
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err("cleanup budget elapsed before session enumeration".into());
     }
-    let (pids, initial_incomplete) = imp::try_pids_verified()?;
-    scan_session_with(
-        session,
-        std::process::id(),
-        pids,
-        initial_incomplete,
-        || deadline.is_some_and(|d| std::time::Instant::now() >= d),
-        session_lookup,
-        process,
-        imp::zombie,
-        liveness,
-    )
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    #[cfg(target_os = "linux")]
+    {
+        linux_session::scan(session, expired)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (pids, initial_incomplete) = imp::try_pids_verified()?;
+        scan_session_with(
+            session,
+            std::process::id(),
+            pids,
+            initial_incomplete,
+            expired,
+            session_lookup,
+            process,
+            imp::zombie,
+            liveness,
+        )
+    }
 }
 
 /// [`in_session_before`] without an enumeration deadline.
@@ -340,6 +395,10 @@ pub enum Liveness {
 /// any other failure is [`Liveness::Unknown`]. Unlike [`crate::state::pid_alive`], which answers
 /// whether this process may signal it, a process of another user counts as running.
 pub fn liveness(pid: u32) -> Liveness {
+    liveness_with(pid, imp::zombie)
+}
+
+fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness {
     // 0 and values that wrap negative would address process groups: no process has them.
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Liveness::Gone;
@@ -356,7 +415,7 @@ pub fn liveness(pid: u32) -> Liveness {
     }
     // The kernel still has it; a zombie has exited all the same. A status that cannot be read
     // leaves it running.
-    if imp::zombie(pid) == Some(true) {
+    if zombie(pid) == Some(true) {
         Liveness::Gone
     } else {
         Liveness::Running
@@ -733,49 +792,11 @@ mod imp {
         super::verify_proc_namespace_fields(&stat, &status, std::process::id(), pid_namespace().is_some())
     }
 
-    /// Check `/proc/self/mountinfo` for visibility restrictions (`hidepid`, non-root mount),
-    /// matching the opened `/proc` directory's mount ID from `/proc/self/fdinfo/<fd>`.
-    fn check_proc_mountinfo() -> Option<String> {
-        use std::os::fd::AsRawFd;
-        let proc_dir = match std::fs::File::open("/proc") {
-            Ok(dir) => dir,
-            Err(e) => return Some(format!("cannot open /proc ({e})")),
-        };
-        let opened_mnt_id = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", proc_dir.as_raw_fd()))
-            .ok()
-            .and_then(|info| super::parse_fdinfo_mnt_id(&info));
-        let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
-            Ok(m) => m,
-            Err(e) => return Some(format!("cannot read /proc/self/mountinfo ({e})")),
-        };
-        drop(proc_dir);
-        super::verify_proc_mountinfo(&mountinfo, opened_mnt_id).err()
-    }
-
-    /// Verified PID enumeration for session cleanup: requires `/proc` to match this exact PID
-    /// namespace, checks `/proc/self/mountinfo` visibility, and records any visibility
-    /// restriction or directory iteration error as `incomplete` while still returning visible
-    /// PIDs so callers can signal bound members without ever confirming an incomplete view.
+    /// Group observers only need the verified listing. A session sweep instead
+    /// retains the same view through each member's identity and liveness reads.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
-        verify_proc_namespace()?;
-        let mut incomplete = check_proc_mountinfo();
-        let entries = std::fs::read_dir("/proc").map_err(|e| format!("cannot read /proc ({e})"))?;
-        let mut pids = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-                        pids.push(pid);
-                    }
-                }
-                Err(e) => {
-                    if incomplete.is_none() {
-                        incomplete = Some(format!("cannot finish reading /proc ({e})"));
-                    }
-                }
-            }
-        }
-        Ok((pids, incomplete))
+        super::linux_session::View::open()?.verified_pids(|| false)
     }
 
     /// Best-effort PID listing for callers outside session-cleanup confirmation (group and

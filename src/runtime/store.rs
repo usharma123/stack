@@ -432,7 +432,6 @@ pub(crate) enum Keep {
 }
 
 /// The key of `req`: a SHA-256 over the store format and the request's [`Identity`].
-#[cfg(test)]
 pub(crate) fn key(req: &Request) -> String {
     key_of(&Identity::of(req))
 }
@@ -1377,7 +1376,7 @@ fn corrupted(plan: &Plan, why: &str) -> StackError {
 fn corrupted_at(tool: &str, version: &str, dir: &Path, why: &str) -> StackError {
     StackError::new("artifact_mismatch", format!("the store entry for {tool} {version} at {} is not what was installed: {why}; nothing from it was used", dir.display()))
         .hint("remove the entry (it is read-only: make it writable first) and install again; if it changes again, find what writes to it")
-        .with_detail(json!({ "reason": "store_corrupted", "tool": tool, "version": version, "path": dir }))
+        .with_detail(json!({ "reason": "store_corrupted", "tool": tool, "version": version, "path": dir.to_string_lossy() }))
 }
 
 fn download_error(req: &Request, a: &Artifact, e: fetch::Error) -> StackError {
@@ -1429,7 +1428,7 @@ fn entry_lease(name: &str) -> String {
 fn not_a_store_directory(path: &Path) -> StackError {
     StackError::new("artifact_mismatch", format!("{} in the store is not a directory (a link or a file is there); Stack follows nothing in its store", path.display()))
         .hint("move it aside and run the command again; Stack makes the store's directories itself")
-        .with_detail(json!({ "reason": "store_corrupted", "path": path }))
+        .with_detail(json!({ "reason": "store_corrupted", "path": path.to_string_lossy() }))
 }
 
 /// A relative path without `..` (`.` is the entry itself).
@@ -1518,7 +1517,7 @@ fn probe_lock(path: &Path) -> Result<Probe> {
 fn not_a_store_file(path: &Path) -> StackError {
     StackError::new("artifact_mismatch", format!("{} in the store is not a regular file with one name (a link, a directory, a special file or another name of a file is there); Stack follows nothing in its store", path.display()))
         .hint("move it aside and run the command again; Stack makes the store's lock files itself")
-        .with_detail(json!({ "reason": "store_corrupted", "path": path }))
+        .with_detail(json!({ "reason": "store_corrupted", "path": path.to_string_lossy() }))
 }
 
 /// Opens `path` for reading if it is a regular file: without following a link, and without

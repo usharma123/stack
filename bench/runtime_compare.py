@@ -41,7 +41,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'tests' / 'e2e'))
 import arms  # noqa: E402
+import loopback_http  # noqa: E402
 from arms import writable_rmtree  # noqa: E402
 from existing import arm as existing_arm  # noqa: E402
 
@@ -59,7 +61,8 @@ LARGE_MB = 180
 def listener_service(name):
     """A custom `run` service that is ready once it listens on its assigned port."""
     python = shlex.quote(sys.executable)
-    return (f"[services.{name}]\nrun = '''exec {python} -m http.server \"${name.upper()}_PORT\" --bind 127.0.0.1'''\n")
+    server = shlex.quote(loopback_http.__file__)
+    return f"[services.{name}]\nrun = '''exec {python} {server} \"${name.upper()}_PORT\"'''\n"
 
 
 def task(command):
@@ -205,7 +208,7 @@ class Origin:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = loopback_http.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
