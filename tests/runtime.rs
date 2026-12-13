@@ -4973,11 +4973,8 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
 /// the dependent not started. The wave keeps running and turns ready in place, and nothing
 /// starts the dependent then. `up` again starts it.
 ///
-/// The wave is held not ready until `up` returned, so nothing here races the deadline. This
-/// does not cover a wave that turns ready between the deadline and `up`'s last look at it.
-/// There, as on main for every service, `up` goes on to the next wave. Whether that start gets
-/// through depends on what the passed deadline refuses (a provider call or setup it needs).
-/// `up` returns `timed_out` if anything after that fails.
+/// The wave is held not ready until `up` returns. The session tests also cover a wave
+/// that passes its check on the last look, after the deadline.
 #[test]
 fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_ready_port() {
     for kind in ["ready_port", "preset"] {
@@ -5783,6 +5780,35 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     fixture.ok(&["up", "--timeout", "30s"]);
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
     fixture.ok(&["down"]);
+}
+
+#[test]
+fn an_implicit_up_shares_the_command_deadline_but_the_next_queued_up_gets_its_own() {
+    let fixture = Fixture::with_bundle(
+        "[bundle]\nname='test'\n\
+         [services.db]\nrun='true'\nsetup='if test -f attempted; then exit 42; fi; touch attempted; exec sleep 30'\n\
+         [services.api]\nrun='true'\ndepends_on=['db']\nready_cmd='touch api-probed; exit 1'\n",
+    );
+    let results = fixture.mcp(&[
+        ("stack_exec", json!({ "command": ["touch", "ran"], "up": true, "timeout_secs": 3 })),
+        ("stack_up", json!({ "timeout": "2s" })),
+        ("stack_down", json!({})),
+    ], &[]);
+    let command = &results[0]["structuredContent"]["error"];
+    let startup = &command["details"][0]["cause"];
+    assert_eq!(command["code"], "timed_out", "{command}");
+    assert_eq!(startup["code"], "timed_out", "{command}");
+    let details = startup["details"][0]["cause"]["details"].as_array().unwrap();
+    assert!(details.iter().any(|d| d["not_started"] == json!(["db", "api"])), "{command}");
+    // The second call spent more than its entire timeout in the queue. It still
+    // reaches setup with time left, so it reports the actual failure.
+    let retry = &results[1]["structuredContent"]["error"];
+    assert_eq!(retry["code"], "setup_failed", "{retry}");
+    assert_eq!(retry["details"][0]["exit_code"], 42, "{retry}");
+    assert_eq!(results[2]["isError"], false, "{}", results[2]);
+    let app = fixture.dir.path().join("app");
+    assert!(!app.join("ran").exists());
+    assert!(!app.join("api-probed").exists(), "a probe ran for a wave that was never requested");
 }
 
 #[test]
@@ -7974,6 +8000,85 @@ impl Fixture {
         }
         pid
     }
+}
+
+#[test]
+fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
+    // Start a real supervisor through the CLI. Use the snapshot operation's callback
+    // to spend its internal budget deterministically, without a ten-minute copy.
+    let run = format!(r#"export REVIEW_FIXTURE=. REVIEW_PYTHON="{}"; {LISTEN}"#, python::python().display());
+    let fixture = Fixture::with_bundle(&format!(
+        "[bundle]\nname='test'\n[services.db]\nrun='''{run}'''\n[services.api]\nrun='''{run}'''\ndepends_on=['db']\n"
+    ));
+    let dir = fixture.dir.path();
+    let ctx = stack::project::Ctx {
+        root: dir.join("app").canonicalize().unwrap(), state: dir.join("state"), cache: dir.join("cache"), data: dir.join("data"),
+    };
+    fixture.ok(&["up"]);
+    let supervisor = fixture.supervisor_dir();
+    let state = || stack::supervisor::read_state(&supervisor).unwrap().unwrap();
+    let names = ["db", "api"];
+    for outcome in ["ok", "snapshot_failed", "restore_incomplete"] {
+        let before = state();
+        let running = names.map(|name| {
+            let service = &before.services[name];
+            (name, service.live().unwrap(), service.port)
+        });
+        let copy = stack::session::with_stopped(&ctx, &["db".into()], |_, statuses, _| {
+            assert!(statuses.iter().all(|s| s.pid.is_none()));
+            for (name, process, port) in &running {
+                assert!(!process.alive(), "{outcome}: {name} still runs at copy time");
+                assert!(!accepts(*port), "{outcome}: {name}'s port is still open at copy time");
+            }
+            // Replace the copy's deadline until with_stopped restores its caller's.
+            std::mem::forget(stack::process::deadline_scope(Some(Instant::now())));
+            match outcome {
+                "ok" => Ok(json!({})),
+                code => Err(stack::error::StackError::new(code, "synthetic copy failure")),
+            }
+        });
+        assert!(stack::process::deadline().is_none());
+        match outcome {
+            "ok" => assert_eq!(copy.unwrap().restarted, ["db", "api"]),
+            code => {
+                let err = copy.unwrap_err();
+                assert_eq!(err.code, code, "{err:?}");
+                assert!(err.details.iter().all(|d| d.get("restart_error").is_none()), "{err:?}");
+                if code == "restore_incomplete" {
+                    assert_eq!(err.details.last().unwrap()["left_stopped"], json!(["db", "api"]));
+                }
+            }
+        }
+        if outcome == "restore_incomplete" {
+            let spec = stack::supervisor::read_spec(&supervisor).unwrap().unwrap();
+            for name in names {
+                assert!(!spec.services[name].want, "{name} was requested after an incomplete restore");
+            }
+            // Both processes must be gone at copy time. The supervisor can still be
+            // draining their output after reaping them, before it publishes stopped.
+            wait_until("the supervisor publishes both stops", || {
+                let current = state();
+                let mut pending = false;
+                for name in names {
+                    let service = &current.services[name];
+                    assert!(service.live().is_none(), "{name} restarted: {current:?}");
+                    match service.status.as_str() {
+                        "stopping" => pending = true,
+                        "stopped" => assert!(service.process.is_none() && service.group.is_none(), "{current:?}"),
+                        _ => panic!("{outcome}: {current:?}"),
+                    }
+                }
+                !pending
+            }, || format!(": {:?}", state()));
+        } else {
+            let current = state();
+            for name in names {
+                assert_eq!(current.services[name].status, "running", "{outcome}: {current:?}");
+                assert!(current.services[name].live().is_some(), "{outcome}: {current:?}");
+            }
+        }
+    }
+    fixture.ok(&["down"]);
 }
 
 /// Council item 4: no data is replaced while a server a dead supervisor left still runs, even

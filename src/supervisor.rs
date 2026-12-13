@@ -727,12 +727,39 @@ fn spawn(dir: &Path) -> Result<()> {
 /// an acknowledgment can only come from a supervisor that read this request. A spec or state
 /// that exists but cannot be read is an error, never a fresh start.
 pub fn apply(dir: &Path, change: impl FnOnce(&mut Spec)) -> Result<State> {
+    apply_published(publish(dir, false, change)?)
+}
+
+/// The supervisor can act on a new revision as soon as the rename succeeds, even before
+/// the signal. A failure from here on cannot tell the caller that nothing started.
+#[must_use = "wake the supervisor and wait for the published revision with apply_published"]
+pub(crate) struct Published<'a> {
+    dir: &'a Path,
+    spec: Spec,
+    state: State,
+}
+
+fn publish(dir: &Path, start: bool, change: impl FnOnce(&mut Spec)) -> Result<Published<'_>> {
     let mut spec = read_spec(dir)?.unwrap_or_default();
     let state = read_state(dir)?.unwrap_or_default();
     change(&mut spec);
     spec.revision = spec.revision.max(state.applied) + 1;
-    let bytes = record_bytes(&spec);
-    write_atomic(&spec_path(dir), &bytes).map_err(|e| io_error(spec_path(dir).display(), e))?;
+    let path = spec_path(dir);
+    let staged = stage(&path, &record_bytes(&spec)).map_err(|e| io_error(path.display(), e))?;
+    // Staging itself may have spent the remaining budget. Leave only the rename after
+    // this check. Stops and shutdowns still need to reach the supervisor on expiry.
+    if start {
+        seam("start_staged");
+        if crate::process::expired() {
+            return Err(StackError::new("timed_out", "the deadline passed before the service start request was published"));
+        }
+    }
+    staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
+    Ok(Published { dir, spec, state })
+}
+
+/// Wake or start the supervisor and wait for the published revision.
+pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> Result<State> {
     let mut spawned_at = None;
     if !signal_supervisor(&state, libc::SIGHUP) {
         let left = recover(dir, &state, spec.token.as_deref());
@@ -834,7 +861,12 @@ fn replace_state(dir: &Path, state: &State) -> Result<()> {
 /// Make `specs` the services' definitions and run `names` (others keep running, or not, as they
 /// were). Returns once the supervisor spawned them.
 pub fn start(dir: &Path, project: &Path, specs: &IndexMap<String, ServiceSpec>, names: &[String]) -> Result<State> {
-    apply(dir, |spec| {
+    apply_published(publish_start(dir, project, specs, names)?)
+}
+
+/// The publication half of [`start`], for callers that report which starts were requested.
+pub(crate) fn publish_start<'a>(dir: &'a Path, project: &Path, specs: &IndexMap<String, ServiceSpec>, names: &[String]) -> Result<Published<'a>> {
+    publish(dir, true, |spec| {
         spec.shutdown = false;
         spec.project = Some(project.to_path_buf());
         // Started for the checkout at `project`, which adopts the record (see
@@ -1020,7 +1052,7 @@ fn identified_state(dir: &Path, expected: &Expected) -> Result<State> {
     Ok(state)
 }
 
-/// What a recovering shutdown checks at each named point; a test can act there.
+/// Let a test act at a known point in a supervisor update.
 fn seam(_at: &'static str) {
     #[cfg(test)]
     tests::at_evidence_seam(_at);

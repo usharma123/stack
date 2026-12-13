@@ -43,7 +43,11 @@ pub struct ReassignedPort {
 
 /// [`super::up`] with [`UpOptions`]: all within `timeout`.
 pub fn up_with(ctx: &Ctx, lease: LeaseOptions, timeout: Duration, opts: UpOptions) -> Result<UpReport> {
-    let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
+    // An implicit up gets the remaining duration of exec or run. Keep its absolute
+    // deadline too, in case we were descheduled after measuring that duration.
+    let at = startup_deadline(timeout)?;
+    let at = crate::process::deadline().map_or(at, |outer| outer.min(at));
+    let _deadline = crate::process::deadline_scope(Some(at));
     up_reassigning(ctx, lease, opts).map_err(|e| startup_timed_out(e, "up", timeout))
 }
 
@@ -244,6 +248,27 @@ fn start(ctx: &Ctx, ttl_secs: Option<u64>, reason: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_up_keeps_the_commands_absolute_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ctx = Ctx { root: root.join("app"), state: root.join("state"), cache: root.join("cache"), data: root.join("data") };
+        std::fs::create_dir(&ctx.root).unwrap();
+        std::fs::write(ctx.root.join("stack.toml"), "").unwrap();
+        ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+        let at = std::time::Instant::now() + Duration::from_secs(30);
+        let _deadline = crate::process::deadline_scope(Some(at));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _observer = crate::progress::scope(Some(std::sync::Arc::new(move |step, phase| {
+            if (step, phase) == ("compile", "started") {
+                tx.send(crate::process::deadline()).unwrap();
+            }
+        })));
+        start(&ctx, None, "no session").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Some(at));
+        assert_eq!(crate::process::deadline(), Some(at));
+    }
 
     #[test]
     fn exec_up_keeps_a_sessions_lease_and_gives_one_without_a_default_ttl() {

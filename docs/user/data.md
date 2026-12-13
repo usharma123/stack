@@ -159,8 +159,11 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   services if they run, and the services that `depends_on` them, and confirm they are gone, as
   `stack restart` does. They check that the supervisor agrees, copy, then start them again (each
   service's `setup` first, dependencies before dependents) and verify each one, reporting every
-  step. Services that were not running are left stopped. A stale or half-finished session is refused with
-  `session_stale` (run `stack up` first), and running commands with `session_busy`.
+  step. Restart and verification get a fresh 10 minutes even if the copy took longer or
+  failed. An incomplete restore (`restore_incomplete`) leaves the affected services stopped
+  until recovery. Services that were not running stay stopped. A stale or half-finished
+  session is refused with `session_stale` (run `stack up` first), and running commands with
+  `session_busy`.
 - **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
   APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
   copied service reports how in its `copy` field: `clonefile` or `reflink` when the filesystem

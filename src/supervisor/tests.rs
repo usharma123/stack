@@ -27,7 +27,7 @@ fn a_warm_argument_needs_a_bounded_budget_and_a_parent() {
 type SeamHook = Box<dyn FnMut(&str)>;
 
 thread_local! {
-    /// Run at each named point of a recovering shutdown (see `seam`).
+    /// Run at each named point in a supervisor update (see `seam`).
     static EVIDENCE_SEAM: RefCell<Option<SeamHook>> = RefCell::new(None);
 }
 
@@ -442,6 +442,92 @@ fn found(path: &Path) -> Bad {
         _ if meta.permissions().mode() & 0o777 == 0 => Bad::Hidden,
         _ => Bad::Bytes(fs::read(path).unwrap()),
     }
+}
+
+#[test]
+fn an_expired_up_reports_only_waves_it_did_not_publish() {
+    // The call's Cancel makes its deadline pass immediately at a chosen point.
+    // A supervisor that never acknowledges lets us test both sides of the rename.
+    for point in ["before_wave", "start_staged", "apply_poll"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ctx = crate::project::Ctx {
+            root: root.join("app"), state: root.join("state"), cache: root.join("cache"), data: root.join("data"),
+        };
+        fs::create_dir(&ctx.root).unwrap();
+        fs::write(ctx.root.join("stack.toml"), "\
+[services.api]
+run = 'true'
+depends_on = ['web']
+[services.web]
+setup = 'touch setup-ran'
+run = 'true'
+[services.worker]
+run = 'true'
+depends_on = ['api']
+").unwrap();
+        ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+        let supervisor = child(true);
+        let (mut spec, state) = record(ctx.root.to_str().unwrap(), "test", None, Proc::observe(supervisor.id()), 3);
+        spec.services["web"].want = false;
+        let original = serde_json::to_vec(&spec).unwrap();
+        let path = super::dir(&ctx.state, &ctx.root);
+        let target = path.clone();
+        let cancel = crate::process::Cancel::new();
+        let _call = crate::process::cancellation_scope(Some(cancel.clone()));
+        let at_start = cancel.clone();
+        let _progress = crate::progress::scope(Some(std::sync::Arc::new(move |step, phase| {
+            if (step, phase) == ("start", "started") {
+                fs::create_dir_all(&target).unwrap();
+                write(&target, &(spec.clone(), state.clone()));
+                if point == "before_wave" {
+                    at_start.cancel();
+                }
+            }
+        })));
+        let target = path.clone();
+        let expire = move || {
+            if point == "start_staged" {
+                let staged = fs::read_dir(&target).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".tmp")).unwrap();
+                let new: Spec = read_record(&staged.path()).unwrap().unwrap();
+                assert_eq!(new.revision, 4);
+                assert_eq!(new.services["web"].start_seq, 2);
+                assert!(new.services["web"].want);
+                assert_eq!(read_spec(&target).unwrap().unwrap().revision, 3);
+            }
+            cancel.cancel();
+        };
+        let result = at_seam(point, 1, expire, || {
+            crate::session::up(&ctx, Default::default(), crate::session::DEFAULT_STARTUP_TIMEOUT)
+        });
+        assert!(stop(supervisor));
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "timed_out", "{point}: {error:?}");
+        let published = point == "apply_poll";
+        let expected = if published { serde_json::json!(["api", "worker"]) } else { serde_json::json!(["web", "api", "worker"]) };
+        assert_eq!(error.details[0]["cause"]["details"][0]["not_started"], expected, "{point}: {error:?}");
+        assert_eq!(ctx.root.join("setup-ran").exists(), point != "before_wave", "{point}");
+        if published {
+            let sent = read_spec(&path).unwrap().unwrap();
+            assert_eq!(sent.revision, 4);
+            assert_eq!(sent.services["web"].start_seq, 2);
+        } else {
+            assert!(fs::read(spec_path(&path)).unwrap() == original, "{point}: the stored spec changed");
+        }
+        assert_eq!(read_state(&path).unwrap().unwrap().applied, 3);
+        assert!(fs::read_dir(&path).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp")));
+    }
+}
+
+#[test]
+fn expiry_does_not_prevent_publishing_a_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
+    let _deadline = crate::process::deadline_scope(Some(Instant::now()));
+    shutdown(dir.path()).unwrap();
+    let spec = read_spec(dir.path()).unwrap().unwrap();
+    assert!(spec.shutdown && !spec.services["web"].want);
+    assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 2);
 }
 
 #[test]

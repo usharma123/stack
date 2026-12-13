@@ -362,15 +362,19 @@ result is `cancelled` (CLI exit 128 plus the signal), and anything launched befo
 recorded for `stack status` and `stack down`. At any other point of `up` or `restart` the
 signal ends Stack at once, as before; that launch record is kept too.
 
-If `up` times out, services may still be starting. Check `stack status`. Retrying `up` lets
-a slow service finish; a service that will never become ready needs `stack down` before you
-try again.
+When `up` or `restart` sees that its deadline has passed, it starts no further group of
+services and publishes no new start request. A request already sent can still finish.
+During startup, `not_started` in the [timeout details](commands.md#up) names the services
+this call did not request. Check `stack status` before retrying. Retrying `up` lets a slow
+service finish. A service that will never become ready needs `stack down` before you try again.
 
 ## Long calls over MCP
 
 One server runs calls for different checkouts concurrently. Calls for the same checkout
-run in arrival order. If two agents need to work independently, give them different
-worktrees. Separate clients and CLI processes coordinate through Stack's filesystem locks.
+run in arrival order. A call's timeout excludes time queued behind other calls on that
+server. Waiting for a project lock once the call runs counts against its timeout.
+If two agents need to work independently, give them different worktrees. Separate clients
+and CLI processes coordinate through Stack's filesystem locks.
 The server can answer `ping` and `tools/list` while calls run.
 
 Stack resolves `dir` when it queues a call. Changing a symlink in `dir` later leaves
