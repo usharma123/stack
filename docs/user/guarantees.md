@@ -187,10 +187,12 @@ the lease is kept and `owner_unknown` says
   writer runs at a time, and additional warnings while that writer is occupied (or if its thread
   cannot start) are dropped and counted internally (not shown in CLI or MCP results) rather than
   accumulating blocked threads.
-  Outside deferred shutdown and cancelled-call warnings, normal CLI stderr diagnostics and
-  stdout/MCP responses assume writable output streams; a closed stderr does not change the exit
-  status of a plain `exec` or `run` (124 on timeout, the command's code otherwise) or of a
-  reported error, though a full stderr pipe can still block its diagnostics.
+  Stack waits up to two seconds in total per process for its other stderr diagnostics,
+  including argument errors and progress. It can abandon a blocked writer at exit and
+  skips further diagnostics once that budget runs out. A closed or full stderr leaves the
+  command's exit status intact. A warning before launch can still spend the command's
+  remaining time. This limit leaves inherited descriptors unchanged. Programs using them
+  directly handle their own output, and a blocking stdout or MCP transport still needs a reader.
   **Limits:** `cleanup.status: "confirmed"` means two consecutive complete scans of the process
   table (assuming a stable `/proc` view on Linux) observed no remaining live processes or thread
   groups in the session within the sweep's limits (reducing a fork race, though two clean
@@ -205,9 +207,10 @@ the lease is kept and `owner_unknown` says
   `unverifiable` status is retained); on macOS, the two-second helper startup limit bounds the
   post-spawn handshake after `spawn()` returns (pre-exec setup runs during spawn under the
   registry lock), and the 500 ms helper shutdown limit bounds waiting for EOF on the helper's
-  acknowledgement pipe rather than waiting for helper process exit. On plain `--timeout`, the
-  command's computed wait begins after spawn and macOS helper setup return, so startup overhead
-  can consume time outside that wait.
+  acknowledgement pipe rather than waiting for helper process exit. Timed and captured commands
+  share one budget from planning through execution. Stack checks it just before spawning.
+  A synchronous spawn or helper handshake already in progress can finish after the deadline,
+  leaving no time to wait for the command.
   On macOS, a primary group whose members have just exited can still refuse a signal with
   `EPERM`. Stack rescans within the two-second budget. When only the refusal persists, Stack
   allows 250 ms from the end of the first refused pass. A complete scan that finds no member

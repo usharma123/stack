@@ -1011,6 +1011,27 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn only_a_refused_launch_reports_that_nothing_ran() {
+    let cache = tempfile::tempdir().unwrap();
+    let timeout = Some(Duration::from_secs(10));
+    for script in [false, true] {
+        let plan = plan_running(cache.path(), script);
+        let start = |error| {
+            let mut once = Some(error);
+            plan.start(cache.path(), timeout, "raise --timeout", |_, _| Err::<(), _>(once.take().expect("unexpected retry")))
+        };
+        let refused = std::io::Error::new(std::io::ErrorKind::TimedOut, crate::process::LaunchExpired);
+        let e = start(refused).unwrap_err();
+        assert_eq!(e.code, "timed_out");
+        assert!(e.message.contains("nothing ran"));
+        // A real I/O timeout may belong to a command that ran. Keep it intact.
+        let e = start(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)).unwrap().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ETIMEDOUT));
+    }
+}
+
 /// `start` with every spawn busy: the thread's deadline passes while the second one runs.
 #[cfg(unix)]
 #[test]

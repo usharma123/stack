@@ -261,6 +261,19 @@ pub struct DeadlineRun {
     pub reap_error: Option<String>,
 }
 
+/// Only the refusal immediately before spawning a session leader. A system ETIMEDOUT,
+/// including one wrapped in a WaitError after launch, must not be reported as "nothing ran".
+#[derive(Debug)]
+pub(crate) struct LaunchExpired;
+
+impl std::fmt::Display for LaunchExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the deadline passed before the command could start")
+    }
+}
+
+impl std::error::Error for LaunchExpired {}
+
 /// Error returned when waiting on or draining a spawned command fails after spawn, preserving any
 /// teardown [`Cleanup`] status (omitted when no session sweep ran), observed exit status, and reap
 /// error alongside the underlying I/O error.
@@ -2264,6 +2277,10 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Re
 /// [conflicts](Redactor::conflicts) is refused before anything runs: its output could not be
 /// shown without a value.
 ///
+/// The timeout includes waiting for the process registry and starting the command.
+/// A deadline already spent at launch returns a `TimedOut` I/O error. Only a command
+/// that started can return a timed-out `Captured`.
+///
 /// Interrupt, terminate and hangup signals stack receives meanwhile are passed on to the
 /// command's group, and stack waits for it (see [`CANCEL_GRACE`]) instead of ending at once and
 /// leaving it running. Whatever is left in the group is killed once the command is done. The
@@ -2310,6 +2327,9 @@ enum Capture {
 #[cfg(unix)]
 fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
+    // A session leader spends its budget on admission, spawn and helper startup too.
+    let passing = mode != Capture::Provider;
+    let at = if passing { Instant::now().checked_add(timeout) } else { None };
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
@@ -2317,8 +2337,8 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     // `own_session` inside `spawn_named_session` while holding `REGISTRY` so no overlapping
     // spawn can inherit transient macOS helper pipe descriptors between `pipe` and `FD_CLOEXEC`,
     // then finish the helper handshake outside `REGISTRY`.
-    let spawned = if mode != Capture::Provider {
-        spawn_named_session(command, caller_mask, mode == Capture::Probe, spawn_leading)
+    let spawned = if passing {
+        spawn_named_session(piped(command), caller_mask, mode == Capture::Probe, at)
             .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
     } else {
         // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
@@ -2336,7 +2356,8 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
     };
     let mut retired = false;
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
-        collect(&mut child, bounded(timeout), limit, redactor, passed, |child, cut_short| {
+        let left = at.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
+        collect(&mut child, bounded(left), limit, redactor, passed, |child, cut_short| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
             retire(child, cut_short || matches!(mode, Capture::Helper | Capture::Probe) || cancelled(), true);
             retired = true;
@@ -2371,18 +2392,12 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
 #[cfg(unix)]
 fn spawn_piped(command: &mut Command) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
-    command.process_group(0);
-    spawn_leading(command)
+    piped(command.process_group(0)).spawn()
 }
 
-/// [`spawn_piped`] for a command [`own_session`] prepared, which leads its group already.
 #[cfg(unix)]
-fn spawn_leading(command: &mut Command) -> io::Result<Child> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+fn piped(command: &mut Command) -> &mut Command {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
 }
 
 /// What a piped child wrote, and whether `timeout` passed first.
@@ -2769,23 +2784,6 @@ fn terminate_for_signal(signal: libc::c_int) -> ! {
     }
 }
 
-/// Write `bytes` directly to `STDERR_FILENO` without acquiring Rust's global `StderrLock` so a
-/// blocked `eprintln!` on another thread cannot stall shutdown diagnostics.
-#[cfg(unix)]
-fn write_stderr_direct(mut bytes: &[u8]) {
-    while !bytes.is_empty() {
-        // SAFETY: writing from a valid byte slice to standard error.
-        let n = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
-        if n > 0 {
-            bytes = &bytes[n as usize..];
-        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        } else {
-            break;
-        }
-    }
-}
-
 /// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
 /// Kept at 1 so an unread stderr pipe cannot accumulate blocked threads across repeated
 /// cancellations; additional warnings while that writer is occupied are dropped and counted.
@@ -2877,7 +2875,7 @@ fn write_bounded_stderr(bytes: &[u8], budget: Duration, slot: Option<BestEffortW
                         let _ = done_tx.send(());
                         return;
                     }
-                    write_stderr_direct(&payload);
+                    crate::out::write_stderr_direct(&payload);
                     let _ = done_tx.send(());
                 })
         }
@@ -3534,7 +3532,7 @@ fn spawn_named_session(
     command: &mut Command,
     caller_mask: libc::sigset_t,
     stop_with_parent: bool,
-    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    at: Option<Instant>,
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
     use std::os::unix::process::CommandExt;
     check_sigchld_waitable()?;
@@ -3548,7 +3546,12 @@ fn spawn_named_session(
         command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
     }
     let program = command.get_program().to_string_lossy().into_owned();
-    let child = spawn(command)?;
+    // Admission can wait for a signal or another spawn. Check after that wait and helper
+    // preparation, before there is a child to register, signal, sweep or reap.
+    if expired() || cancelled() || at.is_some_and(|at| Instant::now() >= at) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, LaunchExpired));
+    }
+    let child = command.spawn()?;
     let group = child.id() as i32;
     registry.commands.push(Named {
         group,
@@ -3858,8 +3861,10 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
     }
 }
 
-/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, counted
-/// from this call so that starting the command spends it too, then kill its whole process group. The command gets its own group, in a session of its own, so
+/// Run a command on the caller's stdout and stderr until it exits or `timeout` elapses, then
+/// kill its whole process group. The timeout includes waiting for the process registry and
+/// starting the command. A deadline already spent at launch returns a `TimedOut` I/O error.
+/// The command leads its own group and session, so
 /// descendants are stopped too, and when it is cut short also those that moved to another group
 /// of that session, as a task runner's task may (see [`end_session`]); it therefore cannot
 /// read the terminal (stdin is empty). Interrupt, terminate and
@@ -3875,7 +3880,7 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     // Fixed before the spawn: session setup (and the Darwin helper) must not extend the budget.
     // One too far off to represent is no deadline.
-    let at = Instant::now().checked_add(timeout);
+    let at = Instant::now().checked_add(timeout).into_iter().chain(deadline()).min();
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
@@ -3890,7 +3895,7 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         caller_mask: libc::sigset_t,
     ) -> io::Result<DeadlineRun> {
         command.stdin(Stdio::null());
-        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, false, Command::spawn)?;
+        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, false, at)?;
         let mut child = OwnedChild::leading_session(child, pending);
         let mut watch = ExitWatch::new(child.pid());
         // Returns Ok((timed_out, cut_short)).

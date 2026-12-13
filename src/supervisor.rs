@@ -1973,7 +1973,7 @@ pub fn main_supervise(dir: &Path) -> i32 {
     match supervise(dir) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("stack supervisor {}: {e}", dir.display());
+            crate::diagnostic!("stack supervisor {}: {e}", dir.display());
             1
         }
     }
@@ -2064,7 +2064,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             match read_spec(dir) {
                 Ok(Some(read)) => spec = read,
                 Ok(None) => spec.shutdown = true,
-                Err(e) => eprintln!("stack supervisor: {}; keeping the last spec read", e.message),
+                Err(e) => crate::diagnostic!("stack supervisor: {}; keeping the last spec read", e.message),
             }
         }
         let shutting = spec.shutdown || forced || TERM.load(std::sync::atomic::Ordering::SeqCst);
@@ -2106,7 +2106,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             if !was_stopping && wanted && l.restarts < retries {
                 let delay = Duration::from_secs(1u64 << l.restarts.min(5));
                 retry_at.insert(name.clone(), now + delay);
-                eprintln!("stack supervisor: {name} exited ({how}); starting it again in {}s", delay.as_secs());
+                crate::diagnostic!("stack supervisor: {name} exited ({how}); starting it again in {}s", delay.as_secs());
             }
             stopped.insert(
                 name.clone(),
@@ -2307,12 +2307,12 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 }
                 Err(e) => {
                     if unpublished.is_none() {
-                        eprintln!("stack supervisor: cannot write {}: {e}", state_path(dir).display());
+                        crate::diagnostic!("stack supervisor: cannot write {}: {e}", state_path(dir).display());
                     }
                     let since = *unpublished.get_or_insert(now);
                     // Running what no record names is not allowed for long: stop everything.
                     if !forced && !live.is_empty() && since.elapsed() >= PUBLISH_BOUND {
-                        eprintln!("stack supervisor: {} is still not written after {}s; stopping every service", state_path(dir).display(), PUBLISH_BOUND.as_secs());
+                        crate::diagnostic!("stack supervisor: {} is still not written after {}s; stopping every service", state_path(dir).display(), PUBLISH_BOUND.as_secs());
                         forced = true;
                     }
                 }
@@ -2482,7 +2482,7 @@ impl ProbeGroups {
         if let (true, Err(why)) = (stopping, result) {
             let since = self.unavailable_since.get_or_insert(now);
             if now.duration_since(*since) >= VERIFY_WAIT {
-                eprintln!("stack supervisor: cannot confirm readiness probe groups {:?} stopped: {why}", self.groups);
+                crate::diagnostic!("stack supervisor: cannot confirm readiness probe groups {:?} stopped: {why}", self.groups);
                 return true;
             }
             return false;
@@ -3155,18 +3155,18 @@ fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(
 /// stderr (2 for a usage error).
 pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
     let [port, path] = args else {
-        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        crate::diagnostic!("usage: stack {HTTP_PROBE} <port> <path>");
         return 2;
     };
     let (Some(port), Some(path)) = (port.to_str().and_then(|p| p.parse::<u16>().ok()), path.to_str()) else {
-        eprintln!("usage: stack {HTTP_PROBE} <port> <path>");
+        crate::diagnostic!("usage: stack {HTTP_PROBE} <port> <path>");
         return 2;
     };
     // The bound the supervisor gives the check (it kills the probe then), as curl had.
     match http_ready(port, path, READY_CMD_TIMEOUT) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("stack: {e}");
+            crate::diagnostic!("stack: {e}");
             1
         }
     }
@@ -3346,7 +3346,7 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
     let target = staging.path().join("data");
     let env = crate::pgtemplate::process_env();
     for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
-        eprintln!("stack: {note}");
+        crate::diagnostic!("stack: {note}");
     }
     if data_dir.exists() {
         // Empty, as checked above.
@@ -3361,7 +3361,7 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        eprintln!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
+        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3392,11 +3392,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
             match (warm, parse_warm(value)) {
                 (None, Ok(parsed)) => warm = Some(parsed),
                 (Some(_), _) => {
-                    eprintln!("stack: {WARM_ARG} given twice");
+                    crate::diagnostic!("stack: {WARM_ARG} given twice");
                     return 2;
                 }
                 (None, Err(e)) => {
-                    eprintln!("stack: {WARM_ARG}{value}: {e}");
+                    crate::diagnostic!("stack: {WARM_ARG}{value}: {e}");
                     return 2;
                 }
             }
@@ -3407,11 +3407,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         secondary.insert(role.to_string(), port);
     }
     let Some(preset) = preset_name.to_str().and_then(Preset::find) else {
-        eprintln!("stack: unknown preset {preset_name:?}");
+        crate::diagnostic!("stack: unknown preset {preset_name:?}");
         return 2;
     };
     let Some(port) = port.to_str().and_then(|p| p.parse::<u16>().ok()) else {
-        eprintln!("stack: invalid port {port:?}");
+        crate::diagnostic!("stack: invalid port {port:?}");
         return 2;
     };
     let binary = match bin.as_deref() {
@@ -3419,7 +3419,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         Some(bin) => match from_entry(preset, bin, std::env::var_os("PATH").as_deref()) {
             Ok(path) => path,
             Err(e) => {
-                eprintln!("stack: {e}");
+                crate::diagnostic!("stack: {e}");
                 return 1;
             }
         },
@@ -3430,11 +3430,11 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     }
     let dir = PathBuf::from(data_dir);
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
-        eprintln!("stack: {e}");
+        crate::diagnostic!("stack: {e}");
         return 1;
     }
     let err = std::process::Command::new(&p.binary).args(server_args(p.preset, &dir.to_string_lossy(), port, &secondary)).exec();
-    eprintln!("stack: cannot run {}: {err}", p.binary.display());
+    crate::diagnostic!("stack: cannot run {}: {err}", p.binary.display());
     127
 }
 
@@ -3519,12 +3519,12 @@ fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), Strin
 /// `stack __preset postgres ... warm=<ms>,<pid>`: see [`WARM_ARG`].
 fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, budget: Duration, parent: libc::pid_t) -> i32 {
     let Some(templates) = templates.filter(|_| p.preset == Preset::Postgres) else {
-        eprintln!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
+        crate::diagnostic!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
     // SAFETY: getppid has no preconditions.
     if unsafe { libc::getppid() } != parent {
-        eprintln!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
+        crate::diagnostic!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
         return 1;
     }
     let cancel = crate::process::Cancel::new();
@@ -3546,11 +3546,12 @@ fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, bud
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
     match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
-            println!("{}", serde_json::to_string(&warmed).expect("the outcome serializes"));
-            0
+            // This is a private one-line reply to the installer, never human output.
+            let line = serde_json::to_string(&warmed).expect("the outcome serializes") + "\n";
+            i32::from(crate::out::write_fd(libc::STDOUT_FILENO, line.as_bytes()).is_err())
         }
         Err(e) => {
-            eprintln!("stack: {e}");
+            crate::diagnostic!("stack: {e}");
             1
         }
     }

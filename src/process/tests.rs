@@ -358,6 +358,40 @@ fn at_stage(stage: Stage, hook: impl FnOnce() + Send + 'static) {
     }));
 }
 
+#[test]
+fn a_deadline_spent_during_admission_starts_no_session() {
+    // The admission hook is process-wide.
+    passes_alone("expired_at_admission");
+}
+
+#[test]
+#[ignore = "run by a_deadline_spent_during_admission_starts_no_session"]
+fn expired_at_admission() {
+    let Some(dir) = std::env::var_os(ALONE).map(std::path::PathBuf::from) else { return };
+    let marker = dir.join("late-launch");
+    for captured in [false, true] {
+        let timeout = Duration::from_secs(30);
+        let _deadline = deadline_scope(Some(Instant::now() + timeout));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = on_next_spawn(Box::new(move |pid| tx.send(pid).unwrap()));
+        at_stage(Stage::Admitted, || DEADLINE.with(|at| at.set(Some(Instant::now()))));
+        let mut command = Command::new("touch");
+        command.arg(&marker);
+        let err = if captured {
+            capture_redacted(&mut command, timeout, 1024, None).err().expect("captured command launched")
+        } else {
+            run_with_deadline(&mut command, timeout).unwrap_err()
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.get_ref().is_some_and(|e| e.is::<LaunchExpired>()));
+        assert!(rx.try_recv().is_err());
+        assert!(expired() && !marker.exists() && registry().commands.is_empty());
+    }
+    // A refusal leaves the process able to run the next call.
+    let out = capture_redacted(&mut Command::new("true"), Duration::from_secs(30), 1024, None).unwrap();
+    assert_eq!(out.exit_code, Some(0));
+}
+
 /// Send this process SIGTERM, and wait until stack's handler counted it as arrival `n`.
 fn terminate_self(n: u64) {
     // SAFETY: signals this process alone, which runs no other test.
@@ -901,23 +935,32 @@ fn deadline_run_with_a_slow_spawn() {
     if std::env::var_os(ALONE).is_none() {
         return;
     }
-    let mut command = Command::new("sleep");
-    command.arg("30");
-    // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
-    // SAFETY: sleep(3) is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            libc::sleep(3);
-            Ok(())
-        });
+    for captured in [false, true] {
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        // `spawn` returns only once exec succeeds, so this holds the spawn for three seconds.
+        // SAFETY: sleep(3) is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::sleep(3);
+                Ok(())
+            });
+        }
+        let start = Instant::now();
+        let timeout = Duration::from_secs(4);
+        let (timed_out, exit_code) = if captured {
+            let run = capture_redacted(&mut command, timeout, 1024, None).unwrap();
+            (run.timed_out, run.exit_code)
+        } else {
+            let run = run_with_deadline(&mut command, timeout).unwrap();
+            (run.timed_out, run.exit_code)
+        };
+        let took = start.elapsed();
+        assert!(timed_out && exit_code.is_none(), "captured={captured}: timed_out={timed_out}, exit_code={exit_code:?}");
+        // The deadline falls 1 s after the spawn returns. Restarting the clock after the spawn
+        // would take at least 3 + 4 seconds. Allow 2.5 s for the helper handshake, sweep and reap.
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "captured={captured}: {took:?}");
     }
-    let start = Instant::now();
-    let run = run_with_deadline(&mut command, Duration::from_secs(4)).unwrap();
-    let took = start.elapsed();
-    assert!(run.timed_out && run.exit_code.is_none(), "{run:?}");
-    // The deadline falls 1 s after the spawn returns; a clock started after the spawn would
-    // wait at least 3 + 4 seconds. The gap leaves the helper handshake, sweep and reap 2.5 s.
-    assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(6500), "{took:?}");
 }
 
 #[test]

@@ -306,7 +306,7 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session; timeout excludes time queued behind other calls. Cut short, the session is swept; timed_out after start has error.details[0].cleanup, exec_failed if recorded; a returned result data.cleanup if unconfirmed (a cancelled call gets no reply).";
+const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. If cut short, the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {

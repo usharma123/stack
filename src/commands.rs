@@ -226,14 +226,14 @@ thread_local! {
 /// Write a diagnostic line to stderr. An output error is ignored (`eprintln!` would panic): a
 /// diagnostic must never end the process, or unwind past a command it left running.
 fn diagnose(message: &str) {
-    use std::io::Write;
     #[cfg(test)]
     if let Some(n) = STDERR_FAILS.with(|f| f.get()) {
         STDERR_FAILS.with(|f| f.set(Some(n + 1)));
+        use std::io::Write;
         let _ = writeln!(Broken, "{message}");
         return;
     }
-    let _ = writeln!(std::io::stderr(), "{message}");
+    crate::diagnostic!("{message}");
 }
 
 /// An output that fails every write.

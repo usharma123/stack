@@ -563,7 +563,7 @@ fn run_initdb_quiet(initdb: &Path, dir: &Path, quiet: bool) -> Result<(), String
     command.arg("-D").arg(dir).args(INITDB_ARGS).stdin(std::process::Stdio::null());
     let status = if quiet {
         let out = crate::process::output(&mut command).map_err(|e| format!("cannot run initdb: {e}"))?;
-        let _ = std::io::stderr().write_all(&out.stderr);
+        crate::diagnostics::bytes(out.stderr);
         out.status
     } else {
         command.status().map_err(|e| format!("cannot run initdb: {e}"))?

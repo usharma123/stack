@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 use std::cell::RefCell;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -144,7 +144,7 @@ impl Terminal {
 impl Observer for Terminal {
     fn step(&self, event: &Event<'_>) {
         let line = self.render(event);
-        let _ = writeln!(std::io::stderr(), "{line}");
+        crate::diagnostic!("{line}");
     }
 }
 

@@ -1902,6 +1902,9 @@ fn attach_setup_cleanup(detail: &mut Value, out: &crate::process::Captured) {
 }
 
 fn setup_capture_error(name: &str, err: std::io::Error) -> StackError {
+    if err.get_ref().is_some_and(|e| e.is::<crate::process::LaunchExpired>()) {
+        return StackError::new("timed_out", format!("{name}'s setup did not start before the deadline"));
+    }
     let mut error = StackError::new("setup_failed", format!("cannot run {name}'s setup: {err}"));
     if let Some(detail) = crate::process::wait_error_detail(&err) {
         let mut info = json!({});
@@ -3238,6 +3241,12 @@ pub fn service_names(ctx: &Ctx) -> Result<Vec<String>> {
 /// recorded start on, at the precision of the supervisor's timestamps; with `since` (Unix
 /// seconds), only output written at or after it.
 pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<LogsReport> {
+    logs_since_with_project(ctx, service, tail, since_start, since).map(|(logs, _)| logs)
+}
+
+/// The same read with its compiled project, so a follower can finish validating a
+/// selection without another compile or log read if the reader goes away.
+pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<(LogsReport, Report)> {
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
         let session = load(ctx)?;
@@ -3249,9 +3258,7 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
         return Err(retired_supervisor(ctx, session));
     }
     let report = ctx.compile_locked(false)?;
-    if !report.stack.services.contains_key(service) {
-        return Err(unknown_service(&report, service));
-    }
+    check_service(&report, service)?;
     let started_at = started_ms.map(|ms| ms / 1000);
     let dir = supervisor_dir(ctx);
     if session.is_none() && !supervisor::log_path(&dir, service).exists() {
@@ -3270,7 +3277,7 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
     let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
     let (stamps, lines): (Vec<u64>, Vec<String>) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
     let skip = lines.len().saturating_sub(tail);
-    Ok(LogsReport {
+    let logs = LogsReport {
         service: service.to_string(),
         lines: lines[skip..].to_vec(),
         truncated,
@@ -3282,7 +3289,16 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
         more: false,
         stamps: stamps[skip..].to_vec(),
         pos,
-    })
+    };
+    Ok((logs, report))
+}
+
+pub(crate) fn check_service(report: &Report, name: &str) -> Result<()> {
+    if report.stack.services.contains_key(name) {
+        Ok(())
+    } else {
+        Err(unknown_service(report, name))
+    }
 }
 
 /// When Stack last started `service`'s current process (Unix ms), if recorded.
@@ -4368,11 +4384,11 @@ pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Resu
     Prepare::default().task(ctx, name, args, captured)
 }
 
-/// Plan an exec or task (`plan`) under a deadline of `timeout` from now, which bounds the whole
-/// call: waiting for the project lock, compiling, reading the environment, verifying, installing
-/// a task's missing pins and resolving grants, then the command. The deadline stays set on this
-/// thread while the returned scope lives: keep it while the command runs, which then gets only
-/// the time left. Each subprocess planning starts is bounded by it and killed with its process
+/// Start the budget for planning and running an exec or task here, after admission and
+/// checkout discovery. It covers waiting for the project lock, compiling, reading the environment,
+/// verifying, installing a task's missing pins and resolving grants, then the command. Keep
+/// the returned scope alive while the command runs so it gets only the time left.
+/// Each subprocess planning starts is bounded by it and killed with its process
 /// group when it passes, the project lock is released and a task's copy removed. Planning cut
 /// short, or finished with no time left for the command, is `timed_out` with nothing run and
 /// what was cut short as the `cause`. Without a timeout this is `plan()` with no deadline.
@@ -4398,7 +4414,7 @@ pub fn plan_within(
 /// `timed_out` for a command whose deadline passed before it was launched.
 pub fn not_started(timeout: Duration, raise: &str) -> StackError {
     StackError::new("timed_out", format!("the command did not start within {}s; nothing ran", timeout.as_secs()))
-        .hint(format!("{raise}: the time counts from the call, including waiting for the project lock, compiling and installing missing pins"))
+        .hint(format!("{raise}: the budget starts with planning, after any queueing and checkout discovery, and includes waiting for the project lock, compiling and installing missing pins"))
 }
 
 /// What [`plan_locked`] prepares: an explicit command with its own grant, or a declared task whose
@@ -6312,8 +6328,7 @@ impl ExecutionGuard {
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {
         if let Err(e) = self.release() {
-            // Not `eprintln!`: a closed stderr must not panic over a command that already ran.
-            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("stack: {}\n", unreleased(&e)));
+            crate::diagnostic!("stack: {}", unreleased(&e));
         }
     }
 }
@@ -6339,7 +6354,7 @@ impl ExecPlan {
 
     /// Start the planned command (run in `root` unless the plan names its own directory) with
     /// `run`, given a command built from the plan and what is left of `timeout` (counted from
-    /// the call, as this thread's deadline counts it). A task's script the kernel calls busy is
+    /// the start of planning, as this thread's deadline counts it). A task's script the kernel calls busy is
     /// started again, with a command built anew (see [`crate::runtime::task::retry_busy`]):
     /// when the time runs out, or the call is cancelled, before it could be, that is
     /// `timed_out` (`cancelled` without a timeout) and nothing ran (`raise` says how to give it
@@ -6352,10 +6367,20 @@ impl ExecPlan {
         mut run: impl FnMut(&mut Command, Option<Duration>) -> std::io::Result<T>,
     ) -> Result<std::io::Result<T>> {
         let budget = timeout.map(crate::process::bounded);
-        if self.task_script.is_none() {
-            return Ok(run(&mut self.command_in(root), budget));
+        let outcome = if budget.is_some_and(|left| left.is_zero()) {
+            None
+        } else if self.task_script.is_some() {
+            crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left))
+        } else {
+            Some(run(&mut self.command_in(root), budget))
+        };
+        match outcome {
+            // The deadline passed during admission, or while waiting to retry a busy script.
+            Some(Err(e)) if e.get_ref().is_some_and(|e| e.is::<crate::process::LaunchExpired>()) => {}
+            Some(result) => return Ok(result),
+            None => {}
         }
-        crate::runtime::task::retry_busy(budget, |left| run(&mut self.command_in(root), left)).ok_or_else(|| match timeout {
+        Err(match timeout {
             Some(timeout) => not_started(timeout, raise),
             None => StackError::new("cancelled", "stack was cancelled before the task's script could start; nothing ran"),
         })

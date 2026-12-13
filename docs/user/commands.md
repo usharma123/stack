@@ -55,7 +55,7 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 | 0 | Success |
 | 1 | `status` found a service unhealthy in a started checkout (`ok: true, passed: false`) |
 | 2 | Usage error: bad arguments or flag values (`usage`) |
-| 70 | Any other Stack error (`ok: false`); `error.code` says which. Also a `--json` result that could not be written to stdout: no envelope then, see below |
+| 70 | Any other Stack error (`ok: false`), or a result that could not be written to stdout (see below) |
 | 124 | Stack's own deadline passed (`timed_out`) |
 | 128 + N | Signal N cancelled Stack, or ended the command `exec` or `run` ran |
 | any | `exec` and `run` exit with the command's own code |
@@ -63,6 +63,14 @@ with `--json`, `--quiet`, or when stderr is not a terminal. `NO_COLOR` turns off
 A command run by `exec` or `run` can itself exit 1, 2, 70 or 124, so the exit code alone
 cannot say who failed. With `--json`, `ok` and `passed` can: `ok: true, passed: false` is the
 command's failure, `ok: false` is Stack's. Through 0.1.22, Stack's own errors exited 1.
+
+**Text output.** If the reader of a pipe stops early, as with `stack ps | head -1`, Stack
+stops printing silently and keeps the command's status. For other stdout errors, Stack
+attempts one `error[io]` diagnostic on stderr. Commands whose result is the text itself
+(such as `env`, `logs` or `completions`) then exit 70 if they otherwise succeeded. Losing
+a summary of work such as `up` or `down` leaves its exit code intact. Help and version
+output keep their usual behavior. Programs you run handle their own streams.
+Stack's own diagnostics are best effort and [bounded](guarantees.md).
 
 **Exit 70 without a result.** Where `--json` prints a result (not `--help`, `--version`,
 `hook`, `completions` or `errors --markdown`, which print text, and not `stack mcp`, which
@@ -473,15 +481,14 @@ neither mark, and `[env]` cannot set it.
   reaching another server. `--require <service>` or `--require-all` refuses to run instead
   (`service_unavailable`). Repeat `--require` for several services (`--require postgres
   --require redis`); `--require postgres,redis` names one service called `postgres,redis`.
-- `--timeout` counts from the call: planning, spawn and macOS helper setup all spend the same
-  budget. Without `--json`, the deadline is checked again just before launch: if it has run out
-  (including while a warning waited on a blocked stderr), the requested command does not start
-  and Stack exits 124 (`timed_out`, "nothing ran"), though preparation such as `--up` or
-  `--install` may already have run. With `--json` (and over MCP) there is no such last check, so
-  a deadline spent just before spawn can still launch the command, which the first wait check
-  then ends. Once launch begins, the synchronous spawn and the macOS helper handshake can finish
-  after the deadline; the first wait check then ends the command, unless it is already seen to
-  have exited, in which case its own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
+- `--timeout` starts when planning begins. Planning, spawn and macOS helper setup all spend the same
+  budget. Stack checks the deadline again just before launch, including with `--json` and
+  over MCP. If it has run out, including while a warning waited on a blocked stderr, the
+  requested command does not start. Stack reports `timed_out` ("nothing ran", CLI exit 124),
+  though preparation such as `--up` or `--install` may already have run. Once launch begins,
+  the synchronous spawn and macOS helper handshake can finish after the deadline. The
+  first wait check then ends the command unless it has already exited, in which case its
+  own exit status wins. The command starts in a session of its own with stdin set to `/dev/null` and no
   controlling terminal (opening `/dev/tty` returns `ENXIO`; inherited stdout and stderr can
   still be TTYs). When the deadline expires, Stack kills the command's primary group and sweeps
   visible live processes and thread groups still in its session, whatever process group they
@@ -929,8 +936,11 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 ## gc
 
 Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
-once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped (with `--json`, one object per
-pass; after `--max-passes`, the exit code is 70 if the last pass failed; the watch ends with 70 at once if a pass's line cannot be written to stdout). Stack runs nothing in the background on its own. For unattended cleanup, run
+once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped.
+After `--max-passes`, the exit code is 70 if the last pass failed. Collection continues
+even if a text summary cannot be printed. With `--json`, each pass produces one object
+and the watch ends with 70 at once if its line cannot be written to stdout.
+Stack runs nothing in the background on its own. For unattended cleanup, run
 [`stack setup --gc-agent`](#doctor-and-setup), or run `gc --watch` under your own supervisor or
 agent runner.
 
