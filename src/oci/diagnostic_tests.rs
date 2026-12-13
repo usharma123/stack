@@ -1,6 +1,7 @@
 use super::*;
 use crate::error::shown_archive_chars_within;
 use std::io::{BufRead, BufReader, Cursor, Write};
+use std::sync::atomic::AtomicBool;
 
 fn no_credentials() -> CredentialEnv {
     CredentialEnv { username: None, password: None, registry: None }

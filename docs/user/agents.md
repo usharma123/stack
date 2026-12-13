@@ -309,9 +309,9 @@ cannot be confirmed, the error says so instead of confirming session cleanup.
 
 Outgoing HTTP connections (OCI registry requests, and downloads of tools into Stack's store) are bounded
 separately from the command timeout above: they share the remaining deadline of the operation
-that makes them across resolved addresses, except that each started TCP connect attempt uses at
-least a 10 ms socket timeout, so a tight budget may stop after fewer addresses or overrun a
-sub-10 ms remainder by up to 10 ms (plus scheduling latency). A network timeout fails that
+that makes them across resolved addresses. Stack reserves at least 10 ms per address when time
+allows. With less than 10 ms left, the next attempt gets only the remaining time. A tight budget
+can leave later addresses untried, and scheduling can delay the result. A network timeout fails that
 operation with its own error (such as `oci_unreachable`, or `store_failed` for a tool download); exit 124 and
 `timed_out` are reserved for the enclosing call's deadline.
 

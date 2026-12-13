@@ -2957,7 +2957,7 @@ fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
 /// (a redirect is an answer, never followed, as `curl -fsS` without `-L`) and a body that ended,
 /// read to its end as ureq frames it and dropped (memory stays bounded; time is bounded by
 /// `timeout`). Loopback only, no proxy whatever the environment names, and no compression asked
-/// for. It replaces `curl -fsS` of that URL but is not the same check: ureq 3.5 reads the
+/// for. It replaces `curl -fsS` of that URL but is not the same check: ureq reads the
 /// response, and where ureq gives up or accepts, so does this (a response head over ureq's
 /// size limit fails, for one, where curl took it). These are the known body-handling
 /// differences, accepted, each pinned by a test whose name ends in `_known_difference`; the list
