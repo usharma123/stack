@@ -17,6 +17,16 @@ bundle = "oci:ghcr.io/my-org/my-bundle:1.0.0"
 
 Run `stack compile` to resolve and lock it.
 
+Stack checks the [names in a bundle](bundles.md#names-in-a-bundle) on publish and on load.
+When pulling a layer, Stack also checks each file and directory path before unpacking that
+entry. The path relative to the bundle root may use at most 4096 UTF-8 bytes, including one
+`/` between components. Leading, repeated and trailing slashes and `.` components add nothing
+to the count. A `..` component is always refused.
+
+An overlong path fails with `bundle_invalid`. Shorten it and publish the bundle again.
+`stack publish` does not enforce this path limit. The filesystem may impose smaller limits
+on an individual name or on the full path including the cache directory.
+
 ## Authentication and transport
 
 Registry credentials are `STACK_OCI_USERNAME` / `STACK_OCI_PASSWORD`, bound to exactly one
@@ -83,11 +93,12 @@ Errors about a bundle layer show at most 200 characters of an entry name or arch
 counted after escaping control characters, ending in `...` when cut. The same holds for a path
 inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
 `paths.bin` (an error naming two such paths shows at most 200 characters of both together), and
-for an unsupported tool option a bundle sets. A `bundle.toml` that fails to parse is quoted with
-its control characters escaped, in an excerpt of at most 100 characters of the line counted after
-escaping, and the caret still points at the reported line and column; when the parser's message
-is cut, what the field expected (such as `expected a sequence`) is kept and the value it echoes is
-shortened instead.
+for an invalid manifest name or an unsupported tool option a bundle sets.
+
+When `bundle.toml` fails to parse, Stack quotes at most 100 characters of the line after
+escaping control characters. The caret points at the reported line and column. If the parser's
+message is cut, Stack keeps what the field expected (such as `expected a sequence`) and
+shortens the value it echoes.
 
 ## References, digests and the cache
 

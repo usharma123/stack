@@ -107,6 +107,23 @@ checkout's root) are expanded; any other `{{`, `{%` or `{#` fails `stack compile
 the shell in a task instead. `STACK_SESSION` and `STACK_COMMAND_MARK` are Stack's own and are
 refused in `[env]` (`invalid_env`).
 
+## Names in a bundle
+
+In `bundle.toml`, names must contain a non-whitespace character and have at most 200 Unicode
+characters (scalar values) after TOML decoding. Spaces, punctuation and non-ASCII text keep
+their spelling. For example, `[services."Base de données"]` and `[tasks."seed:テスト"]` are
+valid. Control characters (including tabs, newlines and escape), Unicode line and paragraph
+separators and bidirectional formatting controls are refused, even when written as TOML escapes.
+
+This applies to `bundle.name`, the keys in `[tools]`, `[env]`, `[services]` and `[tasks]`, service
+`preset`, `depends_on` and `init` names, and task `services` and `secrets` names. Individual fields
+keep their other rules, such as one path component per service name and upper-case variable
+names for secrets. Commands, descriptions and environment values can still span lines.
+
+Stack checks these names when publishing and when loading a Git, OCI or local bundle, before
+applying project overrides. A violation is `bundle_invalid`. Rename the offending entry and
+update references to it. The rule leaves names in the project's own `stack.toml` unchanged.
+
 ## Services
 
 A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of

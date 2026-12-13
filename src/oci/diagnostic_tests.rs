@@ -639,6 +639,82 @@ fn assert_terminal_safe(err: &StackError, label: &str, fixed: usize) {
 }
 
 #[test]
+fn gnu_file_paths_stop_before_unpack_at_4097_normalized_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = "é".repeat(2047);
+    assert_eq!(format!("p/{leaf}").len(), 4096);
+    let raw = format!("///./p//./{leaf}");
+    let unpack = |name: &str| extract(&layer_named(name.as_bytes()), dir.path(), EXTRACT_LIMITS);
+
+    // The extra byte crosses the limit only when the separator counts. No parent is created.
+    let err = unpack(&format!("{raw}x")).unwrap_err();
+    assert_terminal_safe(&err, "over limit", "layer entry  is longer than 4096 bytes".len());
+    assert!(err.message.ends_with("... is longer than 4096 bytes"), "{err}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // At exactly 4096 tar creates p before the OS rejects the very long leaf. This proves
+    // the boundary on both macOS and Linux, independently of their full path limits.
+    let err = unpack(&raw).unwrap_err();
+    assert_terminal_safe(&err, "at limit", "cannot extract layer: ".len());
+    assert!(err.message.starts_with("cannot extract layer: "), "{err}");
+    assert!(dir.path().join("p").is_dir());
+
+    // A long spelling of a short path is extractable.
+    unpack(&format!("{}ok//./file", "./".repeat(4096))).unwrap();
+    assert_eq!(fs::read(dir.path().join("ok/file")).unwrap(), b"x");
+}
+
+#[test]
+fn pax_directory_paths_count_components_and_separators_before_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let unpack = |name: &str| {
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_pax_extensions([("path", name.as_bytes())]).unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        tar.append_data(&mut header, "short", io::empty()).unwrap();
+        extract(&gzip(tar.into_inner().unwrap()), dir.path(), EXTRACT_LIMITS)
+    };
+    let component = "d".repeat(240);
+    let path = [component.as_str(); 17].join("/");
+    assert_eq!(path.len(), 4096);
+    let err = unpack(&format!("{path}x/")).unwrap_err();
+    assert_terminal_safe(&err, "long directory", "layer entry  is longer than 4096 bytes".len());
+    assert!(err.message.ends_with("... is longer than 4096 bytes"), "{err}");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    // Force a filesystem error even if the OS could create the entire path.
+    fs::write(dir.path().join(&component), b"file").unwrap();
+    let err = unpack(&format!("{path}/")).unwrap_err();
+    assert!(err.message.starts_with("cannot extract layer: "), "{err}");
+    unpack("ordinary/dir/").unwrap();
+    assert!(dir.path().join("ordinary/dir").is_dir());
+}
+
+#[test]
+fn overlong_path_errors_escape_and_cut_the_name_before_the_explanation() {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("\x1b[2J\n{}after-the-limit", "x".repeat(16 * 1024));
+    let err = extract(&layer_named(name.as_bytes()), dir.path(), EXTRACT_LIMITS).unwrap_err();
+    assert_terminal_safe(&err, "long name", "layer entry  is longer than 4096 bytes".len());
+    assert!(err.message.starts_with(r"layer entry \u{1b}[2J\nxxx"), "{err}");
+    assert!(err.message.ends_with("xxx... is longer than 4096 bytes"), "{err}");
+}
+
+#[test]
+fn long_components_round_trip_where_the_file_system_supports_them() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join("a".repeat(255)), b"ascii").unwrap();
+    // APFS allows a component longer than 255 UTF-8 bytes.
+    #[cfg(target_os = "macos")]
+    fs::write(source.path().join("界".repeat(100)), b"wide").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    extract(&archive(source.path()).unwrap(), out.path(), EXTRACT_LIMITS).unwrap();
+    assert_eq!(crate::hash::hash_dir(out.path()).unwrap(), crate::hash::hash_dir(source.path()).unwrap());
+}
+
+#[test]
 fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
     let hostile = format!("\x1b]52;c;clipboard\x07\u{9b}31m\n{}after-the-limit", "a".repeat(1000));
     let dir = tempfile::tempdir().unwrap();

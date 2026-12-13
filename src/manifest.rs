@@ -346,7 +346,7 @@ pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<Bu
     let path = dir.join(BUNDLE_FILE);
     let bytes = bytes.ok_or_else(|| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: it is not in the bundle")))?;
     let text = std::str::from_utf8(bytes).map_err(|e| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: {e}")))?;
-    parse_untrusted(text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
+    parse_bundle_text(text, &path, source)
 }
 
 pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
@@ -362,7 +362,65 @@ pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
     let text = fs::read_to_string(&path).map_err(|e| {
         StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: {e}"))
     })?;
-    parse_untrusted(&text).map_err(|e| e.into_error("bundle_invalid", &path, Some(source)))
+    parse_bundle_text(&text, &path, source)
+}
+
+/// Names are printed verbatim and copied into locks, origins and diagnostics. Check the
+/// decoded strings on both compile and publish, before even an overridden definition can
+/// contribute a name. Values such as commands and environment contents are not names.
+fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleManifest> {
+    let manifest: BundleManifest = parse_untrusted(text).map_err(|e| e.into_error("bundle_invalid", path, Some(source)))?;
+    let check = |field: &str, name: &str| {
+        const MAX_NAME_CHARS: usize = 200;
+        let why = if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            format!("is longer than {MAX_NAME_CHARS} characters")
+        } else if name.trim().is_empty() {
+            "is blank".to_string()
+        } else if let Some(c) = name.chars().find(|&c| forbidden_name_char(c)) {
+            format!("contains a control or separator character (U+{:04X})", c as u32)
+        } else {
+            return Ok(());
+        };
+        let shown = crate::error::shown_archive_text(name);
+        Err(StackError::new("bundle_invalid", format!("{source}: {}: name '{shown}' in {field} {why}", path.display()))
+            .hint("rename it in bundle.toml and update references to it")
+            .with_detail(serde_json::json!({ "file": path.to_string_lossy(), "source": source, "field": field })))
+    };
+    check("bundle.name", &manifest.bundle.name)?;
+    for name in manifest.tools.keys() {
+        check("tools", name)?;
+    }
+    for name in manifest.env.keys() {
+        check("env", name)?;
+    }
+    for (name, service) in &manifest.services {
+        check("services", name)?;
+        if let Some(preset) = &service.preset {
+            check("services.<name>.preset", preset)?;
+        }
+        for dependency in &service.depends_on {
+            check("services.<name>.depends_on", dependency)?;
+        }
+        for task in service.init.iter().flatten() {
+            check("services.<name>.init", task)?;
+        }
+    }
+    for (name, task) in &manifest.tasks {
+        check("tasks", name)?;
+        for service in task.services.iter().flatten() {
+            check("tasks.<name>.services", service)?;
+        }
+        for secret in &task.secrets {
+            check("tasks.<name>.secrets", secret)?;
+        }
+    }
+    Ok(manifest)
+}
+
+/// C0, DEL, C1, Unicode line and paragraph separators, and Unicode bidi controls.
+/// Keep spaces, punctuation, combining marks and other scripts exactly as written.
+fn forbidden_name_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// A TOML document that failed to parse or to match its schema, located in its text.
@@ -461,7 +519,8 @@ impl ParseFailure {
     /// first. The details repeat the location for programs.
     fn into_error(self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
         let origin = source.map(|s| format!("{s}: ")).unwrap_or_default();
-        let mut detail = serde_json::json!({ "file": file });
+        // The cache directory need not be UTF-8. Use the same spelling as in the message.
+        let mut detail = serde_json::json!({ "file": file.to_string_lossy() });
         if let Some(source) = source {
             detail["source"] = source.into();
         }
@@ -562,6 +621,79 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_bundle_readers_check_decoded_names_before_composition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUNDLE_FILE);
+        let source = "path:../bundle";
+        // A valid TOML escape becomes a control character only after decoding.
+        for (field, manifest) in [
+            ("bundle.name", "[bundle]\nname=\"BAD\"\n"),
+            ("tools", "[bundle]\nname='b'\n[tools]\n\"BAD\"='system'\n"),
+            ("env", "[bundle]\nname='b'\n[env]\n\"BAD\"='value'\n"),
+            ("services", "[bundle]\nname='b'\n[services.\"BAD\"]\ninit=[]\n"),
+            ("services.<name>.preset", "[bundle]\nname='b'\n[services.db]\npreset=\"BAD\"\n"),
+            ("services.<name>.depends_on", "[bundle]\nname='b'\n[services.db]\nrun='x'\ndepends_on=['ok', \"BAD\"]\n"),
+            ("services.<name>.init", "[bundle]\nname='b'\n[services.db]\ninit=['ok', \"BAD\"]\n"),
+            ("tasks", "[bundle]\nname='b'\n[tasks.\"BAD\"]\nrun='x'\n"),
+            ("tasks.<name>.services", "[bundle]\nname='b'\n[tasks.t]\nrun='x'\nservices=['ok', \"BAD\"]\n"),
+            ("tasks.<name>.secrets", "[bundle]\nname='b'\n[tasks.t]\nrun='x'\nsecrets=['OK', \"BAD\"]\n"),
+        ] {
+            let text = manifest.replace("BAD", r"bad\e[2J\nline");
+            fs::write(&path, &text).unwrap();
+            for result in [parse_bundle(Some(text.as_bytes()), dir.path(), source), read_bundle(dir.path(), source)] {
+                let err = result.unwrap_err();
+                assert_eq!(err.code, "bundle_invalid", "{field}: {err}");
+                assert!(err.message.contains(field) && err.message.contains(r"bad\u{1b}[2J\nline"), "{field}: {err}");
+                assert!(!err.message.chars().any(char::is_control), "{field}: {err:?}");
+                assert_eq!(err.details, [serde_json::json!({ "source": source, "file": path, "field": field })]);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bundle_name_errors_can_report_a_cache_path_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/cache-\xff/bundle"));
+        for value in ["''", "42"] {
+            let text = format!("[bundle]\nname = {value}\n");
+            let err = parse_bundle(Some(text.as_bytes()), dir, "oci:x").unwrap_err();
+            assert_eq!(err.code, "bundle_invalid");
+            assert_eq!(err.details[0]["file"], "/cache-\u{fffd}/bundle/bundle.toml");
+        }
+    }
+
+    #[test]
+    fn bundle_names_are_nonblank_single_line_labels_of_at_most_200_characters() {
+        let parse_name = |name: &str| {
+            let text = format!("[bundle]\nname=\"{name}\"\n");
+            parse_bundle(Some(text.as_bytes()), Path::new("/fixture"), "path:fixture")
+        };
+        let at_limit = "界".repeat(200);
+        assert_eq!(parse_name(&at_limit).unwrap().bundle.name, at_limit);
+        // Preserve decomposed accents, joining characters and spaces without normalization.
+        let name = " Cafe\u{301} 👩\u{200d}💻 ";
+        assert_eq!(parse_name(name).unwrap().bundle.name, name);
+        let too_long = format!("{at_limit}x");
+        for bad in [
+            "", "  ", "\u{3000}", r"a\u0000b", r"a\tb", r"a\rb", r"a\x7fb", r"a\u009bb", r"a\u2028b", r"a\u2029b",
+            r"a\u061cb", r"a\u200fb", r"a\u202eb", r"a\u2066b", &too_long,
+        ] {
+            let err = parse_name(bad).unwrap_err();
+            assert_eq!(err.code, "bundle_invalid", "{bad:?}: {err}");
+            assert!(err.message.contains("bundle.name"), "{err}");
+        }
+        // Escaping the preview expands each character. Neither text nor structured details
+        // may copy the rest of the name, and the explanation must survive the cut.
+        let err = parse_name(&format!("{}after-the-limit", r"\u202e".repeat(4096))).unwrap_err();
+        let shown = crate::error::shown_archive_text(&"\u{202e}".repeat(4096));
+        assert!(shown.ends_with("...") && err.message.contains(&shown), "{err:?}");
+        assert!(err.message.contains("200") && !err.message.contains('\u{202e}'), "{err:?}");
+        let json = serde_json::to_string(&err).unwrap();
+        assert!(json.len() < 1024 && !json.contains("after-the-limit"), "{} bytes", json.len());
+    }
 
     #[test]
     fn bundle_parse_errors_escape_the_bundle_text_and_keep_the_caret_aligned() {
