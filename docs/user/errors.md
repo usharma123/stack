@@ -103,7 +103,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `unknown_service` | No service has that name in the composed stack. | Use a service name `stack inspect` lists. | no | `stack inspect` |
 | `unknown_task` | No task has that name in stack.toml. | Use a task name the hint or `stack inspect` lists, or add `[tasks.<name>]` to stack.toml. | no | `stack inspect` |
 | `unknown_tool` | The MCP server has no tool with that name. | Call `tools/list` and use one of the tools it returns. | no | - |
-| `unlocked_service` | A service uses a preset Stack cannot lock. | Use a supported preset (cockroachdb, nats, postgres, redis or spicedb) or a custom `run` service. | no | - |
+| `unlocked_service` | A service uses a preset Stack cannot lock. | Use cockroachdb, mailpit, meilisearch, nats, postgres, qdrant, redis, spicedb or temporal, or give the service a `run` command. | no | - |
 | `unsupported_platform` | `stack setup --gc-agent` knows no user service manager on this platform. | Run `stack gc --watch` under your own supervisor instead. | no | - |
 | `usage` | The arguments are invalid. | Fix the arguments as the message says; `stack --help` (MCP: the tool's inputSchema) lists them. | no | - |
 | `version_unavailable` | Stack does not provide the version a preset service asks for. | Use a version the message lists for that preset, or omit `version`. | no | - |

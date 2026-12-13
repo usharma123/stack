@@ -22,8 +22,8 @@ The installer checks the binary against the package's SHA-256 and refuses to ove
 existing path. The copy runs without npm and stays at that version across npm upgrades. For
 an upgrade, install to a new path and switch the worker to it.
 
-Postgres and Redis are the generally available service presets; CockroachDB, NATS and SpiceDB
-are experimental, and services listen on loopback without authentication. See
+Postgres and Redis are generally available. The [other service presets](bundles.md#services)
+are experimental. Services listen on loopback without authentication. See
 [scope and security model](guarantees.md#scope) before running Stack on a shared host.
 
 Tools go into Stack's store, `$STACK_DATA_DIR/store` (by default
@@ -44,8 +44,10 @@ The Postgres and Redis presets run Stack's own builds of PostgreSQL and
 [`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) with a SHA-256 beside
 each archive. They are built for `macos-arm64`, `linux-x64` and `linux-arm64`; the Linux builds
 need glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and later). There is no musl build, so
-on Alpine and other musl distributions a stack with either preset cannot be installed. CockroachDB,
-NATS and SpiceDB come from their projects' own releases.
+on Alpine and other musl distributions a stack with either preset cannot be installed.
+The [experimental presets](bundles.md#services) come from their projects' own releases.
+Mailpit, Qdrant and Temporal use static Linux binaries. Meilisearch needs glibc and its
+minimum depends on the release. For example, Meilisearch 1.60.1 needs glibc 2.39 or newer.
 
 ### Hosted runners that start as root
 

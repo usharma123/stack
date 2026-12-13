@@ -61,6 +61,8 @@ Checked when the stack compiles and, for `--secret`, before any provider call. E
   [auxiliary ports and URLs](commands.md#endpoints) and keys such as `SPICEDB_PRESHARED_KEY`.
   For example, a `nats` service named `events` reserves `NATS_URL`, `NATS_MONITOR_PORT` and
   `NATS_MONITORING_URL` alongside `EVENTS_HOST`, `EVENTS_PORT` and `EVENTS_URL`.
+  A `mailpit` service named `inbox` reserves `SMTP_URL`, `SMTP_HOST`, `SMTP_PORT`,
+  `MAILPIT_URL` and `MAILPIT_HTTP_PORT` alongside the `INBOX_*` aliases.
 
 ## How values are resolved
 

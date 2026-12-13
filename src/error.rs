@@ -477,7 +477,7 @@ codes! {
     "unknown_tool", false, [], "The MCP server has no tool with that name.",
         "Call `tools/list` and use one of the tools it returns.";
     "unlocked_service", false, [], "A service uses a preset Stack cannot lock.",
-        "Use a supported preset (cockroachdb, nats, postgres, redis or spicedb) or a custom `run` service.";
+        "Use cockroachdb, mailpit, meilisearch, nats, postgres, qdrant, redis, spicedb or temporal, or give the service a `run` command.";
     "unsupported_platform", false, [], "`stack setup --gc-agent` knows no user service manager on this platform.",
         "Run `stack gc --watch` under your own supervisor instead.";
     "usage", false, [], "The arguments are invalid.",

@@ -32,6 +32,9 @@ however many checkouts start together. Run
 
 ## Services and the supervisor
 
+If `STACK_STATE_DIR` is relative, Stack resolves it from the directory where you invoke
+the CLI, even with `-C`. Use an absolute path when invoking Stack from different directories.
+
 Each checkout's services run under a supervisor of its own: the `stack` binary itself, started
 by the first `stack up` in a session of its own (so it outlives that command and a closed
 terminal), with no socket and nothing shared with other checkouts. It keeps its records in

@@ -1,12 +1,19 @@
 use super::*;
 
 #[test]
-fn a_port_is_mentioned_only_as_a_whole_number() {
-    for value in ["2412", ":2412", "http://h:2412/", "host=h port=2412", "a,2412,b", "x2412"] {
-        assert!(mentions_port(value, "2412"), "{value}");
+fn addresses_select_a_local_port_by_number() {
+    for value in [
+        "2412", "02412", "localhost:02412", "http://[::1]:2412/", "host=127.0.0.1 port=2412",
+        "smtp://127.1:02412", "smtp://LOCALHOST.:2412", "smtp://[::ffff:127.0.0.1]:2412",
+        "tcp(127.0.0.1:2412)/db", "u:p@tcp(localhost:2412)/db?option=x", "jdbc:postgresql://localhost:2412/db",
+    ] {
+        assert_eq!(local_ports(value), [2412], "{value}");
     }
-    for value in ["24123", "http://h:24123/", "12412", "port=24120", ""] {
-        assert!(!mentions_port(value, "2412"), "{value}");
+    for value in [
+        "24123", "http://h:2412/", "12412", "port=24120", "host=remote.test port=2412", "http://localhost:24123/?port=2412",
+        "smtp://127.0.0.1:2412@relay.example:2412", "smtp://127.0.0.2:2412", "smtp://localhost.example:2412", "",
+    ] {
+        assert!(!local_ports(value).contains(&2412), "{value}");
     }
 }
 
@@ -335,8 +342,10 @@ fn reports_redact_credentials_and_omit_malformed_addresses() {
         ("PGPORT", "postgresql://127.0.0.1:5432/db", None),
         ("DATABASE_URL", "postgresql://[::bad", None),
         ("DATABASE_URL", "host=127.0.0.1 password='unterminated", None),
+        ("DATABASE_URL", "jdbc:postgresql://user:private@localhost:2412/db", None),
+        ("DATABASE_URL", "user:private@tcp(localhost:2412)/db?option=x", None),
     ] {
-        assert_eq!(sanitize_endpoint(key, value, None).as_deref(), masked, "{key}={value}");
+        assert_eq!(sanitize_endpoint(key, value).as_deref(), masked, "{key}={value}");
     }
 }
 
@@ -378,7 +387,9 @@ fn binding_vars_cover_preset_and_port_references() {
         setup: None,
         init: None,
     };
-    let vars = binding_vars("postgres", &service, Some(41234), &Default::default(), &env, &inherited);
+    let mut bindings = Bindings::default();
+    bindings.add("postgres", Some(Preset::Postgres), Some(41234), &Default::default());
+    let vars = bindings.withheld("postgres", &service, &env, &inherited);
     for v in [
         "DATABASE_URL",
         "PGPORT",
@@ -395,14 +406,34 @@ fn binding_vars_cover_preset_and_port_references() {
     }
 
     service.preset = Some("redis".into());
-    let vars = binding_vars("cache", &service, None, &Default::default(), &env, &map(&[("CACHE_URL", "x")]));
+    let vars = bindings.withheld("cache", &service, &env, &map(&[("CACHE_URL", "x")]));
     assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
 
     // Both spellings of a name whose upper case differs from the renderer's.
     service.preset = None;
     let set = map(&[("STRASSE_HOST", "127.0.0.1"), ("STRA_E_HOST", "127.0.0.1")]);
-    let vars = binding_vars("straße", &service, None, &Default::default(), &set, &IndexMap::new());
+    let vars = bindings.withheld("straße", &service, &set, &IndexMap::new());
     assert_eq!(vars, ["STRA_E_HOST", "STRASSE_HOST"]);
+}
+
+#[test]
+fn failover_lists_and_libpq_overrides_withhold_only_their_effective_local_targets() {
+    let mut owners = Bindings::default();
+    let db = Service::default();
+    owners.add("first", None, Some(2412), &IndexMap::new());
+    owners.add("second", None, Some(24123), &IndexMap::new());
+    let aliases = IndexMap::from([
+        ("BOTH".into(), "postgresql://app@127.0.0.1:02412,localhost:24123/db".into()),
+        ("FAILOVER".into(), "postgresql://other.example:2412,[::1]:24123/db".into()),
+        ("OVERRIDE".into(), "postgresql://remote.example/db?ho%73t=127.0.0.1&port=2412".into()),
+        ("KEYWORDS".into(), "host=localhost,remote.example port=2412,24123".into()),
+        ("SHARED".into(), "host=other.example,127.0.0.1 port=24123".into()),
+        ("REMOTE".into(), "postgresql://localhost:2412/db?hostaddr=192.0.2.1".into()),
+        ("QUERY".into(), "postgresql://localhost:24123/db?port=2412".into()),
+    ]);
+    let vars = |name| owners.withheld(name, &db, &aliases, &IndexMap::new());
+    assert_eq!(vars("first"), ["BOTH", "OVERRIDE", "KEYWORDS", "QUERY"]);
+    assert_eq!(vars("second"), ["BOTH", "FAILOVER", "SHARED"]);
 }
 
 #[test]
@@ -418,6 +449,8 @@ fn a_substring_or_an_unrelated_companion_cannot_claim_another_services_address()
         "postgresql://app@127.0.0.1:41001/db",
         "postgresql://app@127.0.0.1:5432/db?label=port=4100",
         "postgresql://app@127.0.0.1:4100/db?port=41001",
+        "postgresql://localhost#@127.0.0.1:4100/db",
+        "postgresql://remote.example,127.0.0.1:4100/db",
         "host=127.0.0.1 port=41001 dbname=app",
         "host=127.0.0.1 port=4100 port=41001",
     ] {
@@ -429,6 +462,9 @@ fn a_substring_or_an_unrelated_companion_cannot_claim_another_services_address()
     let reported = verified("db", &service, 4100, &IndexMap::new(), &env);
     assert_eq!(reported["DATABASE_URL"], "host=127.0.0.1 port=4100 user=app password=***");
     assert!(!reported.contains_key("PGPORT"));
+    env.insert("PGPORT".into(), "4100".into());
+    env.insert("PGHOST".into(), "remote.example".into());
+    assert_eq!(verified("db", &service, 4100, &IndexMap::new(), &env), reported);
 }
 
 #[test]
@@ -444,4 +480,61 @@ fn services_of_one_preset_report_only_their_own_reserved_ports() {
     env.insert("NATS_MONITOR_PORT".into(), "42000".into());
     let queue = verified("queue", &service, 41001, &ports, &env);
     assert!(!queue.contains_key("NATS_MONITOR_PORT"));
+}
+
+#[test]
+fn mailpit_owns_each_address_even_with_overlapping_names_and_decimal_ports() {
+    let mail = Service { preset: Some("mailpit".into()), ..Service::default() };
+    let custom = Service { run: Some("serve".into()), ..Service::default() };
+    let reservations = IndexMap::from([("first.http".into(), 8123), ("second.http".into(), 18123)]);
+    let mut owners = Bindings::default();
+    owners.add("first", Some(Preset::Mailpit), Some(2525), &reservations);
+    owners.add("second", Some(Preset::Mailpit), Some(25250), &reservations);
+    owners.add("mailpit", None, Some(3000), &reservations);
+    let mut env: IndexMap<_, _> = service_urls("mailpit", None, 3000, &reservations).into_iter().collect();
+    env.extend(service_urls("second", Some("mailpit"), 25250, &reservations));
+    let withheld = |name, service, env: &IndexMap<String, String>| owners.withheld(name, service, env, &IndexMap::new());
+    assert!(withheld("first", &mail, &env).is_empty());
+    assert_eq!(withheld("mailpit", &custom, &env), ["MAILPIT_PORT"]);
+    assert_eq!(withheld("second", &mail, &env).len(), 5);
+    assert!(verified("first", &mail, 2525, &reservations, &env).is_empty());
+    assert_eq!(verified("second", &mail, 25250, &reservations, &env).len(), 5);
+
+    // A URL can select one SMTP server while HOST and PORT select another.
+    env.insert("SMTP_URL".into(), "smtp://user:private@127.0.0.1:02525".into());
+    env.insert("ALT_RELAY".into(), "smtp://localhost:02525".into());
+    env.insert("REMOTE".into(), "smtp://remote.example:2525".into());
+    env.insert("REDIRECT".into(), "http://localhost:9999/2525?port=2525".into());
+    assert_eq!(withheld("first", &mail, &env), ["SMTP_URL", "ALT_RELAY"]);
+    assert_eq!(verified("first", &mail, 2525, &reservations, &env), BTreeMap::from([
+        ("SMTP_URL".into(), "smtp://user:***@127.0.0.1:2525".into()),
+    ]));
+    assert_eq!(withheld("second", &mail, &env), ["SMTP_HOST", "SMTP_PORT", "MAILPIT_URL", "MAILPIT_HTTP_PORT"]);
+    env.insert("SMTP_HOST".into(), "relay.example".into());
+    assert_eq!(withheld("second", &mail, &env), ["MAILPIT_URL", "MAILPIT_HTTP_PORT"]);
+    let reported = verified("second", &mail, 25250, &reservations, &env);
+    assert!(!reported.contains_key("SMTP_HOST") && !reported.contains_key("SMTP_PORT"), "{reported:?}");
+}
+
+#[test]
+fn explicit_relay_and_ui_settings_do_not_belong_to_a_preset_named_mailpit() {
+    let mail = Service { preset: Some("mailpit".into()), ..Service::default() };
+    let reservations = IndexMap::from([("mailpit.http".into(), 21000)]);
+    let mut owners = Bindings::default();
+    owners.add("mailpit", Some(Preset::Mailpit), Some(2525), &reservations);
+    let mut env: IndexMap<_, _> = service_urls("mailpit", Some("mailpit"), 2525, &reservations).into_iter().collect();
+    let withheld = |env: &IndexMap<String, String>| owners.withheld("mailpit", &mail, env, &IndexMap::new());
+    let reported = |env: &IndexMap<String, String>| verified("mailpit", &mail, 2525, &reservations, env);
+    env.insert("MAILPIT_URL".into(), "https://ui.example:21000".into());
+    env.insert("SMTP_PORT".into(), "25250".into());
+    assert_eq!(withheld(&env), ["SMTP_URL", "MAILPIT_HTTP_PORT"]);
+    assert_eq!(reported(&env).keys().collect::<Vec<_>>(), ["MAILPIT_HTTP_PORT", "SMTP_URL"]);
+    env.insert("SMTP_HOST".into(), "relay.example".into());
+    env.insert("SMTP_PORT".into(), "2525".into());
+    assert_eq!(withheld(&env), ["SMTP_URL", "MAILPIT_HTTP_PORT"]);
+    assert_eq!(reported(&env).keys().collect::<Vec<_>>(), ["MAILPIT_HTTP_PORT", "SMTP_URL"]);
+    env.insert("SMTP_URL".into(), "smtp://relay.example:2525".into());
+    env.insert("MAILPIT_HTTP_PORT".into(), "29999".into());
+    assert!(reported(&env).is_empty());
+    assert!(withheld(&env).is_empty());
 }

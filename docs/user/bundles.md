@@ -126,8 +126,7 @@ update references to it. The rule leaves names in the project's own `stack.toml`
 
 ## Services
 
-A service is a preset (`postgres`, `redis`, `cockroachdb`, `nats`, `spicedb`) or a command of
-your own. Stack's own supervisor runs both, one per checkout (see
+A service is a preset or a command of your own. Stack's supervisor runs both, one per checkout (see
 [worktrees](worktrees.md#services-and-the-supervisor)), from releases Stack installs in its
 store.
 
@@ -136,12 +135,53 @@ store.
 | `postgres` | PostgreSQL | Stack's own builds, from [`usharma123/stack-binaries`](https://github.com/usharma123/stack-binaries) |
 | `redis` | Valkey 8.1 | Stack's own builds, from `usharma123/stack-binaries` |
 | `cockroachdb` | CockroachDB | CockroachDB's releases |
+| `mailpit` | Mailpit SMTP inbox, web UI and API | [Mailpit releases](https://github.com/axllent/mailpit/releases) |
+| `meilisearch` | Meilisearch search engine | [Meilisearch releases](https://github.com/meilisearch/meilisearch/releases) |
 | `nats` | NATS server | NATS's GitHub releases |
+| `qdrant` | Qdrant vector database | [Qdrant releases](https://github.com/qdrant/qdrant/releases) |
 | `spicedb` | SpiceDB | SpiceDB's GitHub releases |
+| `temporal` | Temporal CLI's development server | [Temporal CLI releases](https://github.com/temporalio/cli/releases) |
+
+For a local test inbox, run `stack init --service mail=mailpit` in a new project, or add
+the following to `stack.toml`. Run `stack compile` and `stack up`, point your app at
+`SMTP_URL` and open the `MAILPIT_URL` printed by `stack status`.
+
+```toml
+[services.mail]
+preset = "mailpit"
+version = "1.35.0"
+```
+
+Mailpit, Meilisearch, Qdrant and Temporal use stable numeric releases. You can omit `version`,
+use `latest` or a numeric prefix such as `1.35`, or pin `major.minor.patch`. The Temporal
+version selects the CLI release, which bundles its own server and UI. Each service keeps
+its files under a private data directory for this checkout. `stack down` keeps the directory.
+`stack down --purge` removes it. Review upstream data migration requirements before changing
+versions. These [experimental presets](guarantees.md#scope) have no Stack snapshots.
+
+| Preset | Minimum | Main listener | Additional ports | Readiness request | Data |
+|---|---|---|---|---|---|
+| `mailpit` | 1.27.6 | SMTP | `.http` for UI and API | `GET /readyz` on HTTP | `mailpit.db` |
+| `meilisearch` | 1.0.0 | HTTP | None | `GET /health` | `data.ms/` |
+| `qdrant` | 1.8.0 | HTTP | `.grpc` | `GET /readyz` | `storage/` and `snapshots/` |
+| `temporal` | 1.8.0 | gRPC | `.http`, `.ui` and `.metrics` | `GET /api/v1/namespaces` on HTTP | `temporal.db` |
+
+See [endpoints](commands.md#endpoints) for the variables applications receive. Stack runs
+each of these servers away from the project's configuration files. It strips the server's
+own `MP_*`, `MEILI_*`, `QDRANT_*` (also `RUN_MODE`) or `TEMPORAL_*` settings from its
+environment, including during the version check. Application commands keep their settings.
+Mailpit accepts any or no SMTP credentials over plaintext. Use test credentials only.
+Stack disables Mailpit's release checks, Meilisearch analytics, Qdrant telemetry and
+Temporal UI news fetching. Temporal also chooses ephemeral loopback ports for internal use.
+
+Meilisearch requires glibc on Linux. Its 1.60.1 binaries require glibc 2.39 or newer on
+both x64 and arm64. Check your host before pinning a release.
 
 Stack's PostgreSQL and Valkey builds cover `macos-arm64`, `linux-x64` and `linux-arm64`; the
 Linux ones need glibc 2.28 or newer, and there is no musl build. Postgres takes `latest`, a major
-(`17`) or an exact release (`17.12`).
+(`17`) or an exact release (`17.12`). The build lacks pgvector. If you need it, use a custom
+service running PostgreSQL with the extension installed and enable it in each target database
+with `CREATE EXTENSION vector`.
 
 The `redis` preset runs [Valkey](https://valkey.io) 8.1, a Redis-compatible server under the
 BSD-3-Clause licence: it speaks the Redis 7.2 protocol and commands, so `REDIS_URL`, `redis-cli`
@@ -207,10 +247,11 @@ mytool = "path:tools/mytool"                   # a local directory, unverified
 ```
 
 **Catalog tools.** Stack knows how to find, download and check these: `bun`, `fnox`, `go`, `jq`,
-`node`, `pnpm`, `python`, `rust` and `uv` (and, for services, `cockroach`, `nats-server`,
-`postgres`, `spicedb` and `valkey`). A request is `latest`, a prefix such as `3.13` or `22`, or
-an exact release. Checksums come from what each upstream publishes; only where it publishes none
-(pnpm) does Stack hash the download itself when it locks.
+`node`, `pnpm`, `python`, `rust` and `uv` (and, for services, `cockroach`, `mailpit`,
+`meilisearch`, `nats-server`, `postgres`, `qdrant`, `spicedb`, `temporal` and `valkey`).
+A request is `latest`, a prefix such as `3.13` or `22`, or an exact release. Stack uses upstream
+[checksums](commands.md#artifact-checksums) where available and hashes the download at lock
+time for pnpm, Mailpit, Meilisearch and Qdrant.
 
 Node also accepts npm ranges such as `node = ">=20 <23"`. Stack locks the newest matching
 stable release. Pair this with an exact manager pin such as `pnpm = "9.15.9"` if your

@@ -62,8 +62,8 @@ Resolution (`src/runtime/resolve.rs`, `src/runtime/catalog/`) maps a request and
 platforms to rows. Recipes never call the GitHub API: releases are listed from upstream indexes
 (nodejs.org, go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tags
 as Git serves them over HTTPS, or from the redirect of `releases/latest`. Checksums come from the
-files and indexes upstreams publish; only where none exists (pnpm, verified artifacts) does Stack
-download the file and hash it itself. PostgreSQL and Valkey are Stack's own builds, released from
+files and indexes upstreams publish. For pnpm, Mailpit, Meilisearch, Qdrant and generic verified
+artifacts Stack downloads each file and hashes it at lock time. PostgreSQL and Valkey are Stack's own builds, released from
 `usharma123/stack-binaries`, whose versions come only from its tags (`postgres-<major>.<minor>`,
 `valkey-8.1.<patch>`), each asset with a `.sha256` beside it.
 
@@ -78,11 +78,15 @@ download the file and hash it itself. PostgreSQL and Valkey are Stack's own buil
 - One exact version applies to every platform. A machine whose platform is a recorded miss
   cannot install that pin (`artifact_unlocked`); stack does not resolve differently per machine
   and installs only verified builds.
-- Preset mappings are postgres → postgres, redis → valkey, cockroachdb → cockroach, nats →
-  nats-server and spicedb → spicedb. The `redis` preset accepts only `latest`, `7`, `8` or no
+- A preset runs the tool of the same name except for redis → valkey, cockroachdb → cockroach
+  and nats → nats-server. The `redis` preset accepts only `latest`, `7`, `8` or no
   version, all meaning the newest Valkey 8.1 release; postgres accepts `latest`, a major or an
   exact `major.minor`. An omitted service version becomes a `latest` request, resolved and
-  pinned once. Unknown presets fail.
+  pinned once. Mailpit, Meilisearch, Qdrant and Temporal require stable three-component
+  releases at or above the [launcher minimum](user/bundles.md#services). The service check
+  applies to requests, resolved releases and reused locks. Stack also verifies that each
+  locked target names that release's platform asset, extraction layout and checksum source.
+  A standalone tool with the same name has no service version floor.
 - Requests the runtime cannot honour fail at compile, before anything is resolved: a
   backend-qualified tool name or an uncatalogued tool without `github` or `url` is
   `tool_unsupported`; a `ref:`, `prefix:` or `sub-<n>:` selector, or any option key, is
@@ -180,7 +184,12 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   the service as `STACK_IDENTITY_<NAME>`, and part of the configuration fingerprint. The probe is
   bounded (deadline, 4 KiB of output, process-group kill). Services without a probe get liveness
   only, labelled `liveness` rather than `instance`. Probes are trusted bundle code, not a sandbox.
-- **Withholding.** Endpoints of unverified services are poisoned (`unverified.stack.invalid`)
+- **Withholding.** Stack matches local hosts and numeric ports against each checkout's
+  reservations for both reporting and withholding. The effective value determines which
+  service owns a shared address. Mailpit's SMTP host and port form a pair independent of the
+  SMTP URL. For Mailpit, Meilisearch, Qdrant and Temporal, a project override that selects
+  another server remains available. PostgreSQL and Redis always withhold their client
+  variables on verification failure. Endpoints of unverified services are poisoned (`unverified.stack.invalid`)
   rather than unset, because apps commonly fall back to `localhost:<default>`. This covers the
   service's variables whether the stack set them or the command would inherit them from the
   caller, including caller values that are not valid Unicode; every other inherited variable
@@ -345,8 +354,8 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   `start_failed`, its exit and last lines in the details. Listing what runs (`status`, `exec`,
   `ps` through records, every check of `up`) is a read of `state.json` and a start-time check
   of each pid: no process is started for it.
-- **Presets.** Stack runs five presets, with the data layout Stack 0.1's presets used, so data
-  they initialised keeps working: `stack __preset <preset> <data dir> <port> <pinned version>
+- **Presets.** Stack retains the data layout of Stack 0.1. The helper
+  `stack __preset <preset> <data dir> <port> <pinned version>
   [<role>=<port>...] [templates=<dir>]` initialises the data directory when it is empty or missing and then
   becomes the server. Each preset service runs its own pinned release: its PATH starts with
   the `bin` directory of that release's store entry, so two
@@ -361,16 +370,24 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   ports (otherwise fixed at 8080, 8222, 8443 and 9090) are reserved per checkout in the port registry, as
   `<service>.http` (CockroachDB, SpiceDB), `<service>.monitor` (NATS) and `<service>.metrics`
   (SpiceDB), exported in their variables (`NATS_MONITOR_PORT`, ...) and used by their readiness
-  checks, so two checkouts run them at once and each check reaches its own server. Each
-  directory records `<preset>:<major>` (for Valkey, `redis:valkey-<major>`) in
+  checks, so two checkouts run them at once and each check reaches its own server.
+  Mailpit, Meilisearch, Qdrant and Temporal run in their data directories with server
+  configuration variables filtered out. Their version checks run in the sealed release.
+  Stack probes their [health endpoints](user/bundles.md#services) on loopback and checks
+  each assigned listener for liveness. The Temporal CLI also selects its own internal
+  loopback ports. Each directory records `<preset>:<major>` (for Valkey, `redis:valkey-<major>`) in
   `.stack-daemon-version`, and reads the record an older Stack wrote under its earlier name
   (both, if present, must agree); existing data whose record differs is refused
   (`incompatible ... data`), Redis-written data is never opened by Valkey (the refusal says how to
   reset or convert it), one without a record is refused as not initialised completely, and a
-  server on PATH whose major version is not the pinned one initialises nothing. A preset's
-  connection variables (`DATABASE_URL`, `PG*`, `REDIS_URL`, `COCKROACH_*`, `NATS_*`, `SPICEDB_*`)
+  server on PATH whose version differs from the pin initialises nothing. A preset's
+  [connection variables](user/commands.md#endpoints)
   and a custom service's `<NAME>_URL` and `<NAME>_PORT` are part of the composed environment; a
   project's own value wins. Each preset's server is a `[[service]]` pin at its exact release.
+  Run `cargo test --locked --test single_binary_presets -- --ignored` to exercise Mailpit,
+  Meilisearch, Qdrant and Temporal together. This downloads real releases, writes synthetic
+  data and checks two simultaneous checkouts through restart and purge. It needs Python 3
+  and either macOS or Linux with glibc 2.39 or newer.
 - **Postgres templates.** `initdb` costs about half a second of CPU and disk per new data
   directory, and checkouts started together contend for both. Stack runs it once per recipe
   and clones the result (`src/pgtemplate.rs`). A template is

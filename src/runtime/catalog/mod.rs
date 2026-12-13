@@ -4,7 +4,7 @@
 //! Recipes never call the GitHub API. Releases are listed from upstream indexes (nodejs.org,
 //! go.dev, static.rust-lang.org, CockroachDB's release data), from a repository's tag list as Git
 //! serves it over HTTPS, or from the redirect of `releases/latest`; checksums come from the
-//! files and indexes the upstreams publish, and only where none exists (pnpm, generic artifacts) from
+//! files and indexes the upstreams publish, and only where none exists from
 //! hashing the download itself (`checksum = "computed"`).
 //!
 //! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
@@ -37,7 +37,10 @@ use version::Spec;
 pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
 
 /// Every catalog name, tools then services.
-pub(crate) const NAMES: [&str; 14] = ["bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv", "cockroach", "nats-server", "postgres", "spicedb", "valkey"];
+pub(crate) const NAMES: [&str; 18] = [
+    "bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv",
+    "cockroach", "mailpit", "meilisearch", "nats-server", "postgres", "qdrant", "spicedb", "temporal", "valkey",
+];
 
 /// A tool Stack knows how to resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +55,13 @@ pub(crate) enum Recipe {
     Rust,
     Uv,
     Cockroach,
+    Mailpit,
+    Meilisearch,
     Nats,
     Postgres,
+    Qdrant,
     Spicedb,
+    Temporal,
     Valkey,
 }
 
@@ -71,9 +78,13 @@ pub(crate) fn find(name: &str) -> Option<Recipe> {
         "rust" => Recipe::Rust,
         "uv" => Recipe::Uv,
         "cockroach" => Recipe::Cockroach,
+        "mailpit" => Recipe::Mailpit,
+        "meilisearch" => Recipe::Meilisearch,
         "nats-server" => Recipe::Nats,
         "postgres" => Recipe::Postgres,
+        "qdrant" => Recipe::Qdrant,
         "spicedb" => Recipe::Spicedb,
+        "temporal" => Recipe::Temporal,
         "valkey" => Recipe::Valkey,
         _ => return None,
     })
@@ -286,9 +297,13 @@ impl Recipe {
             Recipe::Rust => "rust",
             Recipe::Uv => "uv",
             Recipe::Cockroach => "cockroach",
+            Recipe::Mailpit => "mailpit",
+            Recipe::Meilisearch => "meilisearch",
             Recipe::Nats => "nats-server",
             Recipe::Postgres => "postgres",
+            Recipe::Qdrant => "qdrant",
             Recipe::Spicedb => "spicedb",
+            Recipe::Temporal => "temporal",
             Recipe::Valkey => "valkey",
         }
     }
@@ -319,6 +334,42 @@ impl Recipe {
             Recipe::Node => Spec::node(version).map(drop),
             _ => Spec::validate(version),
         }
+    }
+
+    // The launchers depend on flags and health routes present in these releases.
+    // In particular both Mailpit invocations must disable its online version check.
+    fn service_minimum(self) -> Option<[u64; 3]> {
+        match self {
+            Self::Mailpit => Some([1, 27, 6]),
+            Self::Meilisearch => Some([1, 0, 0]),
+            Self::Qdrant | Self::Temporal => Some([1, 8, 0]),
+            _ => None,
+        }
+    }
+
+    /// Check a service request before resolution, then its exact answer, including pins
+    /// reused offline or migrated from an older lock. Standalone tools use `check_request`.
+    pub(crate) fn check_service_version(self, request: &str, resolved: Option<&str>) -> Result<(), String> {
+        let Some(min) = self.service_minimum() else {
+            return if resolved.is_some() { Ok(()) } else { self.check_request(request) };
+        };
+        let supported = |v: &str, exact: bool| {
+            version::numeric(v).is_some_and(|parts| {
+                (parts.len() == 3 || (!exact && parts.len() < 3))
+                    && parts.as_slice() >= &min[..parts.len()]
+                    && !v.split('.').any(|p| p.len() > 1 && p.starts_with('0'))
+            })
+        };
+        if (request != "latest" && !supported(request, false)) || resolved.is_some_and(|v| !supported(v, true)) {
+            let [major, minor, patch] = min;
+            return Err(format!("the {} preset requires a stable release {major}.{minor}.{patch} or later (use latest, a numeric prefix, or major.minor.patch)", self.name()));
+        }
+        if let Some(v) = resolved {
+            if !Spec::parse(request)?.admits(v) {
+                return Err(format!("{} {v} does not satisfy {request:?}", self.name()));
+            }
+        }
+        Ok(())
     }
 
     /// The exact release `spec` means now.
@@ -378,8 +429,7 @@ impl Recipe {
 ///   `install_only` archive for the platform;
 /// - nothing else carries a tag;
 /// - a catalog Node release must satisfy its requested version or npm range;
-/// - a PostgreSQL or Valkey pin resolves to a release of the published shape that its own
-///   request selects, and every target is that release's `stack-binaries` asset.
+/// - the versioned service recipes check both the release and its platform assets.
 pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     use crate::runtime::lock::Kind;
     match (pin.kind, &pin.spec, &pin.tag) {
@@ -399,6 +449,7 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
                 }
             }
             Some(recipe @ (Recipe::Postgres | Recipe::Valkey)) if !pin.is_local() => binaries::check_pin(recipe, pin),
+            Some(recipe) if pin.tool.is_some() && recipe.service_minimum().is_some() => github::check_service_pin(recipe, pin),
             _ => Ok(()),
         },
         _ => Ok(()),

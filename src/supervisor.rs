@@ -3081,21 +3081,22 @@ fn spawn_probe(command: &str, env: &IndexMap<String, String>, cwd: &Path) -> std
 
 // ---- presets -------------------------------------------------------------------------------
 
-/// How the supervisor tells a preset's server is ready. Postgres and Redis: their port, since
-/// Stack then verifies each through its protocol; the others: the check the 0.1.x presets ran,
-/// against this checkout's own ports. NATS's and SpiceDB's `curl -fsS` of their health
-/// endpoint is this executable's [`HTTP_PROBE`] mode, so no `curl` is needed; it stays a
-/// command run as a probe, so the spec keeps its layout and the check its bound.
+/// HTTP checks use this executable's [`HTTP_PROBE`] mode on the reserved listener. They
+/// need no curl, ignore proxies and run under the same deadline as other command probes.
 pub(crate) fn preset_ready(preset: Preset, port: u16, secondary: &Secondary) -> Result<Ready> {
     let r = |name: &str| preset.port(secondary, name);
-    let healthz = |port: u16| -> Result<Ready> {
+    let http = |port: u16, path: &str| -> Result<Ready> {
         let exe = std::env::current_exe().map_err(|e| StackError::new("start_failed", format!("cannot find the stack executable: {e}")))?;
-        Ok(Ready::Command { command: http_probe_command(&exe, port, "/healthz") })
+        Ok(Ready::Command { command: http_probe_command(&exe, port, path) })
     };
     Ok(match preset {
         Preset::CockroachDb => Ready::Command { command: format!("cockroach sql --insecure --host=127.0.0.1:{port} -e 'SELECT 1'") },
-        Preset::Nats => healthz(r("monitor"))?,
-        Preset::SpiceDb => healthz(r("http"))?,
+        Preset::Mailpit => http(r("http"), "/readyz")?,
+        Preset::Meilisearch => http(port, "/health")?,
+        Preset::Nats => http(r("monitor"), "/healthz")?,
+        Preset::Qdrant => http(port, "/readyz")?,
+        Preset::SpiceDb => http(r("http"), "/healthz")?,
+        Preset::Temporal => http(r("http"), "/api/v1/namespaces")?,
         Preset::Postgres | Preset::Redis => Ready::Port { port },
     })
 }
@@ -3172,7 +3173,7 @@ pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
-/// The server's arguments for `data_dir` and its ports, as the 0.1.x presets ran it.
+/// The server's arguments for `data_dir` and its ports.
 fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let r = |name: &str| preset.port(secondary, name);
@@ -3188,7 +3189,20 @@ fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary)
             format!("--listen-addr=127.0.0.1:{port}"),
             format!("--http-addr=127.0.0.1:{}", r("http")),
         ],
+        Preset::Mailpit => s(&[
+            "--smtp", &format!("127.0.0.1:{port}"),
+            "--listen", &format!("127.0.0.1:{}", r("http")),
+            "--database", &format!("{data_dir}/mailpit.db"),
+            "--smtp-auth-accept-any", "--smtp-auth-allow-insecure", "--smtp-disable-rdns", "--disable-version-check",
+        ]),
+        Preset::Meilisearch => s(&[
+            "--http-addr", &format!("127.0.0.1:{port}"),
+            "--db-path", "data.ms", "--dump-dir", "dumps", "--snapshot-dir", "snapshots",
+            "--no-analytics",
+        ]),
         Preset::Nats => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
+        // Qdrant takes its addresses through configuration, not flags (see server_command).
+        Preset::Qdrant => s(&["--disable-telemetry"]),
         Preset::SpiceDb => vec![
             "serve".into(),
             "--grpc-addr".into(),
@@ -3203,6 +3217,13 @@ fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary)
             "--datastore-engine".into(),
             "memory".into(),
         ],
+        Preset::Temporal => s(&[
+            "server", "start-dev", "--ip", "127.0.0.1", "--ui-ip", "127.0.0.1",
+            "--port", &port_s, "--http-port", &r("http").to_string(),
+            "--ui-port", &r("ui").to_string(), "--metrics-port", &r("metrics").to_string(),
+            "--db-filename", "temporal.db", "--ui-disable-news-fetch",
+            "--disable-config-env", "--disable-config-file",
+        ]),
     }
 }
 
@@ -3213,12 +3234,70 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub(crate) fn version_arg(&self) -> &'static str {
+    pub(crate) fn version_args(&self) -> &'static [&'static str] {
         match self.preset {
-            Preset::CockroachDb | Preset::SpiceDb => "version",
-            _ => "--version",
+            Preset::CockroachDb | Preset::SpiceDb => &["version"],
+            Preset::Mailpit => &["version", "--no-release-check"],
+            _ => &["--version"],
         }
     }
+
+    /// Keep the caller's and project's settings for commands and custom readiness probes.
+    /// Neither the server nor its version check should pick up another database, a mail
+    /// relay or extra listeners. Qdrant's config loader also accepts lowercase names.
+    fn command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.binary);
+        let Some(prefix) = self.preset.config_prefix() else { return cmd };
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().get(..prefix.len()).is_some_and(|k| k.eq_ignore_ascii_case(prefix.as_bytes())) {
+                cmd.env_remove(key);
+            }
+        }
+        if self.preset == Preset::Qdrant {
+            cmd.env_remove("RUN_MODE");
+        }
+        // The version check precedes data initialization. Run it away from the
+        // checkout's config.toml, config/ and .env, in the sealed release.
+        if let Some(bin) = self.binary.parent().filter(|dir| dir.is_absolute()) {
+            cmd.current_dir(bin);
+        }
+        cmd
+    }
+
+    fn server_command(&self, dir: &Path, port: u16, secondary: &Secondary) -> std::process::Command {
+        let mut cmd = self.command();
+        cmd.args(server_args(self.preset, &dir.to_string_lossy(), port, secondary));
+        if self.preset.config_prefix().is_some() {
+            // Includes relative dumps, snapshots, SQLite sidecars and .qdrant-initialized.
+            cmd.current_dir(dir);
+        }
+        if self.preset == Preset::Qdrant {
+            cmd.env("QDRANT__SERVICE__HOST", "127.0.0.1")
+                .env("QDRANT__SERVICE__HTTP_PORT", port.to_string())
+                .env("QDRANT__SERVICE__GRPC_PORT", self.preset.port(secondary, "grpc").to_string())
+                .env("QDRANT__SERVICE__ENABLE_STATIC_CONTENT", "false");
+        }
+        // A static Temporal dev server calls Go's user.Current at startup. A container
+        // can run as a numeric uid with neither a passwd entry nor a USER variable.
+        if self.preset == Preset::Temporal && std::env::var_os("USER").is_none_or(|u| u.is_empty()) {
+            cmd.env("USER", unsafe { libc::geteuid() }.to_string());
+        }
+        cmd
+    }
+}
+
+fn server_release(preset: Preset, text: &str) -> Option<String> {
+    let first = text.lines().next()?.trim();
+    let version = match preset {
+        // Mailpit prints "<argv0> v1.34.1 compiled with go1.27.4 on darwin/arm64".
+        // The executable's path may itself contain a version or "compiled with".
+        Preset::Mailpit => first.rsplit_once(" compiled with ")?.0.split_whitespace().next_back()?.strip_prefix('v')?,
+        Preset::Meilisearch | Preset::Qdrant => first.strip_prefix(preset.server())?.strip_prefix(' ')?,
+        // The other two versions on this line identify the embedded server and UI.
+        Preset::Temporal => first.strip_prefix("temporal version ")?.split_whitespace().next()?,
+        _ => return parse_version(text),
+    };
+    parse_version(version).filter(|v| v == version)
 }
 
 /// Whether a server's version output is Valkey's (`Valkey server v=8.1.12 sha=...`).
@@ -3252,7 +3331,7 @@ pub(crate) const WARM_OUTPUT: usize = 64 * 1024;
 /// (see [`init_data`]).
 fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
     // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
-    let out = crate::process::output(std::process::Command::new(&p.binary).arg(p.version_arg()))
+    let out = crate::process::output(p.command().args(p.version_args()))
         .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
     if p.preset == Preset::Postgres {
         if out.stdout.len() > WARM_OUTPUT || out.stderr.len() > WARM_OUTPUT {
@@ -3263,6 +3342,11 @@ fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(if stderr.trim().is_empty() { how } else { format!("{how}: {}", stderr.trim()) });
         }
+    } else if !out.status.success() {
+        return Err(format!(
+            "cannot read a version from `{} {}`: the {} version probe failed ({})",
+            p.binary.display(), p.version_args().join(" "), p.preset.name(), out.status
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     marker_from_output(p, pinned, &text)
@@ -3271,7 +3355,8 @@ fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String
 /// Both the preset and install's direct probe check the live server's version against
 /// the entire pin before deciding which major's data it can use.
 pub(crate) fn marker_from_output(p: &Server, pinned: Option<&str>, text: &str) -> std::result::Result<String, String> {
-    let version = parse_version(text).ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), p.version_arg(), text.trim()))?;
+    let version = server_release(p.preset, text)
+        .ok_or_else(|| format!("cannot read a version from `{} {}`: {:?}", p.binary.display(), p.version_args().join(" "), text.trim()))?;
     if let Some(pinned) = pinned.filter(|v| parse_version(v).as_deref() == Some(*v)) {
         if version != pinned {
             return Err(format!(
@@ -3414,6 +3499,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         crate::diagnostic!("stack: invalid port {port:?}");
         return 2;
     };
+    if preset.requires_secondary_ports() && preset.roles().iter().any(|(role, _)| !secondary.contains_key(*role)) {
+        eprintln!("stack: missing a reserved {} listener; run `stack compile`", preset.name());
+        return 2;
+    }
     let binary = match bin.as_deref() {
         None => PathBuf::from(preset.server()),
         Some(bin) => match from_entry(preset, bin, std::env::var_os("PATH").as_deref()) {
@@ -3433,7 +3522,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         crate::diagnostic!("stack: {e}");
         return 1;
     }
-    let err = std::process::Command::new(&p.binary).args(server_args(p.preset, &dir.to_string_lossy(), port, &secondary)).exec();
+    let err = p.server_command(&dir, port, &secondary).exec();
     crate::diagnostic!("stack: cannot run {}: {err}", p.binary.display());
     127
 }

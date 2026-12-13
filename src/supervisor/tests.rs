@@ -861,6 +861,70 @@ fn presets_export_what_the_0_1_presets_exported() {
 }
 
 #[test]
+fn single_binary_presets_use_private_working_directories_and_reserved_health_routes() {
+    let own: Secondary = [("http", 21002), ("grpc", 21003), ("ui", 21004), ("metrics", 21005)]
+        .into_iter().map(|(key, port)| (key.to_string(), port)).collect();
+    let data = Path::new("/checkout data");
+    let exe = std::env::current_exe().unwrap();
+    for (preset, probe_port, path) in [
+        (Preset::Mailpit, 21002, "/readyz"),
+        (Preset::Meilisearch, 21001, "/health"),
+        (Preset::Qdrant, 21001, "/readyz"),
+        (Preset::Temporal, 21002, "/api/v1/namespaces"),
+    ] {
+        let server = Server { preset, binary: Path::new("/release").join(preset.server()) };
+        assert_eq!(server.command().get_current_dir(), Some(Path::new("/release")));
+        let cmd = server.server_command(data, 21001, &own);
+        assert_eq!(cmd.get_current_dir(), Some(data));
+        let ready = Ready::Command { command: http_probe_command(&exe, probe_port, path) };
+        assert_eq!(preset_ready(preset, 21001, &own).unwrap(), ready);
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        match preset {
+            Preset::Mailpit => assert!(args.contains(&"--disable-version-check")),
+            Preset::Meilisearch => assert!(args.contains(&"--no-analytics") && args.contains(&"127.0.0.1:21001")),
+            Preset::Qdrant => {
+                let env: IndexMap<_, _> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+                assert_eq!(env["QDRANT__SERVICE__HOST"], "127.0.0.1");
+                assert_eq!(env["QDRANT__SERVICE__HTTP_PORT"], "21001");
+                assert_eq!(env["QDRANT__SERVICE__GRPC_PORT"], "21003");
+                assert!(args.contains(&"--disable-telemetry"));
+            }
+            Preset::Temporal => {
+                for pair in [["--ip", "127.0.0.1"], ["--ui-ip", "127.0.0.1"], ["--port", "21001"], ["--http-port", "21002"],
+                    ["--ui-port", "21004"], ["--metrics-port", "21005"]] {
+                    assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+                }
+                assert!(args.contains(&"--disable-config-file") && args.contains(&"--disable-config-env"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn single_binary_presets_recognize_their_own_versions_before_touching_data() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("entry 8.8.8 compiled with something");
+    let data = root.path().join("data");
+    for (preset, output, version) in [
+        (Preset::Mailpit, "entry 8.8.8 compiled with something/mailpit v1.35.0 compiled with go1.27.5 on darwin/arm64", "1.35.0"),
+        (Preset::Meilisearch, "meilisearch 1.60.1", "1.60.1"),
+        (Preset::Qdrant, "qdrant 1.20.3", "1.20.3"),
+        (Preset::Temporal, "temporal version 1.10.2 (Server 1.32.3, UI 2.56.4)", "1.10.2"),
+    ] {
+        let server = fake_server(&bin, preset.name(), preset.server(), output);
+        assert_eq!(preset_marker(&server, Some(version)).unwrap(), marker_for(preset.name(), version, false));
+        assert_eq!(server_release(preset, "some other binary 1.35.0"), None);
+        assert!(init_data(&server, &data, Some("1.99.0"), None).unwrap_err().contains("stack.lock pins 1.99.0"));
+        write_probe_script(&server.binary, &format!("#!/bin/sh\necho '{output}'\nexit 3\n"));
+        assert!(init_data(&server, &data, Some(version), None).unwrap_err().contains("version probe failed"));
+        assert!(!data.exists());
+    }
+    assert_eq!(server_release(Preset::Temporal, "temporal version dev (Server 1.32.3, UI 2.56.4)"), None);
+    assert_eq!(server_release(Preset::Mailpit, "bin 1.34.1 mailpit dev compiled with go1.27.4"), None);
+}
+
+#[test]
 fn existing_data_is_kept_only_for_the_same_major_version() {
     let root = tempfile::tempdir().unwrap();
     let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");

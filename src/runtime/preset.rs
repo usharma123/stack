@@ -6,17 +6,25 @@ use indexmap::IndexMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preset {
     CockroachDb,
+    Mailpit,
+    Meilisearch,
     Nats,
     Postgres,
+    Qdrant,
     Redis,
     SpiceDb,
+    Temporal,
 }
 
 pub type Secondary = IndexMap<String, u16>;
 pub(crate) const SPICEDB_KEY: &str = "stack-dev-key";
+pub(crate) const PGVECTOR_HINT: &str = "The PostgreSQL preset lacks the pgvector extension. Use a custom service with a PostgreSQL build that includes pgvector, then run CREATE EXTENSION vector in the target database.";
 
 impl Preset {
-    pub(crate) const ALL: [Self; 5] = [Self::CockroachDb, Self::Nats, Self::Postgres, Self::Redis, Self::SpiceDb];
+    pub(crate) const ALL: [Self; 9] = [
+        Self::CockroachDb, Self::Mailpit, Self::Meilisearch, Self::Nats, Self::Postgres,
+        Self::Qdrant, Self::Redis, Self::SpiceDb, Self::Temporal,
+    ];
 
     pub(crate) fn find(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.name() == name)
@@ -29,20 +37,28 @@ impl Preset {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::CockroachDb => "cockroachdb",
+            Self::Mailpit => "mailpit",
+            Self::Meilisearch => "meilisearch",
             Self::Nats => "nats",
             Self::Postgres => "postgres",
+            Self::Qdrant => "qdrant",
             Self::Redis => "redis",
             Self::SpiceDb => "spicedb",
+            Self::Temporal => "temporal",
         }
     }
 
     pub(crate) fn recipe(self) -> Recipe {
         match self {
             Self::CockroachDb => Recipe::Cockroach,
+            Self::Mailpit => Recipe::Mailpit,
+            Self::Meilisearch => Recipe::Meilisearch,
             Self::Nats => Recipe::Nats,
             Self::Postgres => Recipe::Postgres,
+            Self::Qdrant => Recipe::Qdrant,
             Self::Redis => Recipe::Valkey,
             Self::SpiceDb => Recipe::Spicedb,
+            Self::Temporal => Recipe::Temporal,
         }
     }
 
@@ -60,13 +76,33 @@ impl Preset {
         }
     }
 
+    /// These services read implicit configuration from the current directory and
+    /// environment. Launch them in their private data directory without these settings.
+    pub(crate) fn config_prefix(self) -> Option<&'static str> {
+        match self {
+            Self::Mailpit => Some("MP_"),
+            Self::Meilisearch => Some("MEILI_"),
+            Self::Qdrant => Some("QDRANT_"),
+            Self::Temporal => Some("TEMPORAL_"),
+            _ => None,
+        }
+    }
+
+    /// Older presets can still have a launch record that predates port reservations.
+    pub(crate) fn requires_secondary_ports(self) -> bool {
+        matches!(self, Self::Mailpit | Self::Qdrant | Self::Temporal)
+    }
+
     /// Roles are reserved under `<service>.<role>`. Defaults keep older launches readable.
     pub(crate) fn roles(self) -> &'static [(&'static str, u16)] {
         match self {
             Self::CockroachDb => &[("http", 8080)],
+            Self::Mailpit => &[("http", 8025)],
             Self::Nats => &[("monitor", 8222)],
+            Self::Qdrant => &[("grpc", 6334)],
             Self::SpiceDb => &[("http", 8443), ("metrics", 9090)],
-            Self::Postgres | Self::Redis => &[],
+            Self::Temporal => &[("http", 7243), ("ui", 8233), ("metrics", 9090)],
+            Self::Meilisearch | Self::Postgres | Self::Redis => &[],
         }
     }
 
@@ -88,8 +124,12 @@ impl Preset {
             Self::Postgres => ("DATABASE_URL", format!("postgresql://postgres@127.0.0.1:{port}/postgres")),
             Self::Redis => ("REDIS_URL", format!("redis://127.0.0.1:{port}")),
             Self::CockroachDb => ("COCKROACH_URL", format!("postgresql://root@127.0.0.1:{port}/defaultdb?sslmode=disable")),
+            Self::Mailpit => ("SMTP_URL", format!("smtp://127.0.0.1:{port}")),
+            Self::Meilisearch => ("MEILI_URL", format!("http://127.0.0.1:{port}")),
             Self::Nats => ("NATS_URL", format!("nats://127.0.0.1:{port}")),
+            Self::Qdrant => ("QDRANT_URL", format!("http://127.0.0.1:{port}")),
             Self::SpiceDb => ("SPICEDB_ENDPOINT", format!("127.0.0.1:{port}")),
+            Self::Temporal => ("TEMPORAL_ADDRESS", format!("127.0.0.1:{port}")),
         }
     }
 
@@ -111,16 +151,41 @@ impl Preset {
                 self.endpoint(port),
                 ("CRDB_HTTP_PORT", r("http").to_string()),
             ],
+            Self::Mailpit => vec![
+                self.endpoint(port),
+                ("SMTP_HOST", "127.0.0.1".into()),
+                ("SMTP_PORT", port.to_string()),
+                ("MAILPIT_URL", format!("http://127.0.0.1:{}", r("http"))),
+                ("MAILPIT_HTTP_PORT", r("http").to_string()),
+            ],
+            Self::Meilisearch => vec![
+                self.endpoint(port),
+                ("MEILI_HTTP_ADDR", format!("127.0.0.1:{port}")),
+                ("MEILI_PORT", port.to_string()),
+            ],
             Self::Nats => vec![
                 self.endpoint(port),
                 ("NATS_MONITOR_PORT", r("monitor").to_string()),
                 ("NATS_MONITORING_URL", format!("http://127.0.0.1:{}", r("monitor"))),
+            ],
+            Self::Qdrant => vec![
+                self.endpoint(port),
+                ("QDRANT_PORT", port.to_string()),
+                ("QDRANT_GRPC_PORT", r("grpc").to_string()),
             ],
             Self::SpiceDb => vec![
                 self.endpoint(port),
                 ("SPICEDB_HTTP_PORT", r("http").to_string()),
                 ("SPICEDB_METRICS_PORT", r("metrics").to_string()),
                 ("SPICEDB_PRESHARED_KEY", SPICEDB_KEY.into()),
+            ],
+            Self::Temporal => vec![
+                self.endpoint(port),
+                ("TEMPORAL_HTTP_PORT", r("http").to_string()),
+                ("TEMPORAL_HTTP_URL", format!("http://127.0.0.1:{}", r("http"))),
+                ("TEMPORAL_UI_PORT", r("ui").to_string()),
+                ("TEMPORAL_UI_URL", format!("http://127.0.0.1:{}", r("ui"))),
+                ("TEMPORAL_METRICS_PORT", r("metrics").to_string()),
             ],
         }
     }

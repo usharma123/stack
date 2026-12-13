@@ -1,4 +1,4 @@
-//! Recipes for tools released on GitHub: uv, pnpm, bun, jq, fnox, nats-server and SpiceDB.
+//! Recipes for tools and preset servers released on GitHub.
 //!
 //! None of this calls the GitHub API (60 unauthenticated requests an hour, shared per address).
 //! `latest` is the target of the `releases/latest` redirect when that is a stable release (all
@@ -20,8 +20,12 @@ fn repo(recipe: Recipe) -> (&'static str, &'static str) {
         Recipe::Bun => ("oven-sh/bun", "bun-v"),
         Recipe::Jq => ("jqlang/jq", "jq-"),
         Recipe::Fnox => ("jdx/fnox", "v"),
+        Recipe::Mailpit => ("axllent/mailpit", "v"),
+        Recipe::Meilisearch => ("meilisearch/meilisearch", "v"),
         Recipe::Nats => ("nats-io/nats-server", "v"),
+        Recipe::Qdrant => ("qdrant/qdrant", "v"),
         Recipe::Spicedb => ("authzed/spicedb", "v"),
+        Recipe::Temporal => ("temporalio/cli", "v"),
         other => unreachable!("{} is not released on GitHub", other.name()),
     }
 }
@@ -81,6 +85,28 @@ pub(super) fn release(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<Re
     Ok(Release::plain(version(recipe, spec, s)?))
 }
 
+/// Rebuild the platform mapping locally. A service may run only the executable from its
+/// own release, even if some other target would be a well-formed, checksummed download.
+pub(super) fn check_service_pin(recipe: Recipe, pin: &crate::runtime::lock::Pin) -> Result<(), String> {
+    recipe.check_service_version(&pin.requested, Some(&pin.resolved))?;
+    let release = Release::plain(pin.resolved.clone());
+    for t in &pin.targets {
+        let Planned::Plan(plan) = recipe.plan(&release, &t.platform).map_err(|e| e.to_string())? else {
+            return Err(format!("{} has no build for {}", recipe.name(), t.platform));
+        };
+        let [d] = plan.downloads.as_slice() else {
+            return Err(format!("expected one {} release asset for {}", recipe.name(), t.platform));
+        };
+        if t.bin != plan.bin || t.env != plan.env || t.skills_dir != plan.skills_dir
+            || !matches!(t.artifacts.as_slice(), [a] if a.url == d.url && a.role == d.role && a.format == d.format
+                && a.strip == d.strip && a.include == d.include && a.name == d.name && a.checksum == d.digest.checksum())
+        {
+            return Err(format!("target {} must install {} as published", t.platform, d.url));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform) -> Result<Planned, Error> {
     let (repo, prefix) = repo(recipe);
     let v = &release.version;
@@ -111,12 +137,39 @@ pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform) -> Result<Pla
             let asset = format!("jq-{os}-{go_arch}");
             Plan::new(&["."], vec![Download::bin(download_url(repo, &tag, &asset), "jq", listed("sha256sum.txt", &asset))])
         }
+        Recipe::Mailpit => {
+            let asset = format!("mailpit-{go_os}-{go_arch}.tar.gz");
+            Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 0, Digest::Computed)])
+        }
+        Recipe::Meilisearch => {
+            if p.musl {
+                return Ok(Planned::Unsupported("Meilisearch's Linux release requires glibc".into()));
+            }
+            let asset = match (p.os, p.arch) {
+                (Os::Macos, Arch::Arm64) => "meilisearch-macos-apple-silicon",
+                (Os::Macos, Arch::X64) => "meilisearch-macos-amd64",
+                (Os::Linux, Arch::Arm64) => "meilisearch-linux-aarch64",
+                (Os::Linux, Arch::X64) => "meilisearch-linux-amd64",
+            };
+            Plan::new(&["."], vec![Download::bin(download_url(repo, &tag, asset), "meilisearch", Digest::Computed)])
+        }
         Recipe::Nats => {
             let asset = format!("nats-server-v{v}-{go_os}-{go_arch}.tar.gz");
             Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 1, listed("SHA256SUMS", &asset))])
         }
+        Recipe::Qdrant => {
+            // The static build is available for both Linux architectures, including arm64
+            // where there is no GNU tarball.
+            let target = Platform { musl: p.os == Os::Linux, ..p };
+            let asset = format!("qdrant-{}.tar.gz", target.triple());
+            Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 0, Digest::Computed)])
+        }
         Recipe::Spicedb => {
             let asset = format!("spicedb_{v}_{go_os}_{go_arch}.tar.gz");
+            Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 0, listed("checksums.txt", &asset))])
+        }
+        Recipe::Temporal => {
+            let asset = format!("temporal_cli_{v}_{go_os}_{go_arch}.tar.gz");
             Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 0, listed("checksums.txt", &asset))])
         }
         Recipe::Pnpm => return Ok(pnpm_plan(repo, &tag, v, p)),

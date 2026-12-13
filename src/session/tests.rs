@@ -670,6 +670,9 @@ fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
     // URLs when there are any; the rest are the same address spelled for one client.
     assert_eq!(check(true, Some(41000), &pg).endpoint_lines(), ["DATABASE_URL=postgresql://app:***@127.0.0.1:41000/app"]);
     assert_eq!(check(true, Some(41000), &pg[1..]).endpoint_lines(), ["PGHOST=127.0.0.1", "PGPORT=41000"]);
+    // Temporal's UI is a separate listener. Keep the client address visible too.
+    let jobs = [("TEMPORAL_ADDRESS", "127.0.0.1:41000"), ("TEMPORAL_UI_URL", "http://127.0.0.1:41001"), ("TEMPORAL_UI_PORT", "41001")];
+    assert_eq!(check(true, Some(41000), &jobs).endpoint_lines(), ["TEMPORAL_ADDRESS=127.0.0.1:41000", "TEMPORAL_UI_URL=http://127.0.0.1:41001"]);
     // Not verified: nothing, whatever the map holds.
     assert!(check(false, Some(41000), &pg).endpoint_lines().is_empty());
     assert_eq!(check(true, Some(41000), &[]).port_label(), "41000");
