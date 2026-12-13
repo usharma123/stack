@@ -120,12 +120,16 @@ scenario_compile_install() {
   git commit -qm init
   ok compile-locked compile --locked
   git diff --exit-code --quiet || fail "compile --locked changed committed files"
+  ok doctor-cold doctor
+  expect '[.data[] | select(.name == "store" and .ok and (.detail | contains("not installed")))] | length == 5' doctor-cold
   # The store holds at most its own lock and staging directories before install.
   [ -z "$(find "$STACK_DATA_DIR/store" -mindepth 1 -maxdepth 1 ! -name locks ! -name tmp 2>/dev/null)" ] \
-    || fail "compile installed something: $(ls "$STACK_DATA_DIR/store")"
+    || fail "compile or doctor installed something: $(ls "$STACK_DATA_DIR/store")"
   ok install install
-  git diff --exit-code --quiet || fail "install changed committed files"
-  [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "install left files in the checkout: $(git status --porcelain)"
+  ok doctor-warm doctor
+  expect '[.data[] | select(.name == "store" and .ok and (.detail | contains("manifest")))] | length == 5' doctor-warm
+  git diff --exit-code --quiet || fail "install or doctor changed committed files"
+  [ -z "$(git status --porcelain --untracked-files=all)" ] || fail "install or doctor left files in the checkout: $(git status --porcelain)"
   for tool in python uv jq postgres valkey; do
     [ -d "$STACK_DATA_DIR/store/$tool" ] || fail "$tool is not in the store"
   done
@@ -305,6 +309,10 @@ TOML
   git commit -qm fnox
   ok install install
   in_store "$(stack exec -- sh -c 'command -v fnox')" || fail "fnox is not the store's"
+  step 'doctor uses the installed fnox without exposing secret values'
+  ok doctor doctor
+  expect 'any(.data[]; .name == "fnox" and .ok and (.detail | contains(env.STACK_DATA_DIR + "/store/fnox/")))' doctor
+  if grep -Eq 'fake-(deploy|other)-key-' "$out/doctor.json" "$out/doctor.err"; then fail "doctor printed a secret value"; fi
   step 'a task is granted its secret, and only it'
   [ "$(stack run deploy)" = key=fake-deploy-key-0001 ] || fail "stack run deploy did not get DEPLOY_KEY"
   [ -z "$(stack exec --secret DEPLOY_KEY -- sh -c 'printf "%s" "${OTHER_KEY:-}"')" ] || fail "an ungranted secret was injected"
@@ -411,11 +419,20 @@ jq = "1.8.2"'
   refused artifact_mismatch exec-bad exec --install -- jq --version
   cp "$out/stack.lock.good" stack.lock
   ok install install
-  step 'a store entry changed after install is refused before anything runs'
+  step 'doctor and install catch a same-size change even with the store entry sealed'
   entry=$(cd "$(dirname "$(stack exec -- sh -c 'command -v jq')")" && pwd -P)
-  chmod u+w "$entry" "$entry/jq"
-  printf 'tampered' >>"$entry/jq"
+  in_store "$entry" || fail "jq is outside this scenario's store: $entry"
+  ok doctor-clean doctor
+  [ -f "$entry/jq" ] && [ ! -L "$entry/jq" ] || fail "jq is not a regular file"
+  chmod u+w "$entry/jq"
+  # ELF and Mach-O both start with a nonzero byte. Leave the size and mode intact.
+  printf '\0' | dd of="$entry/jq" bs=1 count=1 conv=notrunc 2>/dev/null
+  chmod u-w "$entry/jq"
+  refused doctor_failed doctor-tampered doctor
+  expect 'any(.error.details[]; .name == "store" and .ok == false and (.detail | contains("jq was changed")))' doctor-tampered
   refused artifact_mismatch install-tampered install
+  step 'exec refuses an unsealed entry before running the command'
+  chmod u+w "$entry"
   refused artifact_mismatch exec-tampered exec -- sh -c 'echo ran >"$TRIPWIRE_WORK/ran"'
   [ ! -e "$TRIPWIRE_WORK/ran" ] || fail "the command ran over a tampered store entry"
 }

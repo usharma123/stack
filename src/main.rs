@@ -359,7 +359,7 @@ enum Cmd {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
-    /// Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact
+    /// Check the machine and project, then verify installed tools and presets
     Doctor,
     /// List every error code with its meaning, default hint and whether a retry can succeed
     Errors {

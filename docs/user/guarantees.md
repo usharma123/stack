@@ -50,11 +50,11 @@ differs.
   build on any listed platform an error at compile time. See [artifact
   checksums](commands.md#artifact-checksums).
 - **Installed tools are read-only.** Each store entry is sealed before it appears (directories
-  and executables `0o555`, other files `0o444`) and carries a manifest of every file. A command
-  runs only from a sealed entry, and an entry is never changed in place: one found unsealed is
-  refused, and `stack doctor` (for fnox) and an install over an existing entry compare it with
-  its manifest. `stack gc` removes an entry no checkout's lock references once it has gone
-  unused for 14 days.
+  and executables `0o555`, other files `0o444`) and carries a manifest of every file. Stack never
+  changes an entry in place. Commands check the receipt and refuse an unsealed entry.
+  `stack doctor` and `stack install` also compare the installed files with their manifests for
+  the tools and presets the project pins for this machine. `stack gc` removes an entry no
+  checkout's lock references once it has gone unused for 14 days.
 - **Conflicts are never silent.** If two layers set the same key differently, `compile` fails
   and lists every conflict. Only `[override.*]` resolves one, and the output says what it
   replaced.

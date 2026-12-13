@@ -25,7 +25,7 @@
 | `stack setup` | Nothing to set up: says that Stack installs tools into its store when a command needs them |
 | `stack setup --gc-agent [--print \| --remove] [--enable]` | Write a launchd agent or systemd user unit that runs `gc --watch` |
 | `stack completions <bash\|zsh\|fish\|elvish\|powershell>` | Print a shell completion script |
-| `stack doctor` | Check git, tar, the state directory, and that the project compiles and its pinned fnox is intact |
+| `stack doctor` | Check the machine and project, then verify installed tools and presets |
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--allow-host-purge]` | Serve these operations over MCP (stdio); `--profile core` offers only the daily loop; `--allow-host-purge` lets `stack_down` purge checkouts selected by label. See [coding agents](agents.md) |
 
@@ -1152,9 +1152,16 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 `doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
 project, that it compiles against `stack.lock` without writing anything (a lock that needs
 `stack compile` is said in the `project` check, and an older lock version fails it with
-`lock_outdated`). When the stack pins fnox, it checks fnox's store entry and the declared secret
-names, without reading any values. It does not verify other installed tools. Its
-`stack` check names this release and binary, and warns when another `stack` comes first on
+`lock_outdated`).
+
+For tools and presets pinned for this machine, `doctor` compares each installed entry with
+its manifest, including each file's SHA-256. An available release that hasn't been installed
+yet passes with a reminder to run `stack install`. A damaged entry or a release with no
+build for this machine fails the check. The `store` checks skip `system` and `path:` tools.
+The separate `fnox` check verifies its entry and checks the declared secret names without
+reading any values. These checks never download or repair a release.
+
+The `stack` check names this release and binary, and warns when another `stack` comes first on
 `PATH` (which hooks, agents and `stack mcp` registrations run) or when `stack.lock` was last
 written by another release. `stack.lock` records that release as `written_by`; it is not part
 of what the lock pins, so it never makes the lock outdated, and `compile` changes it only when
