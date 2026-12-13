@@ -414,6 +414,8 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
+    "scope_denied", false, [], "The checkout cannot be resolved within this MCP server's `--scope`, the directory changed or the call selects shared resources.",
+        "Use an existing checkout inside the registered directory and omit fleet selectors. Scoped servers do not offer machine-wide or shared snapshot operations.";
     "secret_import_invalid", false, [], "A secret value or dotenv input is malformed, contains a NUL byte, is outside UTF-8 or exceeds a size or count limit. No keys changed.",
         "Fix the line the details name (KEY=value, optional `export `, quotes, # comments) and run `stack secrets import` again.";
     "secret_missing", false, [], "A key is absent from the store on removal, or a requested key could not be found in the store or resolved by fnox.",

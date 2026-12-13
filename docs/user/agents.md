@@ -30,8 +30,7 @@ there. Every result carries the checkout it acted on as `project`, an absolute p
 directory whose `stack.toml` was found. `stack_gc`, `stack_ps` and `stack_mv`
 act machine-wide and need no `dir`, as does `stack_errors`; their `dir` is never searched.
 
-**Roots and `dir` are where an agent works, not a sandbox.** They pick the checkout a call acts
-on and the project it searches for; they do not confine the server. It runs as your user and can
+On the default server, roots and `dir` select the checkout for each call. It runs as your user and can
 reach every checkout Stack has records for: `stack_ps` lists them all, a fleet selection by
 `labels` matches checkouts anywhere on the machine, and `stack_gc` and `stack_mv` act
 machine-wide. One thing needs the server's consent: `stack_down` with `purge: true` and a
@@ -39,6 +38,32 @@ machine-wide. One thing needs the server's consent: `stack_down` with `purge: tr
 wherever they are, fails with `host_purge_disabled` and changes nothing unless the server was
 started as `stack mcp --allow-host-purge`. Purging the checkout `dir` names, or every checkout of
 its project (`project: true`), is unaffected, as is the CLI's `stack down --label K=V --purge`.
+
+### Restrict checkout selection
+
+Set `clean_env: true` on `stack_exec` or `stack_run` to
+[limit inherited variables](commands.md#clean-command-environments). Setting it to false
+cannot override a checkout's `[security] clean_env = true`.
+
+Register `stack mcp --scope /absolute/path/to/checkout` to allow only that directory tree.
+An explicit absolute `dir` wins. Without one, the server uses the single client root, or the
+scope itself if there are no roots. Multiple roots need an explicit choice. If the roots
+request fails, pass `dir` explicitly. Discovery stops at the scope or an earlier Git boundary.
+Stack checks resolved paths, including links to `stack.toml` and `stack.lock`, and refuses
+calls if the registered directory has been replaced. Unresolvable or out-of-scope paths
+fail with `scope_denied`.
+
+In either profile, scoped servers omit and refuse `stack_gc`, `stack_ps`, `stack_mv`, all
+snapshot tools, `from_snapshot` on `stack_up` and fleet selectors on status, logs and down.
+Snapshots are shared across worktrees. Scoped startup also skips automatic machine-wide
+garbage collection. Session labels on `stack_up` still work. The server rejects
+`--allow-host-purge` together with `--scope`.
+
+This restriction applies to Stack's choice of checkout. It cannot sandbox user code,
+prevent filesystem races during an operation, or confine the tools, tasks and bundles a
+project runs. An agent allowed to call `stack_exec` can run any command as the server user.
+
+### Available tools
 
 | Tool | Does |
 |---|---|
@@ -56,7 +81,7 @@ its project (`project: true`), is unaffected, as is the CLI's `stack down --labe
 | `stack_init` | Writes a starting `stack.toml` (`tools`, `services`, and `detect: true` to add what the checkout's files suggest), like `stack init` |
 | `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapshot_list`, `stack_snapshot_rm` | Save a checkout's Postgres and Redis data and restore it in any checkout of the project, like `stack snapshot` ([service data](data.md)) |
 | `stack_errors` | Lists every [error code](errors.md): its meaning, default hint, `retryable` and `next` (CLI: `stack errors`) |
-| `stack_env` | The environment `stack_exec` would give a command, with what is withheld. Prefer `stack_exec`, which checks every time |
+| `stack_env` | The command environment with withheld settings and without managed passwords. Prefer `stack_exec`, which checks every time |
 
 Each tool has a short description that says when to use it, a one-line description for every
 argument whose name does not say it all, and the standard MCP annotations: a `title`, `readOnlyHint` for `stack_status`,
@@ -77,7 +102,7 @@ Clients that pay for each tool can register only the daily loop:
 claude mcp add stack -- stack mcp --profile core
 ```
 
-`--profile core` offers `stack_up`, `stack_status`, `stack_run`, `stack_exec`,
+Without a scope, `--profile core` offers `stack_up`, `stack_status`, `stack_run`, `stack_exec`,
 `stack_restart`, `stack_logs`, `stack_down` and `stack_ps`, without their `outputSchema`
 (results are the same envelope). Any other tool is `unknown_tool` there, with a hint that it
 needs the default `--profile full`.
@@ -120,6 +145,12 @@ A few things that are easy to get wrong:
   `<NAME>_PORT` and, for your own services, `<NAME>_URL` (`http://127.0.0.1:<port>`) are set
   for every command. Ports differ per checkout, so never hardcode one. `status` and `up` list a
   verified service's variables and values under `endpoints` in its check.
+- **Keep managed credentials out of transcripts.** With [authenticated endpoints](local-endpoints.md),
+  `stack_env`, CLI JSON and reported endpoints contain password-free URLs. Shell exports
+  read private credentials only when evaluated. Pass the command as an argv list and
+  let the client read its environment. Stack masks exact generated passwords in both
+  captured streams of `stack_exec` and `stack_run`, service logs and startup diagnostics.
+  Code running as the server user can still read or transform secrets.
 - **Declare `depends_on` for a service that holds connections to another**, such as an API to
   Postgres. Then a restart or recovery of Postgres restarts the API too; without it, the API
   keeps its dead connection while every check still passes.

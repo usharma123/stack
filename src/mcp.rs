@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod schema;
+mod scope;
 mod server;
 
 #[cfg(all(test, unix))]
@@ -53,21 +54,29 @@ impl Profile {
         self == Profile::Full || CORE.contains(&tool)
     }
 
-    fn instructions(self) -> String {
+    fn instructions(self, policy: &Policy) -> String {
         let extra = match self {
             Profile::Full => "stack_init writes stack.toml in exactly `dir`. Tools can ship agent skills. Find them under `skills` in `stack_inspect` and read one with `stack_skill`.",
             Profile::Core => "This server uses `--profile core`. Use `stack mcp --profile full` for setup and maintenance tools.",
         };
+        if let Some(scope) = &policy.scope {
+            return format!("This server limits checkout selection to --scope {}. Pass an absolute `dir` inside it. \
+                With no `dir`, use the single client root or, without roots, the scope directory. \
+                Discovery stops at the Git or scope boundary. Fleet and shared snapshot operations are disabled. \
+                Commands retain the user's OS privileges. Use stack_up for services, stack_run for tasks, \
+                stack_exec for other commands and stack_down to finish. Check `ok` and `passed`. See stack://guide. {extra}", scope.root.display());
+        }
         format!("{INSTRUCTIONS} {extra}")
     }
 }
 
 /// What a server lets its client do beyond its tools' own checks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Policy {
     /// `stack_down` may purge checkouts selected machine-wide (by `labels`, without `project`):
     /// `stack mcp --allow-host-purge`. Off by default in every profile.
     pub host_purge: bool,
+    scope: Option<std::sync::Arc<scope::Scope>>,
 }
 
 /// Serve the tools of `profile` over stdio until the client closes stdin. Requests run
@@ -81,7 +90,7 @@ pub fn serve(profile: Profile, policy: Policy) -> std::io::Result<()> {
 /// machine-wide. A client's roots are where it works, not a sandbox, so a selection by labels
 /// reaches every checkout on the machine; deleting their data takes the server's consent.
 /// Purging one checkout, or `dir`'s project (`project: true`), is not affected.
-fn permitted(policy: Policy, name: &str, args: &Value) -> Result<()> {
+fn permitted(policy: &Policy, name: &str, args: &Value) -> Result<()> {
     if name == "stack_down" && args["purge"] == true && machine_wide(name, args) && !policy.host_purge {
         return Err(StackError::new(
             "host_purge_disabled",
@@ -122,24 +131,32 @@ type Target = Result<Option<Discovery>>;
 
 /// Resolve once, before the call joins its checkout's queue. A bad call keeps
 /// its error and can be answered without waiting for a checkout.
-fn resolve_call(profile: Profile, policy: Policy, params: &Value, roots: Option<&[PathBuf]>) -> Target {
+fn resolve_call(profile: Profile, policy: &Policy, params: &Value, roots: Option<&[PathBuf]>) -> Target {
     let name = params["name"].as_str().unwrap_or_default();
     let args = &params["arguments"];
+    policy.check_call(name, args)?;
     offered(profile, name)?;
     validate(name, args)?;
     permitted(policy, name, args)?;
-    locate(name, args, roots)
+    let target = locate(name, args, roots, policy.scope.as_deref())?;
+    if let (Some(scope), Some(found)) = (&policy.scope, &target) {
+        scope.check(found)?;
+    }
+    Ok(target)
 }
 
-fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
+fn call_at(profile: Profile, policy: &Policy, params: &Value, target: Target) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let mut call = crate::contract::Call::new(name.strip_prefix("stack_").unwrap_or(name));
     let mut resolved = None;
     let outcome = target
         .and_then(|found| {
+            if let (Some(scope), Some(d)) = (&policy.scope, &found) {
+                scope.check(d)?;
+            }
             resolved = found.as_ref().map(|d| d.root.clone());
             let here = found.as_ref().filter(|d| d.from != d.root).map(|d| d.from.clone());
-            dispatch(name, &params["arguments"], &ctx(resolved.as_deref()), here).map_err(|e| match &found {
+            dispatch(name, &params["arguments"], &ctx(resolved.as_deref()), here, policy.scope.is_some()).map_err(|e| match &found {
                 Some(d) => explain(profile, d, e),
                 None => e,
             })
@@ -147,10 +164,10 @@ fn call_at(profile: Profile, params: &Value, target: Target) -> Value {
         .map_err(|e| with_usage_hint(e, "see this tool's inputSchema in tools/list"));
     call.dir = resolved;
     let mut envelope = call.outcome(outcome);
-    if profile == Profile::Core {
+    if profile == Profile::Core || policy.scope.is_some() {
         if let Some(steps) = envelope.get_mut("error").and_then(|e| e.get_mut("next")).and_then(Value::as_array_mut) {
             for step in steps {
-                if step.get("tool").and_then(Value::as_str).is_some_and(|t| !profile.offers(t)) {
+                if step.get("tool").and_then(Value::as_str).is_some_and(|t| !profile.offers(t) || !policy.allows(t)) {
                     step["tool"] = Value::Null;
                 }
             }
@@ -199,7 +216,7 @@ fn explain(profile: Profile, found: &Discovery, mut e: StackError) -> StackError
 /// `stack_init` (which writes `stack.toml` in exactly `dir`) and machine-wide tools search
 /// nothing. `root` is the directory itself when no `stack.toml` was found, so the tool reports
 /// `manifest_missing` as usual. `None` for a machine-wide tool given neither.
-fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<Discovery>> {
+fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>, scope: Option<&scope::Scope>) -> Result<Option<Discovery>> {
     let dir = match args["dir"].as_str() {
         Some(dir) => {
             let dir = Path::new(dir);
@@ -213,20 +230,27 @@ fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<
             Some([only]) => only.clone(),
             _ if machine_wide(name, args) => return Ok(None),
             Some(several) if several.len() > 1 => {
+                if let Some(scope) = scope {
+                    for root in several {
+                        scope.resolve(root)?;
+                    }
+                }
                 let shown: Vec<String> = several.iter().map(|r| r.display().to_string()).collect();
                 return Err(StackError::new("usage", format!("{name}: `dir` is required: the client exposes {} roots, so none can be chosen", several.len()))
                     .hint("pass `dir` as the absolute path of the checkout to act on")
                     .with_detail(json!({ "roots": shown })));
             }
-            _ => {
-                return Err(StackError::new("usage", format!("{name}: `dir` is required"))
-                    .hint("pass `dir` as the absolute path of your checkout; this server is shared and never acts on its own working directory"))
-            }
+            _ => scope.map(|s| s.root.clone()).ok_or_else(|| {
+                StackError::new("usage", format!("{name}: `dir` is required"))
+                    .hint("pass `dir` as the absolute path of your checkout; this server is shared and never acts on its own working directory")
+            })?,
         },
     };
-    let start = dir
-        .canonicalize()
-        .map_err(|e| StackError::new("dir_not_found", format!("{}: {e}", dir.display())).hint("pass `dir` as the absolute path of an existing checkout"))?;
+    let start = match scope {
+        Some(scope) => scope.resolve(&dir)?,
+        None => dir.canonicalize()
+            .map_err(|e| StackError::new("dir_not_found", format!("{}: {e}", dir.display())).hint("pass `dir` as the absolute path of an existing checkout"))?,
+    };
     if !start.is_dir() {
         return Err(StackError::new("usage", format!("{name}: `dir` must be a directory, not {}", dir.display()))
             .hint("pass `dir` as the absolute path of a checkout directory"));
@@ -236,16 +260,21 @@ fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option<
         return Ok(Some(Discovery { root: start.clone(), found, from: start.clone(), stop: start }));
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| h.canonicalize().ok());
-    Ok(Some(crate::discover::find(&start, home.as_deref())))
+    let boundary = match scope {
+        Some(scope) => Some(scope.root.as_path()),
+        None => home.as_deref(),
+    };
+    Ok(Some(crate::discover::find(&start, boundary)))
 }
 
 /// Whether a call needs the client's roots to find its checkout: it is offered by `profile`,
 /// names no `dir`, and acts on one checkout (or a project-scoped fleet/ps call). Unoffered
 /// tools or arguments that fail validation need nothing; the call reports them immediately.
-fn needs_roots(profile: Profile, params: &Value) -> bool {
+fn needs_roots(profile: Profile, policy: &Policy, params: &Value) -> bool {
     let name = params["name"].as_str().unwrap_or_default();
     let args = &params["arguments"];
-    profile.offers(name) && args["dir"].is_null() && !machine_wide(name, args) && validate(name, args).is_ok()
+    profile.offers(name) && args["dir"].is_null() && !machine_wide(name, args)
+        && policy.check_call(name, args).is_ok() && validate(name, args).is_ok()
 }
 
 fn ctx(project: Option<&Path>) -> Ctx {
@@ -259,7 +288,7 @@ fn to_value<T: Serialize>(v: T) -> Value {
 
 /// `here` is the directory a call named below its checkout's root, where `stack_exec` runs its
 /// command, as the CLI's `exec` runs where it was called from.
-fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
+fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> Result<Value> {
     match name {
         "stack_inspect" => ctx.inspect(args["all_skills"] == true).map(to_value),
         "stack_skill" => skill(args, ctx).map(to_value),
@@ -297,6 +326,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
                 },
                 timeout,
                 session::UpOptions {
+                    checkout_only,
+                    clean_env: false,
                     reassign_ports: args["reassign_ports"] == true,
                     no_init: args["no_init"] == true,
                     reinit: strings(args, "reinit")?,
@@ -402,8 +433,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Resul
         }
         "stack_doctor" => crate::doctor::run(ctx).map(to_value),
         "stack_errors" => Ok(crate::error::registry_json()),
-        "stack_exec" => exec(args, ctx, here),
-        "stack_run" => run(args, ctx),
+        "stack_exec" => exec(args, ctx, here, checkout_only),
+        "stack_run" => run(args, ctx, checkout_only),
         _ => Err(StackError::new(
             "unknown_tool",
             format!("no tool named '{name}'"),
@@ -460,11 +491,11 @@ fn timeout_arg(args: &Value, default: Duration) -> Result<Duration> {
     }
 }
 
-fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
+fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> Result<Value> {
     let command = strings(args, "command")?;
     let secrets = strings(args, "secrets")?;
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
-    let prepare = prepare(args, args["install"] == true)?;
+    let prepare = prepare(args, args["install"] == true, checkout_only)?;
     captured(args, ctx, || {
         prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
             plan.dir = here;
@@ -474,9 +505,9 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
 }
 
 /// `up`, `ttl` and (`stack_exec` only) `install`, checked before anything runs.
-fn prepare(args: &Value, install: bool) -> Result<session::Prepare> {
+fn prepare(args: &Value, install: bool, checkout_only: bool) -> Result<session::Prepare> {
     let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-    Ok(session::Prepare { up: args["up"] == true, ttl_secs, install })
+    Ok(session::Prepare { up: args["up"] == true, ttl_secs, install, checkout_only, clean_env: args["clean_env"] == true })
 }
 
 /// An array-of-strings argument: omitted (or `null`) is empty, and anything else is refused
@@ -492,10 +523,10 @@ fn strings(args: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 
-fn run(args: &Value, ctx: &Ctx) -> Result<Value> {
+fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
     let task = args["task"].as_str().ok_or_else(|| StackError::new("usage", "task is required"))?;
     let extra = strings(args, "args")?;
-    let prepare = prepare(args, false)?;
+    let prepare = prepare(args, false, checkout_only)?;
     captured(args, ctx, || prepare.task(ctx, task, &extra, true))
 }
 

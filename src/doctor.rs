@@ -9,6 +9,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod security;
+pub use security::{Capability, CapabilityDetails, Enforcement, Security, State};
+
 #[derive(Debug, Serialize)]
 pub struct Check {
     pub name: &'static str,
@@ -19,6 +22,9 @@ pub struct Check {
     /// The `storage` check's findings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
+    /// Host observations only. An ok check means the report was produced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<Security>,
 }
 
 /// Return all checks, also on failure so callers can report every issue at once.
@@ -29,19 +35,19 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
     ];
     let (write_check, opened) = writable(state);
-    checks.extend([write_check, storage(root, state, &opened), stack_release(root)]);
+    checks.extend([write_check, storage(root, state, &opened), security::probe().check(), stack_release(root)]);
     if root.join(crate::manifest::PROJECT_FILE).exists() {
         let compiled = ctx.preview();
         if let Ok(r) = &compiled {
             for detail in crate::init::conflicts(root, r) {
-                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
+                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None, security: None });
             }
             let store = store::Store::open(r.store.clone());
             let secrets = crate::secrets::doctor(ctx, r, &store);
             checks.extend(store_checks(r, &store, matches!(secrets, Some(("fnox", _)))));
             if let Some((name, f)) = secrets {
                 let hint = f.hint.or_else(|| (!f.ok && name == "fnox").then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
-                checks.push(Check { name, ok: f.ok, detail: f.detail, hint, storage: None });
+                checks.push(Check { name, ok: f.ok, detail: f.detail, hint, storage: None, security: None });
             }
         }
         checks.push(match compiled {
@@ -56,8 +62,9 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
                 ),
                 hint: None,
                 storage: None,
+                security: None,
             },
-            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None },
+            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None, security: None },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
@@ -72,7 +79,7 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
 /// full check for secret resolution. A service named fnox is still checked here.
 fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Vec<Check> {
     let Some(lock) = &report.native_lock else { return Vec::new() };
-    let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None };
+    let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None, security: None };
     let tools = lock.tools.iter().filter(|p| !checked_fnox || p.name != crate::secrets::FNOX);
     let mut seen = HashSet::new();
     let mut checks = Vec::new();
@@ -119,6 +126,7 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             detail: String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim().to_string(),
             hint: None,
             storage: None,
+            security: None,
         },
         Ok(o) => Check {
             name,
@@ -126,8 +134,9 @@ fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) ->
             detail: format!("`{program} {}` exited with {}", args.join(" "), o.status),
             hint: Some(hint),
             storage: None,
+            security: None,
         },
-        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None },
+        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None, security: None },
     }
 }
 
@@ -162,6 +171,7 @@ fn stack_release(root: &Path) -> Check {
         detail: notes.join("; "),
         hint: warned.then_some("run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path"),
         storage: None,
+        security: None,
     }
 }
 
@@ -218,6 +228,7 @@ fn writable(state: &Path) -> (Check, std::io::Result<ProbeDir>) {
         },
         hint: (!ok).then_some("set STACK_STATE_DIR to a writable directory"),
         storage: None,
+        security: None,
     };
     (check, opened)
 }
@@ -304,6 +315,7 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
         detail: notes.join("; "),
         hint: warned.then_some("keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying"),
         storage: Some(Storage { cow, clone, probed: probed.display().to_string(), cross_volume }),
+        security: None,
     }
 }
 

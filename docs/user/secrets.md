@@ -94,6 +94,8 @@ or bundle. See [Boundary](#boundary).
   `EVENTS_PORT` and `EVENTS_URL`.
   A `mailpit` service named `inbox` reserves `SMTP_URL`, `SMTP_HOST`, `SMTP_PORT`,
   `MAILPIT_URL` and `MAILPIT_HTTP_PORT` alongside the `INBOX_*` aliases.
+  [Authenticated Valkey](local-endpoints.md) also reserves `REDIS_SOCKET`,
+  `REDISCLI_*` and `VALKEYCLI_*`, even before the service starts.
 
 ## How values are resolved
 
@@ -121,6 +123,7 @@ It first runs `fnox env --json --describe` and then
 `fnox env --json --keys <missing-names>`. Each non-interactive request has a 30-second
 limit and a 64 KiB output limit. Stack refuses files, leases and keys that cannot be
 injected into an environment. It never forwards the provider's output or diagnostic text.
+Neither invocation receives Stack's generated database passwords or URLs containing them.
 A removal requested by fnox cannot remove any granted or protected key.
 If the command's deadline comes first, it shortens the 30-second limit. At the
 deadline Stack tries to stop fnox and its process group. The error tells you if
@@ -177,11 +180,14 @@ include the granted names under `secrets`.
   can open the file or invoke a provider itself. Use a separate account or isolated
   environment for code you don't trust.
 - **Only literal granted values are covered.** A program can encode a value, split it across
-  separate streams, save it to a file, or print an ungranted value. Terminal output from
-  `run` or `exec` without `--json` is uncaptured and can show the original value.
+  separate streams, save it to a file, or print an ungranted value. Plain `run` and `exec` without `--json`
+  can show granted values. Stack still filters passwords supplied by
+  [managed endpoints](local-endpoints.md) from stdout and stderr.
 - Stack withholds inherited variables named by project grants from other tasks, services,
   commands and probes. Other inherited variables can still reach children and the
   supervisor's service specification. Keep unrelated secrets out of the invoking shell.
+  Use [clean environments](commands.md#clean-command-environments) to limit inheritance.
+  Managed client variables come from the current checkout's verified endpoints.
 - fnox selects its configuration, including global settings and `FNOX_*` variables. It and
   its providers may retain their own state or open an operating-system dialog. For file
   secrets, leases or a whole profile, `stack exec -- fnox exec -- <command>` uses fnox's own

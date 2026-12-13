@@ -41,7 +41,7 @@ services = ["postgres"]
 stack compile          # lock exact versions in stack.lock, assign this checkout's ports
 stack up --ttl 30m     # install, start and verify the services
 stack run test         # run a task once every service checks out
-stack exec -- python -c 'import os; print(os.environ["DATABASE_URL"])'
+stack exec --require postgres -- psql -X -w -Atc 'select current_user'
 stack down             # stop everything and confirm it is gone
 ```
 
@@ -70,8 +70,13 @@ snapshots. See the [agent guide](https://github.com/usharma123/stack/blob/main/d
 Stack is early. Expect rough edges, and pin a version in CI. Postgres and Redis are the generally
 available service presets (the `redis` preset runs Valkey 8, a Redis-compatible server).
 CockroachDB, Mailpit, Meilisearch, NATS, Qdrant, SpiceDB and Temporal are
-[experimental presets](https://github.com/usharma123/stack/blob/main/docs/user/bundles.md#services). Services trust local connections.
-Any local user can access them (see [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md)).
+[experimental presets](https://github.com/usharma123/stack/blob/main/docs/user/bundles.md#services).
+The defaults trust the local host.
+For PostgreSQL and Valkey, [require passwords](https://github.com/usharma123/stack/blob/main/docs/user/local-endpoints.md) on loopback
+(`local_endpoints = "auth"`) or on private Unix sockets with TCP disabled (`"uds"`).
+Use `stack mcp --scope DIR` to restrict checkout selection and `exec --clean-env` or
+`run --clean-env` to filter inherited variables. All code runs as your user.
+See [SECURITY.md](https://github.com/usharma123/stack/blob/main/SECURITY.md).
 
 Bundles are code you run: review them like any other dependency. Sessions with a `--ttl` are
 cleaned up by `stack gc` or the next `stack up`. Nothing runs in the background unless you ask:

@@ -1,4 +1,9 @@
 #!/bin/sh
+# The clean execution test supplies this path through project env.
+if [ "$FNOX_PROFILE" = stack-test-canary ]; then
+  echo ambient >>"$REVIEW_FIXTURE/fnox.log"
+  exit 1
+fi
 echo "$*|${FNOX_NON_INTERACTIVE-unset}|$(pwd -P)" >>"$REVIEW_FIXTURE/fnox.log"
 echo '  × fnox.toml line 3: DEPLOY_KEY = "leak-sentinel-stderr-0004"' >&2
 case " $* " in *" --describe "*) step=describe ;; *) step=keys ;; esac

@@ -46,7 +46,14 @@ Stack's state directory (`$STACK_STATE_DIR/supervisors/<checkout key>/`): `spec.
 should run, written by Stack commands under the checkout's lock), `state.json` (each service's
 status, pid, process start time and process group) and `logs/<service>.log`, which
 `stack logs` reads. `stack status` and `stack exec` read those files and check each pid's start
-time; they start no process to find out what runs. `stack down` stops the services and the
+time to list processes. Subsequent verification may run an identity probe or, for a legacy
+endpoint, a client. [Managed endpoints](local-endpoints.md) use direct authenticated
+connections. The supervisor keeps private live credentials under `auth/` separately from
+`spec.json` and `state.json`. It filters service output before logging it. A confirmed
+stop retires the credentials and socket directories. Shells and children that loaded
+those values may still hold them. PostgreSQL data can retain a salted password verifier.
+
+`stack down` stops the services and the
 supervisor exits; `stack down --purge` and `stack gc` (for a deleted checkout) also remove its
 directory. A supervisor still running for a deleted checkout whose session record is gone is
 shut down by `stack gc`, which then removes its directory.

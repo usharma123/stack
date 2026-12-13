@@ -180,6 +180,26 @@ pub struct ProjectManifest {
     /// Session defaults (`default_ttl`). Project only; a bundle cannot set it.
     #[serde(default)]
     pub session: Option<SessionSettings>,
+    /// Project-only settings. Bundles cannot relax the checkout's policy.
+    #[serde(default)]
+    pub security: Security,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Security {
+    pub clean_env: bool,
+    pub local_endpoints: LocalEndpoints,
+}
+
+/// How the native Postgres and Redis presets listen and authenticate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEndpoints {
+    #[default]
+    Legacy,
+    Auth,
+    Uds,
 }
 
 /// `[session]` in stack.toml.

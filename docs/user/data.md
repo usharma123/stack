@@ -6,6 +6,11 @@ A new checkout starts with empty databases. Two things get it to a usable one:
 - **Snapshots** copy a migrated, seeded database from one checkout so other checkouts of the
   same project can start from it instead of running init again.
 
+With [authenticated local endpoints](local-endpoints.md), a physical PostgreSQL copy
+can contain the salted SCRAM verifier in the role catalog and WAL. Restrict access to
+snapshots, moved data and backups. Stack installs a fresh verifier before serving an
+authenticated restore. Starting the same data in legacy mode allows trusted connections.
+
 ## Worked example
 
 ```toml

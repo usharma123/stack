@@ -1,0 +1,13 @@
+[tools]
+fnox = "1.39.0"
+
+[security]
+local_endpoints = "uds"
+
+[services.cache]
+preset = "redis"
+version = "8"
+
+[tasks.deploy]
+run = '''test -z "$AWS_SECRET_ACCESS_KEY" && test -n "$DEPLOY_KEY" && test -n "$REDISCLI_AUTH" && printf '%s,%s' "$DEPLOY_KEY" "$REDISCLI_AUTH"'''
+secrets = ["DEPLOY_KEY"]

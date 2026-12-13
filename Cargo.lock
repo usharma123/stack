@@ -838,6 +838,8 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stack"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
  "clap",
  "clap_complete",
  "flate2",

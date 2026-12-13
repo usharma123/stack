@@ -415,14 +415,19 @@ impl Redactor {
     /// (one comparison of each pair), even for a grant of many keys.
     pub(crate) fn granted(set: &[(String, String)]) -> Self {
         let mut redactor = Self::default();
+        redactor.extend_grant(set);
+        redactor
+    }
+
+    /// Keep the managed endpoint passwords when a service also receives a grant.
+    pub(crate) fn extend_grant(&mut self, set: &[(String, String)]) {
         for (key, value) in set {
             if !value.is_empty() {
-                redactor.longest = redactor.longest.max(value.len());
-                redactor.entries.push(Redacted { value: value.as_bytes().to_vec(), key: key.clone(), marker: String::new() });
+                self.longest = self.longest.max(value.len());
+                self.entries.push(Redacted { value: value.as_bytes().to_vec(), key: key.clone(), marker: String::new() });
             }
         }
-        redactor.settle();
-        redactor
+        self.settle();
     }
 
     /// Add `value` under `key`. Empty values match nothing and are ignored. Check
@@ -500,6 +505,35 @@ impl Redactor {
 
     pub fn stream(&self) -> RedactStream<'_> {
         RedactStream { redactor: self, pending: Vec::new(), cover_end: 0, run: Vec::new(), offset: 0 }
+    }
+
+    /// Filter a pipe before a consumer splits records or bounds its output.
+    /// A newline can itself be part of a secret. Only EOF ends the stream.
+    pub(crate) fn reader<R: Read>(&self, input: R) -> RedactedReader<'_, R> {
+        RedactedReader { input, stream: self.stream(), output: io::Cursor::default(), eof: false }
+    }
+}
+
+pub(crate) struct RedactedReader<'a, R> {
+    input: R,
+    stream: RedactStream<'a>,
+    output: io::Cursor<Vec<u8>>,
+    eof: bool,
+}
+
+impl<R: Read> Read for RedactedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.output.read(buf)?;
+            if n > 0 || self.eof || buf.is_empty() {
+                return Ok(n);
+            }
+            let mut bytes = [0; 8192];
+            let read = self.input.read(&mut bytes)?;
+            self.eof = read == 0;
+            let safe = if self.eof { self.stream.finish() } else { self.stream.push(&bytes[..read]) };
+            self.output = io::Cursor::new(safe);
+        }
     }
 }
 
@@ -2359,6 +2393,13 @@ pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Re
     capture_with(command, timeout, limit, None, Capture::Provider)
 }
 
+/// A provider probe with output filtering, keeping the provider's signal
+/// handling and process group. This is not a user command or passing target.
+#[cfg(unix)]
+pub(crate) fn capture_filtered(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>) -> io::Result<Captured> {
+    capture_with(command, timeout, limit, redactor, Capture::Provider)
+}
+
 /// [`capture`] for a user's command (`exec --json`, `run --json`, MCP), with every value of
 /// `redactor` replaced in both streams before they are bounded: `limit` applies to the
 /// redacted text, and a value split across reads or across the start of the retained tail is
@@ -3740,6 +3781,39 @@ fn set_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<libc::sigset_t
             errno => Err(io::Error::from_raw_os_error(errno)),
         }
     }
+}
+
+/// Filter both streams, including terminal transcripts, without a capture
+/// size limit. Leave stdin and the command's foreground group unchanged.
+/// A detached descendant can keep writing after its parent exits. Like
+/// capture, bound the final drain instead of waiting for it indefinitely.
+#[cfg(unix)]
+pub(crate) fn filter_output<T>(command: &mut Command, redactor: &Redactor, run: impl FnOnce(&mut Command) -> io::Result<T>) -> io::Result<T> {
+    use std::os::fd::AsFd;
+
+    let (done, readers) = std::sync::mpsc::channel::<()>();
+    let pipe = |dest: std::os::fd::BorrowedFd<'_>| -> io::Result<Stdio> {
+        let mut output = std::fs::File::from(dest.try_clone_to_owned()?);
+        let (input, writer) = io::pipe()?;
+        let redactor = redactor.clone();
+        let done = done.clone();
+        // The command thread controls when forwarded signals are unblocked.
+        let mask = set_mask(libc::SIG_BLOCK, &forwarded_set())?;
+        let reader = std::thread::Builder::new().spawn(move || {
+            let _ = io::copy(&mut redactor.reader(input), &mut output);
+            drop(done);
+        });
+        set_mask(libc::SIG_SETMASK, &mask)?;
+        reader?;
+        Ok(writer.into())
+    };
+    command.stdout(pipe(io::stdout().as_fd())?);
+    command.stderr(pipe(io::stderr().as_fd())?);
+    drop(done);
+    let result = run(command);
+    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let _ = readers.recv_timeout(Duration::from_secs(1));
+    result
 }
 
 /// Install the forwarding handler for each signal that is not ignored, returning the

@@ -3,7 +3,7 @@ use crate::mcp::tests::checkout;
 use std::io::Read;
 
 fn call(params: &Value, target: Target) -> Value {
-    call_at(Profile::Full, params, target)
+    call_at(Profile::Full, &Policy::default(), params, target)
 }
 
 /// Input fed line by line from a test, ending when the sender is dropped.
@@ -60,10 +60,14 @@ impl Session {
     }
 
     pub(super) fn start_with(caller: Caller, profile: Profile) -> Self {
+        Self::with_policy(caller, profile, Policy::default())
+    }
+
+    fn with_policy(caller: Caller, profile: Profile, policy: Policy) -> Self {
         let (input, lines) = mpsc::channel();
         let (messages, output) = mpsc::channel();
         let feed = std::io::BufReader::new(Feed { lines, pending: Vec::new() });
-        let server = std::thread::spawn(move || serve_with(feed, Sink { buffer: Vec::new(), messages }, caller, profile, Policy::default()));
+        let server = std::thread::spawn(move || serve_with(feed, Sink { buffer: Vec::new(), messages }, caller, profile, policy));
         Session { input: Some(input), output, server: Some(server) }
     }
 
@@ -1229,7 +1233,7 @@ fn without_roots_a_call_must_name_its_checkout() {
 
 #[test]
 fn the_core_profile_lists_and_answers_only_its_tools() {
-    let session = Session::start_with(Arc::new(|params: &Value, target| call_at(Profile::Core, params, target)), Profile::Core);
+    let session = Session::start_with(Arc::new(|params: &Value, target| call_at(Profile::Core, &Policy::default(), params, target)), Profile::Core);
     session.send(initialize("2025-06-18", json!({})));
     let instructions = session.recv()["result"]["instructions"].as_str().unwrap().to_string();
     assert!(instructions.contains("--profile core"), "{instructions}");
@@ -1290,4 +1294,35 @@ fn file_uris_become_paths() {
     assert_eq!(file_uri_path("file://localhost/x"), Some(PathBuf::from("/x")));
     assert_eq!(file_uri_path("https://example.com/x"), None);
     assert_eq!(file_uri_path("file://host/x"), None);
+}
+
+#[test]
+fn scoped_roots_negotiation_cannot_redirect_an_implicit_checkout() {
+    let allowed = checkout();
+    let elsewhere = checkout();
+    let dir = allowed.path().canonicalize().unwrap();
+    std::fs::write(dir.join("stack.toml"), "").unwrap();
+    let policy = Policy::new(false, Some(&dir)).unwrap();
+    let guarded = policy.clone();
+    let session = Session::with_policy(Arc::new(move |p, t| call_at(Profile::Full, &guarded, p, t)), Profile::Full, policy);
+    session.send(initialize("2025-11-25", json!({"roots": {}})));
+    session.until(json!(0));
+    for (i, root) in [Some(dir.as_path()), Some(elsewhere.path()), None].into_iter().enumerate() {
+        let notification = if i == 0 { "notifications/initialized" } else { "notifications/roots/list_changed" };
+        session.send(json!({"jsonrpc":"2.0","method":notification}));
+        let ask = session.recv();
+        assert_eq!(ask["method"], "roots/list");
+        session.send(tool_call(1, "stack_inspect", json!({})));
+        let uri = root.map_or_else(|| "https://invalid.example/".into(), |p| format!("file://{}", p.display()));
+        session.send(json!({"jsonrpc":"2.0","id":ask["id"],"result":{"roots":[{"uri":uri}]}}));
+        let reply = session.until(json!(1)).pop().unwrap();
+        let envelope = &reply["result"]["structuredContent"];
+        if i == 0 {
+            assert_eq!(envelope["project"], json!(dir));
+            assert_eq!(envelope["ok"], true, "{reply}");
+        } else {
+            assert_eq!(envelope["error"]["code"], "scope_denied", "{reply}");
+        }
+    }
+    session.close();
 }

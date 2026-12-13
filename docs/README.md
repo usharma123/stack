@@ -8,6 +8,7 @@
 - [Command reference](user/commands.md)
 - [Error codes](user/errors.md)
 - [Worktrees and sandboxes](user/worktrees.md)
+- [Authenticated local endpoints](user/local-endpoints.md)
 - [Service data: init tasks and snapshots](user/data.md)
 - [Secrets](user/secrets.md)
 - [Agent skills](user/skills.md)

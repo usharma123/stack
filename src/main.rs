@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "stack", version, about = "Reusable, agent-safe development stacks")]
+#[command(name = "stack", version, about = "Reusable development stacks for people and agents")]
 struct Cli {
     /// Project directory containing stack.toml (default: the nearest one at or above the
     /// working directory, searching up to the Git worktree root)
@@ -194,6 +194,9 @@ enum Cmd {
         /// injection only. The command runs as you
         #[arg(long = "secret", value_name = "KEY")]
         secret: Vec<String>,
+        /// Keep only a small set of caller variables, then apply the Stack environment
+        #[arg(long)]
+        clean_env: bool,
         /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
@@ -217,6 +220,9 @@ enum Cmd {
         /// call: planning, including installing missing pins, is included. Default: no limit
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
+        /// Keep only a small set of caller variables, then apply the Stack environment
+        #[arg(long)]
+        clean_env: bool,
         /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
         #[arg(long)]
         up: bool,
@@ -343,8 +349,8 @@ enum Cmd {
         #[arg(long, requires = "gc_agent")]
         enable: bool,
     },
-    /// Print the environment `stack exec` would give a command, for `eval "$(stack env)"`;
-    /// unverified services' addresses are withheld as exec withholds them
+    /// Print shell settings for `eval "$(stack env)"`. Unverified addresses are withheld.
+    /// Shells load managed passwords from private files. JSON omits them.
     Env {
         /// Shell syntax (default: from $SHELL, else bash)
         #[arg(long, value_enum)]
@@ -380,6 +386,10 @@ enum Cmd {
         /// checkout or `dir`'s project (`project: true`) needs no consent
         #[arg(long)]
         allow_host_purge: bool,
+        /// Limit checkout selection to this directory tree. Disable fleet and shared
+        /// snapshot operations. Commands still run with your OS privileges.
+        #[arg(long, value_name = "DIR", conflicts_with = "allow_host_purge")]
+        scope: Option<PathBuf>,
     },
     /// Save, restore, list or remove snapshots of service data, shared by every checkout of
     /// the project
@@ -553,8 +563,12 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(cli: Cli) -> ExitCode {
-    if let Cmd::Mcp { profile, allow_host_purge } = cli.cmd {
-        let outcome = mcp::serve(profile, mcp::Policy { host_purge: allow_host_purge });
+    if let Cmd::Mcp { profile, allow_host_purge, scope } = cli.cmd {
+        let policy = match mcp::Policy::new(allow_host_purge, scope.as_deref()) {
+            Ok(policy) => policy,
+            Err(e) => return fail(false, e),
+        };
+        let outcome = mcp::serve(profile, policy);
         stack::process::wait_for_deferred_shutdown();
         return match outcome {
             Ok(()) => stack::process::passed_on().map_or(ExitCode::SUCCESS, |signal| ExitCode::from(contract::child_exit(None, Some(signal.into())))),
@@ -643,7 +657,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Ok((ttl_secs, owner_pid.as_ref().map(stack::lease::Owner::resolve).transpose()?, timeout, stack::labels::parse_all(labels)?))
             })
             .and_then(|(ttl_secs, owner_pid, timeout, labels)| {
-                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels };
+                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels, ..Default::default() };
                 session::up_with(&ctx, LeaseOptions { ttl_secs, owner_pid, ..LeaseOptions::default() }, timeout, opts)
             })
             .map(|r| {
@@ -786,7 +800,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             });
             if passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
         }),
-        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, cmd } => {
+        Cmd::Exec { require, require_all, timeout, secret, up, ttl, install, clean_env, cmd } => {
             let req = if *require_all {
                 Require::All
             } else if require.is_empty() {
@@ -794,7 +808,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             } else {
                 Require::Only(require.clone())
             };
-            prepare(*up, ttl.as_deref(), *install).and_then(|prepare| {
+            prepare(*up, ttl.as_deref(), *install, *clean_env).and_then(|prepare| {
                 run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                     prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured, refuse_store: false }).map(|mut plan| {
                         plan.dir = child_dir.clone();
@@ -803,7 +817,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl } => prepare(*up, ttl.as_deref(), false).and_then(|prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|prepare| {
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                 prepare.task(&ctx, task, args, captured)
@@ -959,9 +973,9 @@ fn subcommand() -> String {
 }
 
 /// `--up`, `--ttl` and `--install` of `exec` and `run`, checked before anything runs.
-fn prepare(up: bool, ttl: Option<&str>, install: bool) -> Result<session::Prepare> {
+fn prepare(up: bool, ttl: Option<&str>, install: bool, clean_env: bool) -> Result<session::Prepare> {
     let ttl_secs = ttl.map(parse_duration).transpose()?;
-    Ok(session::Prepare { up, ttl_secs, install })
+    Ok(session::Prepare { up, ttl_secs, install, clean_env, ..Default::default() })
 }
 
 /// `--project[=PATH]`: the project directory (the checkout's own without a path), canonicalized
@@ -1360,6 +1374,9 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
         }
         // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
+            if let Some(transport) = r.security.transport(&entry.value) {
+                println!("service {name}: {transport}");
+            }
             if !r.versions.iter().any(|v| v.kind == "service" && v.name == *name) {
                 let kind = if entry.value.preset.is_some() { "preset" } else { "custom" };
                 outln!("service {name} ({kind}, {})", entry.origin);
@@ -1405,7 +1422,7 @@ fn run_command(
 ) -> Result<ExitCode> {
     let timeout = timeout.map(parse_duration).transpose()?.map(Duration::from_secs);
     // Captured output is redacted, so values too short to redact are refused there; on the
-    // terminal nothing is captured or redacted. The timeout covers planning too, and the
+    // plain CLI only managed endpoint passwords are filtered. The timeout covers planning too, and the
     // command gets what is left of it while the deadline scope lives.
     let (plan, _deadline) = session::plan_within(timeout, "raise --timeout", || plan(as_json))?;
     if as_json {
@@ -1499,13 +1516,13 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         None => {
             // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
-            let status = plan.start(&ctx.root, None, "raise --timeout", |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
+            let status = plan.start_cli(&ctx.root, None, |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
             // What planning left of the timeout, spent from before the spawn.
             let run = plan
-                .start(&ctx.root, Some(timeout), "raise --timeout", |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
+                .start_cli(&ctx.root, Some(timeout), |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
                 .map_err(start_error)?;
             if run.timed_out {
                 note(format_args!("stack: {}", run::timed_out_message(timeout, &run.cleanup)));

@@ -243,7 +243,7 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
     validate_tool_options(&out)?;
-    crate::secrets::validate_declarations(&out)?;
+    crate::secrets::validate_declarations(&out, project.security)?;
     Ok(out)
 }
 

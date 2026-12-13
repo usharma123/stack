@@ -17,7 +17,7 @@ preset = "postgres"
 version = "17"
 
 [tasks.seed]
-run = "psql \"$DATABASE_URL\" -f {{bundle_dir}}/fixtures/seed.sql"
+run = "psql -X -w -f {{bundle_dir}}/fixtures/seed.sql"
 services = ["postgres"]
 
 [paths]
@@ -194,6 +194,13 @@ wrote is never opened by Valkey: `up` refuses to start that service and leaves t
 was, with a hint to reset it (`stack down --purge`, then `stack up`) or to convert it by hand
 with the Redis release that wrote it.
 
+In a project's `[security]` table, `local_endpoints = "auth"` requires passwords for
+PostgreSQL and Valkey on loopback. `"uds"` requires passwords on private Unix sockets
+and disables TCP. Both modes reserve the presets' client settings and limit what a service
+receives to verified direct dependencies. See [authenticated local endpoints](local-endpoints.md)
+for supported pins and client examples. `clean_env = true` separately
+[filters inherited variables](commands.md#clean-command-environments).
+
 Use each preset at most once per stack. Every service of a preset exports the same variable
 names (`DATABASE_URL` and `PG*` for every Postgres service, `REDIS_URL` for every Redis one),
 so with two of them only one service's values could reach the app and the other could never
@@ -218,7 +225,7 @@ watch = ["index.html"]
 | `version` | `latest` | Preset services only |
 | `run` | the preset's | Shell command (`/bin/sh -c`) the supervisor starts, in a process group of its own. It gets `$PORT`, the port stack assigned; the app gets it as `$<NAME>_PORT`, and a service without a preset also as `$<NAME>_URL` (`http://127.0.0.1:<port>`) |
 | `ready_cmd` | none | Command the supervisor runs (`sh -c`, `sh` from the stack's PATH) until it succeeds before it reports the service running. Stack runs it the same way where it checks readiness itself; one it cannot run does not pass, and the error says why |
-| `ready_port` | none (postgres and redis: the assigned port) | A port the supervisor waits to accept connections before it reports the service running |
+| `ready_port` | none (assigned port for TCP presets) | A TCP port to check before reporting the service running. Refused on a Unix-only preset |
 | `port` | `"auto"` | `"auto"` takes a free port (20000-29999) from the [registry in Stack's state directory](guarantees.md), stable per checkout. A number pins it in the project's `stack.toml` or `[override.services]` only (`bundle_fixed_port` in a bundle) |
 | `identity` | none | An [identity probe](identity-probes.md): without one a custom service is verified for liveness only |
 | `watch` | `[]` | Files whose change after start `status`, `exec` and `run` report, with a `stack restart` hint |

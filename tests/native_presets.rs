@@ -92,7 +92,7 @@ fn postgres_payload_without(version: &str, missing: &[&str]) -> Payload {
 
 fn postgres_with_server(version: &str, missing: &[&str], program: String) -> Payload {
     let top = format!("postgresql-{version}-{}", native::platform());
-    let initdb = "#!/bin/sh\n# initdb -D <dir> ...\nwhile test $# -gt 0; do case \"$1\" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done\nmkdir -p \"$dir\" && chmod 700 \"$dir\" && echo 17 >\"$dir/PG_VERSION\"\n";
+    let initdb = "#!/bin/sh\n# initdb -D <dir> ...\nif test -n \"$WARM_TRACE\"; then echo \"${NATIVE_WORK+inherited}\" >\"$WARM_TRACE\"; fi\nwhile test $# -gt 0; do case \"$1\" in -D) dir=$2; shift 2 ;; *) shift ;; esac; done\nmkdir -p \"$dir\" && chmod 700 \"$dir\" && echo 17 >\"$dir/PG_VERSION\"\n";
     let files = vec![
         ("bin/postgres", program, 0o755),
         ("bin/initdb", initdb.to_string(), 0o755),
@@ -429,6 +429,14 @@ fn a_stalled_version_probe_and_its_worker_die_with_the_install_on_a_cache_hit() 
     eventually("the version probe or its worker outlived a killed install", || probe.current().is_none() && worker.current().is_none());
     assert_eq!(worker.parent, probe.pid);
     assert!(dir.join("template.json").is_file());
+}
+
+#[test]
+fn clean_exec_install_filters_the_postgres_warm_too() {
+    let f = Fixture::new(both(), &format!("{BOTH}\n[env]\nWARM_TRACE = 'warm-trace'\n"));
+    let result = f.ok(&["--json", "exec", "--clean-env", "--install", "--", "true"]);
+    assert_eq!(result["data"]["prepared"][0]["step"], "install", "{result}");
+    assert_eq!(fs::read_to_string(f.repo.join("warm-trace")).unwrap(), "\n");
 }
 
 /// A running service holds a lease on its store entry, which only its supervisor can (the

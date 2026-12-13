@@ -511,3 +511,22 @@ fn an_error_kind_stack_does_not_recognise_is_never_echoed() {
     }
     f.assert_untouched();
 }
+
+#[test]
+fn clean_fnox_uses_project_env_for_both_calls_and_drops_the_ambient_profile() {
+    let f = Fixture::new(&["DEPLOY_KEY"]);
+    let manifest = f.app().join("stack.toml");
+    let mut project = fs::read_to_string(&manifest).unwrap();
+    project.push_str("\n[env]\nREVIEW_FIXTURE = '{{project_root}}/..'\n");
+    fs::write(manifest, project).unwrap();
+    f.ok(&["--json", "install"]);
+    let output = f.command(&["--json", "exec", "--clean-env", "--secret", "DEPLOY_KEY", "--", "sh", "-c",
+        r#"test -z "$FNOX_PROFILE" && test -n "$DEPLOY_KEY" && printf %s "$DEPLOY_KEY""#])
+        .env("FNOX_PROFILE", "stack-test-canary")
+        .env_remove("REVIEW_FIXTURE")
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let runs = f.fnox_runs();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(json_of(&output)["data"]["stdout"], "[redacted:DEPLOY_KEY]");
+}
