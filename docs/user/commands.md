@@ -180,7 +180,7 @@ version lookup failures together. A transport or integrity failure stops further
 - A plain `compile` resolves only new or changed requests. `--update` re-resolves everything
   and reports what moved. `--locked` resolves nothing and fails with `lock_outdated` if
   `stack.lock` is missing or stale. `up`, `exec` and `status` behave like `--locked`.
-- `--reassign-ports` gives this checkout new ports, after a `port_conflict`.
+- `--reassign-ports` gives this checkout new numbers for all unpinned ports.
 - `system` and `path:` tools name no release: they are locked as such and nothing is verified.
   `ref:`, `prefix:` and backend-prefixed tools (`npm:...`) are refused; see
   [tools](bundles.md#tools).
@@ -269,13 +269,17 @@ as usual.
   call requested, the hint names a failing `ready_cmd` and its answer (`web's ready_cmd
   exits 7 (curl: (7) Failed to connect …)`). The `readiness` details keep the exit status
   and last output lines, including on a failed `restart`.
-- **Port conflicts.** If another program is listening on one of this checkout's ports, `up`
-  fails with `port_conflict`, naming the port and, where it can, the program. Pass
-  `up --reassign-ports`, which gives only the conflicting services new ports and carries on;
-  the result lists each move under `reassigned_ports` (`service`, `old`, `new`). Or run
-  `stack compile --reassign-ports` (new ports for every service) and `up` again. A port the
-  project pins in `[override.services]` is never moved. Stack never kills the other program,
-  and without the flag never reassigns ports on its own.
+- **Port conflicts.** Use the same `STACK_STATE_DIR` across your checkouts on one host.
+  Separate registries can reserve the same port between `compile` and `up`.
+  If another program is already listening when `up` checks a port, `port_conflict`
+  names the port and, where possible, the program. Stack leaves both the program
+  and the assignment alone. `up --reassign-ports` moves only the conflicting ports
+  and retries once. The result lists each move under `reassigned_ports` (`service`,
+  `old`, `new`). For a preset's additional ports, `service` includes the role in both
+  the error and the result. For example, moving `queue.monitor` leaves the NATS
+  client port unchanged, even if the project pins it. If a pinned port itself
+  conflicts, change the pin in `stack.toml` or free the port before retrying.
+  To replace every unpinned port, run `stack compile --reassign-ports` and then `up`.
 - **Other checkouts.** `up` first reclaims expired sessions and those of deleted checkouts,
   machine-wide, but never waits for another checkout: a session another command holds locked
   (a long `up` in another worktree, say) is skipped and listed under the `gc` step's

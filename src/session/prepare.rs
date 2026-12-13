@@ -36,6 +36,7 @@ pub struct UpOptions {
 /// A port `up --reassign-ports` moved.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReassignedPort {
+    /// The reservation key, including the role for a preset's further port.
     pub service: String,
     pub old: u16,
     pub new: u16,
@@ -52,7 +53,7 @@ pub fn up_with(ctx: &Ctx, lease: LeaseOptions, timeout: Duration, opts: UpOption
 }
 
 /// `up`, and with `reassign_ports`, after a `port_conflict` at the `ports` step that names no
-/// pinned port, new reservations for the conflicting services and `up` once more.
+/// pinned port, move only the conflicting reservations and try `up` once more.
 fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpReport> {
     let first = up_within(ctx, lease.clone(), &opts);
     let error = match first {

@@ -155,7 +155,7 @@ impl Fixture {
     }
 
     fn compile(&self, at: &Path) -> Value {
-        self.ports.compile(&["compile"], |args| self.ok(at, args))
+        self.ports.compile(&self.sandbox.state(), || self.ok(at, &["compile"]))
     }
 
     fn tasks_log(&self) -> String {
@@ -292,15 +292,95 @@ fn init_runs_once_per_data_directory_and_resumes_after_a_failure() {
 
 #[test]
 fn snapshot_fixtures_avoid_reserved_ports_even_before_bind() {
+    const RESERVED: &str = "STACK_TEST_RESERVED_DB_PORT";
     let f = Fixture::with_presets(STACK);
     let repo = f.repo();
-    // Another test reserved the same port but has not bound its listener yet.
-    let other = native::FixturePorts::default();
-    let first = other.compile(&["compile"], |args| f.ok(&repo, args))["ports"]["db"].as_u64().unwrap() as u16;
-    let chosen = f.compile(&repo)["ports"]["db"].as_u64().unwrap() as u16;
-    assert_ne!(chosen, first);
-    assert!(!other.hold([chosen]));
-    assert_eq!(f.compile(&repo)["ports"]["db"], chosen);
+    if let Ok(first) = std::env::var(RESERVED) {
+        // Start this independent registry on the parent's unbound port.
+        let first = first.parse::<u16>().unwrap();
+        let db = stack::ports::Request { service: "db".into(), fixed: Some(first) };
+        stack::ports::assign(&f.sandbox.state(), &repo, &[db], false).unwrap();
+        let chosen = f.compile(&repo)["ports"]["db"].as_u64().unwrap() as u16;
+        assert_ne!(chosen, first);
+        assert_eq!(native::FixturePorts::default().hold([chosen]), Err(chosen));
+        assert_eq!(f.compile(&repo)["ports"]["db"], chosen);
+        return;
+    }
+
+    // Nextest runs tests in separate processes. A process-local mutex cannot
+    // keep the second fixture off the first one's port between compile and up.
+    let port = f.compile(&repo)["ports"]["db"].as_u64().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "snapshot_fixtures_avoid_reserved_ports_even_before_bind", "--test-threads=1", "--nocapture"]);
+    child.env(RESERVED, port.to_string());
+    let result = stack::process::capture(&mut child, std::time::Duration::from_secs(30), 64 * 1024).unwrap();
+    assert!(!result.timed_out && result.exit_code == Some(0) && result.stdout.contains("1 passed"), "{}\n{}", result.stdout, result.stderr);
+    assert_eq!(f.compile(&repo)["ports"]["db"], port);
+}
+
+#[test]
+fn a_new_service_avoids_several_unbound_reservations_without_moving_the_first() {
+    let f = Fixture::with_presets(STACK);
+    let repo = f.repo();
+    // Obtain both candidates through the guard, so this test can itself run
+    // alongside other fixtures. Neither reservation has a listener yet.
+    let owners = [native::FixturePorts::default(), native::FixturePorts::default()];
+    let [first, second] = owners.each_ref().map(|owner| {
+        let data = owner.compile(&f.sandbox.state(), || f.ok(&repo, &["compile"]));
+        data["ports"]["db"].as_u64().unwrap()
+    });
+    assert_ne!(first, second);
+
+    f.write_stack(&repo, "[services.cache]\npreset = \"redis\"\nversion = \"8\"\n", &[("cache", "8")]);
+    let cache = f.compile(&repo)["ports"]["cache"].clone();
+    f.write_stack(&repo, &two_services(), &[("db", "17"), ("cache", "8")]);
+    let ports = f.compile(&repo)["ports"].clone();
+    assert_eq!(ports["cache"], cache);
+    assert_ne!(ports["db"], first);
+    assert_ne!(ports["db"], second);
+    assert_eq!(f.compile(&repo)["ports"], ports);
+    assert_eq!(stack::ports::all(&f.sandbox.state()).unwrap().len(), 2);
+    f.ok(&repo, &["up"]);
+    f.ok(&repo, &["down"]);
+}
+
+#[test]
+fn independent_state_directories_refuse_to_take_over_a_published_port() {
+    let waiting = Fixture::with_presets(STACK);
+    let a = waiting.repo();
+    let port = waiting.compile(&a)["ports"]["db"].as_u64().unwrap() as u16;
+
+    // Force two separate registries to choose the same number without depending
+    // on a hash collision. Both checkouts use automatic allocation by startup.
+    let running = Fixture::with_presets(&STACK.replace("[services.db]", &format!("[services.db]\nport = {port}")));
+    let b = running.repo();
+    assert_eq!(running.ok(&b, &["compile"])["ports"]["db"], port);
+    running.rewrite_stack(&b, STACK);
+    assert_eq!(running.ok(&b, &["compile"])["ports"]["db"], port);
+    let started = running.ok(&b, &["up"]);
+    let pid = started["checks"][0]["pid"].as_u64().unwrap();
+    assert_eq!(started["checks"][0]["port"], port);
+
+    let refused = waiting.json(&a, &["up"]);
+    assert_eq!(refused["error"]["code"], "port_conflict", "{refused}");
+    let conflict = &refused["error"]["details"][0];
+    assert_eq!(conflict["service"], "db");
+    assert_eq!(conflict["port"], port);
+    assert_eq!(conflict["pinned"], false);
+    assert!(!a.join(".stack/session.json").exists());
+    assert!(!waiting.data_dir(&a).exists());
+    assert_eq!(waiting.ok(&a, &["inspect"])["ports"]["db"], port);
+    assert_eq!(waiting.ok(&a, &["compile"])["ports"]["db"], port);
+    assert_eq!(waiting.ok(&a, &["down"])["conflicts"][0]["port"], port);
+    let status = running.ok(&b, &["status"]);
+    assert_eq!(status["healthy"], true, "{status}");
+    assert_eq!(status["checks"][0]["pid"], pid);
+    assert_eq!(status["checks"][0]["port"], port);
+    assert_eq!(status["checks"][0]["identity"], "instance");
+
+    running.ok(&b, &["down"]);
+    assert_eq!(waiting.ok(&a, &["up"])["checks"][0]["port"], port);
+    waiting.ok(&a, &["down"]);
 }
 
 /// How snapshot `save` and `restore` copied the data, and the warning a full copy gets.

@@ -89,7 +89,7 @@ impl Fixture {
     }
 
     fn compile(&self, dir: &Path) {
-        self.ports.compile(&["compile", "--json"], |args| self.sandbox.ok_at(dir, args)["data"].take());
+        self.ports.compile(&self.state(), || self.sandbox.ok_at(dir, &["compile", "--json"])["data"].take());
     }
 
     fn app(&self) -> PathBuf {
@@ -520,7 +520,7 @@ fn a_port_is_matched_only_as_a_whole_number() {
         .find_map(|db| {
             let api = db * 10 + 7;
             let ports = native::FixturePorts::default();
-            if !ports.hold([db, api]) {
+            if ports.hold([db, api]).is_err() {
                 return None;
             }
             // Different Cargo output directories have separate fixture locks.

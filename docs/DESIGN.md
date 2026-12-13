@@ -111,41 +111,48 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
 
 ## Runtime contract
 
-- **Ports.** Stack records each checkout's assignments in a machine-wide registry. Writers
-  hold an exclusive lock while they plan and replace the file. On Unix, a compile that
+- **Ports.** Stack records each checkout's assignments in `$STACK_STATE_DIR/ports.json`.
+  The bind probe releases the socket before `compile` returns. Independent state directories
+  have independent registries and can assign the same port before either service binds.
+  Writers hold an exclusive lock while they plan and replace the file. On Unix, a compile that
   reuses every reservation can read concurrently and checks that the file it opened
   is still current before returning. The same rule applies to service identity tokens.
   Stack assigns ports from 20000-29999 and reuses them across restarts. It excludes the
   system's ephemeral range, where an outgoing connection can hold a stopped service's
   port, and replaces reservations that fall inside that range.
-  The next compile anywhere prunes reservations for deleted checkouts. So does `gc` once
-  the checkout's sessions are gone. If another program takes a port, `compile --reassign-ports`
-  gives every unpinned service a new port, excluding every port the checkout gives up.
-  Projects may pin ports in `[override.services]`. Pins cannot take another project's
-  reservation. A pin can take an automatically assigned port in the same checkout.
+  The next compile using that registry prunes reservations for deleted checkouts. So does
+  `gc` once the checkout's sessions are gone. `compile --reassign-ports` replaces every
+  unpinned reservation, excluding every port the checkout gives up.
+  Projects may pin ports in `[override.services]`. Within one registry, a pin cannot take
+  another project's reservation. It can take an automatically assigned port in the same checkout.
   The displaced service gets a new port at the next compile. Stack never assigns service
   defaults such as 5432 or 6379 automatically.
-  Before starting, `up` checks every assigned port. If one accepts connections without a
-  running or starting supervisor for that service, `port_conflict` names the service, port
-  and, when `lsof` or `/proc` can tell, the holding process. The hint points to
-  `--reassign-ports` for assigned ports and the override for pinned ones. `down` removes
-  the session and keeps the reservations.
+  Before starting, `up` checks every assigned port, including each preset's additional
+  ports. A kept service owns its listeners. If another program is already listening,
+  `port_conflict` names the reservation (`<service>` or `<service>.<role>`), port and,
+  when `lsof` or `/proc` can tell, the holding process. Stack leaves that program and
+  the reservation alone. A bind after this check can still cause startup to fail.
+  `down` removes the session and keeps the reservations.
   With `up --reassign-ports` Stack retries a port conflict once if no pinned port is
-  involved. Only the conflicting services move. Their old ports stay excluded throughout
-  reassignment. If there are too few free ports, none moves. The retry reports
-  `reassigned_ports`.
+  involved. Only the conflicting reservations move. A primary pin does not pin the
+  preset's other ports. The old ports stay excluded throughout reassignment. If there
+  are too few free ports, none moves. The retry reports `reassigned_ports`.
 - **Fewer round-trips.** `exec`/`run --up` run a live `status` first and `up` only when it finds
   no session, a launching, stale or expired one, or a service that does not verify; the lease is
   carried over unless `--ttl` is given. `exec --install` runs `install` when a pin is missing.
   Both happen before planning, outside the plan's lock,
   within the call's deadline.
-- **Generations.** A session fingerprints the composed configuration except its tasks, the
-  bundle lock and the assigned ports. Tasks change what `run` runs, never a service, so editing
-  one keeps the session; a fingerprint recorded before tasks were left out, which still matches
-  the configuration with its tasks, is accepted too. `status` reports a change as stale; `exec` withholds service endpoints until
-  `up` stops the previous owned instance and verifies the new configuration. Preset data-version checks
-  remain in force: incompatible version changes fail explicitly and preserve the data, rather
-  than silently reusing the old process or resetting the database.
+- **Generations.** A session fingerprints the composed configuration (excluding tasks), the
+  bundle lock and the primary ports. It records additional preset ports in `secondary_ports`.
+  Changing one makes the session stale even if its primary is pinned. An older session
+  missing these assignments also needs a refresh. When a running service's configuration
+  or ports change, `up` first stops the previous generation it owns. When only the
+  additional ports of services yet to start have changed, `up` can keep the running services.
+  Editing a task changes what `run` runs and keeps the session. Stack also accepts an older
+  fingerprint that still matches the configuration with its tasks. `status` reports a
+  change as stale. `exec` withholds service endpoints until `up` verifies the new
+  configuration. Preset data-version checks remain in force. Incompatible version changes
+  fail explicitly and preserve the data without reusing the old process or resetting the database.
 - **Verification** happens on every `exec` and `status`, not from the record: supervisor state,
   PID alive, supervisor port equals assigned port, TCP accept, then identity. Postgres and Redis
   connect with the app's own URL and compare the server's data directory to the supervisor's.
