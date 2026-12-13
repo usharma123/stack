@@ -1,5 +1,6 @@
 import json, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
 import psycopg, redis
 cache=redis.Redis.from_url(os.environ['REDIS_URL'],decode_responses=True)
 def db(): return psycopg.connect(os.environ['DATABASE_URL'])
@@ -22,4 +23,9 @@ class API(BaseHTTPRequestHandler):
         with db() as conn: conn.execute('UPDATE invoices SET cents=%s,note=%s WHERE id=%s',(change['cents'],change.get('note',''),ident))
         cache.delete(f'invoice:{ident}')
         self.reply({'updated':ident})
-HTTPServer(('127.0.0.1',int(os.environ['PORT'])),API).serve_forever()
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        # The ledger serves only loopback. Avoid reverse DNS before listen().
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+LoopbackServer(('127.0.0.1',int(os.environ['PORT'])),API).serve_forever()

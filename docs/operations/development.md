@@ -19,6 +19,11 @@ tests/e2e/native.sh target/release/stack   # same scenarios on this macOS/Linux 
 python3 eval/harness/pilot.py --stack target/release/stack   # scripted concurrency pilot
 ```
 
+The end-to-end scenarios use [loopback_http.py](../../tests/e2e/loopback_http.py) for Python
+HTTP services. This skips a reverse DNS lookup that can exhaust the readiness timeout on Intel macOS.
+Run `node --test --test-name-pattern="loopback HTTP" tests/harness.test.mjs` to check the
+generated services offline with reverse lookups disabled.
+
 `eval/archive/` holds the competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design,
 made with Stack 0.1.x: [eval/archive/REPORT.md](../../eval/archive/REPORT.md).
 

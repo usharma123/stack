@@ -26,9 +26,11 @@ git config --global init.defaultBranch main
 mkdir -p "$W/appQ"
 cd "$W/appQ" || exit 1
 git init -q
+cp "$E2E_HTTP" .
 # GET /say/<word>/<n> prints <word> n times on stdout; GET / answers readiness.
 cat >emit.py <<'PY'
 import http.server, os
+from loopback_http import HTTPServer
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         parts = self.path.strip("/").split("/")
@@ -40,7 +42,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"ok")
     def log_message(self, *args):
         pass
-http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 PY
 cat >stack.toml <<EOF
 [tools]
