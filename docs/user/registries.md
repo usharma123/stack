@@ -58,7 +58,8 @@ registry's own origin or one approved in `STACK_OCI_AUTH_REALMS`, a comma-separa
 origins such as `https://auth.docker.io`, normalized the same way; an entry that is not an origin
 is an error. The approved service receives the credentials only when the bound registry sent the
 challenge; for any other registry it is asked anonymously. Token requests never follow
-redirects, and the token is used only at the registry that was challenged.
+redirects. Stack accepts a token only from a 200 response and uses it only at the registry
+that was challenged.
 
 HTTPS cannot redirect authentication to HTTP. Plain HTTP is used only for loopback registries,
 or elsewhere with exactly `STACK_OCI_PLAIN_HTTP=1`.

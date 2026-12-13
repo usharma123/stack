@@ -307,13 +307,19 @@ and `cleanup` status (`confirmed`, `unverifiable`, or `still_running`) in
 diagnostic to stderr best effort, and a closed stderr does not change exit 124); when cleanup
 cannot be confirmed, the error says so instead of confirming session cleanup.
 
-Outgoing HTTP connections (OCI registry requests, and downloads of tools into Stack's store) are bounded
-separately from the command timeout above: they share the remaining deadline of the operation
-that makes them across resolved addresses. Stack reserves at least 10 ms per address when time
-allows. With less than 10 ms left, the next attempt gets only the remaining time. A tight budget
-can leave later addresses untried, and scheduling can delay the result. A network timeout fails that
-operation with its own error (such as `oci_unreachable`, or `store_failed` for a tool download); exit 124 and
-`timed_out` are reserved for the enclosing call's deadline.
+OCI registry requests, tool metadata checks and tool downloads have their own timeouts,
+shortened by the enclosing call's deadline. Each metadata check or download shares its
+timeout across redirects. Stack checks for cancellation before following each redirect.
+A registry timeout can produce `oci_unreachable`, and a tool download timeout can produce
+`store_failed`. Exit 124 and `timed_out` are reserved for the enclosing call's deadline.
+
+When a host resolves to several addresses, Stack tries them in order and reserves time
+for later addresses from the original TCP connection budget. If an attempt fails late,
+the next address loses time first. It can get less time than a later address so that
+the later one still has a chance to connect. A tight budget can leave some addresses
+untried. Stack reserves at least 10 ms per address when time allows. With less than
+10 ms left, the next socket attempt gets only the remaining time. Scheduling can
+delay a result. Stack discards connections that finish at or after the shared deadline.
 
 A runner that cancels Stack with SIGTERM (or SIGINT, SIGHUP, unless inherited as ignored)
 cancels the command: Stack passes the signal on to the command's process group, begins a

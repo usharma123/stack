@@ -152,6 +152,17 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
+/// Each GET or HEAD has one deadline across all its redirects. Check the caller's
+/// deadline at each hop because cancellation can bring it forward during a request.
+pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, String> {
+    let deadline = deadline.into_iter().chain(crate::process::deadline()).min();
+    let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+    if remaining == Some(Duration::ZERO) {
+        return Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string());
+    }
+    Ok(remaining)
+}
+
 /// Streams `url` into `out`, hashing and counting on the way. Follows up to [`MAX_REDIRECTS`]
 /// redirects itself (fewer when `config`'s `max_redirects` is lower, none at 0), all within
 /// `config`'s one overall timeout (cut short by this thread's deadline), dropping each redirect response unread rather than draining
@@ -170,17 +181,13 @@ pub fn stream_via(
     if expect.size.is_some_and(|size| size > expect.limit) {
         return Err(Error::TooLarge { limit: expect.limit });
     }
-    // The command's own deadline (`--timeout`, an MCP call's) bounds the download too.
-    let deadline = config.timeouts().global.map(|t| Instant::now() + t).into_iter().chain(crate::process::deadline()).min();
+    let deadline = config.timeouts().global.map(|t| Instant::now() + t);
     let max_redirects = MAX_REDIRECTS.min(config.max_redirects());
     let agent = ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default());
     let mut target = url::Url::parse(url).map_err(|_| Error::Download(BAD_REDIRECT.into()))?;
     let mut redirects = 0;
     let resp = loop {
-        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        if remaining == Some(Duration::ZERO) {
-            return Err(Error::Download(ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
-        }
+        let remaining = hop_timeout(deadline).map_err(Error::Download)?;
         let resp = agent
             .get(target.as_str())
             .config()

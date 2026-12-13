@@ -1346,31 +1346,32 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
         "expected manifest PUT to be attempted: {requests:?}"
     );
 
-    // 4. Token reply returning 600 must map through auth_err (oci_failed, HTTP 600,
-    // without echoing realm path, query or reply), while 302 still reports redirect.
-    let (addr, _) = status_server(move |addr, _, path| {
-        if path.starts_with("/secret-token-path") {
-            (600, Vec::new(), b"secret-token-body".to_vec())
-        } else {
-            (
-                401,
-                vec![(
-                    "WWW-Authenticate".into(),
-                    format!("Bearer realm=\"http://{addr}/secret-token-path?scope=secret-scope\""),
-                )],
-                Vec::new(),
-            )
+    // 4. A token GET has its own status check. Even a parseable token in a
+    // non-200 response must stay out of both the client and the diagnostic.
+    for status in [202, 206, 600] {
+        let (addr, _) = status_server(move |addr, _, path| {
+            if path.starts_with("/secret-token-path") {
+                (status, Vec::new(), br#"{"token":"secret-token-body"}"#.to_vec())
+            } else {
+                (
+                    401,
+                    vec![(
+                        "WWW-Authenticate".into(),
+                        format!("Bearer realm=\"http://{addr}/secret-token-path?scope=secret-scope\""),
+                    )],
+                    Vec::new(),
+                )
+            }
+        });
+        let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
+        let client = Client::default().with_credentials(env(None, None, None));
+        let err = client.resolve(&r).unwrap_err();
+        assert!(client.token.borrow().is_none());
+        assert_eq!(err.code, "oci_failed", "{err:?}");
+        assert!(err.message.contains(&format!("HTTP {status}")), "{}", err.message);
+        for hidden in ["secret-token-path", "secret-scope", "secret-token-body"] {
+            assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
         }
-    });
-    let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
-    let err = Client::default()
-        .with_credentials(env(None, None, None))
-        .resolve(&r)
-        .unwrap_err();
-    assert_eq!(err.code, "oci_failed", "{err:?}");
-    assert!(err.message.contains("HTTP 600"), "{}", err.message);
-    for hidden in ["secret-token-path", "secret-scope", "secret-token-body"] {
-        assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
     }
 
     let (addr, _) = status_server(move |addr, _, path| {
@@ -1634,7 +1635,7 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert_eq!(seen.len(), 1, "second address must not run after budget spent: {seen:?}");
 
-    // 5. With budget left after ConnectionRefused, the next address gets the remaining time.
+    // 5. After a refusal, the next address can use all but 1 ms of the remaining time.
     let (res, seen) = run_script(
         &[a1, a2],
         Duration::from_millis(100),
@@ -1644,12 +1645,45 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
                 Duration::from_millis(20),
                 Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused))),
             ),
-            (Duration::from_millis(5), Ok(())),
+            (Duration::from_millis(79), Ok(())),
         ],
     );
-    assert!(res.is_ok(), "{res:?}");
+    assert!(matches!(res, Ok(Some(Either::B(())))), "{res:?}");
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
+
+    // 6. The socket can return late even on success. Its share limits how long we ask it
+    // to wait. Only the shared deadline decides whether we can use the connection.
+    let (res, seen) = run_script(
+        &[a1, a2],
+        Duration::from_millis(100),
+        Duration::ZERO,
+        vec![(Duration::from_millis(90), Ok(()))],
+    );
+    assert!(matches!(res, Ok(Some(Either::B(())))), "{res:?}");
+    assert_eq!(seen.len(), 1);
+    assert!(*seen[0].1 < Duration::from_millis(90));
+
+    // 7. The final address has no next attempt to check the clock. Neither a late
+    // success nor a late refusal may escape as the result of an expired request.
+    for (delay, outcome) in [
+        (80, Ok(())),
+        (81, Ok(())),
+        (81, Err(ureq::Error::Io(io::ErrorKind::ConnectionRefused.into()))),
+    ] {
+        let (res, seen) = run_script(
+            &[a1, a2],
+            Duration::from_millis(100),
+            Duration::ZERO,
+            vec![
+                (Duration::from_millis(20), Err(ureq::Error::Io(io::ErrorKind::ConnectionRefused.into()))),
+                (Duration::from_millis(delay), outcome),
+            ],
+        );
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
+        assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
+    }
 }
 
 /// Single-address socket budget in ureq 3.6. The 10 ms minimum never
@@ -1837,8 +1871,8 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen.len(), 3, "third address should have been tried before timing out: {seen:?}");
     assert_eq!(elapsed, Duration::from_millis(100));
 
-    // 5. Production-scale multi-address fallback (4 addresses, 30 s budget): after a slow
-    // refusal and two stalled addresses, the fourth still gets a meaningful share and connects.
+    // 5. A refusal at 15 s is within a1's 16 s cap. Reserving a fraction of the
+    // remaining time instead of the original budget left only 819 ms for a4 (#76).
     let (res, seen, elapsed) = run(
         &[a1, a2, a3, a4],
         Duration::from_secs(30),
@@ -1846,14 +1880,17 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
             (Duration::from_secs(15), refused()),
             (Duration::from_secs(30), Ok(())),
             (Duration::from_secs(30), Ok(())),
-            (Duration::from_millis(500), Ok(())),
+            (Duration::from_millis(1500), Ok(())),
         ],
     );
-    assert!(res.is_ok(), "fourth viable address should connect: {res:?}, seen={seen:?}");
-    assert_eq!(seen.len(), 4, "{seen:?}");
-    assert_eq!(seen[3].0, a4);
-    assert!(*seen[3].1 >= Duration::from_millis(500), "a4 reserve too small: {:?}", seen[3].1);
-    assert!(elapsed <= Duration::from_secs(30), "overran 30 s budget: {elapsed:?}");
+    assert!(matches!(res, Ok(Some(Either::B(())))), "a4 should connect: {res:?}, seen={seen:?}");
+    assert_eq!(seen, [
+        (a1, UreqDuration::from_secs(16)),
+        (a2, UreqDuration::from_secs(9)),
+        (a3, UreqDuration::from_secs(4)),
+        (a4, UreqDuration::from_secs(2)),
+    ]);
+    assert_eq!(elapsed, Duration::from_millis(29_500));
 
     // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
     // reserving at least a 10 ms slot per remaining address lets a5 connect in 5 ms.
@@ -1965,10 +2002,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(elapsed, Duration::from_millis(15));
 }
 
-/// Records, rather than endorses, how an overrun is absorbed (see the comment in
-/// `BoundedTcpConnector::connect`): the shortfall comes out of the next address while that
-/// address's cap has room above the 10 ms floor, and the later addresses keep their shares of
-/// the original budget only that far; a larger overrun shrinks their caps too.
+/// Protect later fallbacks when a socket returns after its share (#76).
 #[test]
 fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     use std::collections::VecDeque;
@@ -1994,6 +2028,8 @@ fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
         ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
             let UreqDuration::Exact(cap) = details.timeout.after else { panic!("inexact cap") };
             let mut caps = self.caps.lock().unwrap();
+            assert_eq!(details.addrs.len(), 1);
+            assert_eq!(details.addrs[0], SocketAddr::from(([127, 0, 0, 1], 10300 + caps.len() as u16)));
             caps.push(cap);
             let waits = if caps.len() == 1 {
                 self.first
@@ -2062,18 +2098,20 @@ fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     };
     let ms = |caps: &[Duration]| caps.iter().map(|c| (c.as_secs_f64() * 1000.0).round() as u64).collect::<Vec<_>>();
 
-    // Four addresses, 1 s: shares 533.3 / 266.7 / 133.3 / 66.7 ms. a1 comes back at 750 ms,
-    // 216.7 ms past its cap; a2 absorbs all of it (50 ms), a3 and a4 keep their shares.
-    let (res, caps, elapsed) = run(Duration::from_millis(750), vec![]);
-    assert!(matches!(res, Err(ureq::Error::Timeout(_))), "{res:?}");
+    // Four addresses, 1 s. a1 comes back 216.7 ms late, so a2 absorbs the shortfall.
+    // Leveling the two largest remaining shares gave a3 about 92 ms and lost this
+    // connection. With its original share a3 can take 120 ms and still finish in time.
+    let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::MAX, Duration::from_millis(120)]);
+    assert!(matches!(res, Ok(Some(Either::B(())))), "{res:?}, caps {caps:?}");
+    assert_eq!(ms(&caps), vec![533, 50, 133], "{caps:?}");
+    assert_eq!(elapsed, Duration::from_millis(920));
+
+    // The tradeoff is deliberate. A viable a2 needing 60 ms gets only 50 ms,
+    // even when the later fallbacks turn out to stall.
+    let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::from_millis(60)]);
+    assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert_eq!(ms(&caps), vec![533, 50, 133, 67], "{caps:?}");
     assert_eq!(elapsed, Duration::from_secs(1));
-
-    // So an a3 that needs 120 ms still connects, at 920 ms.
-    let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::MAX, Duration::from_millis(120)]);
-    assert!(res.is_ok(), "{res:?}, caps {caps:?}");
-    assert_eq!(caps.len(), 3, "{caps:?}");
-    assert_eq!(elapsed, Duration::from_millis(920));
 
     // A larger overrun reaches past the next address: a1 back at 900 ms leaves a2 the 10 ms
     // floor (90 ms reserved), and after a2 stalls a3 gets 90 - 66.7 = 23.3 ms.
@@ -2293,6 +2331,20 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         state.lock().unwrap().writes.is_empty(),
         "CONNECT write ran after connect budget expired"
     );
+
+    // The last read can complete a valid tunnel just as the shared deadline expires.
+    // There will be no further CONNECT read on which to discover that it is too late.
+    for reason in [ureq::Timeout::Connect, ureq::Timeout::Global] {
+        let (res, state, _, _, elapsed) = run_connect(
+            Duration::from_millis(300),
+            reason,
+            Duration::from_millis(100),
+            vec![(Duration::from_millis(200), b"HTTP/1.1 200 OK\r\n\r\n".to_vec())],
+        );
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert_eq!(state.lock().unwrap().reads.len(), 1);
+        assert!(matches!(res, Err(ureq::Error::Timeout(actual)) if actual == reason), "{res:?}");
+    }
 
     // 3. After CONNECT succeeds within budget, the connect deadline is released so later
     // HTTP request/body I/O uses ureq's request/global timeout instead of the connect limit.
