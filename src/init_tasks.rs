@@ -9,7 +9,7 @@
 //! where the data directory resolved and which directory it is, as [`crate::datadirs`] records
 //! them, and a digest of the init list and the task definitions it ran. So:
 //!
-//! - a data directory deleted and recreated (a new inode) runs init again;
+//! - a data directory deleted and recreated runs init again, even if its inode is reused;
 //! - `up` on an initialised database never runs it again;
 //! - a changed init list or task definition is reported as `stale` and nothing runs until
 //!   `up --reinit <service>`;
@@ -132,21 +132,27 @@ pub fn declared<'a>(stack: &'a Composed, service: &str) -> Option<&'a Vec<String
 // ---- markers ------------------------------------------------------------------------------
 
 /// Which data directory a marker describes, as [`crate::datadirs`] records one: where it
-/// resolved, with every link resolved, and which directory it is (device, inode). A directory
-/// recreated at the same path is a different one.
+/// resolved, with every link resolved, and which directory it is. A directory recreated at the
+/// same path can reuse the same device and inode. Compare birth times where both are known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirIdentity {
     pub location: PathBuf,
     pub identity: [u64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<std::time::SystemTime>,
 }
 
 impl DirIdentity {
     /// `None` when the directory does not exist (or is not a directory).
     pub fn of(path: &Path) -> Option<Self> {
         match crate::datadirs::locate(path) {
-            (Some(location), Some(identity)) => Some(Self { location, identity }),
+            (Some(location), Some(identity)) => Some(Self { created: session::dir_created(&location), location, identity }),
             _ => None,
         }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.location == other.location && self.identity == other.identity && self.created.zip(other.created).is_none_or(|(a, b)| a == b)
     }
 }
 
@@ -198,6 +204,23 @@ pub fn run_lock(state: &Path, root: &Path) -> Result<FileLock> {
 
 pub fn read_markers(state: &Path, root: &Path) -> Result<IndexMap<String, Marker>> {
     Ok(read_json::<Markers>(&markers_file(state, root))?.services)
+}
+
+/// Before a preset bootstraps a missing or empty directory, invalidate the old database's
+/// progress even for `--no-init`. An older marker may lack a birth time, and an empty
+/// directory can be initialised in place without changing its identity at all.
+pub(crate) fn forget_reset(state: &Path, root: &Path, service: &str, location: &Path) -> Result<()> {
+    let path = markers_file(state, root);
+    if !path.try_exists().map_err(|e| crate::error::io_error(path.display(), e))? {
+        return Ok(());
+    }
+    let _guard = markers_lock(state, root)?;
+    let mut all: Markers = read_json(&path)?;
+    if all.services.get(service).and_then(|m| m.data_dir.as_ref()).is_some_and(|dir| dir.location == location) {
+        all.services.shift_remove(service);
+        write_json(&path, &all)?;
+    }
+    Ok(())
 }
 
 /// Replace (or with `None` remove) one service's marker.
@@ -309,7 +332,7 @@ fn applicable<'a>(marker: Option<&'a Marker>, data_dir: Option<&str>) -> Option<
     let marker = marker?;
     match (data_dir, &marker.data_dir) {
         (None, None) => Some(marker),
-        (Some(dir), Some(recorded)) => DirIdentity::of(Path::new(dir)).filter(|now| now == recorded).map(|_| marker),
+        (Some(dir), Some(recorded)) => DirIdentity::of(Path::new(dir)).filter(|now| now.matches(recorded)).map(|_| marker),
         _ => None,
     }
 }
@@ -539,7 +562,7 @@ mod tests {
     fn markers_follow_a_moved_checkout_and_its_moved_data() {
         let state = tempfile::tempdir().unwrap();
         let (old, new) = (Path::new("/work/old"), Path::new("/work/new"));
-        let dir = |path: &str| DirIdentity { location: path.into(), identity: [1, 2] };
+        let dir = |path: &str| DirIdentity { location: path.into(), identity: [1, 2], created: None };
         set_marker(state.path(), old, "db", Some(marker(Some(dir("/data/old/db"))))).unwrap();
         set_marker(state.path(), old, "worker", Some(marker(None))).unwrap();
         rekey(state.path(), old, new, &[(PathBuf::from("/data/old/db"), PathBuf::from("/data/new/db"))]);
@@ -568,6 +591,17 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert_ne!(first, DirIdentity::of(&path).unwrap());
         assert!(DirIdentity::of(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn birth_time_distinguishes_a_reused_inode_and_legacy_markers_still_apply() {
+        let legacy: DirIdentity = serde_json::from_value(json!({ "location": "/db", "identity": [1, 2] })).unwrap();
+        let first = DirIdentity { created: Some(std::time::UNIX_EPOCH), ..legacy.clone() };
+        let replacement = DirIdentity { created: Some(std::time::UNIX_EPOCH + Duration::from_nanos(1)), ..legacy.clone() };
+        assert!(!first.matches(&replacement));
+        assert!(legacy.matches(&first));
+        assert!(first.matches(&legacy));
+        assert!(!legacy.matches(&DirIdentity { identity: [1, 3], ..legacy.clone() }));
     }
 
     #[test]

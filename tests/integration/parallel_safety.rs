@@ -11,6 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::child::{self, Group};
 use crate::native;
 use crate::python;
 
@@ -95,18 +96,26 @@ impl Fixture {
         command
     }
 
+    fn output(&self, args: &[&str]) -> Output {
+        self.output_at(&self.path("app"), args)
+    }
+
+    fn output_at(&self, dir: &Path, args: &[&str]) -> Output {
+        child::output(&mut self.command_at(dir, args), None, Duration::from_secs(60)).unwrap()
+    }
+
     fn ok(&self, args: &[&str]) -> Output {
         self.ok_at(&self.path("app"), args)
     }
 
     fn ok_at(&self, dir: &Path, args: &[&str]) -> Output {
-        let out = self.command_at(dir, args).output().unwrap();
+        let out = self.output_at(dir, args);
         assert!(out.status.success(), "{args:?}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         out
     }
 
     fn json(&self, args: &[&str]) -> Value {
-        json_result(&self.command(args).output().unwrap())
+        json_result(&self.output(args))
     }
 
     fn index_files(&self) -> Vec<PathBuf> {
@@ -125,10 +134,7 @@ impl Fixture {
             }
             input.push_str(&format!("{}\n", json!({"jsonrpc":"2.0","id":i + 1,"method":"tools/call","params":{"name":name,"arguments":args}})));
         }
-        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = child::output(&mut self.command(&["mcp"]), Some(&input), Duration::from_secs(60)).unwrap();
         assert!(out.status.success(), "MCP server failed: {}", String::from_utf8_lossy(&out.stderr));
         let responses: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         (1..=calls.len()).map(|id| responses.iter().find(|r| r["id"] == id).unwrap()["result"]["structuredContent"].clone()).collect()
@@ -149,7 +155,7 @@ impl Fixture {
     fn gc(&self, extra: &[&str]) -> (bool, Value) {
         let mut args = vec!["gc", "--json"];
         args.extend_from_slice(extra);
-        let out = self.command_at(&self.root, &args).output().unwrap();
+        let out = self.output_at(&self.root, &args);
         (out.status.success(), serde_json::from_slice(&out.stdout).unwrap_or(Value::Null))
     }
 
@@ -237,13 +243,8 @@ fn standalone_gc_never_locks_a_session_that_is_not_a_candidate() {
     let other = fixture.add_project("other");
     fixture.ok_at(&other, &["up"]);
     let held = stack::state::project_lock(&fixture.path("state"), &other.canonicalize().unwrap()).unwrap();
-    let mut child = fixture.command_at(&fixture.root, &["gc", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "gc waited for the lock of a session it had no reason to reclaim");
-        thread::sleep(Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
+    let out = child::output(&mut fixture.command_at(&fixture.root, &["gc", "--json"]), None, Duration::from_secs(15))
+        .expect("gc waited for the lock of a session it had no reason to reclaim");
     assert_eq!(fixture.reclaimed(&json_result(&out)), json!([]));
     drop(held);
 }
@@ -309,7 +310,7 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
     assert!(!log.contains("daemons stop"), "{log}");
     assert!(!fixture.path("retired-supervisor.log").exists(), "a dry run asked the supervisor");
 
-    let out = fixture.command_at(&fixture.root, &["gc", "--dry-run"]).output().unwrap();
+    let out = fixture.output_at(&fixture.root, &["gc", "--dry-run"]);
     let human = String::from_utf8_lossy(&out.stdout);
     assert!(human.contains("would stop") && human.contains("port 41999 would be released"), "{human}");
     let (ok, result) = fixture.gc(&["--dry-run", "--watch"]);
@@ -330,28 +331,25 @@ fn listening_web() -> String {
 }
 const WEB_ID: &str = "app-0123456789abcdef/web";
 
-/// A detached process standing in for a supervised service, killed when dropped.
-struct Detached(u32);
-
-impl Detached {
-    fn spawn() -> Self {
-        let out = Command::new("sh").args(["-c", "sleep 300 >/dev/null 2>&1 & echo $!"]).output().unwrap();
-        Self(String::from_utf8_lossy(&out.stdout).trim().parse().unwrap())
-    }
-
-    fn alive(&self) -> bool {
-        Command::new("kill").args(["-0", &self.0.to_string()]).stderr(Stdio::null()).status().unwrap().success()
-    }
+/// A separate session, still our direct child. A zombie counts as stopped.
+fn detached() -> Group {
+    Group::spawn(Command::new("sleep").arg("300").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).unwrap()
 }
 
-impl Drop for Detached {
-    fn drop(&mut self) {
-        let _ = Command::new("kill").arg(self.0.to_string()).stderr(Stdio::null()).status();
-    }
+#[test]
+fn a_stopped_service_is_dead_even_before_the_fixture_reaps_it() {
+    use std::os::unix::process::ExitStatusExt;
+    let service = detached();
+    service.signal(libc::SIGKILL).unwrap();
+    child::poll(Instant::now() + Duration::from_secs(10), || service.exited().unwrap().then_some(()))
+        .expect("the service is still reported alive");
+    // Observing a zombie must leave its PID pinned until group cleanup.
+    assert!(service.exited().unwrap());
+    assert_eq!(service.wait_until(Instant::now()).unwrap().signal(), Some(libc::SIGKILL));
 }
 
 struct Running {
-    service: Detached,
+    service: Group,
     port: u16,
     /// Holds the service's port while the test runs.
     _listener: std::net::TcpListener,
@@ -372,9 +370,9 @@ impl Fixture {
         let index = fs::read_dir(self.path("state/sessions")).unwrap().next().unwrap().unwrap().path();
         let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         self.ok(&["down"]);
-        let service = Detached::spawn();
+        let service = detached();
         session["provider"] = json!({ "pitchfork": self.retired_supervisor(), "state_dir": self.path("pfs") });
-        session["services"]["web"]["pid"] = json!(service.0);
+        session["services"]["web"]["pid"] = json!(service.id());
         session["services"]["web"]["provider_id"] = json!(WEB_ID);
         for path in [index, self.path("app/.stack/session.json")] {
             fs::write(path, session.to_string()).unwrap();
@@ -412,7 +410,7 @@ impl Fixture {
 fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_recorded_fact_matches() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web();
-    let pid = running.service.0;
+    let pid = running.service.id();
     let started = stack::procinfo::process(pid).and_then(|p| p.started_unix_ms()).expect("start time readable");
     fixture.supervisor_tracks(pid, running.port);
     fixture.edit_index(|s| s["services"]["web"]["started_at_ms"] = json!(started));
@@ -425,7 +423,7 @@ fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_reco
         assert!(error.contains("retired supervisor") && error.contains("not signalled"), "{args:?}: {error}");
         assert_eq!(service["recovery"]["recorded_pid"], pid, "{args:?}: {result}");
         assert!(service["recovery"]["inspect"].is_string(), "{args:?}: {result}");
-        assert!(running.service.alive(), "{args:?}: signalled");
+        assert!(!running.service.exited().unwrap(), "{args:?}: signalled");
         assert!(fixture.retired_log().is_empty(), "{args:?}: the retired supervisor was asked: {}", fixture.retired_log());
         assert!(!fixture.index_files().is_empty(), "{args:?}: the record was dropped");
     }
@@ -435,12 +433,12 @@ fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_reco
 fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web();
-    let other = Detached::spawn();
-    fixture.supervisor_tracks(other.0, running.port);
+    let other = detached();
+    fixture.supervisor_tracks(other.id(), running.port);
     fs::remove_dir_all(fixture.path("app")).unwrap();
     let (ok, result) = fixture.gc(&["--stop-orphans"]);
     assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
-    assert!(running.service.alive() && other.alive());
+    assert!(!running.service.exited().unwrap() && !other.exited().unwrap());
     assert!(!fixture.retired_log().contains(" stop "));
     let (ok, result) = fixture.gc(&["--dry-run", "--stop-orphans"]);
     assert!(!ok && result["error"]["code"] == "usage", "{result}");
@@ -472,7 +470,7 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     assert_eq!(status["data"]["session"]["lease"]["renewed_at"], renewed);
     let saved: Value = serde_json::from_slice(&fs::read(fixture.path("app/.stack/session.json")).unwrap()).unwrap();
     assert_eq!(saved["lease"]["renewed_at"], renewed);
-    let human = String::from_utf8_lossy(&fixture.command(&["status"]).output().unwrap().stdout).into_owned();
+    let human = String::from_utf8_lossy(&fixture.output(&["status"]).stdout).into_owned();
     assert!(human.contains("lease: ttl 1800s, "), "{human}");
 
     // An expired lease is reported, not revived.
@@ -486,7 +484,7 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     assert!(status["data"]["lease"]["expired_reason"].as_str().unwrap().contains("lease expired"), "{status}");
     assert!(status["data"]["lease_expired"].is_string());
     assert_eq!(status["data"]["session"]["lease"]["renewed_at"], 1_000);
-    let human = String::from_utf8_lossy(&fixture.command(&["status"]).output().unwrap().stdout).into_owned();
+    let human = String::from_utf8_lossy(&fixture.output(&["status"]).stdout).into_owned();
     assert!(human.contains("lease: lease expired"), "{human}");
 
     // No lease: kind none.
@@ -502,7 +500,7 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
 fn renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one() {
     let fixture = Fixture::new();
     fixture.ok(&["up"]);
-    let out = fixture.command(&["renew", "--json"]).output().unwrap();
+    let out = fixture.output(&["renew", "--json"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "no_lease");
     assert!(error["hint"].as_str().unwrap().contains("stack renew --ttl"), "{error}");
@@ -530,7 +528,7 @@ fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     fixture.ok(&["down"]);
 
     let calls = fixture.provider_calls().lines().count();
-    let out = fixture.command(&["up", "--json", "--owner-pid", "ancestor:no-such-runner"]).output().unwrap();
+    let out = fixture.output(&["up", "--json", "--owner-pid", "ancestor:no-such-runner"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "owner_not_found", "{error}");
     assert!(error["message"].as_str().unwrap().contains(&format!("{} {}", std::process::id(), me.comm)), "{error}");
@@ -538,7 +536,7 @@ fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     assert_eq!(fixture.provider_calls().lines().count(), calls, "lifecycle work ran");
     assert!(!fixture.path("app/.stack/session.json").exists());
 
-    let out = fixture.command(&["up", "--json", "--owner-pid", "abc"]).output().unwrap();
+    let out = fixture.output(&["up", "--json", "--owner-pid", "abc"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 
@@ -582,11 +580,11 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
     let session = saved_session(&fixture);
     assert_ne!(session["id"], id);
     assert_eq!(session["lease"]["ttl_secs"], 300, "{session}");
-    let out = fixture.command(&["exec", "--up", "--", "true"]).output().unwrap();
+    let out = fixture.output(&["exec", "--up", "--", "true"]);
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 
     // --ttl alone is refused, on both surfaces.
-    let out = fixture.command(&["--json", "exec", "--ttl", "5m", "--", "true"]).output().unwrap();
+    let out = fixture.output(&["--json", "exec", "--ttl", "5m", "--", "true"]);
     assert_eq!(json_result(&out)["error"]["code"], "usage");
     let results = fixture.mcp(&[
         ("stack_exec", json!({ "command": ["true"], "ttl": "5m" })),
@@ -651,7 +649,7 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
 
     // An invalid default is refused before anything starts.
     fs::write(fixture.path("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[session]\ndefault_ttl='soon'\n").unwrap();
-    let out = fixture.command(&["--json", "exec", "--up", "--", "true"]).output().unwrap();
+    let out = fixture.output(&["--json", "exec", "--up", "--", "true"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "manifest_invalid", "{error}");
     assert!(error["message"].as_str().unwrap().contains("default_ttl"), "{error}");
@@ -660,7 +658,7 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
 #[test]
 fn exec_install_installs_missing_pins_instead_of_failing() {
     let fixture = Fixture::with_tools("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n", vec![jq()]);
-    let out = fixture.command(&["--json", "exec", "--", "true"]).output().unwrap();
+    let out = fixture.output(&["--json", "exec", "--", "true"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "tools_not_installed");
     assert!(error["hint"].as_str().unwrap().contains("--install"), "{error}");
@@ -687,7 +685,7 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 
     // Without the flag: the conflict, whose hint names it.
-    let out = fixture.command(&["up", "--json"]).output().unwrap();
+    let out = fixture.output(&["up", "--json"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "port_conflict", "{error}");
     assert!(error["hint"].as_str().unwrap().contains("stack up --reassign-ports"), "{error}");
@@ -754,23 +752,71 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     assert!(installs() > after_first, "a missing pin installs");
 }
 
-/// The commands of the test below, let go when it ends: by writing the file they wait for,
-/// and, if it is ending in a failure, by stopping and reaping each one it started.
+/// Each attached command reads from its own pipe. Closing all the writers lets
+/// Stack reap the commands itself, including on a partial spawn or a panic.
+#[derive(Default)]
 struct Held {
-    release: PathBuf,
-    children: Vec<std::process::Child>,
+    children: Vec<Group>,
+}
+
+impl Held {
+    fn start(&mut self, command: &mut Command) -> std::io::Result<()> {
+        self.children.push(Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::null()))?);
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        for child in &mut self.children {
+            child.close_stdin();
+        }
+    }
+
+    fn assert_running(&self) {
+        for child in &self.children {
+            assert!(!child.exited().unwrap(), "command {} exited before release", child.id());
+        }
+    }
+
+    fn finish(mut self) {
+        self.release();
+        let until = Instant::now() + Duration::from_secs(60);
+        while let Some(child) = self.children.pop() {
+            assert!(child.wait_until(until).unwrap().success());
+        }
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = fs::write(&self.release, "");
-        if thread::panicking() {
-            for child in &mut self.children {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.release();
+        // Give even the last successful spawn a chance to finish. Group drops
+        // stop and reap any holdouts without waiting on an unbounded wait().
+        child::poll(Instant::now() + Duration::from_secs(5), || {
+            self.children.iter().all(|child| child.exited().unwrap_or(true)).then_some(())
+        });
     }
+}
+
+#[test]
+fn a_failed_spawn_releases_the_commands_already_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let released = dir.path().join("released");
+    let pid = {
+        let mut held = Held::default();
+        let gate = r#"echo ready > "$0"; read -r line || echo released > "$1""#;
+        held.start(Command::new("sh").args(["-c", gate]).arg(&ready).arg(&released)).unwrap();
+        child::poll(Instant::now() + Duration::from_secs(60), || {
+            held.assert_running();
+            ready.exists().then_some(())
+        })
+        .expect("the first command did not reach its gate");
+        let error = held.start(&mut Command::new(dir.path().join("missing"))).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        held.children[0].id()
+    };
+    assert_eq!(fs::read_to_string(released).unwrap().trim(), "released");
+    assert_eq!(child::exited(pid).unwrap_err().raw_os_error(), Some(libc::ECHILD), "the first command was not reaped");
 }
 
 #[test]
@@ -784,33 +830,28 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
         session()["active_executions"].as_object().map_or(BTreeMap::new(), |a| a.iter().map(|(token, pid)| (token.clone(), pid.as_u64().unwrap())).collect())
     };
 
-    // Eight commands at once, each alive until the test lets it go: however slowly they start,
-    // all are recorded together. What a command runs outlives a command that is stopped, so it
-    // ends as well once the test's directory is gone, or after two minutes whatever happens.
-    let release = fixture.path("release");
-    let wait = r#"i=0; until [ -e "$0" ] || [ ! -d "$1" ] || [ $i -ge 1200 ]; do sleep 0.1; i=$((i+1)); done; [ -e "$0" ]"#;
-    let gate = [release.to_str().unwrap(), fixture.path("app").to_str().unwrap()].map(str::to_owned);
-    let children: Vec<_> =
-        (0..8).map(|_| fixture.command(&["exec", "--", "sh", "-c", wait, &gate[0], &gate[1]]).stdout(Stdio::null()).spawn().unwrap()).collect();
-    let started: BTreeSet<u64> = children.iter().map(|child| u64::from(child.id())).collect();
-    let mut held = Held { release: release.clone(), children };
-    let deadline = Instant::now() + Duration::from_secs(45);
-    let mut seen = recorded();
-    while seen.len() < 8 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-        seen = recorded();
+    // Each cat stays alive until released, however slowly the others start.
+    let mut held = Held::default();
+    for _ in 0..8 {
+        held.start(&mut fixture.command(&["exec", "--", "cat"])).unwrap();
     }
+    let started: BTreeSet<u64> = held.children.iter().map(|child| u64::from(child.id())).collect();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let seen = child::poll(deadline, || {
+        held.assert_running();
+        let seen = recorded();
+        (seen.len() >= 8).then_some(seen)
+    })
+    .unwrap_or_else(|| panic!("not all eight commands were recorded: {:?}", recorded()));
     assert_eq!(seen.values().copied().collect::<BTreeSet<u64>>(), started, "every running command is recorded in the session, none overwrote another: {seen:?}");
     assert_eq!(seen.len(), 8, "each under its own token: {seen:?}");
 
     // While they run, a lifecycle command still sees the session as busy.
     let busy = fixture.json(&["up", "--json", "--timeout", "30s"]);
     assert_eq!(busy["error"]["code"], "session_busy", "{busy}");
+    held.assert_running();
 
-    fs::write(&release, "").unwrap();
-    for child in &mut held.children {
-        assert!(child.wait().unwrap().success());
-    }
+    held.finish();
     // Each command removed its own record, or, having waited a second for the lock the others
     // were taking in turn, left a completion record for the next lifecycle command instead:
     // one that names this session, this execution and the process that ran it.
@@ -838,24 +879,19 @@ fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_
     let fixture = Fixture::new();
     let (state, root) = (fixture.path("state"), fixture.path("app").canonicalize().unwrap());
     fixture.ok(&["exec", "--", "true"]);
-    let exec = || fixture.command(&["exec", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let exec = || Group::spawn(fixture.command(&["exec", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null())).unwrap();
 
     // Held alone, as `up`, `down` or `compile` hold it: a command waits until it is let go.
     let alone = stack::state::project_lock(&state, &root).unwrap();
-    let mut waiting = exec();
+    let waiting = exec();
     thread::sleep(Duration::from_millis(700));
-    assert!(waiting.try_wait().unwrap().is_none(), "exec plans only once the lifecycle command is done");
+    assert!(!waiting.exited().unwrap(), "exec plans only once the lifecycle command is done");
     drop(alone);
-    assert!(waiting.wait().unwrap().success());
+    assert!(waiting.wait_until(Instant::now() + Duration::from_secs(20)).unwrap().success());
 
     // Shared, as another command planning holds it: a command plans beside it.
     let planning = stack::state::project_lock_shared(&state, &root, true).unwrap();
-    let mut beside = exec();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while beside.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(beside.try_wait().unwrap().is_some_and(|s| s.success()), "exec planned beside another planner");
+    assert!(exec().wait_until(Instant::now() + Duration::from_secs(20)).unwrap().success(), "exec planned beside another planner");
     // A lifecycle command still waits for it.
     let (sent, got) = std::sync::mpsc::channel();
     let waiter = thread::spawn({

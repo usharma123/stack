@@ -1728,6 +1728,11 @@ fn claim_each(
         // Where this checkout's data is, so `gc` can find it once the checkout is deleted.
         let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.id.clone().unwrap_or_else(|| daemon.name.clone()) });
         let (location, identity) = crate::datadirs::locate(&dir);
+        if !running && supervisor::fresh_data_dir(&dir).unwrap_or(false) {
+            if let Some(location) = &location {
+                crate::init_tasks::forget_reset(&ctx.state, &ctx.root, &daemon.name, location)?;
+            }
+        }
         let entry = crate::datadirs::Entry {
             project: ctx.root.clone(),
             service: daemon.name.clone(),

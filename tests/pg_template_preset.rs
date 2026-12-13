@@ -1,13 +1,12 @@
-//! `stack __preset postgres` with a template directory, against real Postgres (the newest release
-//! of each major under `STACK_TEST_RELEASES`, see `support/releases.rs`; skipped when there is
-//! none, unless `STACK_REQUIRE_PGTEMPLATE` is set): a new data directory is cloned from a
-//! template, and one whose template directory cannot be used is initialised by `initdb`, the
-//! reason in the service's log either way.
+//! Test `stack __preset postgres` with the newest release of each of PostgreSQL 17 and 18
+//! under `STACK_TEST_RELEASES` (see `support/releases.rs`). If neither is present the real
+//! server test skips unless `STACK_REQUIRE_PGTEMPLATE` is set. A new data directory is
+//! cloned from a template. If the template directory is unusable, `initdb` initialises the
+//! cluster instead. Both paths must log the reason.
 //!
-//! With `STACK_REQUIRE_PGTEMPLATE` set,
-//! every selected Postgres must have its own `psql` beside it (an executable reporting that
-//! release) before any cluster starts; without it, a release lacking one is still tested, its
-//! servers' identifiers and data not queried, and says so.
+//! The server and initdb must both report the selected release. With `STACK_REQUIRE_PGTEMPLATE`
+//! set, each selected release must also have a matching `psql` before any cluster starts.
+//! Otherwise the test reports a missing or mismatched client and skips only the SQL checks.
 //!
 //! Which way a clone was made is checked, not only that one was:
 //! - `STACK_PGTEMPLATE_CLONE` names the path the clone must take: `clonefile` (macOS APFS),
@@ -24,45 +23,150 @@
 //!
 //! Each clone must be its own cluster: a system identifier unlike the template's and the other
 //! clone's, which the running server reports, and data written in one never seen in another.
+//!
+//! The warm-process tests use synthetic programs written in Perl with its core POSIX module.
 
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/child.rs"]
+mod child;
+#[path = "support/postmaster.rs"]
+mod postmaster;
+use postmaster::psql;
 #[path = "support/releases.rs"]
 mod releases;
 
-/// The newest release's `bin` of each major of Postgres under `root`.
+/// Pin the supported majors independently. Deriving them from the code being
+/// tested would let a mislabeled layout silently remove its own coverage.
 fn pg_bins(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut by_major: std::collections::BTreeMap<u64, (String, PathBuf)> = Default::default();
+    let mut by_major = std::collections::BTreeMap::new();
     for (parts, version, dir) in releases::releases(root, "postgres", &["initdb", "postgres"]) {
-        if parts.len() >= 2 {
-            by_major.insert(parts[0], (version, dir.join("bin")));
+        let [major @ (17 | 18), minor] = parts.as_slice() else { continue };
+        if version == format!("{major}.{minor}") {
+            by_major.insert(*major, (version, dir.join("bin")));
         }
     }
     by_major.into_values().collect()
 }
 
-/// Why `bin` holds no `psql` of `version` (an executable file whose `--version` reports that
-/// release), or `None` when it does.
-fn psql_mismatch(bin: &Path, version: &str) -> Option<String> {
-    let psql = bin.join("psql");
-    match std::fs::metadata(&psql) {
-        Err(e) => return Some(format!("{}: {e}", psql.display())),
-        Ok(meta) if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 => return Some(format!("{} is not an executable file", psql.display())),
-        Ok(_) => {}
+/// Accept the program's PostgreSQL banner and an optional packaging suffix,
+/// for example "postgres (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)".
+fn reports(text: &str, program: &str, version: &str) -> bool {
+    let text = text.trim_end();
+    let expected = format!("{program} (PostgreSQL) {version}");
+    text == expected || text.strip_prefix(&expected).is_some_and(|suffix| {
+        suffix.starts_with(" (") && suffix.ends_with(')') && !suffix.contains(['\n', '\r'])
+    })
+}
+
+fn check_version(bin: &Path, program: &str, version: &str) -> Result<(), String> {
+    let path = bin.join(program);
+    let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("{} is not an executable file", path.display()));
     }
-    let out = match Command::new(&psql).arg("--version").env_clear().env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).output() {
-        Ok(out) => out,
-        Err(e) => return Some(format!("{} --version: {e}", psql.display())),
-    };
+    let mut command = Command::new(&path);
+    command.arg("--version").env_clear().env("LC_ALL", "C");
+    let out = child::output(&mut command, None, Duration::from_secs(10)).map_err(|e| format!("{} --version: {e}", path.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    // `psql (PostgreSQL) 17.2`
-    let reported = text.split_whitespace().nth(2);
-    (!(out.status.success() && reported == Some(version)))
-        .then(|| format!("{} --version reported {:?} ({}), not {version}", psql.display(), text.trim(), out.status))
+    if !out.status.success() || !reports(&text, program, version) {
+        return Err(format!("{} --version reported {:?} ({}), expected {program} (PostgreSQL) {version}", path.display(), text.trim(), out.status));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Release {
+    version: String,
+    bin: PathBuf,
+    psql_error: Option<String>,
+}
+
+/// Check the whole selection before starting the first cluster. A mispackaged
+/// server or initdb cannot exercise the release named by its directory.
+fn checked_releases(root: Option<&Path>, required: bool) -> Result<Vec<Release>, String> {
+    let bins = root.map(pg_bins).unwrap_or_default();
+    if required && bins.is_empty() {
+        return Err(format!("STACK_REQUIRE_PGTEMPLATE is set, but no PostgreSQL 17 or 18 release was found under STACK_TEST_RELEASES ({root:?})"));
+    }
+    let mut checked = Vec::new();
+    for (version, bin) in bins {
+        check_version(&bin, "postgres", &version)?;
+        check_version(&bin, "initdb", &version)?;
+        let psql_error = check_version(&bin, "psql", &version).err();
+        if required {
+            if let Some(why) = &psql_error {
+                return Err(format!("STACK_REQUIRE_PGTEMPLATE is set, but Postgres {version} lacks a matching psql: {why}"));
+            }
+        }
+        checked.push(Release { version, bin, psql_error });
+    }
+    Ok(checked)
+}
+
+#[test]
+fn only_the_newest_supported_releases_with_matching_programs_are_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Some(dir.path());
+    let program = |version: &str, name: &str, banner: &str| {
+        let bin = dir.path().join("postgres").join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let path = bin.join(name);
+        // Fail if a preflight probe does anything except ask for the version.
+        fs::write(&path, format!("#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n[ \"$*\" = --version ] || exit 1\necho '{banner}'\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for version in ["14.1", "19.0", "17.12.1", "018.1"] {
+        for name in ["postgres", "initdb"] {
+            program(version, name, "unverified");
+        }
+    }
+    assert!(checked_releases(root, false).unwrap().is_empty());
+    assert!(checked_releases(root, true).unwrap_err().contains("17 or 18"));
+    for version in ["17.2", "17.12", "18.7"] {
+        for name in ["postgres", "initdb", "psql"] {
+            program(version, name, &format!("{name} (PostgreSQL) {version} (test build)"));
+        }
+    }
+    let found = checked_releases(root, true).unwrap();
+    assert_eq!(found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["17.12", "18.7"]);
+    for release in &found {
+        assert!(release.psql_error.is_none());
+        for name in ["postgres", "initdb", "psql"] {
+            assert_eq!(fs::read_to_string(release.bin.join(format!("{name}.calls"))).unwrap(), "--version\n");
+        }
+    }
+    for version in ["14.1", "19.0", "17.12.1", "018.1", "17.2"] {
+        assert!(!dir.path().join("postgres").join(version).join("bin/postgres.calls").exists(), "probed {version}");
+    }
+    program("18.7", "psql", "unrelated version 18.7");
+    assert!(checked_releases(root, false).unwrap()[1].psql_error.is_some());
+    assert!(checked_releases(root, true).unwrap_err().contains("matching psql"));
+    fs::remove_file(found[1].bin.join("psql")).unwrap();
+    assert!(checked_releases(root, false).unwrap()[1].psql_error.is_some());
+    assert!(checked_releases(root, true).unwrap_err().contains("matching psql"));
+    program("17.12", "initdb", "initdb (PostgreSQL) 17.2");
+    assert!(checked_releases(root, false).unwrap_err().contains("initdb"));
+    program("17.12", "postgres", "postgres (PostgreSQL) 17.12beta1");
+    assert!(checked_releases(root, false).unwrap_err().contains("postgres --version"));
+}
+
+#[test]
+fn readiness_requires_the_live_postmasters_pid_port_and_ready_status() {
+    let prefix = "42\n/data\n1700000000\n5432\n\n127.0.0.1\n123 456\n";
+    for state in ["", "starting", "standby ", "stopping", "ready soon"] {
+        assert!(!postmaster::ready(&format!("{prefix}{state}\n"), 42, 5432));
+    }
+    let ready = format!("{prefix}ready   \n");
+    assert!(!postmaster::ready(&ready, 41, 5432));
+    assert!(!postmaster::ready(&ready, 42, 5433));
+    assert!(postmaster::ready(&ready, 42, 5432));
 }
 
 /// What Stack's supervisor appends to a preset's arguments for a release whose programs are in
@@ -84,66 +188,18 @@ fn stack_bin() -> PathBuf {
 /// the postmaster after its `exec`), and return what it logged.
 fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Path, ready: impl FnOnce(u16)) -> String {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut child = Command::new(stack_bin())
+    let mut command = Command::new(stack_bin());
+    command
         .args(["__preset", "postgres", data.to_str().unwrap(), &port.to_string(), version, &format!("templates={}", templates.display())])
         .args(runtime_args(bin))
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("LC_ALL", "C.UTF-8")
-        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(log).unwrap())
-        .spawn()
-        .unwrap();
-    // A watchdog: the preset may build the template first (an `initdb`), which a loaded machine
-    // can take long over; what it logged meanwhile is shown if it is not ready by then.
-    let until = Instant::now() + Duration::from_secs(90);
-    // The postmaster binds its socket before startup finishes. A TCP handshake can succeed
-    // while a SQL connection still receives "the database system is starting up".
-    loop {
-        let bytes = std::fs::read(log).unwrap_or_default();
-        let output = String::from_utf8_lossy(&bytes);
-        // Ended (and so reaped): nothing to signal.
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!("the preset {version} exited ({status}) before it was ready on {port}: {output}");
-        }
-        if output.contains("database system is ready to accept connections") {
-            break;
-        }
-        if Instant::now() > until {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the preset {version} was not ready on {port} within 90s, stopped: {output}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Stopped whatever `ready` asserts.
-    struct Stop(std::process::Child);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            // SAFETY: signals only the child this test started, not yet reaped.
-            unsafe { libc::kill(self.0.id() as i32, libc::SIGINT) };
-            let _ = self.0.wait();
-        }
-    }
-    let stop = Stop(child);
+        .env("HOME", std::env::var_os("HOME").unwrap_or_default());
+    let server = postmaster::Server::launch(&mut command, data, port, log);
     ready(port);
-    drop(stop);
-    std::fs::read_to_string(log).unwrap()
-}
-
-/// `psql` against the server on `port` with `sql`; its trimmed output.
-fn psql(bin: &Path, port: u16, sql: &str) -> String {
-    let out = Command::new(bin.join("psql"))
-        .args(["-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", &port.to_string(), "-U", "postgres", "-d", "postgres", "-c", sql])
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "psql {sql}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    server.stop();
+    fs::read_to_string(log).unwrap()
 }
 
 /// How the log says the data directory was cloned (`clonefile`, `reflink` or `copy`) and the
@@ -271,27 +327,14 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
     let required = std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some();
     let root = releases::root_here();
-    let bins = root.as_deref().map(pg_bins).unwrap_or_default();
+    let bins = checked_releases(root.as_deref(), required).unwrap_or_else(|why| panic!("{why}"));
     if bins.is_empty() {
-        assert!(!required, "STACK_REQUIRE_PGTEMPLATE is set, but no Postgres release is under STACK_TEST_RELEASES ({root:?})");
-        eprintln!("skipping: no Postgres release under STACK_TEST_RELEASES ({root:?})");
-        return;
+        eprintln!("skipping: no PostgreSQL 17 or 18 release under STACK_TEST_RELEASES ({root:?})");
     }
-    // Every selected release's psql, checked before any cluster starts.
-    let bins: Vec<(String, PathBuf, Option<String>)> = bins.into_iter().map(|(version, bin)| { let why = psql_mismatch(&bin, &version); (version, bin, why) }).collect();
-    let missing: Vec<String> = bins.iter().filter_map(|(version, _, why)| why.as_ref().map(|why| format!("{version}: {why}"))).collect();
-    assert!(
-        !required || missing.is_empty(),
-        "STACK_REQUIRE_PGTEMPLATE is set, but not every selected Postgres has its psql, so the servers' identifiers and data cannot be queried:\n{}",
-        missing.join("\n")
-    );
-    for line in &missing {
-        eprintln!("{line}; the servers of this release will not be queried");
-    }
-    for (version, bin, why) in bins {
+    for Release { version, bin, psql_error } in bins {
+        let has_psql = psql_error.is_none();
         let tmp = tempfile::tempdir_in(&base).unwrap();
         let templates = tmp.path().join("templates");
-        let has_psql = why.is_none();
         let mut first_id = None;
         let log = run_preset(&bin, &version, &tmp.path().join("a/postgres"), &templates, &tmp.path().join("a.log"), |port| {
             if has_psql {
@@ -328,12 +371,12 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         assert!(id_a != template_id && id_b != template_id && id_a != id_b, "{version}: identifiers template {template_id}, a {id_a}, b {id_b}");
         assert_eq!(control_system_identifier(&tmp.path().join("a/postgres")), id_a, "{version}");
         assert_eq!(control_system_identifier(&tmp.path().join("b/postgres")), id_b, "{version}");
-        if has_psql {
+        if let Some(why) = psql_error {
+            eprintln!("{version}: {why}. The running servers' identifiers and data were not queried");
+        } else {
             assert_eq!(first_id, Some(id_a.to_string()), "{version}: the server on a reports another identifier");
             assert_eq!(second_id, Some(id_b.to_string()), "{version}: the server on b reports another identifier");
             assert_eq!(seen_in_b.as_deref(), Some("0"), "{version}: what a wrote is in b, cloned from the template after it");
-        } else {
-            eprintln!("{version}: no psql beside postgres; the running servers' identifiers and data were not queried");
         }
 
         // On Linux, what the filesystem did: shared extents for a reflink, none for a copy.
@@ -367,486 +410,459 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
 }
 
-/// A fake Postgres 17 install under `at` whose `initdb` records its pid in the returned file and
-/// never ends by itself (and whose `postgres` leaves `at/probed` when asked its version); its `bin`.
-/// What never ends follows `at/held`, which says whose it is to whoever lists the processes.
-/// Also makes `at/cwd`, the working directory the helper is started in ([`warm_command`]).
-fn hanging_install(at: &Path) -> (PathBuf, PathBuf) {
-    std::fs::write(at.join("held"), "").unwrap();
-    std::fs::create_dir(at.join("cwd")).unwrap();
-    let install = at.canonicalize().unwrap().join("install");
-    let bin = install.join("bin");
-    for dir in ["bin", "lib", "share/extension", "share/timezonesets"] {
-        std::fs::create_dir_all(install.join(dir)).unwrap();
-    }
-    let pid_file = at.join("initdb.pid");
-    let scripts = [
-        ("initdb", format!("#!/bin/sh\necho 'initdb: waiting' >&2\necho $$ > '{}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())),
-        ("postgres", format!("#!/bin/sh\n: > '{}'\necho 'postgres (PostgreSQL) 17.2'\n", at.join("probed").display())),
-    ];
-    for (name, script) in scripts {
-        std::fs::write(bin.join(name), script).unwrap();
-        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::write(install.join("lib/plpgsql.so"), "module").unwrap();
-    std::fs::write(install.join("share/postgres.bki"), "bki").unwrap();
-    std::fs::write(install.join("share/extension/plpgsql.control"), "control").unwrap();
-    (bin, pid_file)
-}
+/// The budget in tests that stop a warm from outside must outlast the entire test,
+/// including the wait for initdb. Otherwise its own timeout could pass the test.
+const WARM_BUDGET: Duration = Duration::from_secs(300);
+const START_LIMIT: Duration = Duration::from_secs(90);
+const STOP_LIMIT: Duration = Duration::from_secs(10);
 
-/// `stack __preset postgres <data> 5432 - templates=<templates>`, with only `bin` on PATH: the
-/// warm command `stack install` runs, but for its `warm=<ms>,<parent pid>` ([`warm_arg`]). In
-/// the working directory `cwd` beside `data`, which whatever it starts inherits: how
-/// [`Owned::assert_all_ended`] knows this test's processes from any other.
-fn warm_command(bin: &Path, data: &Path, templates: &Path) -> Command {
-    let mut command = Command::new(stack_bin());
-    command
-        .args(["__preset", "postgres", data.to_str().unwrap(), "5432", "-", &format!("templates={}", templates.display())])
-        .args(runtime_args(bin))
-        .current_dir(data.with_file_name("cwd"))
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
-    command
-}
-
-/// The warm argument for a budget of `ms` and the parent `pid` the helper must have.
-fn warm_arg(ms: u64, pid: u32) -> String {
-    format!("warm={ms},{pid}")
-}
-
-/// Poll `done` until it gives a value; `None` once it still gives none after `within` has
-/// passed. The time is only a watchdog: `done` is asked once more after it is seen to be up, so
-/// a test that was itself not running meanwhile does not take its own delay for a failure.
-fn poll<T>(within: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
-    let until = Instant::now() + within;
-    loop {
-        let late = Instant::now() >= until;
-        if let Some(value) = done() {
-            return Some(value);
-        }
-        if late {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The pid `pid_file` records once it exists (a watchdog of 20 s for one that never does).
-fn wait_for_pid(pid_file: &Path) -> i32 {
-    poll(Duration::from_secs(20), || std::fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()))
-        .unwrap_or_else(|| panic!("{} never ran", pid_file.display()))
-}
-
-/// `pid` is gone (a watchdog of 5 s for one that stays).
-fn assert_ends(pid: i32, what: &str) {
-    // SAFETY: signal 0 only checks that the process exists.
-    let gone = poll(Duration::from_secs(5), || (unsafe { libc::kill(pid, 0) } != 0).then_some(()));
-    assert!(gone.is_some(), "{what} {pid} is still running");
-}
-
-/// The pid of every process now, read from the system itself: no command is run for it, so
-/// nothing can stall it or needs anything of this process's own files.
-#[cfg(target_os = "macos")]
-fn pids() -> std::io::Result<Vec<i32>> {
-    // SAFETY: with no buffer, only the number of pids is returned.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // Room for those started meanwhile.
-    let mut pids = vec![0 as libc::pid_t; count as usize + 256];
-    let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-    // SAFETY: a buffer of `bytes` bytes, of which the pids written are returned.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    if count <= 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    pids.truncate(count as usize);
-    Ok(pids)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn pids() -> std::io::Result<Vec<i32>> {
-    Ok(std::fs::read_dir("/proc")?.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect())
-}
-
-/// Whether `pid` is in `session`.
-fn in_session(pid: i32, session: i32) -> bool {
-    // SAFETY: getsid only reads the session of a process, if there is one.
-    unsafe { libc::getsid(pid) == session }
-}
-
-/// The working directory of `pid`, where it can be read (not of a zombie's, nor another user's).
-#[cfg(target_os = "macos")]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
+/// Private, unlinked pipe with both ends opened close-on-exec. Even a concurrent
+/// spawn in another test cannot inherit an end across exec. Open the reader
+/// nonblocking first so opening the two ends never waits for another process.
+fn pipe(path: &Path) -> (File, File) {
     use std::os::unix::ffi::OsStrExt;
-    // SAFETY: all-zero is a valid value of this plain struct of integers and byte arrays.
-    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    // SAFETY: a buffer of the size given, which proc_pidinfo fills or leaves.
-    if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, std::ptr::from_mut(&mut info).cast(), size) } != size {
-        return None;
-    }
-    // SAFETY: the kernel wrote a NUL-terminated path into the zeroed array.
-    let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is NUL-terminated and inside the test's private directory.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo: {}", io::Error::last_os_error());
+    let read = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+    let write = File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
+    fs::remove_file(path).unwrap();
+    (read, write)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+/// Every warm and its descendants inherit the event writer and gate reader.
+/// Events tell us when the programs are running. EOF proves the last holder
+/// exited, regardless of its session or working directory. The gate stays shut
+/// through that assertion. On failure, dropping our writer releases even a
+/// fixture that left the session before the test could stop it.
+struct Gate {
+    events: File,
+    _release: File,
 }
 
-/// Whether the child `pid` has ended, and then its exit code (`None`: a signal ended it),
-/// without reaping it: it stays a zombie, so its pid, and the session it leads, name nothing
-/// else until it is reaped.
-fn ended(pid: i32) -> Option<Option<i32>> {
-    // SAFETY: all-zero is a valid siginfo_t, which waitid fills for a child that has ended.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid siginfo_t to fill; the child is left as it is (WNOWAIT, WNOHANG).
-    let waited = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-    assert_eq!(waited, 0, "waitid {pid}: {}", std::io::Error::last_os_error());
-    // SAFETY: waitid filled the fields of a child's end, or left them zero when it has not ended.
-    let (child, status) = unsafe { (info.si_pid(), info.si_status()) };
-    (child == pid).then(|| (info.si_code == libc::CLD_EXITED).then_some(status))
-}
-
-/// What a warm test starts in sessions of its own, and how it sees that nothing it started is
-/// left. Made after the test's directory (so dropped before it) and before anything is started.
-///
-/// It signals only what is provably this test's: the session leaders it started, by their
-/// handles, and the members of their sessions while the leader is not reaped (it is reaped only
-/// when this is dropped, so the session's id cannot name another until then). Nothing is
-/// signalled by a recorded pid, by its command line or by where it runs. Dropping it is cleanup
-/// for a failed test only: a test passes only after [`Owned::assert_all_ended`] saw nothing
-/// left, and a fixture that left the session fails the test there, named, and is left alone.
-struct Owned {
-    /// The test's directory, resolved: the helper is started in its `cwd`, and so is whatever
-    /// the helper starts, in whichever session and group, recorded or not.
-    home: PathBuf,
-    leaders: std::cell::RefCell<Vec<std::process::Child>>,
-}
-
-impl Owned {
-    fn new(dir: &Path) -> Self {
-        Self { home: dir.canonicalize().unwrap(), leaders: Default::default() }
-    }
-
-    /// Start `command` as the leader of a session of its own, which is this owner's: its pid,
-    /// which is the session's id.
-    fn spawn_in_own_session(&self, command: &mut Command) -> i32 {
+impl Gate {
+    fn attach(dir: &Path, command: &mut Command) -> Self {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+        let (events, report) = pipe(&dir.join("events"));
+        let (wait, release) = pipe(&dir.join("gate"));
+        command.env("EVENT_FD", report.as_raw_fd().to_string()).env("GATE_FD", wait.as_raw_fd().to_string());
+        // SAFETY: fcntl is async-signal-safe. The command owns both ends until
+        // dropped after spawn. Only this child makes the two descriptors inheritable.
         unsafe {
-            command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+            command.pre_exec(move || {
+                if libc::fcntl(wait.as_raw_fd(), libc::F_SETFL, 0) < 0
+                    || libc::fcntl(wait.as_raw_fd(), libc::F_SETFD, 0) < 0
+                    || libc::fcntl(report.as_raw_fd(), libc::F_SETFD, 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        let child = command.spawn().unwrap();
-        let pid = child.id() as i32;
-        self.leaders.borrow_mut().push(child);
-        pid
+        Self { events, _release: release }
     }
 
-    /// Kill the leader `pid` this started (only it, as a parent that dies).
-    fn kill(&self, pid: i32) {
-        let mut leaders = self.leaders.borrow_mut();
-        leaders.iter_mut().find(|c| c.id() as i32 == pid).expect("a leader this started").kill().unwrap();
-    }
-
-    /// Whether `pid` is in a session this made, and not its leader (ended and kept unreaped).
-    fn member(leaders: &[std::process::Child], pid: i32) -> bool {
-        leaders.iter().all(|c| c.id() as i32 != pid) && leaders.iter().any(|c| in_session(pid, c.id() as i32))
-    }
-
-    /// Whether `pid` runs in this test's directory.
-    fn here(&self, pid: i32) -> bool {
-        cwd_of(pid).is_some_and(|cwd| cwd.starts_with(&self.home))
-    }
-
-    /// Nothing this test started is left (a watchdog of 5 s for what stays): no process in a
-    /// session it made, and none running in its directory, where the helper and all it starts
-    /// run, whichever session they are in and whether or not they recorded a pid. A process
-    /// that only names the directory (someone following a fixture's file) is not one. Seen
-    /// twice running, as one listing can miss a process that forks and exits meanwhile. What
-    /// every warm test ends on: it is this, not the cleanup when this is dropped, that says
-    /// the helper left nothing behind.
-    fn assert_all_ended(&self) {
-        let mut left = Vec::new();
-        let mut quiet = 0;
-        let ended = poll(Duration::from_secs(5), || {
-            let leaders = self.leaders.borrow();
-            left = pids().unwrap().into_iter().filter(|pid| Self::member(&leaders, *pid) || self.here(*pid)).collect();
-            quiet = if left.is_empty() { quiet + 1 } else { 0 };
-            (quiet == 2).then_some(())
-        });
-        assert!(ended.is_some(), "the helper is gone, but what it started is still running: {left:?}");
-    }
-}
-
-impl Drop for Owned {
-    /// Kills what is left of the sessions this made and reaps their leaders. Never panics,
-    /// runs no command and writes nothing; about 3 s at most for members that stay.
-    fn drop(&mut self) {
-        let leaders = self.leaders.get_mut();
-        if leaders.is_empty() {
-            return;
-        }
-        for leader in leaders.iter_mut() {
-            let _ = leader.kill();
-        }
-        let until = Instant::now() + Duration::from_secs(3);
-        while let Ok(all) = pids() {
-            let mut members = 0;
-            // A member as just read, of a session whose leader is not reaped.
-            for pid in all.into_iter().filter(|pid| Self::member(leaders, *pid)) {
-                members += 1;
-                // SAFETY: signals a process of a session this test made (see [`Owned`]).
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+    /// One event, or EOF. While the spawn hook is running the command still
+    /// holds its own writer, so check for an early exit independently.
+    fn next(events: &File, until: Instant, leader: Option<u32>) -> io::Result<Option<u8>> {
+        child::poll(until, || {
+            let mut byte = [0];
+            match (&*events).read(&mut byte) {
+                Ok(0) => Some(Ok(None)),
+                Ok(_) => Some(Ok(Some(byte[0]))),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => match leader.map(child::exited) {
+                    Some(Ok(true)) => Some(Err(io::Error::other("warm leader exited before initdb started"))),
+                    Some(Err(e)) => Some(Err(e)),
+                    _ => None,
+                },
+                Err(e) => Some(Err(e)),
             }
-            if members == 0 || Instant::now() >= until {
-                break;
+        })
+        .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "a fixture still holds the event pipe")))
+    }
+
+    fn wait_for_initdb(events: &File, leader: u32) -> io::Result<()> {
+        let until = Instant::now() + START_LIMIT;
+        for expected in b"pi" {
+            let event = Self::next(events, until, Some(leader))?;
+            if event != Some(*expected) {
+                return Err(io::Error::other(format!("expected {}, got {event:?}", *expected as char)));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        for leader in leaders.iter_mut() {
-            let _ = leader.wait();
+        Ok(())
+    }
+
+    /// Wait for EOF before the test releases any fixture or kills a group.
+    fn ended(&self) -> Vec<u8> {
+        let until = Instant::now() + STOP_LIMIT;
+        let mut seen = Vec::new();
+        while let Some(event) = Self::next(&self.events, until, None).expect("a warm descendant survived") {
+            seen.push(event);
+            assert!(seen.len() <= 2, "unexpected warm events: {seen:?}");
+        }
+        seen
+    }
+}
+
+/// Use raw descriptors in the stand-ins. A shell reading a script can replace
+/// an inherited descriptor with the script, even fd 63 with a low open-file limit.
+const STAND_IN: &str = r#"#!/usr/bin/perl
+use POSIX ();
+my $probe = $0 =~ /postgres$/;
+my $stall = exists $ENV{STALL_PROBE};
+if ($probe) {
+    my $version = $stall ? $ENV{STALL_PROBE} : "postgres (PostgreSQL) 17.2";
+    syswrite STDOUT, "$version\n" or die "version: $!";
+} else {
+    syswrite STDERR, "initdb: waiting\n" or die "initdb: $!";
+}
+getpgrp(0) == $$ or die "fixture does not lead its own group";
+POSIX::write($ENV{EVENT_FD}, $probe ? "p" : "i", 1) == 1 or die "report: $!";
+exit 0 if $probe && !$stall;
+my $byte;
+defined POSIX::read($ENV{GATE_FD}, $byte, 1) or die "gate: $!";
+exit 79;
+"#;
+
+struct Warm {
+    dir: tempfile::TempDir,
+    bin: PathBuf,
+    data: PathBuf,
+    templates: PathBuf,
+}
+
+impl Warm {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let install = root.join("install");
+        let bin = install.join("bin");
+        for relative in ["bin", "lib", "share/extension", "share/timezonesets"] {
+            fs::create_dir_all(install.join(relative)).unwrap();
+        }
+        for name in ["initdb", "postgres"] {
+            fs::write(bin.join(name), STAND_IN).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(install.join("lib/plpgsql.so"), "module").unwrap();
+        fs::write(install.join("share/postgres.bki"), "bki").unwrap();
+        fs::write(install.join("share/extension/plpgsql.control"), "control").unwrap();
+        Self { dir, bin, data: root.join("data"), templates: root.join("templates") }
+    }
+
+    /// The command install runs, without its final warm argument.
+    fn command(&self) -> Command {
+        let mut command = Command::new(stack_bin());
+        command
+            .args(["__preset", "postgres"])
+            .arg(&self.data)
+            .args(["5432", "-"])
+            .arg(format!("templates={}", self.templates.display()))
+            .args(runtime_args(&self.bin))
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Run without install's external sweep. Observe EOF before cleaning up the
+    /// group, so even a survivor in the leader's group still fails the test.
+    fn run(&self, budget: Duration, parent: u32, stall: Option<&str>) -> (std::process::Output, Vec<u8>) {
+        let mut command = self.command();
+        command.arg(format!("warm={},{parent}", budget.as_millis()));
+        if let Some(says) = stall {
+            command.env("STALL_PROBE", says);
+        }
+        let gate = Gate::attach(self.dir.path(), &mut command);
+        let (out, err) = (self.dir.path().join("out"), self.dir.path().join("err"));
+        let helper = child::Group::spawn(command.stdout(File::create(&out).unwrap()).stderr(File::create(&err).unwrap())).unwrap();
+        drop(command);
+        let until = Instant::now() + Duration::from_secs(120);
+        child::poll(until, || helper.exited().unwrap().then_some(()))
+            .unwrap_or_else(|| panic!("warm did not exit: {}", fs::read_to_string(&err).unwrap_or_default()));
+        let events = gate.ended();
+        let status = helper.wait_until(until).unwrap();
+        let output = std::process::Output { status, stdout: fs::read(out).unwrap(), stderr: fs::read(err).unwrap() };
+        (output, events)
+    }
+
+    /// The install's actual capture. The spawn hook runs synchronously with
+    /// the direct child owned and unreaped, before capture starts waiting.
+    /// Never panic inside the hook: let capture finish its sweep first.
+    fn interrupt(&self, how: Interrupt) -> stack::process::Captured {
+        const CAPTURE_LIMIT: Duration = Duration::from_secs(60);
+        let mut command = self.command();
+        command.arg(format!("warm={},{}", WARM_BUDGET.as_millis(), std::process::id()));
+        let gate = Gate::attach(self.dir.path(), &mut command);
+        let events = gate.events.try_clone().unwrap();
+        let cancel = stack::process::Cancel::new();
+        let _scope = stack::process::cancellation_scope(Some(cancel.clone()));
+        let (send, receive) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let _hook = stack::process::on_next_spawn(Box::new(move |leader| {
+            let result = Gate::wait_for_initdb(&events, leader).and_then(|()| {
+                // The macOS session helper deliberately closes all inherited
+                // descriptors. Remember its identity while the leader pins the session.
+                let mut helpers = Vec::new();
+                if cfg!(target_os = "macos") {
+                    let until = Instant::now() + STOP_LIMIT;
+                    let scan = stack::procinfo::in_session_before(leader, Some(until)).map_err(io::Error::other)?;
+                    helpers.extend(scan.members.into_iter().filter(|p| p.pid != leader && p.parent != leader));
+                }
+                if child::exited(leader)? {
+                    return Err(io::Error::other("the warm exited before the interruption"));
+                }
+                let interrupted = Instant::now();
+                match how {
+                    Interrupt::Cancel => cancel.cancel(),
+                    Interrupt::Kill => {
+                        // SAFETY: capture cannot reap its direct child until this hook returns.
+                        if unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) } < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                }
+                Ok((helpers, interrupted))
+            });
+            if result.is_err() {
+                cancel.cancel();
+            }
+            let _ = send.send(result);
+        }));
+        let ran = stack::process::capture_swept(&mut command, CAPTURE_LIMIT, 4096).unwrap();
+        let returned = Instant::now();
+        drop(command);
+        let (helpers, interrupted) = receive.try_recv().unwrap().unwrap_or_else(|e| panic!("initdb: {e}: {}", ran.stderr));
+        // Both cancellation and capture's own timeout set timed_out. The latter
+        // starts only after the spawn hook has returned.
+        assert!(returned.duration_since(interrupted) < CAPTURE_LIMIT, "capture's own timeout could have stopped the warm");
+        assert_eq!(helpers.len(), usize::from(cfg!(target_os = "macos")), "{helpers:?}");
+        assert!(gate.ended().is_empty(), "unexpected program after initdb");
+        for helper in helpers {
+            use stack::procinfo::{liveness, process, Liveness};
+            child::poll(Instant::now() + STOP_LIMIT, || {
+                let gone = matches!(liveness(helper.pid), Liveness::Gone) || process(helper.pid).is_some_and(|p| !helper.same(&p));
+                gone.then_some(())
+            })
+            .unwrap_or_else(|| panic!("capture's session helper survived: {helper:?}"));
+        }
+        assert!(started.elapsed() < WARM_BUDGET, "the helper's own budget could have stopped it");
+        assert!(ran.reap_error.is_none(), "{:?}", ran.reap_error);
+        ran
+    }
+
+    /// No published template, all locks free, no data directory. A builder
+    /// killed in flight may have left a private build directory behind.
+    fn assert_nothing_published(&self) {
+        assert!(!self.data.try_exists().unwrap(), "the data directory is not touched");
+        let entries = match fs::read_dir(&self.templates) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => panic!("{}: {e}", self.templates.display()),
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".lock") {
+                assert!(stack::state::FileLock::try_acquire(&entry.path()).unwrap().is_some(), "{name} is still held");
+            } else {
+                assert!(name.starts_with(".build-"), "published: {name}");
+            }
         }
     }
 }
 
-/// What the warm helper did, run to its end.
-struct Ran {
-    /// Its exit code; `None` when a signal ended it.
-    code: Option<i32>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+#[derive(Clone, Copy)]
+enum Interrupt {
+    Cancel,
+    Kill,
 }
 
-/// Run the warm helper to its end as the leader of a session of `owned`'s, as install runs it
-/// in one of its own. Nothing here ends by itself but the helper, so that it returned is that
-/// it stopped; a helper that has not returned after 2 minutes hung, and fails the test with
-/// what it wrote (`owned` then kills it with its session).
-fn run_in_own_session(owned: &Owned, command: &mut Command) -> Ran {
-    use std::io::{Read, Seek};
-    // Files, not pipes: read after the helper ended, whoever else still holds them.
-    let (mut stdout, mut stderr) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
-    let helper = owned.spawn_in_own_session(command.stdin(Stdio::null()).stdout(stdout.try_clone().unwrap()).stderr(stderr.try_clone().unwrap()));
-    let code = poll(Duration::from_secs(120), || ended(helper));
-    let read = |file: &mut std::fs::File| {
-        let mut bytes = Vec::new();
-        file.rewind().unwrap();
-        file.read_to_end(&mut bytes).unwrap();
-        bytes
-    };
-    let (stdout, stderr) = (read(&mut stdout), read(&mut stderr));
-    let Some(code) = code else {
-        panic!("the helper did not return: stdout {:?}, stderr {:?}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    };
-    Ran { code, stdout, stderr }
+/// An unrelated process in the same cwd must never hold up the EOF check.
+/// The gated fixture in another session and cwd must hold it up until it exits.
+#[test]
+fn the_gate_tracks_only_the_fixture_across_a_session_and_directory_change() {
+    let warm = Warm::new();
+    let mut command = Command::new("/bin/sh");
+    // Only the descendant keeps the pipe ends. Have it leave the original
+    // session and cwd, then use the fd bash reserves for its script at this
+    // limit. Do it after exec, away from the test runner's own descriptors.
+    let launch = r#"
+        ulimit -n 64 && exec /usr/bin/perl -MPOSIX -e '
+            my $pid = fork() // die "fork: $!";
+            if ($pid) {
+                POSIX::close($ENV{EVENT_FD});
+                POSIX::close($ENV{GATE_FD});
+                waitpid($pid, 0) == $pid or die "waitpid: $!";
+                exit($? >> 8);
+            }
+            POSIX::setsid() == $$ or die "setsid: $!";
+            chdir "/" or die "chdir: $!";
+            my $name = $ENV{GATE_FD} == 63 ? "GATE_FD" : "EVENT_FD";
+            POSIX::dup2($ENV{$name}, 63) == 63 or die "dup2: $!";
+            POSIX::close($ENV{$name}) if $ENV{$name} != 63;
+            $ENV{$name} = 63;
+            exec { $ARGV[0] } @ARGV or die "exec: $!";
+        ' "$@"
+    "#;
+    command.args(["-c", launch, "sh"]).arg(warm.bin.join("initdb")).current_dir(warm.dir.path()).stderr(Stdio::null());
+    let gate = Gate::attach(warm.dir.path(), &mut command);
+    let mut unrelated = child::Group::spawn(Command::new("cat").current_dir(warm.dir.path()).stdin(Stdio::piped())).unwrap();
+    let fixture = child::Group::spawn(&mut command).unwrap();
+    drop(command);
+    // Require a real event from inside the script, not just a successful spawn.
+    let event = Gate::next(&gate.events, Instant::now() + START_LIMIT, Some(fixture.id())).unwrap();
+    assert_eq!(event, Some(b'i'));
+    assert_eq!(Gate::next(&gate.events, Instant::now(), None).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    drop(gate._release);
+    assert_eq!(fixture.wait_until(Instant::now() + STOP_LIMIT).unwrap().code(), Some(79));
+    assert_eq!(Gate::next(&gate.events, Instant::now() + STOP_LIMIT, None).unwrap(), None);
+    assert!(!unrelated.exited().unwrap());
+    unrelated.close_stdin();
+    assert!(unrelated.wait_until(Instant::now() + STOP_LIMIT).unwrap().success());
 }
 
-/// No template under `templates` (a build left behind is not one; nor is a root never made),
-/// every key's lock free, and no data directory.
-fn assert_nothing_published(templates: &Path, data: &Path) {
-    let mut published = Vec::new();
-    let entries = match std::fs::read_dir(templates) {
-        Ok(entries) => Some(entries),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => panic!("{}: {e}", templates.display()),
-    };
-    for entry in entries.into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".lock") {
-            assert!(stack::state::FileLock::try_acquire(&entry.path()).unwrap().is_some(), "{name} is still held");
-        } else if !name.starts_with(".build-") {
-            published.push(name);
+/// A version probe can leave a child holding its pipes, even after a successful
+/// exit. Exercise both normal retirement and timeout with that child known live.
+#[test]
+fn a_probe_group_is_cleaned_up_before_its_leader_is_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    for early_exit in [true, false] {
+        let mut command = Command::new("/usr/bin/perl");
+        command.args([
+            "-MPOSIX",
+            "-e",
+            r#"
+            my $pid = fork() // die "fork: $!";
+            if ($pid) {
+                exit 0 if $ARGV[0];
+            } else {
+                POSIX::write($ENV{EVENT_FD}, "c", 1) == 1 or die "report: $!";
+            }
+            my $byte;
+            defined POSIX::read($ENV{GATE_FD}, $byte, 1) or die "gate: $!";
+        "#,
+            if early_exit { "1" } else { "0" },
+        ]);
+        let gate = Gate::attach(dir.path(), &mut command);
+        let probe = child::Group::spawn(&mut command).unwrap();
+        let pid = probe.id();
+        drop(command);
+        assert_eq!(Gate::next(&gate.events, Instant::now() + START_LIMIT, None).unwrap(), Some(b'c'));
+        if early_exit {
+            assert!(probe.wait_until(Instant::now() + STOP_LIMIT).unwrap().success());
+        } else {
+            assert_eq!(probe.wait_until(Instant::now()).unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
+        assert!(gate.ended().is_empty());
+        assert_eq!(child::exited(pid).unwrap_err().raw_os_error(), Some(libc::ECHILD));
     }
-    assert!(published.is_empty(), "nothing published: {published:?}");
-    assert!(!data.exists(), "the data directory is not touched");
 }
 
-/// The warm helper (what `stack install` runs, see `session::warm_templates`) cancelled while
-/// its `initdb` runs, through the capture install runs it with, as an MCP cancel ends it: the
-/// helper and its `initdb` (in a group of its own) are killed and no template is published.
-/// Needs no real Postgres: a fake install whose `initdb` never ends by itself.
+/// An MCP cancel through the same capture install uses must kill the helper
+/// and the initdb already running in its own group.
 #[test]
 fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
-    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    let cancel = stack::process::Cancel::new();
-    let canceller = {
-        let (cancel, pid_file) = (cancel.clone(), pid_file.clone());
-        // The install is fresh: the warm waits out its settle window, then runs initdb.
-        std::thread::spawn(move || {
-            wait_for_pid(&pid_file);
-            std::thread::sleep(Duration::from_millis(100));
-            cancel.cancel();
-        })
-    };
-    let ran = {
-        let _cancel = stack::process::cancellation_scope(Some(cancel));
-        stack::process::capture_swept(warm_command(&bin, &data, &templates).arg(warm_arg(60_000, std::process::id())), Duration::from_secs(65), 4096).unwrap()
-    };
-    canceller.join().unwrap();
-    // Cut short, and not by its own budget (which ends it with exit 1): by the cancel.
+    let warm = Warm::new();
+    let ran = warm.interrupt(Interrupt::Cancel);
     assert!(ran.timed_out, "cancelled: {:?} {:?}", ran.exit_code, ran.stderr);
-    assert_ends(wait_for_pid(&pid_file), "initdb");
-    owned.assert_all_ended();
-    assert_nothing_published(&templates, &data);
+    warm.assert_nothing_published();
 }
 
-/// The helper keeps its own budget: with nothing to stop it from outside, it stops when the
-/// budget runs out, says so, publishes nothing and leaves no process behind. Where the budget
-/// runs out is the scheduler's: usually inside `initdb`, which never ends (the fake install is
-/// left to settle first, so the settle wait is not what uses it up), but lawfully also before
-/// `initdb` starts or records its pid. Every such end is accepted; one that reached `initdb`
-/// must also pass on what it wrote until then (for install's warning) and have reaped it.
-/// That a running `initdb` is killed is tested without a race by
-/// [`a_cancelled_warm_kills_its_initdb_and_publishes_nothing`], which waits for it first.
+/// A warm with nothing stopping it from outside stops at its own deadline.
+/// If initdb got as far as announcing itself, install must see its diagnostic.
 #[test]
 fn a_warm_stops_itself_when_its_budget_runs_out() {
-    let tmp = tempfile::tempdir().unwrap();
-    let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
-    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    // Past the 2-second settle window of the install just made (whole seconds on some
-    // filesystems), so the warm does not wait it out from its budget.
-    std::thread::sleep(Duration::from_millis(3_100));
-    let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(5_000, std::process::id())));
+    let warm = Warm::new();
+    // Include a whole-second tick so the fresh install's settle window
+    // does not consume the budget intended for initdb.
+    std::thread::sleep(stack::pgtemplate::SETTLE + Duration::from_millis(1100));
+    let (out, events) = warm.run(Duration::from_secs(5), std::process::id(), None);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.code, Some(1), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("stack: stopped before the template was published"), "{stderr}");
     assert!(out.stdout.is_empty(), "no outcome is reported: {:?}", String::from_utf8_lossy(&out.stdout));
-    match std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
-        Some(initdb) => {
-            assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
-            assert_ends(initdb, "initdb");
-        }
-        None => eprintln!("the budget ran out before initdb recorded its pid: {stderr}"),
+    assert!(b"pi".starts_with(&events), "unexpected programs: {events:?}");
+    if events == b"pi" {
+        assert!(stderr.contains("initdb: waiting"), "what initdb said until it was stopped is passed on: {stderr}");
+    } else {
+        eprintln!("the budget ran out before initdb announced itself: {stderr}");
     }
-    owned.assert_all_ended();
-    assert_nothing_published(&templates, &data);
+    warm.assert_nothing_published();
 }
 
-/// A fake `postgres` in `bin` whose version probe records its pid in the returned file, writes
-/// `says`, and never ends by itself.
-fn stalling_probe(bin: &Path, at: &Path, says: &str) -> PathBuf {
-    let pid_file = at.join("probe.pid");
-    let _ = std::fs::remove_file(&pid_file);
-    std::fs::write(bin.join("postgres"), format!("#!/bin/sh\necho $$ > '{}'\necho '{says}'\nexec tail -f '{}'\n", pid_file.display(), at.join("held").display())).unwrap();
-    pid_file
-}
-
-/// A version probe that outlasts the budget is killed by it, and the warm stops there: it says
-/// so and goes no further (no template root, no `initdb`), whether the probe said nothing or
-/// had already written the version it was asked for. A budget that ran out before the probe
-/// recorded its pid ends the same way.
+/// A probe outliving the budget is killed whether or not it already wrote a
+/// valid version. Even a valid version cannot let the warm proceed to initdb.
 #[test]
 fn a_warm_whose_version_probe_outlasts_its_budget_stops_before_any_build() {
     for says in ["", "postgres (PostgreSQL) 17.2"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let owned = Owned::new(tmp.path());
-        let (bin, initdb_pid) = hanging_install(tmp.path());
-        let probe_pid = stalling_probe(&bin, tmp.path(), says);
-        let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-        let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(3_000, std::process::id())));
+        let warm = Warm::new();
+        let (out, events) = warm.run(Duration::from_secs(3), std::process::id(), Some(says));
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.code, Some(1), "{says:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(1), "{says:?}: {stderr}");
         assert!(stderr.contains("stack: stopped before the template was published"), "{says:?}: {stderr}");
         assert!(out.stdout.is_empty(), "{says:?}: no outcome is reported: {:?}", String::from_utf8_lossy(&out.stdout));
-        match std::fs::read_to_string(&probe_pid).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
-            Some(probe) => assert_ends(probe, "the version probe"),
-            None => eprintln!("{says:?}: the budget ran out before the probe recorded its pid: {stderr}"),
+        assert!(b"p".starts_with(&events), "{says:?}: initdb must not run: {events:?}");
+        if events.is_empty() {
+            eprintln!("{says:?}: the budget ran out before the probe announced itself: {stderr}");
         }
-        owned.assert_all_ended();
-        assert!(!initdb_pid.exists(), "{says:?}: initdb is not run");
-        assert!(!templates.exists(), "{says:?}: the template root is not made");
-        assert_nothing_published(&templates, &data);
+        assert!(!warm.templates.exists(), "{says:?}: the template root is not made");
+        warm.assert_nothing_published();
     }
 }
 
-/// A warm whose parent dies (`stack install` killed) stops as a cancelled one does: it kills
-/// its `initdb`, exits, releases the template's lock and publishes nothing, however much of its
-/// budget is left.
+/// Simulate install dying. Only its process is killed. Observe the helper and
+/// initdb exiting before any group cleanup, well before the warm's own deadline.
 #[test]
 fn a_warm_whose_parent_dies_stops_and_publishes_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
-    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    let helper_pid = tmp.path().join("helper.pid");
-    let warm = warm_command(&bin, &data, &templates);
-    let argv: Vec<String> = std::iter::once(warm.get_program()).chain(warm.get_args()).map(|a| a.to_string_lossy().into_owned()).collect();
-    // A parent that starts the helper, naming itself as its parent, and waits for it, as
-    // install does (in a session of its own, so that what the helper starts is owned).
+    use std::os::unix::process::ExitStatusExt;
+    let warm = Warm::new();
+    let command = warm.command();
     let mut parent = Command::new("/bin/sh");
     parent
         .arg("-c")
-        .arg(format!("\"$@\" \"warm=60000,$$\" & echo $! > '{}'; wait", helper_pid.display()))
+        .arg(format!(r#""$@" "warm={},$$" & wait"#, WARM_BUDGET.as_millis()))
         .arg("sh")
-        .args(&argv)
-        .current_dir(tmp.path().join("cwd"))
+        .arg(command.get_program())
+        .args(command.get_args())
+        .current_dir(warm.dir.path())
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("PATH", format!("{}:/usr/bin:/bin", warm.bin.display()))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let parent = owned.spawn_in_own_session(&mut parent);
-    let initdb = wait_for_pid(&pid_file);
-    let helper = wait_for_pid(&helper_pid);
-    owned.kill(parent);
-    assert!(poll(Duration::from_secs(5), || ended(parent)).is_some(), "the parent {parent} was killed");
-    assert_ends(helper, "the helper");
-    assert_ends(initdb, "initdb");
-    owned.assert_all_ended();
-    assert_nothing_published(&templates, &data);
+        .stdout(Stdio::null());
+    let gate = Gate::attach(warm.dir.path(), &mut parent);
+    let started = Instant::now();
+    let leader = child::Group::spawn(&mut parent).unwrap();
+    drop(parent);
+    Gate::wait_for_initdb(&gate.events, leader.id()).unwrap();
+    leader.signal(libc::SIGKILL).unwrap();
+    assert!(gate.ended().is_empty(), "unexpected program after initdb");
+    assert_eq!(leader.wait_until(Instant::now() + STOP_LIMIT).unwrap().signal(), Some(libc::SIGKILL));
+    assert!(started.elapsed() < WARM_BUDGET, "the helper's own budget could have stopped it");
+    warm.assert_nothing_published();
 }
 
-/// A warm whose install died before it started (another process adopted it, so its parent is
-/// not the one it was told) builds nothing: it exits before even asking for the version.
+/// A warm adopted before it started builds nothing and never asks for the version.
 #[test]
 fn a_warm_started_after_its_install_died_builds_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
-    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    // Never this test's pid: as if the install that named itself had died and this process
-    // adopted the helper.
-    let out = run_in_own_session(&owned, warm_command(&bin, &data, &templates).arg(warm_arg(60_000, 99_999_999)));
+    let warm = Warm::new();
+    let (out, events) = warm.run(WARM_BUDGET, 99_999_999, None);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.code, Some(1), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("the install that started this warm (pid 99999999) has ended; nothing was built"), "{stderr}");
-    assert!(!tmp.path().join("probed").exists() && !pid_file.exists(), "no version probe, no initdb");
-    owned.assert_all_ended();
-    assert!(!templates.exists() && !data.exists());
+    assert!(events.is_empty(), "no version probe, no initdb: {events:?}");
+    assert!(!warm.templates.exists() && !warm.data.exists());
 }
 
-/// The warm killed directly (not its install), while its `initdb` runs in a group of its own:
-/// the capture install runs it with sweeps its session, so `initdb` does not outlive it, the
-/// lock is free and nothing is published.
+/// Killing only the helper must still cause install's capture to sweep initdb,
+/// even though initdb is in a different group.
 #[test]
 fn a_warm_killed_directly_leaves_no_initdb_running() {
-    let tmp = tempfile::tempdir().unwrap();
-    let owned = Owned::new(tmp.path());
-    let (bin, pid_file) = hanging_install(tmp.path());
-    let (templates, data) = (tmp.path().join("templates"), tmp.path().join("data"));
-    let runner = {
-        let mut command = warm_command(&bin, &data, &templates);
-        command.arg(warm_arg(60_000, std::process::id()));
-        std::thread::spawn(move || stack::process::capture_swept(&mut command, Duration::from_secs(65), 4096).unwrap())
-    };
-    let initdb = wait_for_pid(&pid_file);
-    let ps = Command::new("ps").args(["-o", "ppid=", "-p", &initdb.to_string()]).output().unwrap();
-    let helper: i32 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
-    // Its parent still: an initdb whose helper has gone has another, which is not signalled.
-    assert!(helper > 1 && owned.here(helper), "initdb {initdb} is not the helper's child any more (its parent is {helper})");
-    // SAFETY: signals the helper this test started, as where it runs says.
-    assert_eq!(unsafe { libc::kill(helper, libc::SIGKILL) }, 0);
-    let ran = runner.join().unwrap();
+    let warm = Warm::new();
+    let ran = warm.interrupt(Interrupt::Kill);
     assert_eq!(ran.signal, Some(libc::SIGKILL), "{:?}", ran.stderr);
-    assert_ends(initdb, "initdb");
-    owned.assert_all_ended();
-    assert_nothing_published(&templates, &data);
+    warm.assert_nothing_published();
 }

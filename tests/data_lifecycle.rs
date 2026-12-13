@@ -627,6 +627,36 @@ fn two_services() -> String {
     format!("{STACK}\n[services.cache]\npreset = \"redis\"\nversion = \"8\"\n")
 }
 
+#[test]
+fn a_fresh_database_cannot_inherit_init_from_an_earlier_one_at_the_same_inode() {
+    let f = Fixture::with_presets(&format!("{}init = ['warm']\n[tasks.warm]\nrun = 'echo warm >> warms'\n", two_services()));
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["down"]);
+    let cache = f.data_of(&a, "cache");
+    let original = ino(&cache);
+    // Valkey bootstraps an empty directory in place. This exercises the same identity
+    // collision as a deleted directory whose inode the filesystem immediately reuses.
+    for entry in fs::read_dir(&cache).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let up = f.ok(&a, &["up", "--no-init"]);
+    assert_eq!(ino(&cache), original);
+    assert_eq!(up["init"]["db"]["status"], "done", "{up}");
+    assert_eq!(up["init"]["cache"]["status"], "pending", "{up}");
+    let up = f.ok(&a, &["up"]);
+    assert_eq!(up["init"]["cache"]["ran"], json!(["warm"]), "{up}");
+    assert_eq!(fs::read_to_string(a.join("warms")).unwrap(), "warm\nwarm\n");
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+    f.ok(&a, &["down"]);
+}
+
 impl Fixture {
     /// Where Stack keeps `service`'s data for `checkout`.
     fn data_of(&self, checkout: &Path, service: &str) -> PathBuf {
@@ -648,6 +678,69 @@ fn ino(path: &Path) -> [u64; 2] {
     use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(path).unwrap();
     [m.dev(), m.ino()]
+}
+
+#[test]
+fn intermittent_git_failure_does_not_split_the_snapshot_store() {
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["down"]);
+    let project = f.ok(&a, &["snapshot", "list"])["project"].clone();
+    assert_eq!(project["kind"], "git");
+
+    // Only the identity query fails, only on the selected commands. The
+    // repository and the rest of Git are available throughout.
+    native::write_exe(&f.sandbox.bin().join("git"), r#"#!/bin/sh
+if [ "$FAIL_IDENTITY" = yes ] && [ "$3 $4 $5 $6" = "rev-parse --path-format=absolute --git-common-dir --show-toplevel" ]; then
+  echo failed >> "$REVIEW_FIXTURE/failed-query"
+  exit 128
+fi
+PATH=/usr/bin:/bin exec git "$@"
+"#);
+    let failing = |at: &Path, args: &[&str]| {
+        let out = f.command(at, args).arg("--json").env("FAIL_IDENTITY", "yes").output().unwrap();
+        let response = result(&out);
+        assert_eq!(response["ok"], true, "{args:?}: {response}");
+        response["data"].clone()
+    };
+    let during = failing(&a, &["snapshot", "list"]);
+    let after = f.ok(&a, &["snapshot", "list"]);
+    assert!(f.root.join("failed-query").exists());
+    assert_eq!(during["project"], project);
+    assert_eq!(after["project"], project);
+
+    assert_eq!(failing(&a, &["snapshot", "save", "both"])["project"], project);
+    f.ok(&a, &["snapshot", "save", "spare"]);
+    let listed = f.ok(&a, &["snapshot", "list"]);
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(failing(&a, &["snapshot", "list"]), listed);
+    fs::write(f.data_dir(&a).join("applied"), "original").unwrap();
+    assert_eq!(failing(&a, &["snapshot", "restore", "spare"])["project"], project);
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+
+    let b = f.root.join("wt");
+    git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
+    f.compile(&b);
+    assert_eq!(failing(&b, &["snapshot", "list"]), listed);
+    for root in [&a, &b] {
+        let sub = root.join("sub project");
+        fs::create_dir(&sub).unwrap();
+        let distinct = failing(&sub, &["snapshot", "list"]);
+        assert_eq!(distinct, f.ok(&sub, &["snapshot", "list"]));
+        assert_eq!(distinct["project"]["subdir"], "sub project");
+        assert_ne!(distinct["project"]["id"], project["id"]);
+        assert_eq!(distinct["snapshots"], json!([]));
+    }
+    let plain = f.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let outside = failing(&plain, &["snapshot", "list"]);
+    assert_eq!(outside["project"]["kind"], "checkout");
+    assert_eq!(outside, f.ok(&plain, &["snapshot", "list"]));
+    failing(&b, &["up", "--from-snapshot", "both"]);
+    assert_eq!(f.applied(&b), "migrate\nseed\n");
+    f.ok(&b, &["down"]);
 }
 
 #[test]

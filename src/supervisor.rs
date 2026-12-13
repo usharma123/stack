@@ -3168,6 +3168,15 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
     ))
 }
 
+/// A preset bootstraps a new database in a missing or empty data directory.
+pub(crate) fn fresh_data_dir(data_dir: &Path) -> std::io::Result<bool> {
+    match fs::read_dir(data_dir) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// Make `data_dir` hold `p`'s data for the server on PATH, as the 0.1.x presets did: a fresh
 /// directory is initialised (Postgres: a copy of the template for this server and environment
 /// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
@@ -3180,11 +3189,7 @@ fn written_by_redis(data_dir: &Path, stored: &str, marker: &str) -> Option<Strin
 /// it is.
 pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
     let marker = preset_marker(p, pinned)?;
-    let fresh = match fs::read_dir(data_dir) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(format!("cannot read {}: {e}", data_dir.display())),
-    };
+    let fresh = fresh_data_dir(data_dir).map_err(|e| format!("cannot read {}: {e}", data_dir.display()))?;
     if !fresh {
         return match read_version_marker(data_dir)? {
             Some(stored) if stored == marker => Ok(()),

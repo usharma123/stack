@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "support/child.rs"]
+mod child;
 #[path = "support/python.rs"]
 mod python;
 #[path = "support/servers.rs"]
@@ -832,36 +834,8 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     fixture.ok(&["down"]);
 }
 
-/// What `command` wrote and how it ended, as `Command::output` gives them, but bounded: a
-/// command still running after `limit` is killed and reaped, and fails the test. Its output
-/// (and `input`, if any) goes through files named `what` in `dir`, so nothing that outlives it
-/// can hold a read open.
-fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &str, limit: Duration) -> Output {
-    let file = |kind: &str| dir.join(format!("{what}.{kind}"));
-    match input {
-        Some(input) => {
-            fs::write(file("in"), input).unwrap();
-            command.stdin(fs::File::open(file("in")).unwrap());
-        }
-        None => {
-            command.stdin(Stdio::null());
-        }
-    }
-    let mut child = command.stdout(fs::File::create(file("out")).unwrap()).stderr(fs::File::create(file("err")).unwrap()).spawn().unwrap();
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let shown = |kind: &str| fs::read_to_string(file(kind)).unwrap_or_default();
-            panic!("{what} did not end within {limit:?}; killed\nstdout:\n{}\nstderr:\n{}", shown("out"), shown("err"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    Output { status, stdout: fs::read(file("out")).unwrap(), stderr: fs::read(file("err")).unwrap() }
+fn output_within(command: &mut Command, input: Option<&str>, what: &str, limit: Duration) -> Output {
+    child::output(command, input, limit).unwrap_or_else(|e| panic!("{what}: {e}"))
 }
 
 /// A command that cannot start releases its execution at once, so no other process can be
@@ -872,22 +846,28 @@ fn output_within(command: &mut Command, input: Option<&str>, dir: &Path, what: &
 /// [`cannot_start_cannot_record_holder`], in the fixture's environment.
 #[test]
 fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
-    let fixture = Fixture::new();
-    fixture.ok(&["up"]);
+    // Start before the fixture's usual compile, so setup and teardown have the same bound.
+    let fixture = Fixture::checkout("[bundle]\nname='test'\n");
+    let limit = Duration::from_secs(60);
+    let ok = |action| {
+        let out = output_within(&mut fixture.command(&[action]), None, action, limit);
+        assert!(out.status.success(), "{action}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    };
+    ok("compile");
+    ok("up");
     let index = fixture.session_paths().pop().unwrap();
     // No completion record can be written: where they go is a file.
     fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // Unrecorded or not, both routes report that it cannot start. Every process this test
-    // starts from here on is given a bound: a release that never returned fails the test.
-    let (scratch, limit) = (fixture.dir.path(), Duration::from_secs(60));
-    let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, scratch, "cli-exec", limit);
+    // Unrecorded or not, both routes report that it cannot start.
+    let scratch = fixture.dir.path();
+    let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, "cli-exec", limit);
     let error = json_result(&out)["error"].clone();
     assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
     // One call, then the end of its input: the server answers and exits.
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{
         "dir": scratch.join("app"), "command": [missing]}}});
-    let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), scratch, "mcp-exec", limit);
+    let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), "mcp-exec", limit);
     let answers = String::from_utf8_lossy(&out.stdout).into_owned();
     let answer = answers.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).find(|answer| answer["id"] == 1);
     let error = answer.unwrap_or_else(|| panic!("the server never answered: {answers}"))["result"]["structuredContent"]["error"].clone();
@@ -908,25 +888,34 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
         .env("CANNOT_RECORD_REPORT", &report);
-    let out = output_within(&mut holder, None, scratch, "holder", limit);
-    let shown = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && report.exists(), "the holder failed ({:?}):\n{shown}", out.status);
+    // The holder publishes the error and waits on stdin. Run the competing up here,
+    // so a timeout or a panic cannot leave a nested up behind when the holder dies.
+    let mut holder = child::Group::spawn(holder.stdin(Stdio::piped()).stdout(Stdio::null())).unwrap();
+    child::poll(Instant::now() + limit, || {
+        assert!(!holder.exited().unwrap(), "the lock holder exited before the up check");
+        report.is_file().then_some(())
+    }).expect("the holder did not report its error");
     let reported = read_value(&report);
+    let up = output_within(&mut fixture.command(&["--json", "up"]), None, "up while recorded", limit);
+    assert!(!holder.exited().unwrap(), "the lock holder exited during up");
+    assert!(!up.status.success());
+    assert_eq!(json_result(&up)["error"]["code"], "session_busy", "{}", String::from_utf8_lossy(&up.stdout));
+    holder.close_stdin();
+    assert!(holder.wait_until(Instant::now() + limit).unwrap().success());
     // The error that kept it from starting stands, with the warning beside it.
     let error = &reported["error"];
     assert_eq!(error["code"], "exec_failed", "{reported}");
     assert!(error["message"].as_str().unwrap().contains(missing), "{reported}");
     let warning = error["details"][0]["warnings"][0].as_str().unwrap_or_else(|| panic!("{reported}"));
     assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{warning}");
-    // Nothing claims it finished: the session stayed busy while that process lived.
-    assert_eq!(reported["up_while_alive"]["error"]["code"], "session_busy", "{reported}");
+    // Nothing claimed it finished while the process was still alive.
     assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
-    fixture.ok(&["down"]);
+    ok("down");
 }
 
 /// The process of the test above that plans the command, takes the project lock and only then
 /// runs the command: its release cannot have the lock, whatever the scheduler does. It reports
-/// the command's error, and what `up` says while it still lives, to `CANNOT_RECORD_REPORT`.
+/// the command's error atomically, then stays alive until the test closes the gate.
 #[test]
 #[ignore = "a helper process of a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error"]
 fn cannot_start_cannot_record_holder() {
@@ -938,15 +927,12 @@ fn cannot_start_cannot_record_holder() {
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
     let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
-    let stack = std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string());
-    // Bounded well inside the wait the test gives this process, which so never leaves it behind.
-    let scratch = Path::new(&var("CANNOT_RECORD_REPORT")).parent().unwrap().to_path_buf();
-    let up = output_within(Command::new(stack).arg("-C").arg(&app).args(["--json", "up"]), None, &scratch, "holder-up", Duration::from_secs(20));
-    let report = json!({
-        "error": { "code": error.code, "message": error.message, "details": error.details },
-        "up_while_alive": json_result(&up),
-    });
-    fs::write(var("CANNOT_RECORD_REPORT"), report.to_string()).unwrap();
+    let report = json!({ "error": { "code": error.code, "message": error.message, "details": error.details } });
+    let path = std::path::PathBuf::from(var("CANNOT_RECORD_REPORT"));
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, report.to_string()).unwrap();
+    fs::rename(tmp, path).unwrap();
+    assert_eq!(std::io::Read::read(&mut std::io::stdin(), &mut [0]).unwrap(), 0);
 }
 
 /// Record `token` as executing for this (live) test process, in both session files.
@@ -7067,7 +7053,7 @@ fn a_task_can_time_out_behind_another_checkouts_install_and_retry() {
     wait_until("the first installer is downloading jq", || stall.accepted() > 0, String::new);
 
     let mut run = waiter.command(&["--json", "run", "--timeout", "1s", "q"]);
-    let out = output_within(&mut run, None, waiter.dir.path(), "waiting-install", Duration::from_secs(10));
+    let out = output_within(&mut run, None, "waiting-install", Duration::from_secs(10));
     let error = &json_result(&out)["error"];
     assert_eq!(out.status.code(), Some(124), "{error}");
     assert_eq!(error["code"], "timed_out", "{error}");
@@ -7189,12 +7175,12 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         let start = Instant::now();
         let error = match route {
             "cli" => {
-                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["--json", "run", "--timeout", "2s", "q"]), None, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stdout));
                 json_result(&out)["error"].clone()
             }
             "terminal" => {
-                let out = output_within(&mut stalled(&["run", "--timeout", "2s", "q"]), None, dir, route, Duration::from_secs(20));
+                let out = output_within(&mut stalled(&["run", "--timeout", "2s", "q"]), None, route, Duration::from_secs(20));
                 assert_eq!(out.status.code(), Some(124), "{route}: {}", String::from_utf8_lossy(&out.stderr));
                 assert!(String::from_utf8_lossy(&out.stderr).contains("timed_out"), "{route}");
                 json!({ "code": "timed_out", "details": [{ "cause": {} }] })

@@ -70,18 +70,23 @@ pub fn project_id(root: &Path) -> ProjectId {
             .arg(root)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]);
         let out = crate::process::capture(&mut command, std::time::Duration::from_secs(10), 64 * 1024).ok()?;
-        if out.exit_code != Some(0) || out.timed_out {
+        if out.exit_code != Some(0) || out.timed_out || out.stdout_truncated {
             return None;
         }
         let mut lines = out.stdout.lines();
-        let common = fs::canonicalize(lines.next()?.trim()).ok()?;
-        let top = fs::canonicalize(lines.next()?.trim()).ok()?;
+        let common = fs::canonicalize(lines.next()?).ok()?;
+        let top = fs::canonicalize(lines.next()?).ok()?;
+        if lines.next().is_some() || !common.is_dir() {
+            return None;
+        }
         let sub = root.strip_prefix(&top).ok()?.to_string_lossy().into_owned();
         Some((common, sub))
     };
     match git() {
         Some((common, sub)) => ProjectId::git(common, sub),
-        None => ProjectId::checkout(root),
+        // A failed or timed-out Git command must not split a repository's
+        // snapshots between its shared store and a checkout-only one.
+        None => project_id_of(root, crate::gitdir::repository(root).as_ref()),
     }
 }
 
@@ -1541,7 +1546,14 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         return Err(refused_unchanged(e, untouched()));
     }
     // 2. The journal.
-    let markers = plan.iter().zip(&swaps).map(|((service, snap, data), swap)| (service.clone(), restored_marker(name, snap, DirIdentity { location: data.location.clone(), identity: swap.new }))).collect();
+    let markers = plan
+        .iter()
+        .zip(&swaps)
+        .map(|((service, snap, data), swap)| {
+            let dir = DirIdentity { location: data.location.clone(), identity: swap.new, created: crate::session::dir_created(&swap.fresh) };
+            (service.clone(), restored_marker(name, snap, dir))
+        })
+        .collect();
     let mut journal = Journal { snapshot: name.to_string(), phase: "swapping".into(), token, swaps, markers };
     if let Err(e) = write_json(&path, &journal) {
         journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));

@@ -5,6 +5,10 @@
 //! its own in tests/.
 
 #[cfg(unix)]
+#[path = "../support/child.rs"]
+mod child;
+
+#[cfg(unix)]
 #[path = "../support/python.rs"]
 mod python;
 
