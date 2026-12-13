@@ -148,6 +148,50 @@ pub fn in_group(group: u32) -> Vec<Process> {
     imp::pids().into_iter().filter(|pid| *pid != me).filter_map(process).filter(|p| p.group == group).collect()
 }
 
+/// Keep the readiness probe groups that still have a live member. Their leaders have
+/// been reaped, so this is observation only. A partial listing cannot prove a group empty.
+/// Check group membership before reading status, and scan once for the whole batch.
+pub(crate) fn retain_probe_groups(groups: &mut Vec<u32>) -> Result<(), String> {
+    let (pids, mut incomplete) = imp::try_pids_verified()?;
+    let wanted: std::collections::HashSet<u32> = groups.iter().copied().collect();
+    let mut live = std::collections::HashSet::new();
+    for pid in pids.into_iter().filter(|&pid| pid > 1) {
+        // SAFETY: getpgid only reads the group of a listed process.
+        let group = unsafe { libc::getpgid(pid as libc::pid_t) };
+        if group < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                incomplete.get_or_insert_with(|| format!("cannot read the group of process {pid} ({err})"));
+            }
+            continue;
+        }
+        let group = group as u32;
+        if !wanted.contains(&group) || live.contains(&group) {
+            continue;
+        }
+        // A name in /proc can end mid-character. Only the ASCII fields after it matter.
+        #[cfg(target_os = "linux")]
+        let dead = std::fs::read(format!("/proc/{pid}/stat")).ok().and_then(|stat| parse_linux_stat_is_dead_zombie(&String::from_utf8_lossy(&stat)));
+        #[cfg(not(target_os = "linux"))]
+        let dead = imp::zombie(pid);
+        match dead {
+            Some(false) => {
+                live.insert(group);
+            }
+            Some(true) => {}
+            None => {
+                incomplete.get_or_insert_with(|| format!("cannot verify whether process {pid} exited"));
+            }
+        }
+    }
+    if let Some(why) = incomplete {
+        // Retry while a member is known live, even with an incomplete listing.
+        return if live.is_empty() { Err(why) } else { Ok(()) };
+    }
+    groups.retain(|group| live.contains(group));
+    Ok(())
+}
+
 fn classify_getsid_result(pid: u32, rc: libc::pid_t, last_error: impl FnOnce() -> std::io::Error) -> Result<Option<u32>, String> {
     if rc > 0 {
         return Ok(u32::try_from(rc).ok());

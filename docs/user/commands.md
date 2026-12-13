@@ -732,6 +732,12 @@ later) and exits; `supervisor` is then `{"stopped": true, "state_dir": "<its dir
 supervisor that was killed is not needed: `down` stops what it left by the recorded pid, start
 time and process group. A checkout without services gets no `supervisor` field.
 
+The supervisor also stops readiness commands and waits for live children in their process
+groups. If the supervisor exits before it can verify that a group stopped, `down` checks
+again. A `stop_unconfirmed` error with a `probe_group` number means that check also failed.
+Retry `stack down` when Stack can read the process table again. Group numbers can be reused,
+so do not use the number to stop processes yourself.
+
 A session started by Stack 0.1.23 or earlier ran its services under a supervisor this Stack no
 longer runs, so `down` (like `up`, `restart`, `status`, `logs` and `snapshot restore`) refuses it with
 `session_stale`: the details name each recorded process and whether it is alive, and the hint

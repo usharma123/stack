@@ -46,12 +46,14 @@ impl Supervisor {
         })
     }
 
-    /// Write `services` as the spec (one revision more) and tell a running supervisor.
+    /// Write a revision above both the last request and the last acknowledgment, as Stack does.
     fn spec(&self, services: Value, shutdown: bool) {
-        self.revision.set(self.revision.get() + 1);
+        self.revision.set(self.revision.get().max(self.state()["applied"].as_u64().unwrap_or(0)) + 1);
         fs::create_dir_all(self.path()).unwrap();
         let spec = json!({ "revision": self.revision.get(), "shutdown": shutdown, "token": self.token(), "services": services });
-        fs::write(self.path().join("spec.json"), spec.to_string()).unwrap();
+        let staged = self.path().join("spec.tmp");
+        fs::write(&staged, spec.to_string()).unwrap();
+        fs::rename(staged, self.path().join("spec.json")).unwrap();
         self.wake();
     }
 
@@ -172,7 +174,12 @@ impl Supervisor {
 
     fn shutdown(&self) {
         self.spec(json!({}), true);
-        self.until(20, "the supervisor exits", |s| s["supervisor"].is_null());
+        self.until_shutdown(20);
+    }
+
+    /// A missing state indexes as a null supervisor too. Require the shutdown revision.
+    fn until_shutdown(&self, secs: u64) -> Value {
+        self.until(secs, "the supervisor publishes shutdown", |s| s["applied"] == self.revision.get() && s.get("supervisor") == Some(&Value::Null))
     }
 }
 
@@ -264,7 +271,7 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     let (pg_pid, stubborn_pid) = (sup.pid("pg").unwrap(), sup.pid("stubborn").unwrap());
     let started = Instant::now();
     sup.spec(json!({}), true);
-    let state = sup.until(25, "the supervisor exits", |s| s["supervisor"].is_null());
+    let state = sup.until_shutdown(25);
     assert!(sup.dir.path().join("int").exists(), "pg got SIGINT");
     assert!(!alive(pg_pid) && !alive(child), "the group went with its leader");
     assert!(!alive(stubborn_pid));
@@ -563,8 +570,8 @@ fn end(pid: u32) {
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }
 
-/// A child the supervisor must leave alone. Stop it even if an assertion times out,
-/// but only while the PID still belongs to the process we observed.
+/// Stop a process left behind on failure, but only while the PID still belongs to the
+/// process we observed.
 struct Survivor(stack::procinfo::Process);
 
 impl Drop for Survivor {
@@ -649,11 +656,21 @@ fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdow
     a["ready"] = json!({ "kind": "command", "command": "echo $$ >\"$OUT/probe\"; sh -c 'echo $$ >\"$OUT/probe-child\"; exec sleep 600' & exec sleep 600" });
     sup.spec(json!({ "a": a }), false);
     sup.start();
-    let probe = sup.file_pid("probe");
-    let probe_child = sup.file_pid("probe-child");
+    // The probe can write both files before the first state is published.
+    sup.until(10, "the service is starting", |s| s["applied"] == sup.revision.get() && s["services"]["a"]["status"] == "starting");
+    let probe = Survivor(stack::procinfo::process(sup.file_pid("probe")).expect("running probe"));
+    let child = Survivor(stack::procinfo::process(sup.file_pid("probe-child")).expect("running child"));
+    assert_eq!((probe.0.parent, probe.0.group), (sup.supervisor_pid(), probe.0.pid));
+    assert_eq!((child.0.parent, child.0.group), (probe.0.pid, probe.0.pid));
     sup.spec(json!({}), true);
-    sup.until(15, "the supervisor exits", |s| s["supervisor"].is_null());
-    assert!(!alive(probe) && !alive(probe_child), "a readiness probe outlived the shutdown");
+    let stopped = sup.until_shutdown(15);
+    assert!(stopped["unconfirmed_probe_groups"].is_null(), "{stopped}");
+    // Check at publication, without giving either process extra time to exit.
+    assert_eq!(probe.0.current(), None, "the probe outlived shutdown");
+    assert_eq!(child.0.current(), None, "the probe's child outlived shutdown");
+    let left = stack::procinfo::in_group(probe.0.pid);
+    assert!(left.is_empty(), "live members left in the probe group: {left:?}");
+    sup.until_no_supervisor();
 }
 
 // ---- publishing the state (council item 3) ---------------------------------------------------

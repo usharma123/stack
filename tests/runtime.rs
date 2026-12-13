@@ -4851,12 +4851,67 @@ socket.getfqdn = lookup
     fixture.ok(&["down"]);
 }
 
+/// Compile a separate service without starting it. Stack keeps the gate outside
+/// the ephemeral range and the fixture lock reserves it while no listener exists.
+struct ReadyPort {
+    port: u16,
+    _reservation: Fixture,
+}
+
+impl ReadyPort {
+    fn reserve() -> Self {
+        let reservation = Fixture::with_bundle(WEB);
+        Self { port: assigned_port(&reservation, "web"), _reservation: reservation }
+    }
+
+    /// Bind after exec so a sibling test's fork cannot keep the listener alive.
+    /// Dropping the group signals and reaps the owner even if that fork holds
+    /// a copy of the stdin writer. EOF is only a fallback if the harness dies.
+    fn listen(&self) -> child::Group {
+        use std::io::Read;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+        const LISTENER: &str = r#"
+import os, socket, sys
+with socket.create_server(("127.0.0.1", int(sys.argv[1]))) as listener:
+    os.write(1, b"+")
+    os.read(0, 1)
+"#;
+        let (mut ready, signal) = UnixStream::pair().unwrap();
+        ready.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let listener = child::Group::spawn(
+            Command::new(python::python())
+                .args(["-I", "-S", "-c", LISTENER, &self.port.to_string()])
+                .stdin(Stdio::piped())
+                .stdout(OwnedFd::from(signal)),
+        ).unwrap();
+        let mut ack = [0];
+        ready.read_exact(&mut ack).expect("ready_port listener did not report binding");
+        assert_eq!(ack, *b"+");
+        listener
+    }
+}
+
+#[test]
+fn a_closed_ready_port_remains_reserved_between_listeners() {
+    let gate = ReadyPort::reserve();
+    assert!((stack::ports::RANGE_START..=stack::ports::RANGE_END).contains(&gate.port));
+    let other = sandbox::FixturePorts::default();
+    for _ in 0..2 {
+        assert!(!other.hold([gate.port]));
+        assert!(!accepts(gate.port));
+        let _listener = gate.listen();
+        assert!(accepts(gate.port));
+    }
+}
+
 /// A preset's declared `ready_port` is its readiness, checked when `up` comes back to it: a
 /// running preset whose `ready_port` no longer accepts holds back what depends on it.
 #[test]
 fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed() {
-    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gate_port = gate.local_addr().unwrap().port();
+    let gate = ReadyPort::reserve();
+    let gate_port = gate.port;
+    let listener = gate.listen();
     let fixture = Fixture::with_pins(
         &format!("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\nready_port={gate_port}\n[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\nsetup='test -f setup-ok'\n"),
         &[nats_pin("queue", "2.10.1")],
@@ -4877,7 +4932,7 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
 
     // queue still runs, but its ready_port no longer accepts.
-    drop(gate);
+    drop(listener);
     fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
     let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
@@ -4887,12 +4942,12 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     assert_eq!(state["services"]["queue"]["process"]["pid"], queue, "queue was restarted: {state}");
     assert!(state["services"].get("api").is_none(), "up started api while queue's ready_port was closed: {state}");
 
-    let gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
+    let listener = gate.listen();
     fixture.ok(&["up", "--timeout", "20s"]);
     let api = fixture.supervisor_state()["services"]["api"]["process"]["pid"].clone();
     assert!(api.is_u64());
     // Restarting api alone checks what it depends on first, the same way, and stops nothing.
-    drop(gate);
+    drop(listener);
     let out = fixture.command(&["restart", "api", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert_eq!(result["error"]["code"], "dependency_not_ready", "{result}");
@@ -4964,12 +5019,11 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
 #[test]
 fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_ready_port() {
     for kind in ["ready_port", "preset"] {
-        let gate_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let queue = match kind {
-            "preset" => "preset='nats'\nversion='2.10.1'\n".to_string(),
-            _ => format!("run='''{LISTEN}'''\nready_port={gate_port}\n"),
+        let gate = (kind == "ready_port").then(ReadyPort::reserve);
+        let (queue, pins) = match &gate {
+            Some(gate) => (format!("run='''{LISTEN}'''\nready_port={}\n", gate.port), vec![]),
+            None => ("preset='nats'\nversion='2.10.1'\n".to_string(), vec![nats_pin("queue", "2.10.1")]),
         };
-        let pins = if kind == "preset" { vec![nats_pin("queue", "2.10.1")] } else { Vec::new() };
         let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[services.queue]\n{queue}[services.api]\nrun='''{LISTEN}'''\ndepends_on=['queue']\n"), &pins);
         servers::install_nats(&fixture.dir.path().join("bin"));
         let compiled = json_result(&fixture.ok(&["compile", "--json"]));
@@ -4989,7 +5043,7 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
         assert_eq!(cause["details"], json!([{ "not_started": ["api"] }]), "{kind}: {result}{}", explain());
 
         fs::remove_file(&sick).unwrap();
-        let _gate = std::net::TcpListener::bind(("127.0.0.1", gate_port)).unwrap();
+        let _listener = gate.as_ref().map(ReadyPort::listen);
         wait_until(
             "queue is ready",
             || supervised_status(&fixture, "queue").as_deref() == Some("running"),

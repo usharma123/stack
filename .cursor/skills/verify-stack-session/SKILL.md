@@ -26,10 +26,10 @@ One checkout with one service, seen by every Stack command that acts on it and b
 |---|---|
 | `UpBegin` | `session::up_within` under `project_lock`: `supervisor::readable` before `stop_previous`, ports from the compile, `checkout::location` or the previous session's location (adoption) |
 | `UpRecord` | `up_within` saving a new `launching: true` record (`record_launch`) before any start, when `unverified`: a restart, no previous record, a previous record still `launching`, or another configuration (`src/session.rs` about 1440). Over a completed launch of the same configuration there is no new `launching: true` record, and the branches differ: through another provider the previous record is saved again naming it, still `launching: false`; otherwise nothing is saved. A running dependent of a service about to start again is stopped first (`stop_dependents`) and so started again too, and a fully settled session (a verified launch of this configuration, one dependency wave, the same provider, every service running with a live process) skips `start_in_order` (28ffb43). The model's `UpRecord` always marks the session launching, so it does not describe these branches. `verify-stack-endpoints` models their effect on the launch record and the recorded processes in its `UpBegin`, not the branches themselves: it has no provider, dependency graph or `start_in_order`. These branches are outside this model's coverage and were not checked against its invariants |
-| `Start` | `start_in_order` → `supervisor::start` → `apply`: strict reads of spec and state, then with no live supervisor `recover` (`scan`: recorded pid+start+boot, then the token by `owned`), refusing (`unconfirmed`) while anything is left, then `spawn`. The supervisor itself refuses to start over a state it cannot read |
+| `Start` | `start_in_order` → `supervisor::publish_start` → `apply_published`. For new starts, check the deadline after staging and before the rename. Use strict reads of spec and state, then with no live supervisor `recover` (`scan`: recorded pid+start+boot, then the token by `owned`), refusing (`unconfirmed`) while anything is left, then `spawn`. The supervisor itself refuses to start over a state it cannot read |
 | `Verify` | `verify_launch`, then the final `save_with` of `launching: false` |
 | `RestartBegin`, `RestartStop`, `RestartRecord` | `session::restart_within`: `stop_and_wait` → `supervisor::stop` + `wait_gone` (strict reads), then the `launching` save, then `Start`/`Verify` |
-| `DownBegin`, `DownWait`, `DownConfirm` | `down_inner` → `down_unforgetting` → `down_stopping`: `supervisor::shutdown` (strict `read_spec`/`read_state`, `apply` under `APPLY_TIMEOUT`, then `wait_gone_with` under its own deadline, `STOP_WAIT` capped by the command's; every look strict). The wait is done once no recorded service process is live, the record shows no live supervisor, and a probe of the supervisor's lifetime lock `dir/lock` (`lock_held`, which takes a shared non-blocking lock) finds it free: no lock file, or the shared lock taken. The supervisor holds that lock until its process is torn down. A probe that finds it held (`EWOULDBLOCK`) or cannot tell (a path that is not a regular file, any other open error, any lock error but `EINTR`, which is retried) never confirms; at the deadline either is `stop_unconfirmed`. `shutdown_accounted` on the recovery route waits the same way. Then strays by port and carriers of `checkout::TOKEN_VAR`, then `remove_if_exists` of both records. With `--purge`, `purge_locked` |
+| `DownBegin`, `DownWait`, `DownConfirm` | `down_inner` → `down_unforgetting` → `down_stopping`: `supervisor::shutdown` (strict `read_spec`/`read_state`, `apply` under `APPLY_TIMEOUT`, then `wait_gone_with` under its own deadline, `STOP_WAIT` capped by the command's; every look strict). The wait is done once no recorded service process is live, every pending readiness probe group has been cleared, the record shows no live supervisor, and a probe of the supervisor's lifetime lock `dir/lock` (`lock_held`, which takes a shared non-blocking lock) finds it free: no lock file, or the shared lock taken. The supervisor holds that lock until its process is torn down. A probe that finds it held (`EWOULDBLOCK`) or cannot tell (a path that is not a regular file, any other open error, any lock error but `EINTR`, which is retried) never confirms; at the deadline either is `stop_unconfirmed`. `shutdown_accounted` on the recovery route waits the same way. Then strays by port and carriers of `checkout::TOKEN_VAR`, then `remove_if_exists` of both records. With `--purge`, `purge_locked` |
 | `GcBegin` | `gc_pass::gc_with` → `readable_session`, `checkout_state` (`checkout::presence_with`), `candidate`, `gc_locked` re-judging under `project_lock`; `Lease::expired` → `lease::owner_state_with`. The fault `RefreshAdoptsMountPoint` changes `checkout::Refresh::observe_with` |
 | `GcGone` | `reclaim_gone`: `supervisor::shutdown`, then `reconcile_gone` (`state_lossy`, then `supervisor::unresolved`), then removing the index |
 | `GcExpire` | `gc_locked` → `down_locked` |
@@ -47,7 +47,7 @@ One checkout with one service, seen by every Stack command that acts on it and b
 
 - `Commands = 4` Stack commands and `Events = 3` machine events per behavior, for one checkout, one service, and at most two service processes (`Inst`). There are 32 initial states: Linux or macOS, location or device-only evidence (records Stack 0.1.24 or earlier kept), an owner or none, the owner's namespace, and whether its start time was readable.
 - The checkout can be present, offline (an unmounted volume on another device, or a bind mount of the same device on Linux), deleted, or replaced by another directory on the same mount. Any lookup can be refused (`Judgements` adds unknown).
-- The supervisor's `state.json` can be readable, a newer Stack's (`schema_version` above 1), or damaged, and it changes underneath commands between any two of their steps. Service processes may have an unreadable environment (`hidden`). A stop may miss its deadline.
+- The supervisor's `state.json` can be readable, a newer Stack's (`schema_version` above the reader's supported version), or damaged, and it changes underneath commands between any two of their steps. Service processes may have an unreadable environment (`hidden`). A stop may miss its deadline.
 - Data can hold a mount inside, one bind-mounted file (Linux), or be a mount point itself, and a mount can appear between the preflight and the removal.
 
 ## Atomicity assumptions and what is outside
@@ -83,7 +83,7 @@ One checkout with one service, seen by every Stack command that acts on it and b
 - `checkout::tests::*`, `a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed` and `a_mount_point_left_where_a_checkout_was_is_never_taken_for_it` for `Judge`, `GcBegin` and `GcDeleted`.
 - `a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_read` for `GcGone`.
 - `a_data_record_*` and `reclaimed_data_holding_a_mount_is_kept_with_its_record` for `RmCheck`.
-- `supervisor::tests::*` for strict reads in `apply`, `wait_gone`, `forget` and `unresolved`.
+- `supervisor::tests::*` for strict record reads, expiry before publication, shutdown after expiry and the final checks for readiness probe groups.
 - `datadirs::tests::*` and `mounts::tests::*` for `RmPreflight` and `RmRemove`, including replacement or a mount over an open directory, incomplete listings, mounted files, and agreement between mount IDs read by name and by descriptor.
 - `a_process_found_only_by_the_last_rescan_is_still_stopped` for `DownWait`.
 
@@ -108,6 +108,17 @@ on one mount) and real filesystem IDs on macOS (`ATTR_CMNEXT_REALFSID`). The mac
 compares the system and Data volumes of an APFS volume group. They can share a device
 number. An error obtaining an ID on either platform stops removal. Checkout presence
 uses a separate record. Its device-only assumptions still apply where indicated above.
+
+The Rust regressions cover the publication and shutdown checks introduced through
+`aca1a426` and the version check that protects a record of unresolved groups.
+The model has no staged request, deadline clock or readiness probe groups.
+It reasons about service processes only. A supervisor signals a probe group while
+its leader is still waitable. After reaping, it observes the group without sending
+more signals. If observation fails at shutdown, `wait_gone_with` rechecks the
+unconfirmed groups and can return `stop_unconfirmed` even with no service left.
+A confirmed change of boot clears old groups without consulting reused group
+numbers. Missing boot evidence still requires a recheck.
+These cases do not change the model's bounds or expected results.
 
 A known gap, not modeled: dependency readiness. `start_in_order` starts services in waves, checking `prerequisites_ready` before each wave and waiting in `await_readiness` after each wave but the last. `await_readiness` takes a service as ready once `verify_some` checks it and `declared_ready` holds. That is a `ready_cmd` exiting 0 within 5 s (`run_ready_cmd`); else a `ready_port` accepting connections (for any preset since a28fc681); else Postgres and Redis count as ready on their protocol verification alone, with no declared readiness; else, for another preset with neither, the check the supervisor runs for it, which reports the service `starting` until it passes (1fbb88e7). The model has one service and no dependencies (see "outside" above), so it says nothing about the order of starts or what a dependent sees at its start.
 

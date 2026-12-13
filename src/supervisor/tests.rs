@@ -68,6 +68,8 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
         restarts: 0,
     };
     let state = State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor,
         applied,
         services: IndexMap::from([("web".to_string(), instance)]),
@@ -99,6 +101,123 @@ fn stop(mut child: std::process::Child) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     alive
+}
+
+#[test]
+fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
+    use std::process::{Command, Stdio};
+
+    let wait_for_exit = |pid| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !has_exited(pid) {
+            assert!(Instant::now() < until, "{pid} did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(child_state(pid), ChildState::Exited));
+    };
+    // Two direct children let us control both exits and reaps. Keep the member alive after
+    // the leader is reaped, as if its SIGKILL had not yet taken effect.
+    let dir = tempfile::tempdir().unwrap();
+    // Linux truncates the name at 15 bytes, halfway through the final character.
+    let helper = dir.path().join("probe-worker-0é");
+    std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
+    let mut leader = Command::new("sh").args(["-c", "read line; exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let group = leader.id();
+    let mut member = Command::new(helper).args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(group as i32).spawn().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(fs::read_to_string(format!("/proc/{}/stat", member.id())).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
+    drop(leader.stdin.take());
+    wait_for_exit(group);
+    let mut probes = ProbeGroups::default();
+    let status = probes.finish_with(group, |pid, signal| {
+        assert_eq!((pid, signal), (group, libc::SIGKILL));
+        assert!(matches!(child_state(pid), ChildState::Exited), "only signal while the leader pins its group");
+    });
+    assert_eq!(status, Some(0));
+    assert_eq!(leader.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    assert!(!probes.poll(true), "shutdown completed with a live group member");
+    let state = State { unconfirmed_probe_groups: probes.groups.clone(), ..State::default() };
+    // After a reboot this number can belong to an unrelated group that has also
+    // lost its leader. A known older boot proves none of its members were ours.
+    let mut earlier: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    earlier["probe_groups_boot"] = "an-earlier-boot".into();
+    fs::write(state_path(dir.path()), serde_json::to_vec(&earlier).unwrap()).unwrap();
+    wait_gone(dir.path(), None).unwrap();
+    let cleared: serde_json::Value = serde_json::from_slice(&fs::read(state_path(dir.path())).unwrap()).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none() && cleared.get("probe_groups_boot").is_none());
+    assert!(member.try_wait().unwrap().is_none());
+    // Absence of boot evidence is not evidence of a reboot.
+    write_state(dir.path(), &state).unwrap();
+    assert_eq!(state.unconfirmed_probe_groups, [group]);
+    let err = wait_gone(dir.path(), None).unwrap_err();
+    assert_eq!(err.code, "stop_unconfirmed");
+    assert_eq!(err.details[0]["probe_group"], group);
+    assert!(!forget(dir.path()), "the recovery record is still needed");
+    let same_boot = State { probe_groups_boot: procinfo::boot_id(), ..state };
+    write_state(dir.path(), &same_boot).unwrap();
+    assert_eq!(wait_gone(dir.path(), None).unwrap_err().code, "stop_unconfirmed");
+    drop(member.stdin.take());
+    wait_for_exit(member.id());
+    assert!(probes.poll(true) && probes.groups.is_empty(), "an unreaped zombie delayed shutdown");
+    wait_gone(dir.path(), None).unwrap();
+    let cleared = read_state(dir.path()).unwrap().unwrap();
+    assert!(cleared.unconfirmed_probe_groups.is_empty() && cleared.probe_groups_boot.is_none(), "a successful recheck left stale group evidence");
+    assert_eq!(member.wait().unwrap().code(), Some(17), "the observer signalled the group after reaping its leader");
+}
+
+#[test]
+fn shutdown_never_signals_or_waits_for_a_reused_probe_group() {
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut replacement = Command::new("sh").args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    // The old leader was reaped. A process with its PID now leads an unrelated group.
+    let state = State { unconfirmed_probe_groups: vec![replacement.id()], ..State::default() };
+    write_state(dir.path(), &state).unwrap();
+    shutdown(dir.path()).unwrap();
+    assert!(read_state(dir.path()).unwrap().unwrap().unconfirmed_probe_groups.is_empty());
+    assert_eq!(replacement.wait().unwrap().code(), Some(17), "the replacement was signalled");
+}
+
+#[test]
+fn an_unavailable_probe_group_scan_is_retried_then_reported_without_blocking() {
+    let mut probes = ProbeGroups { groups: vec![123, 456], ..ProbeGroups::default() };
+    let unavailable = || Err(std::io::Error::from_raw_os_error(libc::EMFILE).to_string());
+    let now = Instant::now();
+    assert!(!probes.can_exit(false, unavailable(), now));
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_secs(10)));
+    assert!(!probes.can_exit(true, Ok(()), now + Duration::from_secs(20)), "a live group still blocks shutdown");
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_secs(21)));
+    assert!(!probes.can_exit(true, unavailable(), now + Duration::from_millis(21_999)));
+    assert!(probes.can_exit(true, unavailable(), now + Duration::from_secs(22)));
+    assert_eq!(probes.groups, [123, 456], "retain both groups as unconfirmed for the caller");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_or_partial_proc_listing_cannot_confirm_probe_groups_empty() {
+    use std::os::fd::AsRawFd;
+
+    // Change the descriptor limit only in a fresh process running this one test.
+    const CHILD: &str = "STACK_TEST_PROBE_NOFILE";
+    if std::env::var_os(CHILD).is_none() {
+        let name = format!("{}::a_failed_or_partial_proc_listing_cannot_confirm_probe_groups_empty", module_path!().split_once("::").unwrap().1);
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([&name, "--exact", "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    // With one free descriptor /proc can be listed but its mount cannot be verified.
+    // With none even the initial namespace check fails.
+    let first_free = fs::File::open("/dev/null").unwrap().as_raw_fd() as libc::rlim_t;
+    for max in [first_free + 1, 0] {
+        let limit = libc::rlimit { rlim_cur: max, rlim_max: max };
+        // SAFETY: setrlimit reads one initialized limit in this isolated process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut groups = vec![u32::MAX];
+        assert!(procinfo::retain_probe_groups(&mut groups).is_err());
+        assert_eq!(groups, [u32::MAX]);
+    }
 }
 
 fn mine() -> (Vec<String>, PathBuf) {
@@ -163,7 +282,7 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     assert_eq!(plain["schema_version"], 1);
     assert!(plain["services"]["web"].get("store_leases").is_none());
     let state_written: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
-    assert_eq!(state_written["schema_version"], 1, "a state never needs more");
+    assert_eq!(state_written["schema_version"], 1, "plain state must stay readable by older releases");
     // With leases: a version a reader of version 1 (Stack 0.1.25 to 0.1.28, and this one before
     // leases) refuses, so its supervisor never applies, or acknowledges, the change.
     spec.services["web"].store_leases = vec![crate::runtime::store::LeaseTarget {
@@ -182,6 +301,24 @@ fn a_spec_with_store_leases_is_never_read_by_a_supervisor_that_would_ignore_them
     check_schema_upto(&path, &plain, 1).unwrap();
     // This Stack reads both.
     assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+}
+
+#[test]
+fn pending_probe_groups_require_a_reader_that_rechecks_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = state_path(dir.path());
+    let mut state = State { unconfirmed_probe_groups: vec![123, 456], ..State::default() };
+    let bytes = record_bytes(&state);
+    let pending: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // Stack 0.2.0 would otherwise confirm shutdown and discard the only remaining evidence.
+    assert_eq!(check_schema_upto(&path, &pending, 2).unwrap_err().code, "state_invalid");
+    assert_eq!(pending["schema_version"], 3);
+    assert_eq!(parse_record::<State>(&path, &bytes).unwrap(), state);
+
+    state.unconfirmed_probe_groups.clear();
+    let cleared: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
+    check_schema_upto(&path, &cleared, 1).unwrap();
+    assert!(cleared.get("unconfirmed_probe_groups").is_none());
 }
 
 #[test]
@@ -1023,6 +1160,8 @@ fn a_listing_reads_only_files_and_start_times() {
     let live = Proc { pid: me.pid, started: me.started, boot: procinfo::boot_id() };
     let reused = Proc { pid: me.pid, started: me.started + 1, boot: procinfo::boot_id() };
     let state = State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor: Some(live.clone()),
         applied: 1,
         services: [("a".to_string(), instance("running", Some(live.clone()))), ("b".to_string(), instance("running", Some(reused.clone())))].into_iter().collect(),
@@ -1048,7 +1187,7 @@ fn a_listing_reads_only_files_and_start_times() {
     for boot in [Some("another-boot".to_string()), None] {
         let elsewhere = Proc { boot, ..live.clone() };
         assert!(!elsewhere.alive());
-        let state = State { supervisor: Some(elsewhere.clone()), applied: 1, services: [("a".to_string(), instance("running", Some(elsewhere)))].into_iter().collect(), project: None, token: None };
+        let state = State { supervisor: Some(elsewhere.clone()), applied: 1, services: [("a".to_string(), instance("running", Some(elsewhere)))].into_iter().collect(), project: None, token: None, ..State::default() };
         write_state(dir.path(), &state).unwrap();
         assert_eq!((daemons(dir.path(), &[])[0].status.as_str(), daemons(dir.path(), &[])[0].pid), ("stopped", None));
         assert!(unresolved(dir.path()).is_empty(), "nothing of another boot is a candidate");

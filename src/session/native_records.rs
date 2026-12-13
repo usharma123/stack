@@ -322,6 +322,8 @@ fn a_data_record_is_confirmed_stopped_from_the_supervisor_state() {
     let dir = tempfile::tempdir().unwrap();
     let me = crate::procinfo::process(std::process::id()).unwrap();
     let state = supervisor::State {
+        unconfirmed_probe_groups: Vec::new(),
+        probe_groups_boot: None,
         supervisor: None,
         applied: 1,
         services: [(
@@ -377,6 +379,8 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
             restarts: 0,
         };
         let state = supervisor::State {
+            unconfirmed_probe_groups: Vec::new(),
+            probe_groups_boot: None,
             // A live supervisor (this test), so a service without a process is a failure.
             supervisor: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
             applied: 1,
