@@ -788,7 +788,7 @@ fn check_tree(dir: &Path) -> Result<Tally> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Copied {
     /// `clonefile` (macOS: the whole tree at once, or every file of it), `reflink` (Linux,
-    /// every file shared with `FICLONE`) or `copy` (some or every byte written again).
+    /// every file shared with `FICLONE`) or `copy` (a plain copy of at least one file, or an empty tree).
     how: &'static str,
     /// The logical size of the files written again rather than shared: none for a clone.
     bytes: u64,
@@ -1019,12 +1019,11 @@ struct CopyTally {
     bytes: u64,
 }
 
-/// The warning a full copy of `service`'s data gets: the logical size of the files that were
-/// written again (not what they take on disk, nor a count of writes).
-fn full_copy_warning(service: &str, copied: Copied) -> Option<String> {
+/// Count the logical lengths of the files that took the copy path, including holes.
+fn copy_warning(service: &str, copied: Copied) -> Option<String> {
     (copied.how == "copy").then(|| {
         format!(
-            "{service}: copied files of {} bytes in full (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
+            "{service}: copied files of {} bytes (their logical size), not cloned copy-on-write; run `stack doctor` to see whether Stack's state directory and the data directories can clone",
             copied.bytes
         )
     })
@@ -1507,7 +1506,7 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 }
 
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
-/// A full copy is warned of in `warnings`.
+/// A plain copy adds a warning to `warnings`.
 fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
     let token = first.token.clone();
@@ -1588,7 +1587,7 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         .iter()
         .zip(copies.iter().zip(&how))
         .map(|(s, (copy, replace))| {
-            warnings.extend(full_copy_warning(&s.service, *copy));
+            warnings.extend(copy_warning(&s.service, *copy));
             let mut v = json!({ "service": s.service, "data_dir": s.target, "copy": copy.how, "replace": replace });
             if let Some(k) = kept.iter().find(|k| k["service"] == json!(s.service)) {
                 v["old_data_kept"] = k["old_data_kept"].clone();
@@ -1631,8 +1630,7 @@ pub struct SnapshotReport {
     pub checks: Vec<session::Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
-    /// A service's data copied in full rather than cloned copy-on-write, with the logical size
-    /// of the files copied.
+    /// One warning per service with the logical size of its copied files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1697,7 +1695,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
             for (service, data) in services.iter().zip(&dirs) {
                 let held = data.held.as_ref().expect("checked to exist");
                 let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
-                warnings.extend(full_copy_warning(service, copy));
+                warnings.extend(copy_warning(service, copy));
                 let tally = check_tree(&tmp.join("data").join(service))?;
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
@@ -1810,7 +1808,7 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
 /// snapshotted service whose data directory does not exist yet. A service that already has
 /// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
-/// With the result, a warning for each service copied in full.
+/// With the result, a warning for each service that needed a plain copy.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
     let project = project_id(&ctx.root);
     let _store = store_lock(&ctx.state, &project)?;

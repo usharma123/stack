@@ -476,9 +476,9 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   - *Clone.* `clonefile` of the directory on macOS, and nothing else: on another volume, or a
     filesystem that cannot clone (HFS+), `initdb` runs at the data directory, since a copy saves
     little and would need every file flushed. On Linux Stack tries `FICLONE` per file (Btrfs,
-    XFS) and falls back to `sendfile` or a read/write loop in `src/cow.rs`. For each file
-    written again, Stack checks both lengths against the original and compares the copy with
-    the template byte for byte before `syncfs` and the identity edit. On a mismatch or read
+    XFS) and falls back to the sparse copy used for snapshots. For each copied file,
+    Stack checks both lengths against the original and compares the copy with the template
+    byte for byte, including holes, before `syncfs` and the identity edit. On a mismatch or read
     error Stack discards the copy and runs `initdb`. The template stays if its metadata digest
     still matches. Neither a successful reflink nor a macOS directory clone incurs these reads.
     On Linux, CI's `services` jobs exercise both the copy-and-`syncfs` fallback on the runners' ext4
@@ -837,9 +837,14 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   source's permission bits and no set-user-ID, set-group-ID or sticky bit (directories keep
   their mode bits); on macOS those bits are left to the system (`COPYFILE_STAT` drops the
   set-user-ID and set-group-ID bits across a `nosuid` mount), and the permission bits are
-  checked after the copy and set if `fcopyfile` missed them. The fallback
-  writes holes out (as the copy before it did on macOS; a clone keeps them). A data tree is
-  taken to be one filesystem: a mount beneath it (another device without mount ids, or on
+  checked after the copy and set if `fcopyfile` missed them.
+  On Linux the fallback copies the ranges reported by `SEEK_DATA` and `SEEK_HOLE` at
+  their original offsets and sets the length for trailing holes. A zero-length report,
+  non-seekable file or unavailable extent seeks before the first transfer take the
+  sequential path. A seek error after copying starts fails the copy. On macOS
+  `COPYFILE_DATA_SPARSE` with `COPYFILE_DATA` lets `fcopyfile` preserve holes when
+  possible and copy normally otherwise. Both paths count holes in the logical size.
+  A data tree must stay on one filesystem. A mount beneath it (another device without mount ids, or on
   Linux another mount id, a single file mounted over included) is refused with
   `snapshot_unsupported`, by the descriptor-relative check data removal uses: one present when
   the command starts before anything is copied (every service's tree, the snapshot's
@@ -851,12 +856,17 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   still be absent: a mount point there is `snapshot_unsupported`, anything else
   `snapshot_failed`). After that only the root is checked, by `swap_in`: a mount blocking the
   swap fails it and the restore rolls back; one added beneath the destination moves aside with
-  the old data, which cleanup keeps (`old_data_kept`) rather than remove across a mount. `doctor`'s
-  advisory `storage` check probes the project's snapshot store (or the nearest state
-  directory it will be made in, and only where that really lies inside the state directory:
-  a link out of it is reported `unknown`, not followed; the paths are resolved once, so this
-  holds for paths that are not replaced while it runs) for clones and flags data directories
-  on another volume than the store. Restored data carries the
+  the old data, which cleanup keeps (`old_data_kept`) rather than remove across a mount.
+  The `state_dir` and advisory `storage` checks in `doctor` share a descriptor for the
+  state directory. Stack resolves aliases, opens the resolved components one at a time
+  without following links, and opens the store (or its nearest existing parent) relative
+  to the held state directory. A path outside it gives `unknown`. The clone check and
+  device comparison use the same open directory. Linux tries `FICLONE` on two
+  `O_TMPFILE | O_EXCL` files, reporting `unknown` if they cannot be created. macOS
+  queries the volume's `VOL_CAP_INT_CLONE` capability through `fgetattrlist`.
+  Where no anonymous file can be used, the write check asks the kernel for write and
+  search access. Neither check creates a scratch name that could be replaced before cleanup.
+  Restored data carries the
   init state it was saved with (done, failed with the tasks completed, or none). The instance check compares the server's
   reported directory (from `-D`/`--dir`, not stored in the data) with the supervisor's, so
   restored data verifies as the restoring checkout's. See [service data](user/data.md).

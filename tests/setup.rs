@@ -120,3 +120,36 @@ fn doctor_reports_a_state_path_that_is_not_utf8() {
         assert!(storage["storage"]["probed"].as_str().unwrap().contains("st\u{fffd}ate"), "{out}");
     }
 }
+
+#[test]
+fn doctor_creates_no_named_scratch_entries_in_state_or_the_snapshot_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let snapshots = state.join("snapshots");
+    fs::create_dir_all(&snapshots).unwrap();
+    // A create followed by an unlink leaves an empty listing but changes the directory's mtime.
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for path in [&state, &snapshots] {
+        fs::File::open(path).unwrap().set_modified(then).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+        .args(["doctor", "--json"])
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .env("STACK_STATE_DIR", &state)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let report = json(&out);
+    assert!(out.status.success(), "{report}");
+    let storage = report["data"].as_array().unwrap().iter().find(|c| c["name"] == "storage").unwrap();
+    assert_eq!(storage["storage"]["probed"], snapshots.display().to_string());
+    assert_eq!(storage["ok"], true);
+    #[cfg(target_os = "macos")]
+    assert_eq!(storage["storage"]["clone"], "clonefile", "{storage}");
+    for path in [&state, &snapshots] {
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), then, "{}", path.display());
+    }
+}

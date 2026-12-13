@@ -1093,7 +1093,7 @@ pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
         copy_dir(src, dst, &mut buffer)?;
         #[cfg(target_os = "linux")]
         {
-            // A plain copy wrote every byte: on disk before the cluster is used, as initdb's are.
+            // Flush copied data before the cluster is used, as initdb does.
             let dir = fs::File::open(dst)?;
             use std::os::fd::AsRawFd;
             // SAFETY: a valid open descriptor.

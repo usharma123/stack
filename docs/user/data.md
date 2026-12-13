@@ -169,14 +169,15 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   copied service reports how in its `copy` field: `clonefile` or `reflink` when the filesystem
   accepted a clone of every file (on macOS also when the directory could not be cloned at
   once but each file could), or `copy`. A clone shares the original's blocks, though a
-  filesystem may still keep a very small file's data inline rather than share it (Btrfs). A `copy` wrote some or all of the files again, taking
-  their time and space; it adds a warning naming the service and the logical size of the files
-  copied rather than cloned (their length in bytes, not the disk space the copies take;
-  `warnings` in `--json`, `warning:` lines on stderr otherwise). Files that had to be copied
-  are never handed to a routine that might clone them quietly, so a file counted as copied
-  was; on macOS they keep their extended attributes and modification times. Sparse files are
-  written out in full by a copy (a clone keeps their holes). A data directory must be one
-  filesystem: a mount nested inside it is refused (see above), never copied or left out. A clone cannot cross volumes, so
+  filesystem may still keep a very small file's data inline rather than share it (Btrfs).
+  A `copy` adds a warning naming the service and the total length in bytes of the files
+  copied without cloning (`warnings` in `--json`, `warning:` lines on stderr otherwise).
+  Stack counts a file as copied only when the transfer cannot clone it. The logical size
+  includes holes in sparse files. On Linux and macOS, Stack keeps holes
+  where the filesystems support it, so a copy can take less space than the warning reports.
+  Otherwise it writes the holes as zeroes. On macOS copies also keep extended attributes
+  and modification times. Stack refuses a mount nested inside a data directory (see
+  above). A clone cannot cross volumes, so
   keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
   `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
   `postmaster.opts`) are left out.
@@ -339,8 +340,9 @@ directory is a copy of it, made in milliseconds. On APFS, Btrfs and XFS the copy
 template's blocks until either is written, so a new database takes almost no space at first
 (`stack ps` still counts each one in full). On macOS a data directory on another volume than
 Stack's state directory, or on a filesystem that cannot clone, is made by `initdb` as before.
-On Linux, when the filesystem cannot share a file's blocks, Stack compares the copied file
-with the template byte for byte. If the comparison fails, Stack discards the copy and runs
+On Linux, when the filesystem cannot share a file's blocks, Stack keeps sparse regions
+where possible and compares the entire copy with the template byte for byte, including
+those regions. If the comparison fails, Stack discards the copy and runs
 `initdb` for that database.
 
 - `stack install` builds the template ahead of time; otherwise the first start that needs it
