@@ -73,6 +73,9 @@ pub struct Service {
     /// one, or `up` starting it again, restarts this one after it, so it reconnects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Names granted to this service process only. Never store values in a manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
     /// A command run before each start of the service (migrations, seeding, `uv sync`), with
     /// the stack's tools and environment, once the services it depends on are verified. A
     /// failure stops the start with `setup_failed`.
@@ -143,7 +146,7 @@ pub struct Task {
     /// task does not require runs it either way, its endpoints withheld while it is unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
-    /// Names of fnox secrets the task is granted (never values). Resolved by stack when the
+    /// Names of secrets the task is granted (never values). Resolved by stack when the
     /// task runs; see `secrets.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
@@ -381,8 +384,10 @@ fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleMani
         } else {
             return Ok(());
         };
-        let shown = crate::error::shown_archive_text(name);
-        Err(StackError::new("bundle_invalid", format!("{source}: {}: name '{shown}' in {field} {why}", path.display()))
+        // A malformed grant can be a pasted assignment. Identify the field
+        // without repeating a potential secret, even before composition.
+        let shown = if field.ends_with(".secrets") { String::new() } else { format!(" '{}'", crate::error::shown_archive_text(name)) };
+        Err(StackError::new("bundle_invalid", format!("{source}: {}: name{shown} in {field} {why}", path.display()))
             .hint("rename it in bundle.toml and update references to it")
             .with_detail(serde_json::json!({ "file": path.to_string_lossy(), "source": source, "field": field })))
     };
@@ -403,6 +408,9 @@ fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleMani
         }
         for task in service.init.iter().flatten() {
             check("services.<name>.init", task)?;
+        }
+        for secret in &service.secrets {
+            check("services.<name>.secrets", secret)?;
         }
     }
     for (name, task) in &manifest.tasks {
@@ -636,6 +644,7 @@ mod tests {
             ("services.<name>.preset", "[bundle]\nname='b'\n[services.db]\npreset=\"BAD\"\n"),
             ("services.<name>.depends_on", "[bundle]\nname='b'\n[services.db]\nrun='x'\ndepends_on=['ok', \"BAD\"]\n"),
             ("services.<name>.init", "[bundle]\nname='b'\n[services.db]\ninit=['ok', \"BAD\"]\n"),
+            ("services.<name>.secrets", "[bundle]\nname='b'\n[services.db]\nsecrets=['OK', \"BAD\"]\n"),
             ("tasks", "[bundle]\nname='b'\n[tasks.\"BAD\"]\nrun='x'\n"),
             ("tasks.<name>.services", "[bundle]\nname='b'\n[tasks.t]\nrun='x'\nservices=['ok', \"BAD\"]\n"),
             ("tasks.<name>.secrets", "[bundle]\nname='b'\n[tasks.t]\nrun='x'\nsecrets=['OK', \"BAD\"]\n"),
@@ -645,7 +654,12 @@ mod tests {
             for result in [parse_bundle(Some(text.as_bytes()), dir.path(), source), read_bundle(dir.path(), source)] {
                 let err = result.unwrap_err();
                 assert_eq!(err.code, "bundle_invalid", "{field}: {err}");
-                assert!(err.message.contains(field) && err.message.contains(r"bad\u{1b}[2J\nline"), "{field}: {err}");
+                assert!(err.message.contains(field), "{field}: {err}");
+                if field.ends_with(".secrets") {
+                    assert!(!err.message.contains("bad") && err.message.contains("U+001B"), "{field}: {err}");
+                } else {
+                    assert!(err.message.contains(r"bad\u{1b}[2J\nline"), "{field}: {err}");
+                }
                 assert!(!err.message.chars().any(char::is_control), "{field}: {err:?}");
                 assert_eq!(err.details, [serde_json::json!({ "source": source, "file": path, "field": field })]);
             }
@@ -761,6 +775,7 @@ mod tests {
             ("depends_on", format!("[services.s]\nrun = 'x'\ndepends_on = '{long}'\n")),
             ("watch", format!("[services.s]\nrun = 'x'\nwatch = '{long}'\n")),
             ("init", format!("[services.s]\nrun = 'x'\ninit = '{long}'\n")),
+            ("service secrets", format!("[services.s]\nrun = 'x'\nsecrets = '{long}'\n")),
             ("task services", format!("[tasks.t]\nrun = 'x'\nservices = '{long}'\n")),
             ("task secrets", format!("[tasks.t]\nrun = 'x'\nsecrets = '{long}'\n")),
         ] {

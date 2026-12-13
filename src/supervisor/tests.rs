@@ -53,6 +53,8 @@ fn record(project: &str, token: &str, process: Option<Proc>, supervisor: Option<
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: Vec::new(),
     };
     let spec = Spec { revision: applied.max(1), shutdown: false, project: Some(project.into()), project_at: Default::default(), token: Some(token.into()), services: IndexMap::from([("web".to_string(), service)]) };
@@ -103,31 +105,55 @@ fn stop(mut child: std::process::Child) -> bool {
     alive
 }
 
+/// Release the shell without waiting for EOF: a sibling fork may hold a copy of
+/// the writer. Keep our own writer open too, and observe the exit without reaping.
+fn release_probe_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    child.stdin.as_mut().unwrap().write_all(b"\n").unwrap_or_else(|e| panic!("releasing probe child {pid}: {e}"));
+    let until = Instant::now() + Duration::from_secs(5);
+    while !has_exited(pid) {
+        assert!(Instant::now() < until, "probe child {pid} did not exit after release");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(child_state(pid), ChildState::Exited), "probe child {pid} was already reaped");
+}
+
 #[test]
 fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
     use std::process::{Command, Stdio};
 
-    let wait_for_exit = |pid| {
-        let until = Instant::now() + Duration::from_secs(5);
-        while !has_exited(pid) {
-            assert!(Instant::now() < until, "{pid} did not exit");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(matches!(child_state(pid), ChildState::Exited));
-    };
     // Two direct children let us control both exits and reaps. Keep the member alive after
     // the leader is reaped, as if its SIGKILL had not yet taken effect.
     let dir = tempfile::tempdir().unwrap();
     // Linux truncates the name at 15 bytes, halfway through the final character.
     let helper = dir.path().join("probe-worker-0é");
     std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
-    let mut leader = Command::new("sh").args(["-c", "read line; exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut leader = Command::new("sh").args(["-c", "read line && exit 0"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
     let group = leader.id();
-    let mut member = Command::new(helper).args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(group as i32).spawn().unwrap();
+    // On Linux spawn can return before exec has published the new comm. A byte
+    // from the shell proves it is running under the helper's name.
+    let (mut ready, signal) = UnixStream::pair().unwrap();
+    ready.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut member = Command::new(helper)
+        .args(["-c", "printf + && read line && exit 17"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(signal))
+        .process_group(group as i32)
+        .spawn()
+        .unwrap();
+    let mut ack = [0];
+    ready.read_exact(&mut ack).unwrap_or_else(|e| panic!("probe member {} did not signal readiness after exec: {e}", member.id()));
+    assert_eq!(ack, *b"+", "unexpected readiness byte from probe member {}", member.id());
     #[cfg(target_os = "linux")]
-    assert!(fs::read_to_string(format!("/proc/{}/stat", member.id())).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData));
-    drop(leader.stdin.take());
-    wait_for_exit(group);
+    {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", member.id()));
+        assert!(
+            stat.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData),
+            "expected a truncated non-UTF-8 comm for ready member {}: {stat:?}", member.id()
+        );
+    }
+    release_probe_child(&mut leader);
     let mut probes = ProbeGroups::default();
     let status = probes.finish_with(group, |pid, signal| {
         assert_eq!((pid, signal), (group, libc::SIGKILL));
@@ -156,8 +182,7 @@ fn shutdown_waits_for_a_live_probe_group_member_and_ignores_its_zombie() {
     let same_boot = State { probe_groups_boot: procinfo::boot_id(), ..state };
     write_state(dir.path(), &same_boot).unwrap();
     assert_eq!(wait_gone(dir.path(), None).unwrap_err().code, "stop_unconfirmed");
-    drop(member.stdin.take());
-    wait_for_exit(member.id());
+    release_probe_child(&mut member);
     assert!(probes.poll(true) && probes.groups.is_empty(), "an unreaped zombie delayed shutdown");
     wait_gone(dir.path(), None).unwrap();
     let cleared = read_state(dir.path()).unwrap().unwrap();
@@ -170,12 +195,13 @@ fn shutdown_never_signals_or_waits_for_a_reused_probe_group() {
     use std::process::{Command, Stdio};
 
     let dir = tempfile::tempdir().unwrap();
-    let mut replacement = Command::new("sh").args(["-c", "read line; exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut replacement = Command::new("sh").args(["-c", "read line && exit 17"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
     // The old leader was reaped. A process with its PID now leads an unrelated group.
     let state = State { unconfirmed_probe_groups: vec![replacement.id()], ..State::default() };
     write_state(dir.path(), &state).unwrap();
     shutdown(dir.path()).unwrap();
     assert!(read_state(dir.path()).unwrap().unwrap().unconfirmed_probe_groups.is_empty());
+    release_probe_child(&mut replacement);
     assert_eq!(replacement.wait().unwrap().code(), Some(17), "the replacement was signalled");
 }
 
@@ -319,6 +345,97 @@ fn pending_probe_groups_require_a_reader_that_rechecks_them() {
     let cleared: serde_json::Value = serde_json::from_slice(&record_bytes(&state)).unwrap();
     check_schema_upto(&path, &cleared, 1).unwrap();
     assert!(cleared.get("unconfirmed_probe_groups").is_none());
+}
+
+#[test]
+fn a_service_grant_requires_a_supervisor_that_understands_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 3);
+    spec.services["web"].secrets = vec!["API_KEY".into()];
+    let bytes = record_bytes(&spec);
+    let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(grant["schema_version"], 4);
+    let path = spec_path(dir.path());
+    // Version 3 checks unresolved probe groups but ignores service grants.
+    assert_eq!(check_schema_upto(&path, &grant, 3).unwrap_err().code, "state_invalid");
+    assert_eq!(parse_record::<Spec>(&path, &bytes).unwrap(), spec);
+    let mut command = std::process::Command::new("true");
+    let err = grants::receive(&spec.services["web"], &mut command).unwrap_err();
+    assert!(err.to_string().contains("grant unavailable"));
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn a_grant_is_single_use_and_never_applies_an_incomplete_or_unsafe_answer() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::Builder::new().prefix("stack-grant-test-").tempdir_in("/tmp").unwrap();
+    let socket = tmp.path().join("grant");
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let service = &mut spec.services["web"];
+    service.secret_socket = Some(socket.clone());
+    let fake = "fake-private-value";
+    for (keys, answer) in [
+        (vec!["API_KEY"], format!("[[\"API_KEY\",\"{fake}")),
+        (vec!["API_KEY"], format!("[[\"OTHER\",\"{fake}\"]]")),
+        (vec!["API_KEY", "OTHER"], format!("[[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY", "API_KEY"], format!("[[\"API_KEY\",\"{fake}\"],[\"API_KEY\",\"{fake}\"]]")),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"short\"]]".into()),
+        (vec!["API_KEY"], "[[\"API_KEY\",\"redacted\"]]".into()),
+        (vec!["PATH"], format!("[[\"PATH\",\"{fake}\"]]")),
+        (vec!["PORT"], format!("[[\"PORT\",\"{fake}\"]]")),
+    ] {
+        service.secrets = keys.into_iter().map(String::from).collect();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(answer.as_bytes()).unwrap();
+        });
+        let mut command = std::process::Command::new("true");
+        let err = grants::receive(service, &mut command).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(command.get_envs().count(), 0);
+        assert!(!err.to_string().contains(fake));
+        // A socket inode left behind by a dead sender is not a grant.
+        assert!(grants::receive(service, &mut command).is_err());
+        fs::remove_file(&socket).unwrap();
+    }
+}
+
+#[test]
+fn a_grant_for_a_kept_service_expires_when_the_request_finishes() {
+    let (mut spec, _) = record("/checkouts/mine", "mine-token", None, None, 1);
+    let keys = vec!["API_KEY".to_string()];
+    spec.services["web"].secrets = keys.clone();
+    let set = vec![(keys[0].clone(), "fake-private-value".to_string())];
+    let grant = crate::secrets::Resolved {
+        keys, redactor: crate::process::Redactor::granted(&set), set, remove: vec![], warnings: vec![],
+    };
+    let delivery = grants::Delivery::prepare(&mut spec.services, IndexMap::from([("web".into(), grant)])).unwrap();
+    let socket = spec.services["web"].secret_socket.as_deref().unwrap();
+    assert!(socket.exists());
+    assert!(!String::from_utf8(record_bytes(&spec)).unwrap().contains("fake-private-value"));
+    drop(delivery);
+    assert!(!socket.exists() && !socket.parent().unwrap().exists());
+    let mut command = std::process::Command::new("true");
+    assert!(grants::receive(&spec.services["web"], &mut command).is_err());
+    assert_eq!(command.get_envs().count(), 0);
+}
+
+#[test]
+fn service_redaction_streams_complete_lines_without_waiting_for_another_write() {
+    let set = vec![("API_KEY".into(), "fake-grant-001".into()), ("MULTI".into(), "fake\nmultiline".into())];
+    let redactor = crate::process::Redactor::granted(&set);
+    let mut stream = redactor.stream();
+    assert_eq!(stream.push(b"ready\n"), b"ready\n");
+    assert_eq!(stream.push(b"v=fake-"), b"v=");
+    assert_eq!(stream.push(b"grant-001\n"), b"[redacted:API_KEY]\n");
+    assert_eq!(stream.push(b"fake\n"), b"");
+    assert_eq!(stream.push(b"multiline\n"), b"[redacted:MULTI]\n");
+    let mut raw = vec![b'x'; LOG_RECORD_BYTES - 3];
+    raw.extend_from_slice(b"fake-grant-001 fake\nmultiline");
+    let mut safe = Vec::new();
+    grants::redacted(&raw[..], &redactor).read_to_end(&mut safe).unwrap();
+    assert_eq!(&safe[LOG_RECORD_BYTES - 3..], b"[redacted:API_KEY] [redacted:MULTI]");
 }
 
 #[test]
@@ -585,24 +702,31 @@ fn found(path: &Path) -> Bad {
 fn an_expired_up_reports_only_waves_it_did_not_publish() {
     // The call's Cancel makes its deadline pass immediately at a chosen point.
     // A supervisor that never acknowledges lets us test both sides of the rename.
-    for point in ["before_wave", "start_staged", "apply_poll"] {
+    for (point, grant) in ["before_wave", "start_staged", "apply_poll"].into_iter().flat_map(|p| [(p, false), (p, true)]) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let ctx = crate::project::Ctx {
             root: root.join("app"), state: root.join("state"), cache: root.join("cache"), data: root.join("data"),
         };
         fs::create_dir(&ctx.root).unwrap();
-        fs::write(ctx.root.join("stack.toml"), "\
+        let keys = if grant {
+            crate::secrets::store::set(&ctx.state, &ctx.root, "API_KEY", "fake-web-secret".into()).unwrap();
+            "secrets = ['API_KEY']"
+        } else {
+            ""
+        };
+        fs::write(ctx.root.join("stack.toml"), format!("\
 [services.api]
 run = 'true'
 depends_on = ['web']
 [services.web]
+{keys}
 setup = 'touch setup-ran'
 run = 'true'
 [services.worker]
 run = 'true'
 depends_on = ['api']
-").unwrap();
+")).unwrap();
         ctx.compile(crate::source::Mode::UseLock, false).unwrap();
         let supervisor = child(true);
         let (mut spec, state) = record(ctx.root.to_str().unwrap(), "test", None, Proc::observe(supervisor.id()), 3);
@@ -630,6 +754,7 @@ depends_on = ['api']
                 assert_eq!(new.revision, 4);
                 assert_eq!(new.services["web"].start_seq, 2);
                 assert!(new.services["web"].want);
+                assert_eq!(new.services["web"].secret_socket.as_ref().is_some_and(|socket| socket.exists()), grant);
                 assert_eq!(read_spec(&target).unwrap().unwrap().revision, 3);
             }
             cancel.cancel();
@@ -648,6 +773,9 @@ depends_on = ['api']
             let sent = read_spec(&path).unwrap().unwrap();
             assert_eq!(sent.revision, 4);
             assert_eq!(sent.services["web"].start_seq, 2);
+            let socket = &sent.services["web"].secret_socket;
+            assert_eq!(socket.is_some(), grant);
+            assert!(!socket.as_ref().is_some_and(|p| p.exists()));
         } else {
             assert!(fs::read(spec_path(&path)).unwrap() == original, "{point}: the stored spec changed");
         }
@@ -1133,6 +1261,8 @@ fn a_service_holds_its_store_leases_until_it_is_reaped_and_starts_without_none()
         retries: 0,
         want: true,
         start_seq: 1,
+        secrets: Vec::new(),
+        secret_socket: None,
         store_leases: leases,
     };
     let logs = tmp.path().join("sup");

@@ -466,7 +466,7 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>) -> Result<Value> {
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
     let prepare = prepare(args, args["install"] == true)?;
     captured(args, ctx, || {
-        prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true }).map(|mut plan| {
+        prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
             plan.dir = here;
             plan
         })

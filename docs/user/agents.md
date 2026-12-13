@@ -436,12 +436,16 @@ refused, not split. `null` counts as omitted.
 `--purge`. `stack_up` takes `labels` (an object of strings, like `--label K=V`). `stack_ps` takes `no_size`, `project` (`dir`'s project), `state`, `labels` and `worktrees`, like the CLI's `--no-size`, `--project`, `--state`, `--label` and `--worktrees`. `stack_status`, `stack_logs` and `stack_down` take `project` (every checkout of `dir`'s project) and `labels`, and `stack_status` also `all`: a [fleet selection](commands.md#fleet-selections), which needs no `dir` unless `project` is set. `stack_mv` takes `from` and `to`: absolute paths, or paths relative to
 `dir` when it is given.
 
-`stack_exec` takes `secrets: ["KEY"]` to grant named fnox secrets to one command. A name that
-is not an upper-case variable name is `invalid_secret`, as `--secret` reports it on the CLI. `stack_run`
-grants the task's declared `secrets`, and requires the services its `services` list declares
-(every service when it is omitted, none for `[]`); it takes no `require` of its own. Granted values show up as `[redacted:KEY]` in captured
-output. A grant controls what Stack injects. It does not limit what the command can read on
-its own. See [secrets](secrets.md).
+`stack_run` grants the task's declared `secrets` and requires the services in its `services`
+list (every service when omitted, none for `[]`). It takes no `require` or extra secrets.
+`stack_up` can also start services with their own declared grants. Both use the built-in
+store first, then a pinned fnox for missing names.
+
+`stack_exec` takes `secrets: ["KEY"]` for fnox keys only. A malformed name is
+`invalid_secret`. If any requested key is in the built-in store, the whole ad-hoc grant
+fails with `secret_unsupported`. There is no MCP tool to manage the store. Stack redacts
+literal granted values in captured output and service logs. A process running as you
+can still read the plaintext file directly. See [secrets](secrets.md).
 
 See [what Stack guarantees](guarantees.md) for how services are verified and cleaned up.
 

@@ -82,6 +82,10 @@ Run Stack from anywhere inside a checkout; it finds the nearest `stack.toml`. `s
 loads the stack's environment into your shell or direnv, and `stack completions <shell>` prints
 shell completions.
 
+`stack secrets import .env` makes keys available across linked worktrees without copying
+the file. [Grant names](https://github.com/usharma123/stack/blob/main/docs/user/secrets.md)
+to individual tasks and services. The store is a private plaintext file outside the checkout.
+
 ## Documentation
 
 Full docs live in [docs/](https://github.com/usharma123/stack/tree/main/docs).

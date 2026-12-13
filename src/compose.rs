@@ -61,6 +61,7 @@ pub struct LoadedBundle {
 
 impl LoadedBundle {
     pub fn new(mut manifest: BundleManifest, dir: PathBuf) -> Result<Self> {
+        crate::secrets::validate_bundle_names(&manifest)?;
         let origin = format!("bundle:{}", manifest.bundle.name);
         let dir_str = dir.to_string_lossy().to_string();
         let expand = |s: &mut String| *s = s.replace(BUNDLE_DIR_VAR, &dir_str);
@@ -242,7 +243,7 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
     validate_tool_options(&out)?;
-    crate::secrets::validate_tasks(&out)?;
+    crate::secrets::validate_declarations(&out)?;
     Ok(out)
 }
 
@@ -442,6 +443,28 @@ mod tests {
         symlink(&outside, bundle.join("out")).unwrap();
         symlink("tools", bundle.join("alias")).unwrap();
         (root, bundle, outside)
+    }
+
+    #[test]
+    fn bundle_grant_names_are_checked_before_expansion_publication_or_overrides() {
+        let (_root, bundle, _) = layout();
+        for kind in ["services", "tasks"] {
+            for key in ["TRICK\u{1b}[1mbold", "KEY\nNEXT", "API_KEY=fake-value", "bad-name", "PGPASSWORD", "PATH", "STACK_DATA_DIR"] {
+                let mut parsed = manifest(&[]);
+                let body = format!("[{kind}.app]\nrun = 'true'\nsecrets = [{}]\n", serde_json::to_string(key).unwrap());
+                let layer = toml::from_str::<ProjectManifest>(&body).unwrap();
+                parsed.services = layer.services;
+                parsed.tasks = layer.tasks;
+                let e = LoadedBundle::new(parsed, bundle.clone()).err().expect("unsafe secret name");
+                assert_eq!(e.code, "invalid_secret");
+                assert!(!format!("{}{:?}", e.message, e.details).contains("fake-value"));
+                assert!(!e.message.chars().any(char::is_control), "{:?}", e.message);
+            }
+        }
+        let parsed = toml::from_str("[bundle]\nname = 'b'\n[services.app]\nrun = 'true'\nsecrets = ['API_KEY']\n").unwrap();
+        let loaded = LoadedBundle::new(parsed, bundle).unwrap();
+        let stack = compose(&[loaded], &ProjectManifest::default()).unwrap();
+        assert_eq!(stack.services["app"].value.secrets, ["API_KEY"]);
     }
 
     #[test]

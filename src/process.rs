@@ -411,6 +411,20 @@ impl std::fmt::Debug for Redactor {
 }
 
 impl Redactor {
+    /// A whole validated grant, with a distinct name per value. Settle the markers once
+    /// (one comparison of each pair), even for a grant of many keys.
+    pub(crate) fn granted(set: &[(String, String)]) -> Self {
+        let mut redactor = Self::default();
+        for (key, value) in set {
+            if !value.is_empty() {
+                redactor.longest = redactor.longest.max(value.len());
+                redactor.entries.push(Redacted { value: value.as_bytes().to_vec(), key: key.clone(), marker: String::new() });
+            }
+        }
+        redactor.settle();
+        redactor
+    }
+
     /// Add `value` under `key`. Empty values match nothing and are ignored. Check
     /// [`conflicts`](Self::conflicts) afterwards: a value that cannot be replaced safely makes
     /// the redactor withhold everything.
@@ -567,12 +581,12 @@ impl RedactStream<'_> {
         let longest = self.redactor.longest;
         let mut i = 0;
         while i < self.pending.len() {
-            // Every match that starts here must be decidable: either the whole value fits in
-            // what arrived, or the stream ended.
-            if !end && self.pending.len() - i < longest {
+            // Never hold a service's last log line until its next write unless the tail
+            // really could be the beginning of a split match (including a multiline one).
+            let rest = &self.pending[i..];
+            if !end && rest.len() < longest && self.redactor.entries.iter().any(|e| e.value.len() > rest.len() && e.value.starts_with(rest)) {
                 break;
             }
-            let rest = &self.pending[i..];
             let position = self.offset + i;
             for (index, entry) in self.redactor.entries.iter().enumerate() {
                 if rest.starts_with(&entry.value) {

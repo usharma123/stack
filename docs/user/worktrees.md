@@ -2,6 +2,9 @@
 
 Each Git worktree is its own checkout to Stack, with its own ports, data, identity tokens and
 session. A shared `stack.lock` keeps every worktree on the same exact versions.
+To share credentials too, use `stack secrets import .env` once and [grant names](secrets.md)
+to specific services and tasks. Linked worktrees of the same project use one plaintext
+store outside the checkout. Review the code in a worktree before running it.
 
 Stack never creates or deletes checkouts. Tools that do (worktree managers, agent sandboxes)
 should call it from their hooks. Ready-made recipes follow for [Worktrunk](#worktrunk),
@@ -37,7 +40,8 @@ the CLI, even with `-C`. Use an absolute path when invoking Stack from different
 
 Each checkout's services run under a supervisor of its own: the `stack` binary itself, started
 by the first `stack up` in a session of its own (so it outlives that command and a closed
-terminal), with no socket and nothing shared with other checkouts. It keeps its records in
+terminal). A service with secret grants gets them over a one-use local socket at launch.
+A fresh `stack up` can supply a new grant if the supervisor dies. It keeps its records in
 Stack's state directory (`$STACK_STATE_DIR/supervisors/<checkout key>/`): `spec.json` (what
 should run, written by Stack commands under the checkout's lock), `state.json` (each service's
 status, pid, process start time and process group) and `logs/<service>.log`, which

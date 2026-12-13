@@ -30,8 +30,7 @@ pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
 pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
-use crate::tool::ToolSpec;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -397,6 +396,7 @@ fn verify_some(
 ) -> Vec<Check> {
     let inherited = inherited_env();
     let bindings = Bindings::new(report);
+    let declared = secrets::declared(&report.stack);
     let check = |&(name, service): &(&String, &Service)| {
         let port = report.ports.get(name).copied();
         let status = statuses.iter().find(|d| d.name == *name);
@@ -417,7 +417,7 @@ fn verify_some(
             provider_id: status.and_then(|s| s.id.clone()),
         };
         let started = Instant::now();
-        let verified = verify_service(root, supervisor, report, name, status, env);
+        let verified = verify_service(root, supervisor, report, name, status, env, &declared);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -489,11 +489,12 @@ fn verify_service(
     name: &str,
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
+    declared: &IndexSet<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
     let service = &report.stack.services[name].value;
     let token = report.identities.get(name).map(String::as_str);
     let port = report.ports.get(name).copied();
-    let identity = verify_one_in(root, supervisor.map(|dir| (dir, name)), service, port, status, env, token)?;
+    let identity = verify_one_in(root, supervisor.map(|dir| (dir, name)), service, port, status, env, token, declared)?;
     if let Some(preset) = service.preset.as_deref().and_then(Preset::find).filter(|p| p.requires_secondary_ports()) {
         for (role, _) in preset.roles() {
             let key = format!("{name}.{role}");
@@ -516,7 +517,7 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(root, None, service, port, status, env, token)
+    verify_one_in(root, None, service, port, status, env, token, &IndexSet::new())
 }
 
 /// `own`: the checkout's supervisor directory and the service's name: a preset's client, asked when the wire cannot ask, is run from the store entry the
@@ -530,6 +531,7 @@ fn verify_one_in(
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
     token: Option<&str>,
+    declared: &IndexSet<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
     use ReasonCode as R;
     let port = port.ok_or((R::NoPort, "no port assigned; run `stack compile`".to_string()))?;
@@ -558,7 +560,7 @@ fn verify_one_in(
             return match &service.identity {
                 Some(probe) => {
                     let token = token.ok_or((R::NoToken, "no instance token assigned; run `stack compile`".to_string()))?;
-                    run_identity_probe(root, probe, env, token).map(|()| Identity::Instance).map_err(|why| {
+                    run_identity_probe(root, probe, env, token, declared, !service.secrets.is_empty()).map(|()| Identity::Instance).map_err(|why| {
                         // The one answer that is not a failure to probe.
                         let code = if why.starts_with("identity probe reached a different instance") { R::WrongInstance } else { R::ProbeFailed };
                         (code, why)
@@ -584,6 +586,13 @@ fn verify_one_in(
         "psql" => crate::wire::postgres(url, env, query),
         _ => crate::wire::redis_dir(url, env),
     };
+    let probe_error = |why: String| {
+        if service.secrets.is_empty() {
+            (R::ProbeFailed, why)
+        } else {
+            (R::ProbeFailed, format!("{bin} identity query failed (output withheld)"))
+        }
+    };
     let out = match asked {
         crate::wire::Asked::Answer(out) => out,
         crate::wire::Asked::Fallback(_) => {
@@ -591,9 +600,9 @@ fn verify_one_in(
                 Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
                 None => bin.to_string(),
             };
-            run_probe(env, &program, &args).map_err(|why| (R::ProbeFailed, why))?
+            run_probe(env, &program, &args, declared).map_err(probe_error)?
         }
-        crate::wire::Asked::Failed(why) => return Err((R::ProbeFailed, why)),
+        crate::wire::Asked::Failed(why) => return Err(probe_error(why)),
     };
     let reported = out
         .lines()
@@ -602,6 +611,8 @@ fn verify_one_in(
         .unwrap_or_default();
     if same_path(reported, expected) {
         Ok(Identity::Instance)
+    } else if !service.secrets.is_empty() {
+        Err((R::WrongInstance, format!("{var} reaches a different server (output withheld)")))
     } else {
         Err((R::WrongInstance, format!(
             "{var} reaches a different server (data dir '{reported}', expected '{expected}')"
@@ -621,10 +632,13 @@ fn run_identity_probe(
     probe: &crate::manifest::IdentityProbe,
     env: &IndexMap<String, String>,
     token: &str,
+    declared: &IndexSet<&str>,
+    withhold_output: bool,
 ) -> std::result::Result<(), String> {
     let timeout = Duration::from_secs(probe.timeout_secs());
     let mut command = Command::new("sh");
     command.args(["-c", &probe.command]).current_dir(root);
+    omit_declared(&mut command, declared);
     command.envs(env.iter().filter(|(k, _)| !k.starts_with("STACK_IDENTITY_")));
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|k| k.starts_with("STACK_IDENTITY_")) {
@@ -639,6 +653,11 @@ fn run_identity_probe(
     if out.exit_code != Some(0) {
         let err = out.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
         let code = out.exit_code.map_or("a signal".to_string(), |c| c.to_string());
+        // An endpoint can return its own credentials. Probes do not receive the grant
+        // or its redactor, and the running service may still have an older value.
+        if withhold_output {
+            return Err(format!("identity probe exited with {code} (output withheld)"));
+        }
         return Err(format!("identity probe exited with {code}: {}", truncate(err, 200)));
     }
     if out.stdout_truncated {
@@ -647,6 +666,7 @@ fn run_identity_probe(
     match out.stdout.trim() {
         "" => Err("identity probe printed no identity".into()),
         reported if reported == token => Ok(()),
+        _ if withhold_output => Err("identity probe reached a different instance (output withheld)".into()),
         reported => Err(format!(
             "identity probe reached a different instance (reported '{}')",
             truncate(reported, 80)
@@ -681,6 +701,14 @@ fn own_program(dir: &Path, service: &str, program: &str) -> std::result::Result<
     Ok(file)
 }
 
+/// A setup or probe must not accidentally inherit a grant from the launching shell.
+/// The native environment is applied on top, just as it is for the service spec.
+fn omit_declared(command: &mut Command, declared: &IndexSet<&str>) {
+    for key in declared {
+        command.env_remove(key);
+    }
+}
+
 /// Bytes of client output kept. The probes print one short line; more is not an answer.
 const PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 
@@ -691,10 +719,12 @@ fn run_probe(
     env: &IndexMap<String, String>,
     bin: &str,
     args: &[&str],
+    declared: &IndexSet<&str>,
 ) -> std::result::Result<String, String> {
     let path = which_in(env.get("PATH").map(String::as_str), bin)
         .ok_or_else(|| format!("{bin} not found on the stack's PATH"))?;
     let mut command = Command::new(path);
+    omit_declared(&mut command, declared);
     command.args(args).envs(env).env("PGCONNECT_TIMEOUT", "3");
     let out = crate::process::capture(&mut command, PROBE_TIMEOUT, PROBE_OUTPUT_LIMIT)
         .map_err(|e| format!("cannot run {bin}: {e}"))?;
@@ -963,7 +993,11 @@ fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
 /// store entry left on a service's final PATH, including tools from the project.
 fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
-    let base: IndexMap<String, String> = inherited_env().into_iter().filter(|(k, _)| !k.starts_with("STACK_")).collect();
+    // The base environment is recorded in spec.json. Even if the invoking shell exported
+    // a declared key, never persist it here or pass it on to a different service or probe.
+    let declared = secrets::declared(&report.stack);
+    let base: IndexMap<String, String> = inherited_env().into_iter()
+        .filter(|(k, _)| !k.starts_with("STACK_") && !declared.contains(k.as_str())).collect();
     let mut specs = IndexMap::new();
     for (name, entry) in &report.stack.services {
         let service = &entry.value;
@@ -1014,7 +1048,10 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
         let store_leases = tools.leases_on(service_env.get("PATH").map_or("", String::as_str));
         specs.insert(
             name.clone(),
-            supervisor::ServiceSpec { argv, env: service_env, cwd: ctx.root.clone(), port, ready, stop_signal, data_dir, retries: 0, want: false, start_seq: 0, store_leases },
+            supervisor::ServiceSpec {
+                argv, env: service_env, cwd: ctx.root.clone(), port, ready, stop_signal, data_dir, retries: 0, want: false, start_seq: 0, store_leases,
+                secrets: service.secrets.clone(), secret_socket: None,
+            },
         );
     }
     Ok(specs)
@@ -1406,7 +1443,15 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         Ok(seed) => seed,
         Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
     };
+    // Resolve the replacement before stopping the previous generation or touching its
+    // data. For a repeat of the same generation only services that need a start get a
+    // fresh grant, below. A kept process continues with its original environment.
+    let mut replacement = None;
     if restart || unrecorded {
+        if let Some(tools) = &services {
+            replacement = Some(service_grants(ctx, &report, report.stack.services.keys(), tools)
+                .map_err(|e| steps.clone().fail("start", e, false))?);
+        }
         match down_locked(ctx) {
             Err(e) => return Err(steps.fail("stop_previous", e, true)),
             // A fresh checkout still needs the stray check, but nothing was stopped.
@@ -1554,6 +1599,11 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         let running = |name: &String| before.iter().any(|d| d.name == *name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive));
         let starting: Vec<String> = names.iter().filter(|n| !running(n)).cloned().collect();
         let stale: Vec<String> = dependents_of(&report.stack.services, &starting).into_iter().filter(|n| running(n)).collect();
+        let grants = match replacement {
+            Some(grants) => grants,
+            None => service_grants(ctx, &report, starting.iter().chain(&stale), &tools)
+                .map_err(|e| steps.clone().fail("start", e, false))?,
+        };
         if !stale.is_empty() {
             match stop_and_wait(ctx, &stale, previous.as_ref()) {
                 Ok(()) => steps.ok("stop_dependents", json!(stale)),
@@ -1576,7 +1626,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             && previous.as_ref().is_some_and(|p| p.provider == provider)
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
         steps.begin("start");
-        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools) };
+        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants) };
         if let Err(start_error) = started {
             let observed = record_after_failed_start(ctx, &report);
             if let Err(error) = observed {
@@ -1688,26 +1738,28 @@ fn same_instance(previous: &Session, new: &Session) -> bool {
 ///
 /// `env` is the environment the checks were verified with, so the provider is not asked again.
 fn encoding_warnings(report: &Report, env: &IndexMap<String, String>, checks: &[Check]) -> Vec<String> {
+    let declared = secrets::declared(&report.stack);
     checks
         .iter()
         .filter(|c| c.ready && report.stack.services.get(&c.service).is_some_and(|s| s.value.preset.as_deref() == Some("postgres")))
-        .filter_map(|check| encoding_warning(env, check))
+        .filter_map(|check| encoding_warning(env, check, &declared, !report.stack.services[&check.service].value.secrets.is_empty()))
         .collect()
 }
 
 /// [`encoding_warnings`] for one verified Postgres, asked over the app's `DATABASE_URL`.
-fn encoding_warning(env: &IndexMap<String, String>, check: &Check) -> Option<String> {
+fn encoding_warning(env: &IndexMap<String, String>, check: &Check, declared: &IndexSet<&str>, withhold_output: bool) -> Option<String> {
     let url = env.get("DATABASE_URL")?;
     let query = "show server_encoding";
     let encoding = match crate::wire::postgres(url, env, query) {
         crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query]).ok()?,
+        crate::wire::Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query], declared).ok()?,
         crate::wire::Asked::Failed(_) => return None,
     };
     let encoding = encoding.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     if encoding == "UTF8" {
         return None;
     }
+    let encoding = if withhold_output { "[output withheld]" } else { encoding };
     let dir = check.data_dir.as_deref().unwrap_or("its data directory");
     Some(format!(
         "{}: the cluster in {dir} uses encoding {encoding}, so text is not checked as UTF-8 and clients such as psycopg return bytes; \
@@ -1848,13 +1900,44 @@ fn bind_data(ctx: &Ctx, checks: &[Check]) {
     let _ = crate::datadirs::bind_all(&ctx.state, &dirs, &token);
 }
 
+/// Resolve all requested services before starting a wave or stopping anything for a restart.
+/// No value is inserted in the shared environment, supervisor spec, setup or probe environment.
+fn service_grants<'a>(
+    ctx: &Ctx, report: &Report, names: impl IntoIterator<Item = &'a String>, tools: &native::ServiceEnv,
+) -> Result<IndexMap<String, secrets::Resolved>> {
+    let mut grants = IndexMap::new();
+    let mut stored = None;
+    for name in names {
+        let service = &report.stack.services[name].value;
+        if service.secrets.is_empty() {
+            continue;
+        }
+        if stored.is_none() {
+            stored = Some(secrets::store::Store::new(&ctx.state, &ctx.root)?.read()?.unwrap_or_default());
+        }
+        let protected = |key: &str| {
+            secrets::protected(key, &report.stack).is_some() || key == "PORT" || tools.env.contains_key(key)
+                || crate::runtime::preset::preset_env(service.preset.as_deref()).iter().any(|(var, _)| *var == key)
+        };
+        let grant = Grant { keys: service.secrets.clone(), captured: true, refuse_store: false };
+        let fnox = || fnox_request(ctx, report, &tools.env, &[], tools.tool_bins(secrets::FNOX));
+        let resolved = secrets::resolve(stored.as_ref(), &grant, fnox, protected)
+            .map_err(|e| StackError { message: format!("service '{name}': {}", e.message), ..e })?;
+        grants.insert(name.clone(), resolved);
+    }
+    Ok(grants)
+}
+
 /// Start `names` in the order [`dependency_waves`] gives: each wave of services is started
 /// together, and waited for until it is ready, before the next, so a service starts only once
 /// the services it `depends_on` run. A stack without dependencies among `names` is one wave.
 ///
 /// A signal stack passed on to a setup (see [`cancelled`]) ends it there: no later setup runs
 /// and nothing more is started, however the setup itself exited.
-fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv) -> Result<()> {
+fn start_in_order(
+    ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv,
+    mut grants: IndexMap<String, secrets::Resolved>,
+) -> Result<()> {
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
     for (i, wave) in waves.iter().enumerate() {
@@ -1877,7 +1960,8 @@ fn start_in_order(ctx: &Ctx, report: &Report, names: &[String], tools: &mut nati
         let specs = service_specs(ctx, report, tools).map_err(unpublished)?;
         let mut timings = Timings::new("start");
         let dir = supervisor_dir(ctx);
-        let request = supervisor::publish_start(&dir, &ctx.root, &specs, wave).map_err(unpublished)?;
+        let starting = wave.iter().filter_map(|name| grants.shift_remove(name).map(|grant| (name.clone(), grant))).collect();
+        let request = supervisor::publish_start(&dir, &ctx.root, specs, wave, starting).map_err(unpublished)?;
         supervisor::apply_published(request).map_err(later)?;
         timings.mark("spawn");
         // What depends on this wave starts only once Stack verified it and its declared
@@ -2027,6 +2111,7 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
     for (name, setup) in wanted {
         let mut sh = Command::new("sh");
         sh.args(["-c", setup]).current_dir(&ctx.root);
+        omit_declared(&mut sh, &secrets::declared(&report.stack));
         sh.envs(env);
         if let Some(port) = report.ports.get(name) {
             sh.env("PORT", port.to_string());
@@ -2097,11 +2182,12 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String
     }
     let statuses = listing(ctx, report);
     let mut unready = Vec::new();
+    let declared = secrets::declared(&report.stack);
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
         let own = native_supervisor(ctx);
-        let reason = match (verify_service(&ctx.root, own.as_deref(), report, name, status, env), &entry.value.ready_cmd) {
+        let reason = match (verify_service(&ctx.root, own.as_deref(), report, name, status, env, &declared), &entry.value.ready_cmd) {
             (Err((_, reason)), _) => Some((reason, None)),
             // A declared ready_cmd runs once, kept with what it answered when it fails. One that
             // cannot be run says nothing of readiness, so it does not pass either.
@@ -2227,6 +2313,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
     let mut sh = Command::new("sh");
     sh.args(["-c", command]).current_dir(&ctx.root);
+    omit_declared(&mut sh, &secrets::declared(&report.stack));
     sh.envs(env);
     if let Some(port) = report.ports.get(name) {
         sh.env("PORT", port.to_string());
@@ -2366,6 +2453,13 @@ fn check_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
     };
     if !out.timed_out && out.exit_code == Some(0) {
         return Ok(());
+    }
+    if !report.stack.services[name].value.secrets.is_empty() {
+        // The response could contain the service's original (since rotated) credentials.
+        return Err(json!({
+            "service": name, "ready_cmd": command, "exit_code": out.exit_code,
+            "timed_out": out.timed_out, "output_withheld": true,
+        }));
     }
     let tail = |text: &str| -> String {
         let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
@@ -2636,6 +2730,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     if let Err(e) = prerequisites_ready(ctx, &report, &tools.env, &names, &names) {
         return Err(steps.fail("dependencies", e, false));
     }
+    let grants = service_grants(ctx, &report, &names, &tools).map_err(preflight)?;
     // Confirm the old processes are gone before starting new ones on the same ports.
     steps.begin("stop");
     if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
@@ -2659,7 +2754,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
     save(ctx, &session).map_err(|e| steps.clone().fail("record_launch", e, true))?;
     steps.begin("start");
-    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools) {
+    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants) {
         let observed = record_after_failed_start(ctx, &report);
         if let Err(error) = observed {
             return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
@@ -2775,7 +2870,9 @@ pub fn with_stopped(
         stopping.extend(dependents);
         let preflight = |e| steps.clone().fail("stop", e, false);
         releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
-        resume = Some(releases.service_env().map_err(preflight)?);
+        let tools = releases.service_env().map_err(preflight)?;
+        let grants = service_grants(ctx, &report, &stopping, &tools).map_err(preflight)?;
+        resume = Some((tools, grants));
         steps.begin("stop");
         if let Err(e) = stop_and_wait(ctx, &stopping, session.as_ref()) {
             return Err(steps.fail("stop", e, true));
@@ -2831,8 +2928,8 @@ pub fn with_stopped(
             let _ = save(ctx, &session);
         }
     }
-    if let (Some(mut session), Some(mut tools)) = (session, resume) {
-        // A large copy (including a failed one) can spend the whole snapshot budget.
+    if let (Some(mut session), Some((mut tools, grants))) = (session, resume) {
+    // A large copy (including a failed one) can spend the whole snapshot budget.
         // Restart and verify what we stopped on a fresh budget, still subject to cancellation.
         let _restart_deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
         let started_at = now_ms();
@@ -2847,7 +2944,7 @@ pub fn with_stopped(
         let restarted = save(ctx, &session)
             .map_err(|e| ("record_launch", e))
             .and_then(|()| {
-                start_in_order(ctx, &report, &stopping, &mut tools).map_err(|e| {
+                start_in_order(ctx, &report, &stopping, &mut tools, grants).map_err(|e| {
                     let _ = record_after_failed_start(ctx, &report);
                     ("start", with_readiness_unless_cancelled(ctx, &report, &stopping, e))
                 })
@@ -4377,7 +4474,7 @@ pub fn plan_exec(ctx: &Ctx, cmd: &[String], require: &Require) -> Result<ExecPla
     plan_exec_with(ctx, cmd, require, &Grant::default())
 }
 
-/// [`plan_exec`], resolving `grant`'s secrets through the stack's pinned fnox once services
+/// [`plan_exec`], resolving `grant`'s secrets once services
 /// are verified and endpoints withheld. The names are checked before any provider call.
 pub fn plan_exec_with(ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
     Prepare::default().exec(ctx, cmd, require, grant)
@@ -4506,7 +4603,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
             task_program = Some(command.program);
             task_args = command.args;
             task_script = command.script;
-            task_grant = Grant { keys: task.value.secrets.clone(), captured };
+            task_grant = Grant { keys: task.value.secrets.clone(), captured, refuse_store: false };
             task_require = match &task.value.services {
                 None => Require::All,
                 Some(services) if services.is_empty() => Require::Nothing,
@@ -4590,6 +4687,13 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         }
         for (key, value) in &resolved.set {
             env.insert(key.clone(), value.clone());
+        }
+    }
+    // A value exported under another task or service's declared name must not
+    // circumvent the grant. Preserve the native environment and this command's grant.
+    for key in secrets::declared(&report.stack) {
+        if inherited.contains_key(key) && !env.contains_key(key) && !removed.iter().any(|k| k == key) {
+            removed.push(key.to_owned());
         }
     }
     let (program, args) = match &task_program {
@@ -4733,8 +4837,7 @@ fn refused_as_root(euid: u32, services: &IndexMap<String, Entry<Service>>) -> Re
         .with_detail(json!({ "services": refusing, "euid": 0 })))
 }
 
-/// Install a task's `missing` pins before it starts, holding the project lock its plan holds.
-/// The grant's values from the fnox release stack.lock pins, validated against everything this
+/// The grant's values from the store and pinned fnox, validated against everything this
 /// command's environment sets or withholds: compile-time protected names, every service's
 /// withheld variables, every variable the provider set, and every variable removed.
 fn resolve_secrets(
@@ -4746,6 +4849,26 @@ fn resolve_secrets(
     grant: &Grant,
     store_bins: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Result<secrets::Resolved> {
+    let stored = secrets::store::Store::new(&ctx.state, &ctx.root)?.read()?;
+    let fnox = || fnox_request(ctx, report, env, removed, store_bins.get(secrets::FNOX).map(Vec::as_slice));
+    let protected = |key: &str| {
+        secrets::protected(key, &report.stack).is_some()
+            || env.contains_key(key)
+            || removed.iter().any(|r| r == key)
+            || checks.iter().any(|c| c.withheld.iter().any(|w| w == key))
+    };
+    secrets::resolve(stored.as_ref(), grant, fnox, protected)
+}
+
+/// Only called for the part of a grant not already satisfied by the built-in store.
+fn fnox_request<'a>(
+    ctx: &'a Ctx,
+    report: &Report,
+    env: &'a IndexMap<String, String>,
+    removed: &'a [String],
+    bins: Option<&[PathBuf]>,
+) -> Result<Option<secrets::Request<'a>>> {
+    let Some(entry) = report.stack.tools.get(secrets::FNOX) else { return Ok(None) };
     let resolved = report
         .versions
         .iter()
@@ -4756,14 +4879,14 @@ fn resolve_secrets(
                 .hint("run `stack compile`")
                 .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
         })?;
-    let spec = report.stack.tools.get(secrets::FNOX).map(|e| e.value.at(resolved.as_str())).unwrap_or_else(|| ToolSpec::new(resolved));
+    let spec = entry.value.at(&resolved);
     // fnox is the executable in its leased store entry: run by that path, found without asking
     // anything and without the command's PATH.
     let resolved = spec.version.clone();
     let exe = {
         // Absolute: the data directory is (see `runtime::data_dir`), and fnox runs in the
         // project root.
-        let in_entry = store_bins.get(secrets::FNOX).map(|bins| secrets::in_entry(bins));
+        let in_entry = bins.map(secrets::in_entry);
         match in_entry {
             Some(Some(exe)) => exe,
             Some(None) => {
@@ -4778,14 +4901,7 @@ fn resolve_secrets(
             }
         }
     };
-    let request = secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, exe };
-    let protected = |key: &str| {
-        secrets::protected(key, &report.stack).is_some()
-            || env.contains_key(key)
-            || removed.iter().any(|r| r == key)
-            || checks.iter().any(|c| c.withheld.iter().any(|w| w == key))
-    };
-    secrets::resolve(&request, grant, protected)
+    Ok(Some(secrets::Request { root: &ctx.root, cache: &ctx.cache, pin: spec, env, removed, exe }))
 }
 
 /// Renew this project's session lease, setting its TTL to `ttl_secs` when given (giving a

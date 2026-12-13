@@ -3,7 +3,7 @@
 //!
 //! It is the `stack` binary re-executed as `stack __supervise <dir>`, detached in a session of
 //! its own, so it outlives the command that started it and no terminal signal reaches it.
-//! Everything it knows is in `<dir>` (under Stack's state directory, keyed by the checkout's
+//! Its persistent state is in `<dir>` (under Stack's state directory, keyed by the checkout's
 //! path, see [`dir`]):
 //!
 //! - `spec.json`, what should run: each service's command, environment, port, readiness check
@@ -27,7 +27,8 @@
 //! A command changes `spec.json` and sends the supervisor `SIGHUP` (bound to the pid and start
 //! time `state.json` records), or starts one when none runs, then waits until `state.json` says
 //! the revision was applied. Nothing is shared between checkouts: no machine-wide daemon, no
-//! socket, no lock another worktree takes.
+//! persistent socket, no lock another worktree takes. Service grants arrive on one-use
+//! private sockets during launch. Only their names and socket addresses enter the spec.
 //!
 //! Each service runs in a session and process group of its own, with its output on a pipe the
 //! supervisor drains. Stopping signals the whole group (`SIGINT`, Postgres's fast shutdown, for
@@ -37,6 +38,8 @@
 //! When the supervisor itself is killed, its services keep running (on Linux the main process of
 //! each gets its stop signal from the kernel, `PR_SET_PDEATHSIG`); the next command finds them
 //! in `state.json` by pid, start time and group, and stops them before anything else.
+
+mod grants;
 
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo;
@@ -115,7 +118,10 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
 /// change older readers would misread: an added field with a default is not one (every reader
 /// ignores unknown fields), unless ignoring it would do harm, as with [`LEASES_SCHEMA_VERSION`].
 /// Each record is written with the lowest version that reads it right ([`Versioned`]).
-pub const SCHEMA_VERSION: u64 = PROBE_GROUPS_SCHEMA_VERSION;
+pub const SCHEMA_VERSION: u64 = GRANTS_SCHEMA_VERSION;
+
+/// A version 3 supervisor checks probe groups but would launch a service without its grant.
+const GRANTS_SCHEMA_VERSION: u64 = 4;
 
 /// Stack 0.2.0 would ignore unresolved probe groups and overwrite the record
 /// with a confirmed shutdown. Require a new reader until the recheck succeeds.
@@ -123,7 +129,7 @@ const PROBE_GROUPS_SCHEMA_VERSION: u64 = 3;
 
 /// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
 /// supervisor of version 1 would ignore them and run the services unleased, so it must refuse
-/// the spec (and never acknowledge it) instead. Specs without leases stay at version 1.
+/// the spec (and never acknowledge it) instead. Specs without leases or grants stay at 1.
 const LEASES_SCHEMA_VERSION: u64 = 2;
 
 /// The `schema_version` a record is written with.
@@ -141,7 +147,9 @@ impl Versioned for State {
 
 impl Versioned for Spec {
     fn schema_version(&self) -> u64 {
-        if self.services.values().any(|s| !s.store_leases.is_empty()) {
+        if self.services.values().any(|s| !s.secrets.is_empty()) {
+            GRANTS_SCHEMA_VERSION
+        } else if self.services.values().any(|s| !s.store_leases.is_empty()) {
             LEASES_SCHEMA_VERSION
         } else {
             1
@@ -238,8 +246,13 @@ pub struct Spec {
 pub struct ServiceSpec {
     /// Program and arguments, run directly (a `run` command is `sh -c <run>`).
     pub argv: Vec<String>,
-    /// The whole environment: nothing else is inherited.
+    /// The non-secret environment. The supervisor inherits nothing else.
     pub env: IndexMap<String, String>,
+    /// Names only. A service declaring any must receive a matching grant at spawn time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) secret_socket: Option<PathBuf>,
     pub cwd: PathBuf,
     pub port: u16,
     pub ready: Ready,
@@ -755,7 +768,7 @@ fn spawn(dir: &Path) -> Result<()> {
 /// an acknowledgment can only come from a supervisor that read this request. A spec or state
 /// that exists but cannot be read is an error, never a fresh start.
 pub fn apply(dir: &Path, change: impl FnOnce(&mut Spec)) -> Result<State> {
-    apply_published(publish(dir, false, change)?)
+    apply_published(publish(dir, false, grants::Delivery::default(), change)?)
 }
 
 /// The supervisor can act on a new revision as soon as the rename succeeds, even before
@@ -765,9 +778,10 @@ pub(crate) struct Published<'a> {
     dir: &'a Path,
     spec: Spec,
     state: State,
+    delivery: grants::Delivery,
 }
 
-fn publish(dir: &Path, start: bool, change: impl FnOnce(&mut Spec)) -> Result<Published<'_>> {
+fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnOnce(&mut Spec)) -> Result<Published<'_>> {
     let mut spec = read_spec(dir)?.unwrap_or_default();
     let state = read_state(dir)?.unwrap_or_default();
     change(&mut spec);
@@ -783,11 +797,11 @@ fn publish(dir: &Path, start: bool, change: impl FnOnce(&mut Spec)) -> Result<Pu
         }
     }
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
-    Ok(Published { dir, spec, state })
+    Ok(Published { dir, spec, state, delivery })
 }
 
 /// Wake or start the supervisor and wait for the published revision.
-pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> Result<State> {
+pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Published<'_>) -> Result<State> {
     let mut spawned_at = None;
     if !signal_supervisor(&state, libc::SIGHUP) {
         let left = recover(dir, &state, spec.token.as_deref());
@@ -808,6 +822,7 @@ pub(crate) fn apply_published(Published { dir, spec, state }: Published<'_>) -> 
     let mut pause = Duration::from_millis(1);
     loop {
         seam("apply_poll");
+        delivery.send_ready()?;
         // A state that exists but cannot be read (damaged, a newer Stack's, not a file) says
         // nothing of what runs: never a dead supervisor to replace, nor one to settle.
         let now = read_state(dir)?.unwrap_or_default();
@@ -889,12 +904,17 @@ fn replace_state(dir: &Path, state: &State) -> Result<()> {
 /// Make `specs` the services' definitions and run `names` (others keep running, or not, as they
 /// were). Returns once the supervisor spawned them.
 pub fn start(dir: &Path, project: &Path, specs: &IndexMap<String, ServiceSpec>, names: &[String]) -> Result<State> {
-    apply_published(publish_start(dir, project, specs, names)?)
+    apply_published(publish_start(dir, project, specs.clone(), names, IndexMap::new())?)
 }
 
-/// The publication half of [`start`], for callers that report which starts were requested.
-pub(crate) fn publish_start<'a>(dir: &'a Path, project: &Path, specs: &IndexMap<String, ServiceSpec>, names: &[String]) -> Result<Published<'a>> {
-    publish(dir, true, |spec| {
+/// Prepare one-use grant sockets before publishing. Keep them alive through the wait
+/// for this revision. An unpublished request drops its sockets without starting a wave.
+pub(crate) fn publish_start<'a>(
+    dir: &'a Path, project: &Path, mut specs: IndexMap<String, ServiceSpec>, names: &[String],
+    grants: IndexMap<String, crate::secrets::Resolved>,
+) -> Result<Published<'a>> {
+    let delivery = grants::Delivery::prepare(&mut specs, grants)?;
+    publish(dir, true, delivery, |spec| {
         spec.shutdown = false;
         spec.project = Some(project.to_path_buf());
         // Started for the checkout at `project`, which adopts the record (see
@@ -902,12 +922,11 @@ pub(crate) fn publish_start<'a>(dir: &'a Path, project: &Path, specs: &IndexMap<
         spec.project_at = crate::checkout::Recorded::adopted(project, &spec.project_at);
         spec.token = specs.values().find_map(|s| s.env.get(crate::checkout::TOKEN_VAR).cloned()).or(spec.token.take());
         let previous = std::mem::take(&mut spec.services);
-        for (name, def) in specs {
-            let mut def = def.clone();
-            let before = previous.get(name);
-            def.want = names.contains(name) || before.is_some_and(|p| p.want);
-            def.start_seq = before.map_or(0, |p| p.start_seq) + u64::from(names.contains(name));
-            spec.services.insert(name.clone(), def);
+        for (name, mut def) in specs {
+            let before = previous.get(&name);
+            def.want = names.contains(&name) || before.is_some_and(|p| p.want);
+            def.start_seq = before.map_or(0, |p| p.start_seq) + u64::from(names.contains(&name));
+            spec.services.insert(name, def);
         }
     })
 }
@@ -2610,6 +2629,8 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer);
+    // Resolve only into this command, never into the reusable spec or the probe environment.
+    let redactor = grants::receive(s, &mut command)?;
     // SAFETY: child_setup makes only async-signal-safe calls.
     unsafe { command.pre_exec(move || child_setup(stop_signal, parent)) };
     let child = command.spawn()?;
@@ -2621,7 +2642,13 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender) -> std::io::Result
     let process = Proc::observe(pid).unwrap_or(Proc { pid, started: 0, boot: procinfo::boot_id() });
     let _ = name;
     let (written, output) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || pump(reader, log, Some(written)));
+    std::thread::spawn(move || {
+        if redactor.is_empty() {
+            pump(reader, log, Some(written));
+        } else {
+            pump(grants::redacted(reader, &redactor), log, Some(written));
+        }
+    });
     Ok((process, output))
 }
 
@@ -2861,7 +2888,7 @@ impl LogWriters {
 /// and output that ends without a newline (the process exited mid-line) is completed with one,
 /// so the log holds only whole records. Ends when every process of the service closed its
 /// output; `written` is then told once the log holds all of it.
-fn pump(reader: fs::File, log: LogSender, written: Option<std::sync::mpsc::SyncSender<()>>) {
+fn pump(reader: impl Read, log: LogSender, written: Option<std::sync::mpsc::SyncSender<()>>) {
     let mut reader = std::io::BufReader::with_capacity(LOG_RECORD_BYTES, reader);
     let mut line = Vec::new();
     let mut dropping = false;

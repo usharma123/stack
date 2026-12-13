@@ -23,7 +23,7 @@ pub struct Check {
 
 /// Return all checks, also on failure so callers can report every issue at once.
 pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
-    let Ctx { root, cache, state, .. } = ctx;
+    let Ctx { root, state, .. } = ctx;
     let mut checks = vec![
         tool("git", "git", &["--version"], "install git; it fetches git+ bundles"),
         tool("tar", "tar", &["--version"], "install tar; it extracts git bundles"),
@@ -37,10 +37,11 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
                 checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None });
             }
             let store = store::Store::open(r.store.clone());
-            checks.extend(store_checks(r, &store));
-            if let Some(f) = crate::secrets::doctor_native(root, cache, &r.stack, r.native_lock.as_ref(), &r.host, &store) {
-                let hint = (!f.ok).then(|| f.hint.unwrap_or("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
-                checks.push(Check { name: "fnox", ok: f.ok, detail: f.detail, hint, storage: None });
+            let secrets = crate::secrets::doctor(ctx, r, &store);
+            checks.extend(store_checks(r, &store, matches!(secrets, Some(("fnox", _)))));
+            if let Some((name, f)) = secrets {
+                let hint = f.hint.or_else(|| (!f.ok && name == "fnox").then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
+                checks.push(Check { name, ok: f.ok, detail: f.detail, hint, storage: None });
             }
         }
         checks.push(match compiled {
@@ -67,12 +68,12 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
         .details(checks.iter().map(|c| serde_json::to_value(c).expect("check serializes")).collect()))
 }
 
-/// Verify each distinct entry this project uses on the host. Only the fnox tool gets its
-/// own full check before it describes secrets. A service named fnox is still checked here.
-fn store_checks(report: &Report, store: &store::Store) -> Vec<Check> {
+/// Verify every distinct entry. Only skip the fnox tool when it already got a
+/// full check for secret resolution. A service named fnox is still checked here.
+fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Vec<Check> {
     let Some(lock) = &report.native_lock else { return Vec::new() };
     let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None };
-    let tools = lock.tools.iter().filter(|p| p.name != crate::secrets::FNOX);
+    let tools = lock.tools.iter().filter(|p| !checked_fnox || p.name != crate::secrets::FNOX);
     let mut seen = HashSet::new();
     let mut checks = Vec::new();
     for pin in tools.chain(&lock.services).filter(|p| !p.is_local()) {

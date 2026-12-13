@@ -846,7 +846,7 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
 }
 
 #[test]
-fn a_task_cannot_claim_any_preset_export_as_a_secret() {
+fn a_task_or_service_cannot_claim_any_preset_export_as_a_secret() {
     let offline = Recorded::offline();
     for preset in Preset::ALL {
         // Ask the command environment for the names, including any auxiliary ports. The
@@ -855,20 +855,24 @@ fn a_task_cannot_claim_any_preset_export_as_a_secret() {
             .map(|(i, (role, _))| (format!("my-service.{role}"), 24001 + i as u16)).collect();
         let keys: Vec<_> = crate::runtime::env::service_urls("my-service", Some(preset.name()), 24000, &ports)
             .into_iter().map(|(key, _)| key).collect();
-        let c = Checkout::new(&format!(
-            "[tools]\nfnox = '1.39.0'\n[services.my-service]\npreset = '{}'\n[tasks.deploy]\nrun = 'true'\nservices = []\nsecrets = {keys:?}\n",
-            preset.name()
-        ));
-        let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
-        assert_eq!(e.code, "invalid_secret", "{preset:?}: {e:?}");
-        assert_eq!(e.details.len(), keys.len(), "{preset:?}: {e:?}");
-        for (detail, key) in e.details.iter().zip(keys) {
-            assert_eq!(detail["key"], key, "{preset:?}: {detail}");
-            assert_eq!(detail["operation"], "declare");
-            assert_eq!(detail["task"], "deploy");
-            assert!(detail["reason"].as_str().unwrap().starts_with("protected:"), "{detail}");
+        for (kind, grant) in [
+            ("task", "[tasks.deploy]\nrun = 'true'\nservices = []"),
+            ("service", "[services.deploy]\nrun = 'true'"),
+        ] {
+            let c = Checkout::new(&format!(
+                "[services.my-service]\npreset = '{}'\n{grant}\nsecrets = {keys:?}\n", preset.name()
+            ));
+            let e = c.run(Mode::UseLock, true, &offline, &linux()).unwrap_err();
+            assert_eq!(e.code, "invalid_secret", "{preset:?}: {e:?}");
+            assert_eq!(e.details.len(), keys.len(), "{preset:?}: {e:?}");
+            for (detail, key) in e.details.iter().zip(&keys) {
+                assert_eq!(detail["key"], *key, "{preset:?}: {detail}");
+                assert_eq!(detail["operation"], "declare");
+                assert_eq!(detail[kind], "deploy");
+                assert!(detail["reason"].as_str().unwrap().starts_with("protected:"), "{detail}");
+            }
+            assert!(!c.root.join(LOCK_FILE).exists());
         }
-        assert!(!c.root.join(LOCK_FILE).exists());
     }
     assert!(offline.log.borrow().is_empty());
 }

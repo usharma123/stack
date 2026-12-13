@@ -267,11 +267,11 @@ the lease is kept and `owner_unknown` says
   directory, its marker naming the checkout. A mount found during preflight keeps the whole
   directory. A mount found during deletion stops the walk. Avoid mounting over or moving
   directories during cleanup. [gc](commands.md#gc) explains what can already be gone.
-- **Secrets go only where granted.** A command receives exactly the fnox secrets it was
-  granted. Values never enter `stack.lock`, generated config, session records or logs, and
-  are redacted from output captured with `--json` or MCP. Terminal output is not redacted, and
-  a grant is not access control: the command can still call fnox itself. See
-  [secrets](secrets.md#boundary).
+- **Grants are scoped to one service, task or command.** Stack keeps the built-in values in a
+  private plaintext store outside worktrees. It never writes a grant's values to `stack.lock`,
+  generated configuration or session and supervisor records. It redacts literal matches in
+  service logs and output captured with `--json` or MCP. Uncaptured terminal output can show
+  values. See the [limits of grants](secrets.md#boundary).
 - **Failures say what happened.** `up` reports which steps finished, whether anything changed,
   and whether a retry is safe. Deadlines report `timed_out` and keep the launch record, so
   `status` and `down` still work. A signal that cancels a service's `setup` is `cancelled`,
@@ -298,9 +298,9 @@ Stack isolates checkouts from each other's mistakes, not users or processes from
   Stack on a host shared with users you do not trust.
 - **Your user is the boundary.** Stack, its supervisors, its services and `stack mcp` run as
   you, with your files and environment. The supervisor's records are readable by your user
-  alone, but any process running as you can read or change Stack's state, and can run fnox for
-  secrets that were not granted. Instance tokens and identity checks tell instances apart;
-  they are not credentials and do not authenticate anyone.
+  alone, but any process running as you can read or change Stack's state, including the secret
+  store, and run fnox for keys outside a grant. Instance tokens and identity checks distinguish
+  instances without authenticating anyone.
 - **Bundles and tasks are code you run.** A bundle's tasks, `setup` commands, identity probes
   and service commands run with your privileges. Review a bundle like any other dependency.
 - **MCP roots are not a sandbox.** An agent connected over MCP can act on every checkout Stack

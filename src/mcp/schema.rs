@@ -102,7 +102,7 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             let known: Vec<&str> = properties.keys().map(String::as_str).collect();
             let hint = match closest(key, &known) {
                 _ if name == "stack_run" && key.starts_with("secret") => {
-                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec with secrets".to_string()
+                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
                 }
                 _ if name == "stack_run" && (key.starts_with("require") || key == "services") => {
                     "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
@@ -112,11 +112,13 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             };
             return Err(usage(format!("unknown argument `{key}`")).hint(hint));
         };
-        // A malformed secret name is the same `invalid_secret` the CLI's `--secret` reports.
-        if key == "secrets" {
-            if let Some(names) = value.as_array().and_then(|items| items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()) {
-                crate::secrets::malformed(&names)?;
-            }
+        // The generic array diagnostic quotes an offending item. Don't repeat a
+        // malformed grant (for example an object containing a pasted value).
+        if key == "secrets" && !value.is_null() {
+            let names = value.as_array().and_then(|items| {
+                items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()
+            }).ok_or_else(|| usage("`secrets` must be an array of variable names".to_string()))?;
+            crate::secrets::malformed(&names)?;
         }
         if !value.is_null() {
             check_value(value, property).map_err(|why| {
@@ -319,7 +321,7 @@ fn tool_definitions() -> Vec<Value> {
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
         "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
         "require_all": { "type": "boolean", "description": "Require all services" },
-        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox secrets (redacted, not ACL)" },
+        "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox only, no built-in keys (redacted)" },
         "timeout_secs": seconds_schema(),
         "timeout": duration_schema(),
         "install": { "type": "boolean", "description": "Install missing pins" }
