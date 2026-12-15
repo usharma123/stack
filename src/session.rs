@@ -586,7 +586,12 @@ fn verify_one_in(
     let closed = || (R::PortClosed, format!("port {port} is not accepting connections"));
     let check_port = || {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, crate::process::bounded(crate::wire::PORT_TIMEOUT)).map_err(|_| closed())
+        let budget = crate::process::bounded(crate::wire::PORT_TIMEOUT);
+        // On Linux a zero timeout can still initiate a connection before returning an error.
+        if budget.is_zero() {
+            return Err(closed());
+        }
+        TcpStream::connect_timeout(&addr, budget).map_err(|_| closed())
     };
 
     let (var, bin) = match service.preset.as_deref() {
