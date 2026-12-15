@@ -127,7 +127,7 @@ restarts a running service:
 ## Snapshots
 
 ```sh
-stack snapshot save <name> [--service S]... [--force]
+stack snapshot save <name> [--service S]... [--force] [--packed]
 stack snapshot restore <name>
 stack snapshot list
 stack snapshot rm <name>
@@ -135,6 +135,14 @@ stack snapshot rm <name>
 
 The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapshot_list` and
 `stack_snapshot_rm`, and `stack_up` takes `from_snapshot`, `no_init` and `reinit`.
+
+For repeated restores on a worker without native file clones, try
+`stack snapshot save seeded --packed` or set `packed` to true in
+`stack_snapshot_save`. Restore it with the usual `stack up --from-snapshot seeded`.
+The default directory layout can use filesystem clones and works with older Stack versions.
+A packed save writes a separate image, so allow space for the staging copy and the image
+during the save. Each restore writes independent files and reports `copy`. Benchmark both
+layouts on your worker before switching.
 
 - **What is copied.** The data directories of the project's `postgres` and `redis` preset
   services (`--service` narrows it). Other services cannot be snapshotted
@@ -180,8 +188,10 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   Stack counts a file as copied only when the transfer cannot clone it. The logical size
   includes holes in sparse files. On Linux and macOS, Stack keeps holes
   where the filesystems support it, so a copy can take less space than the warning reports.
-  Otherwise it writes the holes as zeroes. On macOS copies also keep extended attributes
-  and modification times. Stack refuses a mount nested inside a data directory (see
+  Otherwise it writes the holes as zeroes. The directory layout on macOS also keeps extended
+  attributes and modification times. The packed layout preserves file contents and permission
+  bits, including sticky and setgid directories. It omits extended attributes and modification
+  times and refuses special mode bits on regular files. Stack refuses a mount nested inside a data directory (see
   above). A clone cannot cross volumes, so
   keep `$STACK_STATE_DIR` (which holds the snapshots) and the data directories on one volume;
   `stack doctor`'s `storage` check tells you whether they can clone. Files describing one run of a server (`postmaster.pid`,
@@ -240,7 +250,7 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   name never hides, or has removed, a valid generation set aside; a read or rename that fails
   is reported, with what was set aside kept. A staging directory whose owning process still
   runs is never removed.
-- **Checking the stored copy.** As it counts files and bytes, `save` records the staged
+- **Checking the stored copy.** With the default layout, `save` records the staged
   files and directories in a separate `manifest.json`. Each service's entries are sorted by
   raw relative path bytes. Paths are UTF-8 strings or, for other byte sequences, objects
   with a `hex` field. The service directory itself is `.`. Each entry records its kind, size,
@@ -248,7 +258,14 @@ The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapsh
   `meta.json` stays at format 1 and includes `manifest_digest`, the SHA-256 of the exact
   manifest bytes. `snapshot list` reads only the summary metadata.
 
-  Both `snapshot restore` and `up --from-snapshot` check the digest and the stored trees
+  A packed snapshot uses format 2. Its hashed manifest indexes the files, modes and
+  data ranges of each service in one read-only image. Zero-filled blocks can become
+  holes. Stack checks the image's device, inode, size, permissions, link count and
+  timestamps before and after extraction. The index is limited to 32 MiB and directories
+  to 128 levels. The image stays in the local store. Moving it or copying it to another
+  machine invalidates its identity. Older versions reject format 2.
+
+  Both `snapshot restore` and `up --from-snapshot` check the digest and the stored data
   before copying anything, including services that `up` would skip. A missing, changed or
   linked manifest, a mismatch in the stored data, or an unsupported format fails with
   `snapshot_invalid`. No service data is restored. Older format-1 snapshots without a

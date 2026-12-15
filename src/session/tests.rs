@@ -673,6 +673,7 @@ fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
         checked_at: 0,
         data_dir: None,
         provider_id: None,
+        server_encoding: None,
     };
     let pg = [("DATABASE_URL", "postgresql://app:***@127.0.0.1:41000/app"), ("PGHOST", "127.0.0.1"), ("PGPORT", "41000")];
     // URLs when there are any; the rest are the same address spelled for one client.
@@ -860,6 +861,7 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
         checked_at: 0,
         data_dir: Some(data_dir.into()),
         provider_id: None,
+        server_encoding: None,
     };
     // A host name: not a URL Stack asks over the wire, so psql is asked (see `wire`).
     let (_dir, mut env) = fake_client("psql", r#"test "$1" = -X && test "$4" = 'show server_encoding' && echo SQL_ASCII"#);
@@ -880,15 +882,34 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
 }
 
-/// A Postgres on a free port that reports `data_dir` for every query, to each connection
-/// (a bare TCP check included), until the test ends.
-fn wire_postgres(data_dir: &'static str) -> u16 {
+/// The returned closure stops and joins the server, counting bare TCP checks too.
+fn wire_postgres(data_dir: &'static str, encoding: &'static str) -> (u16, impl FnOnce() -> usize) {
     use std::io::{Read, Write};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for c in listener.incoming() {
-            let Ok(mut c) = c else { continue };
+    let (stop, stopped) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut connections = 0;
+        let mut stopping = false;
+        loop {
+            let mut c = match listener.accept() {
+                Ok((c, _)) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopping {
+                        return connections;
+                    }
+                    // Drain any bare port checks queued just before the caller finished.
+                    stopping = stopped.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Disconnected);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("accept: {e}"),
+            };
+            connections += 1;
+            c.set_nonblocking(false).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let msg = |kind: u8, body: &[u8]| [&[kind][..], &((body.len() + 4) as u32).to_be_bytes(), body].concat();
             let mut len = [0u8; 4];
             if c.read_exact(&mut len).is_err() {
@@ -896,19 +917,61 @@ fn wire_postgres(data_dir: &'static str) -> u16 {
             }
             let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
             let _ = c.read_exact(&mut startup);
-            let _ = c.write_all(&[msg(b'R', &[0, 0, 0, 0]), msg(b'Z', b"I")].concat());
+            let parameter = msg(b'S', format!("server_encoding\0{encoding}\0").as_bytes());
+            let _ = c.write_all(&[msg(b'R', &[0, 0, 0, 0]), parameter, msg(b'Z', b"I")].concat());
             let mut head = [0u8; 5];
             if c.read_exact(&mut head).is_err() {
                 continue;
             }
             let mut query = vec![0u8; u32::from_be_bytes(head[1..].try_into().unwrap()) as usize - 4];
             let _ = c.read_exact(&mut query);
-            let row = [&[0u8, 1][..], &(data_dir.len() as u32).to_be_bytes(), data_dir.as_bytes()].concat();
+            let value = match query.as_slice() {
+                b"select current_setting('data_directory')\0" => data_dir,
+                b"show server_encoding\0" => encoding,
+                other => panic!("unexpected query {other:?}"),
+            };
+            let row = [&[0u8, 1][..], &(value.len() as u32).to_be_bytes(), value.as_bytes()].concat();
             let column = [&[0u8, 1][..], b"current_setting\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0]].concat();
             let _ = c.write_all(&[msg(b'T', &column), msg(b'D', &row), msg(b'C', b"SELECT 1\0"), msg(b'Z', b"I")].concat());
         }
     });
-    port
+    (port, move || {
+        drop(stop);
+        server.join().unwrap()
+    })
+}
+
+#[test]
+fn postgres_verification_and_encoding_warning_share_one_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    // Compile without resolving a Postgres release. Keep ambient libpq settings out of the probe.
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nrun='true'\n").unwrap();
+    let mut report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    report.clean_env = true;
+    for (encoding, granted) in [("UTF8", false), ("SQL_ASCII", false), ("SQL_ASCII", true)] {
+        let (port, finish) = wire_postgres("/data/pg", encoding);
+        report.ports["db"] = port;
+        report.stack.services["db"].value = Service {
+            preset: Some("postgres".into()),
+            secrets: if granted { vec!["TOKEN".into()] } else { Vec::new() },
+            ..Default::default()
+        };
+        let status = DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+        let env = IndexMap::from([("DATABASE_URL".into(), format!("postgresql://postgres@127.0.0.1:{port}/postgres"))]);
+        let checks = verify_all(&ctx.root, None, &report, &env, &[status], &Timings::new("test"));
+        let warnings = encoding_warnings(&report, &env, &checks);
+        assert_eq!(finish(), 1, "{encoding}, granted={granted}");
+        assert!(checks[0].ready && checks[0].identity == Some(Identity::Instance), "{checks:?}");
+        assert!(!serde_json::to_string(&checks).unwrap().contains(encoding));
+        if encoding == "UTF8" {
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].contains("SQL_ASCII"), !granted, "{warnings:?}");
+            assert_eq!(warnings[0].contains("[output withheld]"), granted, "{warnings:?}");
+        }
+    }
 }
 
 #[test]
@@ -922,9 +985,9 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     // No psql anywhere: the answer can only come over the wire.
     let env = |port: u16| IndexMap::from([("DATABASE_URL".to_string(), format!("postgresql://postgres@127.0.0.1:{port}/postgres")), ("PATH".to_string(), "/nonexistent".to_string())]);
     let root = Path::new("/");
-    let port = wire_postgres("/data/this-checkout");
+    let (port, finish) = wire_postgres("/data/this-checkout", "UTF8");
     assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &env(port), None), Ok(Identity::Instance));
-    let other = wire_postgres("/data/another-checkout");
+    let (other, finish_other) = wire_postgres("/data/another-checkout", "UTF8");
     let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
     assert_eq!(code, ReasonCode::WrongInstance);
     assert!(why.contains("data dir '/data/another-checkout', expected '/data/this-checkout'"), "{why}");
@@ -948,6 +1011,8 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     by_name.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
     let (code, why) = verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &by_name, None).unwrap_err();
     assert_eq!((code, why.as_str()), (ReasonCode::ProbeFailed, "psql not found on the stack's PATH"));
+    finish_other();
+    finish();
 }
 
 #[cfg(unix)]
@@ -1108,4 +1173,20 @@ fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
         Err::<(), _>(busy())
     });
     assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), 1));
+}
+
+#[test]
+fn expired_readiness_never_connects_to_a_live_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status = DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+    let service = Service { preset: Some("postgres".into()), ..Default::default() };
+    let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
+    for host in ["127.0.0.1", "localhost"] {
+        let env = IndexMap::from([("DATABASE_URL".into(), format!("postgresql://postgres@{host}:{port}/postgres"))]);
+        let err = verify_one_in(Path::new("/"), None, &service, Some(port), Some(&status), &env, None, &IndexSet::new(), true, None).unwrap_err();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "unexpected connection to {host}");
+        assert_eq!(err.0, ReasonCode::PortClosed);
+    }
 }

@@ -464,6 +464,9 @@ enum SnapshotCmd {
         /// Only this service (repeatable); default every postgres and redis service
         #[arg(long = "service", value_name = "SERVICE")]
         services: Vec<String>,
+        /// Store an indexed image for repeated restores on filesystems without copy-on-write
+        #[arg(long)]
+        packed: bool,
         /// Replace a snapshot of the same name
         #[arg(long)]
         force: bool,
@@ -1168,8 +1171,9 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
         }
     };
     match action {
-        SnapshotCmd::Save { name, services, force } => {
-            snapshot::save(ctx, name, services, *force).map(|r| emit(as_json, &r, || steps(&r, "saved")))
+        SnapshotCmd::Save { name, services, force, packed } => {
+            let save = if *packed { snapshot::save_packed } else { snapshot::save };
+            save(ctx, name, services, *force).map(|r| emit(as_json, &r, || steps(&r, "saved")))
         }
         SnapshotCmd::Restore { name } => snapshot::restore(ctx, name).map(|r| emit(as_json, &r, || steps(&r, "restored"))),
         SnapshotCmd::List => snapshot::list(ctx).map(|r| {

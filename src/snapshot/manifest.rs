@@ -47,7 +47,7 @@ struct Entry {
 
 // A UTF-8 string or {"hex":"..."}. No literal file name can be mistaken for
 // the encoding of a different one, even one named "hex:ff".
-mod path {
+pub(super) mod path {
     use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Deserialize)]
@@ -77,7 +77,7 @@ mod path {
     }
 }
 
-fn with_boundary<T>(f: impl FnOnce(&dyn Boundary) -> T) -> T {
+pub(super) fn with_boundary<T>(f: impl FnOnce(&dyn Boundary) -> T) -> T {
     #[cfg(test)]
     if let Some(boundary) = super::BOUNDARY.with(|b| b.borrow().clone()) {
         return f(&*boundary);

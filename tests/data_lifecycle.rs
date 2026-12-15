@@ -529,6 +529,55 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn packed_snapshots_survive_publication_and_refuse_changes_before_stopping_a_service() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::with_presets(STACK);
+    let a = f.repo();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["snapshot", "save", "base"]);
+    let saved = f.ok(&a, &["snapshot", "save", "base", "--force", "--packed"]);
+    assert_eq!(saved["meta"]["format"], 2, "{saved}");
+    let dir = f.snapshot_dir("base");
+    assert!(!dir.join("data").exists());
+    let image = dir.join("image");
+    assert_eq!(image.metadata().unwrap().permissions().mode() & 0o7777, 0o400);
+    let b = f.root.join("wt");
+    git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
+    f.compile(&b);
+    let log = f.tasks_log();
+    let up = f.ok(&b, &["up", "--from-snapshot", "base"]);
+    assert_eq!(f.tasks_log(), log);
+    assert_eq!(f.applied(&b), "migrate\nseed\n");
+    assert_eq!(up["checks"][0]["identity"], "instance", "{up}");
+    assert!(up["steps"].as_array().unwrap().iter().any(|step| step["detail"]["restored"][0]["copy"] == "copy"));
+    fs::write(f.data_dir(&b).join("applied"), b"my edits").unwrap();
+    f.ok(&b, &["up", "--from-snapshot", "base"]);
+    assert_eq!(f.applied(&b), "my edits");
+    f.ok(&b, &["snapshot", "restore", "base"]);
+    assert_eq!(f.applied(&b), "migrate\nseed\n");
+
+    let before = f.ok(&b, &["status"])["checks"][0].clone();
+    let bytes = fs::read(&image).unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&image, vec![0; bytes.len()]).unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o400)).unwrap();
+    for verb in [&["snapshot", "restore", "base"][..], &["up", "--from-snapshot", "base"]] {
+        let refused = f.json(&b, verb);
+        assert_eq!(refused["error"]["code"], "snapshot_invalid", "{refused}");
+        assert_eq!(f.applied(&b), "migrate\nseed\n");
+        assert!(!f.journal(&b).exists());
+    }
+    let after = f.ok(&b, &["status"])["checks"][0].clone();
+    assert_eq!(after["identity"], "instance");
+    assert_eq!(after["pid"], before["pid"]);
+    f.ok(&a, &["snapshot", "save", "base", "--force"]);
+    assert!(dir.join("data").is_dir() && !image.exists());
+    f.ok(&a, &["down"]);
+    f.ok(&b, &["down"]);
+}
+
+#[test]
 fn snapshots_refuse_another_major_version_and_unsupported_services() {
     let f = Fixture::with_presets(STACK);
     let a = f.repo();

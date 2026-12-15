@@ -2,7 +2,7 @@
 //! The command plan keeps the successful check's binding in memory, never
 //! re-reads a later generation to build the environment, and serializes only
 //! the password-free variables.
-use super::{same_path, Check, DaemonStatus, Identity, ReasonCode, Report};
+use super::{same_path, Check, DaemonStatus, Identity, ReasonCode, Report, VerifiedService};
 use crate::manifest::{LocalEndpoints, Service};
 use crate::process::Redactor;
 use crate::security::{auth, Kind};
@@ -79,18 +79,18 @@ pub(super) fn verify(
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
     declared: &indexmap::IndexSet<&str>,
-) -> Result<(Identity, Option<Binding>), Failure> {
+) -> Result<VerifiedService, Failure> {
     let service = &report.stack.services[name].value;
     let port = report.ports.get(name).copied();
     if report.security.endpoint(service).is_some() {
         let status = super::running(port, status)?;
         let b = binding(dir.ok_or_else(|| failed("no native supervisor"))?, report, name, Some(status), false)?;
-        return Ok((Identity::Instance, Some(b)));
+        return Ok(VerifiedService { identity: Identity::Instance, binding: Some(b), server_encoding: None });
     }
     let token = report.identities.get(name).map(String::as_str);
     let access = if service.identity.is_some() { Some(Access::for_service(dir, report, name, false)?) } else { None };
     super::verify_one_in(root, dir.map(|p| (p, name)), service, port, status, env, token, declared, report.clean_env, access.as_ref())
-        .map(|identity| (identity, None))
+        .map(|(identity, server_encoding)| VerifiedService { identity, binding: None, server_encoding })
 }
 
 fn restricted(report: &Report, key: &str, value: &str) -> bool {

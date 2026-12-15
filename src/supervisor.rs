@@ -855,7 +855,8 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
         spawn(dir)?;
         spawned_at = Some(Instant::now());
     }
-    let deadline = Instant::now() + crate::process::bounded(APPLY_TIMEOUT);
+    let started_wait = Instant::now();
+    let deadline = started_wait + crate::process::bounded(APPLY_TIMEOUT);
     let mut respawned = false;
     let mut pause = Duration::from_millis(1);
     loop {
@@ -892,7 +893,15 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
             return Err(failed("start_failed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
         }
         std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(10));
+        let elapsed = started_wait.elapsed();
+        let cap = if elapsed < Duration::from_millis(50) {
+            Duration::from_millis(1)
+        } else if elapsed < Duration::from_millis(250) {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(10)
+        };
+        pause = (pause * 2).min(cap);
     }
 }
 
@@ -1947,8 +1956,14 @@ const PUBLISH_BOUND: Duration = Duration::from_secs(5);
 /// has exited: comfortably above the slowest single write (the debug-build delay hook tests use),
 /// and bounded so an escaped descendant holding stdout open cannot hang shutdown.
 const LOG_DRAIN_BOUND: Duration = Duration::from_secs(2);
-/// Readiness is checked this often at first, then less often (up to [`READY_INTERVAL_MAX`]) for
-/// a service still not ready after [`READY_PATIENCE`].
+/// Readiness for local port/socket probes is checked quickly during the initial startup window,
+/// then at [`READY_PORT_INTERVAL`], then backed off up to [`READY_INTERVAL_MAX`] after
+/// [`READY_PATIENCE`]. Command readiness probes keep [`READY_INTERVAL`] before backing off.
+const READY_FAST_INTERVAL: Duration = Duration::from_millis(1);
+const READY_FAST_WINDOW: Duration = Duration::from_millis(100);
+const READY_WARM_INTERVAL: Duration = Duration::from_millis(2);
+const READY_WARM_WINDOW: Duration = Duration::from_millis(300);
+const READY_PORT_INTERVAL: Duration = Duration::from_millis(5);
 const READY_INTERVAL: Duration = Duration::from_millis(10);
 const READY_INTERVAL_MAX: Duration = Duration::from_secs(1);
 const READY_PATIENCE: Duration = Duration::from_secs(2);
@@ -2031,7 +2046,18 @@ struct Live {
 impl Live {
     /// Wait longer before the next readiness check once the service has been starting a while.
     fn checked(&mut self, now: Instant) {
-        if now.duration_since(self.spawned) >= READY_PATIENCE {
+        let elapsed = now.duration_since(self.spawned);
+        if matches!(self.ready, Ready::Port { .. } | Ready::UnixSocket) {
+            if elapsed < READY_FAST_WINDOW {
+                self.interval = READY_FAST_INTERVAL;
+            } else if elapsed < READY_WARM_WINDOW {
+                self.interval = READY_WARM_INTERVAL;
+            } else if elapsed < READY_PATIENCE {
+                self.interval = READY_PORT_INTERVAL;
+            } else {
+                self.interval = (self.interval * 2).max(READY_PORT_INTERVAL).min(READY_INTERVAL_MAX);
+            }
+        } else if elapsed >= READY_PATIENCE {
             self.interval = (self.interval * 2).min(READY_INTERVAL_MAX);
         }
         self.next_check = now + self.interval;
@@ -2291,7 +2317,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                                 stopping: None,
                                 probe: None,
                                 next_check: now,
-                                interval: READY_INTERVAL,
+                                interval: if matches!(s.ready, Ready::Port { .. }) { READY_FAST_INTERVAL } else { READY_INTERVAL },
                                 leases,
                             },
                         );

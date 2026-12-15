@@ -42,6 +42,8 @@ pub enum Asked {
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// Connecting, at most (what `PGCONNECT_TIMEOUT=3` gives psql).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// A connection that also stands in for the supervisor's port probe shares its shorter budget.
+pub(crate) const PORT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bytes of one message (Postgres) or one reply element (Redis); the client probes keep 16 KiB
 /// of output.
 const MESSAGE_LIMIT: usize = 16 * 1024;
@@ -58,6 +60,22 @@ fn client_vars(env: &IndexMap<String, String>, clean: bool) -> Vec<String> {
     names
 }
 
+/// What asking over the wire found, distinguishing a port that refused/timed out on connect
+/// from a protocol failure and returning `server_encoding` when Postgres advertised it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Answer { output: String, server_encoding: Option<String> },
+    Fallback(String),
+    ConnectFailed(String),
+    Failed(String),
+}
+
+/// A successful wire exchange can stand in for the TCP check only when it
+/// opens the same endpoint as the supervisor reported.
+pub(crate) fn probes_endpoint(url: &str, endpoint: SocketAddr) -> bool {
+    postgres_target(url).is_some_and(|target| target.addr == endpoint)
+}
+
 /// `psql <url> -Atc <query>` over the wire: each row's fields joined by `|`, one row per line.
 pub fn postgres(url: &str, env: &IndexMap<String, String>, query: &str) -> Asked {
     postgres_in(url, env, query, false)
@@ -67,23 +85,38 @@ pub(crate) fn postgres_in(url: &str, env: &IndexMap<String, String>, query: &str
     postgres_seeing(url, &client_vars(env, clean), query)
 }
 
+pub(crate) fn postgres_probe_in(url: &str, env: &IndexMap<String, String>, query: &str, clean: bool, direct: bool) -> Probe {
+    postgres_probe_seeing(url, &client_vars(env, clean), query, if direct { PORT_TIMEOUT } else { CONNECT_TIMEOUT })
+}
+
 /// [`postgres`] for a client that would see the variables named `vars`.
 fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
+    match postgres_probe_seeing(url, vars, query, CONNECT_TIMEOUT) {
+        Probe::Answer { output, .. } => Asked::Answer(output),
+        Probe::Fallback(why) => Asked::Fallback(why),
+        Probe::ConnectFailed(why) | Probe::Failed(why) => Asked::Failed(why),
+    }
+}
+
+fn postgres_probe_seeing(url: &str, vars: &[String], query: &str, connect_timeout: Duration) -> Probe {
     // The URL names host, port, user and database, which win over PGHOST, PGPORT, PGUSER and
     // PGDATABASE; every other libpq variable could change the connection (PGHOSTADDR,
     // PGSSLMODE, PGPASSWORD, PGOPTIONS, PGSERVICE, ...) and is left to psql.
     let allowed = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT"];
     if let Some(var) = vars.iter().find(|k| k.starts_with("PG") && !allowed.contains(&k.as_str())) {
-        return Asked::Fallback(format!("{var} is set"));
+        return Probe::Fallback(format!("{var} is set"));
     }
-    let Some(target) = postgres_target(url) else { return Asked::Fallback("the URL is not one Stack reads itself".into()) };
-    let mut conn = match Conn::open(target.addr) {
+    let Some(target) = postgres_target(url) else { return Probe::Fallback("the URL is not one Stack reads itself".into()) };
+    let mut conn = match Conn::open_within(target.addr, connect_timeout) {
         Ok(conn) => conn,
-        Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.addr)),
+        Err(why) => return Probe::ConnectFailed(format!("cannot connect to {}: {why}", target.addr)),
     };
-    match postgres_conversation(&mut conn, &target, query, None) {
-        Ok(answer) => answer,
-        Err(why) => Asked::Failed(format!("postgres at {}: {why}", target.addr)),
+    let mut server_encoding = None;
+    match postgres_conversation_with_encoding(&mut conn, &target, query, None, Some(&mut server_encoding)) {
+        Ok(Asked::Answer(output)) => Probe::Answer { output, server_encoding },
+        Ok(Asked::Fallback(why)) => Probe::Fallback(why),
+        Ok(Asked::Failed(why)) => Probe::Failed(why),
+        Err(why) => Probe::Failed(format!("postgres at {}: {why}", target.addr)),
     }
 }
 
@@ -211,12 +244,16 @@ struct Conn {
 
 impl Conn {
     fn open(addr: SocketAddr) -> Result<Self, String> {
+        Self::open_within(addr, CONNECT_TIMEOUT)
+    }
+
+    fn open_within(addr: SocketAddr, connect_timeout: Duration) -> Result<Self, String> {
         let total = crate::process::bounded(TIMEOUT);
         let deadline = Instant::now() + total;
         if total.is_zero() {
             return Err("no time is left".into());
         }
-        let stream = TcpStream::connect_timeout(&addr, total.min(CONNECT_TIMEOUT)).map_err(|e| e.to_string())?;
+        let stream = TcpStream::connect_timeout(&addr, total.min(connect_timeout)).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
         Ok(Self { stream: Stream::Tcp(stream), deadline, read: 0 })
     }
@@ -272,6 +309,16 @@ impl Conn {
 // ---- Postgres (protocol 3.0) ----------------------------------------------------------------
 
 fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, scram: Option<&crate::security::auth::Scram>) -> Result<Asked, String> {
+    postgres_conversation_with_encoding(conn, target, query, scram, None)
+}
+
+fn postgres_conversation_with_encoding(
+    conn: &mut Conn,
+    target: &PostgresTarget,
+    query: &str,
+    scram: Option<&crate::security::auth::Scram>,
+    mut server_encoding: Option<&mut Option<String>>,
+) -> Result<Asked, String> {
     let mut body = Vec::new();
     body.extend(196_608u32.to_be_bytes()); // 3.0
     // No `client_encoding`: like psql on a pipe, the text comes in the server's encoding, so the
@@ -336,7 +383,16 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
             b'E' if field(&body, b'C').as_deref() == Some("57P03") => return Err(format!("refused the connection: {}", error_text(&body))),
             b'E' => return Ok(Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body)))),
             b'N' => notice(&body)?,
-            b'S' if authenticated && parameter_status(&body) => {}
+            b'S' if authenticated => {
+                let (name, value) = parse_parameter_status(&body).ok_or("sent a malformed ParameterStatus")?;
+                if name == b"server_encoding" {
+                    if let (Some(slot), Ok(enc)) = (server_encoding.as_deref_mut(), std::str::from_utf8(value)) {
+                        if !enc.is_empty() && enc.len() <= 32 && enc.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            *slot = Some(enc.to_string());
+                        }
+                    }
+                }
+            }
             b'K' if authenticated && body.len() == 8 => {}
             b'Z' if authenticated => {
                 ready_status(&body)?;
@@ -429,8 +485,17 @@ fn ready_status(body: &[u8]) -> Result<(), String> {
 }
 
 /// ParameterStatus: a name (not empty) and a value, each NUL-terminated.
+fn parse_parameter_status(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let nul = body.iter().position(|&b| b == 0)?;
+    if nul == 0 || nul + 1 >= body.len() || body.last() != Some(&0) {
+        return None;
+    }
+    let value = &body[nul + 1..body.len() - 1];
+    (!value.contains(&0)).then_some((&body[..nul], value))
+}
+
 fn parameter_status(body: &[u8]) -> bool {
-    body.first().is_some_and(|b| *b != 0) && body.last() == Some(&0) && body.iter().filter(|b| **b == 0).count() == 2
+    parse_parameter_status(body).is_some()
 }
 
 /// NoticeResponse: fields of a type byte and a NUL-terminated value, then a NUL; severity,

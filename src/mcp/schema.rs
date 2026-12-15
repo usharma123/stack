@@ -14,7 +14,7 @@ fn duration_schema() -> Value {
 }
 
 /// `dir` of a tool that acts on one checkout.
-const DIR_DESCRIPTION: &str = "Absolute path";
+const DIR_DESCRIPTION: &str = "Absolute dir";
 
 /// `dir` of `stack_init`, which is never searched upward.
 const INIT_DIR: &str = "Absolute dir to write it in";
@@ -355,7 +355,7 @@ fn tool_definitions() -> Vec<Value> {
             "Preview tools, skills, tasks, services, ports and env.",
             schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
         tool("stack_skill", annotations("Read tool skill", true, None, true, false),
-            "Read a tool's SKILL.md without running it.",
+            "Read a tool's SKILL.md.",
             schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string" } }), &["tool"])),
         tool("stack_init", annotations("Init stack.toml", false, Some(false), false, false),
             "On manifest_missing, create stack.toml in dir if absent. Then call stack_compile.",
@@ -386,23 +386,24 @@ fn tool_definitions() -> Vec<Value> {
                 "labels": labels_schema("Session labels")
             }), &[])),
         tool("stack_snapshot_save", annotations("Save snapshot", false, Some(false), false, false),
-            "Save seeded Postgres or Redis data for other worktrees.",
+            "Save seeded Postgres or Redis data.",
             schema(json!({
                 "name": { "type": "string" },
                 "services": { "type": "array", "items": { "type": "string" } },
+                "packed": { "type": "boolean", "description": "Pack data for faster copies" },
                 "force": { "type": "boolean" }
             }), &["name"])),
         tool("stack_snapshot_restore", annotations("Restore snapshot", false, Some(true), true, false),
-            "Replace this checkout's data with a snapshot.",
+            "Replace checkout data from a snapshot.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_snapshot_list", annotations("List snapshots", true, None, true, false),
-            "Find project snapshots to restore.",
+            "List snapshots to restore.",
             schema(json!({}), &[])),
         tool("stack_snapshot_rm", annotations("Remove snapshot", false, Some(true), true, false),
-            "Delete a snapshot to free space.",
+            "Delete a snapshot.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_install", annotations("Install tools", false, Some(false), true, true),
-            "Install pins on tools_not_installed. Starts no services.",
+            "Install pins on tools_not_installed.",
             schema(json!({}), &[])),
         tool("stack_restart", annotations("Restart services", false, Some(false), false, false),
             "Restart and verify after edits. A watch reports changes but it never reloads.",

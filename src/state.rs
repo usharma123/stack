@@ -53,7 +53,7 @@ pub fn project_key(root: &Path) -> String {
     sha256_hex(root.to_string_lossy().as_bytes())[..16].to_string()
 }
 
-/// Cross-process exclusive lock held for the lifetime of the guard.
+/// Cross-process lock held for the lifetime of the guard. Exclusive by default.
 pub struct FileLock {
     _file: File,
     /// The project's gate, held with the project lock (see [`project_lock`]).
@@ -96,6 +96,7 @@ impl LockMode {
             }.map_err(|e| io_error(path.display(), e));
         }
         let mut backoff = Backoff::new();
+        let since = std::time::Instant::now();
         loop {
             let attempt = match self {
                 Self::Shared => FileExt::try_lock_shared(file),
@@ -105,6 +106,11 @@ impl LockMode {
                 Ok(()) => return Ok(()),
                 Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
                     return Err(io_error(path.display(), e))
+                }
+                // A burst of checkouts serializes several short registry edits.
+                // Avoid exponential waits while those edits are handing off.
+                Err(_) if since.elapsed() < std::time::Duration::from_millis(20) => {
+                    std::thread::sleep(crate::process::bounded(std::time::Duration::from_micros(350)));
                 }
                 Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
             }
@@ -126,9 +132,13 @@ fn project_busy(e: StackError) -> StackError {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<Self> {
+        Self::with_mode(path, LockMode::Exclusive)
+    }
+
+    pub(crate) fn with_mode(path: &Path, mode: LockMode) -> Result<Self> {
         // Keep the inode: unlinking a lock file lets other processes lock a different inode.
         let file = open_lock(path)?;
-        LockMode::Exclusive.acquire(&file, path).map_err(project_busy)?;
+        mode.acquire(&file, path).map_err(project_busy)?;
         Ok(Self { _file: file, _gate: None })
     }
 

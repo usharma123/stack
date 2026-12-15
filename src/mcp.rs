@@ -340,7 +340,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
         "stack_install" => session::install(ctx).map(to_value),
         "stack_snapshot_save" => {
             let name = args["name"].as_str().unwrap_or_default();
-            crate::snapshot::save(ctx, name, &strings(args, "services")?, args["force"] == true).map(to_value)
+            let save = if args["packed"] == true { crate::snapshot::save_packed } else { crate::snapshot::save };
+            save(ctx, name, &strings(args, "services")?, args["force"] == true).map(to_value)
         }
         "stack_snapshot_restore" => crate::snapshot::restore(ctx, args["name"].as_str().unwrap_or_default()).map(to_value),
         "stack_snapshot_list" => crate::snapshot::list(ctx).map(to_value),

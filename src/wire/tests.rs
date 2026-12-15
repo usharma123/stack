@@ -717,3 +717,22 @@ fn managed_valkey_requires_auth_and_exactly_the_dir_pair() {
     assert!(ask(ok, Step::Trickle(pair.to_vec(), Duration::from_millis(35))).is_err());
     assert!(started.elapsed() < Duration::from_millis(700));
 }
+
+#[test]
+fn one_postgres_connection_proves_identity_and_reports_startup_encoding() {
+    let (addr, server) = scripted(answering(vec![row(&[Some(b"/data/pg")])]));
+    let url = pg_url(addr);
+    assert!(probes_endpoint(&url, addr));
+    assert!(!probes_endpoint(&url, SocketAddr::from(([127, 0, 0, 1], 0))));
+    assert!(!probes_endpoint(&format!("{url}?host=elsewhere"), addr));
+    let answer = postgres_probe_seeing(&url, &[], QUERY, PORT_TIMEOUT);
+    server.join().unwrap();
+    assert_eq!(answer, Probe::Answer { output: "/data/pg\n".into(), server_encoding: Some("UTF8".into()) });
+}
+
+#[test]
+fn a_missing_postgres_parameter_value_is_malformed() {
+    assert!(!parameter_status(b"server_encoding\0"));
+    assert!(!parameter_status(b"server_encoding\0a\0b\0"));
+    assert!(parameter_status(b"server_encoding\0\0"));
+}

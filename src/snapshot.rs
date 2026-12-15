@@ -28,7 +28,7 @@ use crate::project::Report;
 use crate::supervisor::DaemonStatus;
 use crate::project::Ctx;
 use crate::session::{self, UpOptions};
-use crate::state::{now, write_json, FileLock};
+use crate::state::{now, write_json, FileLock, LockMode};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,6 +36,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod manifest;
+mod packed;
 
 /// Presets whose data directory Stack can copy, and whose instance check is the directory.
 const SUPPORTED: &[&str] = &["postgres", "redis"];
@@ -65,6 +66,11 @@ pub struct ProjectId {
 /// The Git common directory (shared by a repository and all its worktrees) and the project's
 /// path inside its worktree; the checkout itself outside Git.
 pub fn project_id(root: &Path) -> ProjectId {
+    // For a linked worktree root we already know both canonical paths.
+    // repository checks HEAD, the object/reference stores and Git's backlink.
+    if let Some(dirs) = crate::gitdir::repository(root).filter(|d| d.git_dir != d.common_dir && d.toplevel == root) {
+        return project_id_of(root, Some(&dirs));
+    }
     let git = || -> Option<(PathBuf, String)> {
         let mut command = crate::git::command();
         command
@@ -139,8 +145,24 @@ pub fn store_dir(state: &Path, root: &Path) -> PathBuf {
     store(state, &project_id(root))
 }
 
-fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
-    FileLock::acquire(&state.join("snapshots").join(format!("{}.lock", project.id)))
+fn store_lock(state: &Path, project: &ProjectId, mode: LockMode) -> Result<FileLock> {
+    FileLock::with_mode(&state.join("snapshots").join(format!("{}.lock", project.id)), mode)
+}
+
+/// Restores into different checkouts can read the same generation together.
+/// Only a writer can leave staging behind. Drop the read lock before waiting
+/// for exclusive access, then let recovery rescan the store under that lock.
+/// The caller looks up and verifies the generation only after this returns.
+fn seed_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
+    let reader = store_lock(state, project, LockMode::Shared)?;
+    let base = store(state, project);
+    if staging(&base)?.is_empty() {
+        return Ok(reader);
+    }
+    drop(reader);
+    let writer = store_lock(state, project, LockMode::Exclusive)?;
+    recover_store(&base)?;
+    Ok(writer)
 }
 
 // ---- the store's generations ----------------------------------------------------------------
@@ -159,7 +181,7 @@ fn store_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
 // complete snapshot. Without an exchange it renames the published one aside first: a crash
 // between the two renames leaves the name empty and the old generation in `.old-*`. Readers
 // that take no lock (such as `list`) then read that old generation
-// in place, and the next operation under the lock moves it back ([`recover_store`]) before it
+// in place, and the next operation under the exclusive lock moves it back ([`recover_store`]) before it
 // removes any staging directory. A save that is not interrupted moves the published one aside,
 // publishes the new one and removes the old one between any two reads of a reader that takes
 // no lock, so a reader that found neither looks again (see [`lookup`]) and keeps what it read
@@ -488,7 +510,7 @@ pub struct Meta {
 
 impl Meta {
     fn check_format(&self) -> Result<()> {
-        if self.format != 1 {
+        if self.format != 1 && !(self.format == packed::FORMAT && self.manifest_digest.is_some()) {
             return Err(StackError::new("snapshot_invalid", format!("snapshot '{}' has unsupported format {}", self.name, self.format))
                 .hint("use a version of Stack that supports this snapshot format"));
         }
@@ -520,11 +542,21 @@ impl Generation {
         Ok(Generation { identity: [st.dev(), st.ino()], dir, meta, held: held.into() })
     }
 
+    /// Verify even the services that already have data. An image is kept open
+    /// under the store lock for the whole transaction that will consume it.
+    fn verify(&self) -> Result<Option<packed::Image>> {
+        if self.meta.format == packed::FORMAT {
+            return packed::Image::open(self).map(Some);
+        }
+        manifest::verify(self)?;
+        Ok(None)
+    }
+
     /// The same generation: the very directory, which no other can be while `self` holds it
     /// open (and so saved at the same time, of the same services). Put back from where an
     /// interrupted `save --force` set it aside counts, a new save does not.
     fn same(&self, other: &Generation) -> bool {
-        self.identity == other.identity && self.meta.created_at == other.meta.created_at
+        self.identity == other.identity && self.meta.format == other.meta.format && self.meta.created_at == other.meta.created_at
             && self.meta.manifest_digest == other.meta.manifest_digest && self.meta.services.keys().eq(other.meta.services.keys())
     }
 }
@@ -559,9 +591,9 @@ fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Gene
 /// Drop the store lock here: an operation must never wait for a checkout lock
 /// with the store locked. Check again under the copy's lock.
 fn preflight(state: &Path, project: &ProjectId, name: &str) -> Result<Generation> {
-    let _store = store_lock(state, project)?;
+    let _store = store_lock(state, project, LockMode::Shared)?;
     let generation = read_generation(state, project, name)?;
-    manifest::verify(&generation)?;
+    generation.verify()?;
     Ok(generation)
 }
 
@@ -1027,7 +1059,7 @@ fn named_mount_point(path: &Path) -> std::io::Result<Option<String>> {
 fn refused_unchanged(cause: StackError, services: Vec<Value>) -> StackError {
     let code = cause.code;
     let mut e = unchanged(cause, services);
-    if code == "snapshot_unsupported" {
+    if matches!(code, "snapshot_unsupported" | "snapshot_invalid") {
         e.code = code;
     }
     e
@@ -1259,10 +1291,18 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     Ok("rolled_back")
 }
 
+fn check_copy(swap: &Swap) -> Result<()> {
+    if dir_at(&swap.fresh) != Some(swap.new) {
+        return Err(StackError::new("snapshot_failed", format!("the copy at {} is missing or was replaced", swap.fresh.display())));
+    }
+    Ok(())
+}
+
 /// Swap `swap`'s copy into place: through the held data directory when there is one
 /// (still the recorded directory, on its parent's mount), by one rename when nothing is there.
 fn swap_in(swap: &Swap, held: Option<&datadirs::Held>) -> Result<&'static str> {
     let failed = |why: String| StackError::new("snapshot_failed", format!("replacing {}'s data at {}: {why}", swap.service, swap.target.display()));
+    check_copy(swap)?;
     match (swap.old, held) {
         (Some(old), Some(held)) => {
             if held.identity() != old {
@@ -1540,14 +1580,17 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
 /// A plain copy adds a warning to `warnings`.
-fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
+fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
     let token = first.token.clone();
     let path = journal_path(&ctx.state, &ctx.root);
     let untouched = || plan.iter().map(|(s, _, d)| json!({ "service": s, "outcome": "unchanged", "data_dir": d.dir })).collect::<Vec<_>>();
     // Every data directory may be replaced, and every snapshot copy is of one filesystem,
     // before anything is copied.
-    if let Err(e) = all_replaceable(plan).and_then(|()| plan.iter().try_for_each(|(service, _, _)| one_mount(Tree::Stored(snapshot, service)))) {
+    if let Err(e) = all_replaceable(plan).and_then(|()| match image {
+        Some(image) => image.check(),
+        None => plan.iter().try_for_each(|(service, _, _)| one_mount(Tree::Stored(snapshot, service))),
+    }) {
         return Err(refused_unchanged(e, untouched()));
     }
     // 1. Every copy, before anything is replaced.
@@ -1557,12 +1600,19 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
         let parent = data.location.parent().expect("checked absolute with a parent");
         let label = data.location.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let fresh = unique(parent, &format!(".{label}.stack-restore"));
-        let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| copy_one_mount(Tree::Stored(snapshot, service), &fresh));
-        let new = copied.and_then(|how| dir_at(&fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display()))));
-        let (how, new) = match new {
+        let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| match image {
+            Some(image) => image.restore(service, &fresh),
+            None => {
+                let how = copy_one_mount(Tree::Stored(snapshot, service), &fresh)?;
+                dir_at(&fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display())))
+            }
+        });
+        let (how, new) = match copied {
             Ok(v) => v,
             Err(e) => {
-                remove_tree(&fresh);
+                // A packed restore owns its staging directory by identity. Its
+                // name may now refer to somebody else's directory.
+                if image.is_none() { remove_tree(&fresh); }
                 swaps.iter().for_each(|s| discard(&s.fresh, s.new));
                 return Err(refused_unchanged(e, untouched()));
             }
@@ -1573,7 +1623,7 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, plan: &[(String, Sna
     }
     // Checked again once copied: a mount put in a data directory meanwhile refuses it before
     // anything is journaled (one put there later still meets `swap_in`'s check of the root).
-    if let Err(e) = all_replaceable(plan) {
+    if let Err(e) = all_replaceable(plan).and_then(|()| swaps.iter().try_for_each(check_copy)) {
         swaps.iter().for_each(|s| discard(&s.fresh, s.new));
         return Err(refused_unchanged(e, untouched()));
     }
@@ -1697,6 +1747,16 @@ fn chosen(report: &Report, named: &[String]) -> Result<Vec<String>> {
 }
 
 pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<SnapshotReport> {
+    save_as(ctx, name, named, force, false)
+}
+
+/// Opt in to an image. The default tree layout can take advantage of native
+/// clones and remains readable by older versions of Stack.
+pub fn save_packed(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<SnapshotReport> {
+    save_as(ctx, name, named, force, true)
+}
+
+fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -> Result<SnapshotReport> {
     valid_name(name)?;
     let project = project_id(&ctx.root);
     let report = compile_readonly(ctx)?;
@@ -1711,7 +1771,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
         // Never a copy of data a restore left half done.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
-        let _store = store_lock(&ctx.state, &project)?;
+        let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
         let base = store(&ctx.state, &project);
         fs::create_dir_all(&base).map_err(|e| io_error(base.display(), e))?;
         let recovered = recover_store(&base)?;
@@ -1727,7 +1787,9 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
             for (service, data) in services.iter().zip(&dirs) {
                 let held = data.held.as_ref().expect("checked to exist");
                 let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
-                warnings.extend(copy_warning(service, copy));
+                if !packed {
+                    warnings.extend(copy_warning(service, copy));
+                }
                 copies.push(copy);
             }
             let (digest, tallies) = manifest::save(&tmp, &services)?;
@@ -1738,6 +1800,14 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
             let mut copied = Vec::new();
             for ((service, data), copy) in services.iter().zip(&dirs).zip(copies) {
                 let tally = tallies[service];
+                // Even if the staging tree was cloned, packing writes an independent image.
+                let copy = if packed {
+                    let physical = Copied { how: "copy", bytes: tally.bytes };
+                    warnings.extend(copy_warning(service, physical));
+                    physical
+                } else {
+                    copy
+                };
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
                 let marker = markers.get(service);
@@ -1759,6 +1829,9 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
                     marker: saved_marker(service, &tmp.join("data").join(service))?,
                 });
                 copied.push(json!({ "service": service, "from": dir, "copy": copy.how, "files": tally.files, "bytes": tally.bytes }));
+            }
+            if packed {
+                packed::seal(&tmp, &mut meta)?;
             }
             write_json(&tmp.join(META), &meta)?;
             Ok((meta, copied))
@@ -1797,7 +1870,7 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
     let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
     let mut warnings = Vec::new();
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
-        let _store = store_lock(&ctx.state, &project)?;
+        let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
         recover_store(&store(&ctx.state, &project))?;
         // Read again under the lock: it may have been replaced or removed meanwhile, by a
         // `save --force` of another checkout. Only the generation whose services were stopped
@@ -1805,13 +1878,13 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
         let now = read_generation(&ctx.state, &project, name)?;
         check_same(&chosen, &now, confirmed)?;
         compatible(&now.meta, report)?;
-        manifest::verify(&now)?;
+        let image = now.verify()?;
         // Even undoing a previous restore can move checkout data.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         // Every directory is checked, and held, before any is replaced.
         let plan: Vec<(String, SnapService, DataDir)> =
             now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), restore_target(ctx, statuses, service)?))).collect::<Result<_>>()?;
-        let restored = restore_services(ctx, name, &now.dir, &plan, &mut warnings)?;
+        let restored = restore_services(ctx, name, &now.dir, image.as_ref(), &plan, &mut warnings)?;
         let mut out = json!({ "restored": restored });
         if let Some(interrupted) = interrupted {
             out["interrupted_restore"] = interrupted;
@@ -1852,17 +1925,17 @@ pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
 pub(crate) struct Seed {
     _store: FileLock,
     generation: Generation,
+    image: Option<packed::Image>,
 }
 
 pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<Seed> {
     valid_name(name)?;
     let project = project_id(&ctx.root);
-    let _store = store_lock(&ctx.state, &project)?;
-    recover_store(&store(&ctx.state, &project))?;
+    let _store = seed_lock(&ctx.state, &project)?;
     let generation = read_generation(&ctx.state, &project, name)?;
     compatible(&generation.meta, report)?;
-    manifest::verify(&generation)?;
-    Ok(Seed { _store, generation })
+    let image = generation.verify()?;
+    Ok(Seed { _store, generation, image })
 }
 
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
@@ -1898,7 +1971,7 @@ pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed) -> 
         plan.push((service.clone(), snap.clone(), data));
     }
     let mut warnings = Vec::new();
-    let restored = restore_services(ctx, name, &seed.generation.dir, &plan, &mut warnings)?;
+    let restored = restore_services(ctx, name, &seed.generation.dir, seed.image.as_ref(), &plan, &mut warnings)?;
     Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 
@@ -1939,7 +2012,7 @@ pub fn list(ctx: &Ctx) -> Result<ListReport> {
 pub fn rm(ctx: &Ctx, name: &str) -> Result<Value> {
     valid_name(name)?;
     let project = project_id(&ctx.root);
-    let _store = store_lock(&ctx.state, &project)?;
+    let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
     recover_store(&store(&ctx.state, &project))?;
     let dir = store(&ctx.state, &project).join(name);
     if !dir.join(META).is_file() {

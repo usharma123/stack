@@ -307,6 +307,10 @@ pub struct Check {
     data_dir: Option<String>,
     #[serde(skip)]
     provider_id: Option<String>,
+    /// `server_encoding` reported by Postgres during wire verification, avoiding a second
+    /// connection in [`encoding_warnings`].
+    #[serde(skip)]
+    server_encoding: Option<String>,
 }
 
 impl Check {
@@ -425,6 +429,7 @@ fn verify_some(
             checked_at: now(),
             data_dir: status.and_then(|s| s.data_dir.clone()),
             provider_id: status.and_then(|s| s.id.clone()),
+            server_encoding: None,
         };
         let started = Instant::now();
         let verified = verify_service(root, supervisor, report, name, status, env, &declared);
@@ -432,9 +437,10 @@ fn verify_some(
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
         match verified {
-            Ok((identity, binding)) => {
+            Ok(VerifiedService { identity, binding, server_encoding }) => {
                 check.ready = true;
                 check.identity = Some(identity);
+                check.server_encoding = server_encoding;
                 check.endpoints = match &binding {
                     Some(b) => b.creds.bindings(false).into_iter().collect(),
                     None => port.map(|port| endpoints::verified(name, service, port, &report.secondary_ports, env)).unwrap_or_default(),
@@ -495,6 +501,12 @@ fn concurrently<T: Sync, R: Send>(items: &[T], limit: usize, f: impl Fn(&T) -> R
     done.into_iter().map(|(_, r)| r).collect()
 }
 
+struct VerifiedService {
+    identity: Identity,
+    binding: Option<managed::Binding>,
+    server_encoding: Option<String>,
+}
+
 /// A live SMTP socket alone cannot tell us whether the inbox is reachable. Check each
 /// additional listener before advertising the service to commands or its dependents.
 fn verify_service(
@@ -505,7 +517,7 @@ fn verify_service(
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
     declared: &IndexSet<&str>,
-) -> std::result::Result<(Identity, Option<managed::Binding>), (ReasonCode, String)> {
+) -> std::result::Result<VerifiedService, (ReasonCode, String)> {
     let service = &report.stack.services[name].value;
     let identity = managed::verify(root, supervisor, report, name, status, env, declared)?;
     if let Some(preset) = service.preset.as_deref().and_then(Preset::find).filter(|p| p.requires_secondary_ports()) {
@@ -530,7 +542,7 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(root, None, service, port, status, env, token, &IndexSet::new(), false, None)
+    verify_one_in(root, None, service, port, status, env, token, &IndexSet::new(), false, None).map(|(id, _)| id)
 }
 
 fn running(port: Option<u16>, status: Option<&DaemonStatus>) -> std::result::Result<&DaemonStatus, (ReasonCode, String)> {
@@ -567,47 +579,64 @@ fn verify_one_in(
     declared: &IndexSet<&str>,
     clean: bool,
     access: Option<&managed::Access>,
-) -> std::result::Result<Identity, (ReasonCode, String)> {
+) -> std::result::Result<(Identity, Option<String>), (ReasonCode, String)> {
     use ReasonCode as R;
     let status = running(port, status)?;
     let port = port.expect("checked above");
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|_| (R::PortClosed, format!("port {port} is not accepting connections")))?;
+    let closed = || (R::PortClosed, format!("port {port} is not accepting connections"));
+    let check_port = || {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, crate::process::bounded(crate::wire::PORT_TIMEOUT)).map_err(|_| closed())
+    };
 
     let (var, bin) = match service.preset.as_deref() {
         Some("postgres") => ("DATABASE_URL", "psql"),
         Some("redis") => ("REDIS_URL", "redis-cli"),
         _ => {
+            check_port()?;
             return match &service.identity {
                 Some(probe) => {
                     let token = token.ok_or((R::NoToken, "no instance token assigned; run `stack compile`".to_string()))?;
                     let context = ProbeEnvironment { env, declared, clean, access };
-                    run_identity_probe(root, probe, token, context, !service.secrets.is_empty()).map(|()| Identity::Instance).map_err(|why| {
+                    run_identity_probe(root, probe, token, context, !service.secrets.is_empty()).map(|()| (Identity::Instance, None)).map_err(|why| {
                         // The one answer that is not a failure to probe.
                         let code = if why.starts_with("identity probe reached a different instance") { R::WrongInstance } else { R::ProbeFailed };
                         (code, why)
                     })
                 }
-                None => Ok(Identity::Liveness),
-            }
+                None => Ok((Identity::Liveness, None)),
+            };
         }
     };
-    let url = env.get(var).ok_or_else(|| (R::EnvMissing, format!("{var} is not set")))?;
-    let expected = status
-        .data_dir
-        .as_deref()
-        .ok_or((R::ProbeFailed, "supervisor did not report a data directory".to_string()))?;
+    let Some(url) = env.get(var) else {
+        check_port()?;
+        return Err((R::EnvMissing, format!("{var} is not set")));
+    };
+    let Some(expected) = status.data_dir.as_deref() else {
+        check_port()?;
+        return Err((R::ProbeFailed, "supervisor did not report a data directory".to_string()));
+    };
     let query = "select current_setting('data_directory')";
     let args: Vec<&str> = match bin {
         // `-X`: no ~/.psqlrc, whose settings (`\timing`, say) would change what it prints.
         "psql" => vec!["-X", url, "-Atc", query],
         _ => vec!["-u", url, "--no-auth-warning", "config", "get", "dir"],
     };
-    // Asked over the wire when that is exactly the client's question; the client otherwise.
-    let asked = match bin {
-        "psql" => crate::wire::postgres_in(url, env, query, clean),
-        _ => crate::wire::redis_dir_in(url, env, clean),
+    // Asked over the wire directly when that is exactly the client's question, avoiding a
+    // throwaway TCP connect (which forces Postgres to fork a backend just to close it).
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], port));
+    let direct = bin == "psql" && crate::wire::probes_endpoint(url, endpoint);
+    if !direct {
+        check_port()?;
+    }
+    let asked = if bin == "psql" {
+        crate::wire::postgres_probe_in(url, env, query, clean, direct)
+    } else {
+        match crate::wire::redis_dir_in(url, env, clean) {
+            crate::wire::Asked::Answer(output) => crate::wire::Probe::Answer { output, server_encoding: None },
+            crate::wire::Asked::Fallback(why) => crate::wire::Probe::Fallback(why),
+            crate::wire::Asked::Failed(why) => crate::wire::Probe::Failed(why),
+        }
     };
     let probe_error = |why: String| {
         if service.secrets.is_empty() {
@@ -616,16 +645,18 @@ fn verify_one_in(
             (R::ProbeFailed, format!("{bin} identity query failed (output withheld)"))
         }
     };
-    let out = match asked {
-        crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => {
+    let (out, server_encoding) = match asked {
+        crate::wire::Probe::Answer { output, server_encoding } => (output, server_encoding),
+        crate::wire::Probe::Fallback(_) => {
+            if direct { check_port()?; }
             let program = match own {
                 Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
                 None => bin.to_string(),
             };
-            run_probe(env, &program, &args, declared, clean).map_err(probe_error)?
+            (run_probe(env, &program, &args, declared, clean).map_err(probe_error)?, None)
         }
-        crate::wire::Asked::Failed(why) => return Err(probe_error(why)),
+        crate::wire::Probe::ConnectFailed(_) if direct => return Err(closed()),
+        crate::wire::Probe::ConnectFailed(why) | crate::wire::Probe::Failed(why) => return Err(probe_error(why)),
     };
     let reported = out
         .lines()
@@ -633,7 +664,7 @@ fn verify_one_in(
         .rfind(|l| !l.is_empty())
         .unwrap_or_default();
     if same_path(reported, expected) {
-        Ok(Identity::Instance)
+        Ok((Identity::Instance, server_encoding))
     } else if !service.secrets.is_empty() {
         Err((R::WrongInstance, format!("{var} reaches a different server (output withheld)")))
     } else {
@@ -1800,6 +1831,8 @@ fn encoding_warning(env: &IndexMap<String, String>, check: &Check, declared: &In
             return None;
         }
         value
+    } else if let Some(enc) = &check.server_encoding {
+        enc.clone()
     } else {
         match crate::wire::postgres_in(url, env, query, clean) {
             crate::wire::Asked::Answer(out) => out,
@@ -2330,6 +2363,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
     let timings = Timings::new("start_watch");
     let mut seen: Option<Vec<DaemonStatus>> = None;
     let mut pause = Pause::new();
+    let mut last_pending = None;
     loop {
         let statuses = listing(ctx, report);
         if seen.as_ref() != Some(&statuses) {
@@ -2338,8 +2372,17 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
         }
         exited_on_start(ctx, &statuses, names)?;
         let starting = statuses.iter().any(|d| names.contains(&d.name) && d.status == "starting");
-        let out_of_time = Instant::now() >= window || crate::process::expired();
-        let pending: Vec<String> = if starting && !out_of_time {
+        let expired = crate::process::expired();
+        let out_of_time = Instant::now() >= window || expired;
+        // Keep the last observed failure when there is no time for another probe.
+        // On the first observation an already-running service is still unverified.
+        let pending: Vec<String> = if expired {
+            match last_pending.take() {
+                Some(pending) => pending,
+                None if starting => names.to_vec(),
+                None => return Err(StackError::new("start_failed", format!("{} not verified before the deadline", names.join(", ")))),
+            }
+        } else if starting && !out_of_time {
             names.to_vec()
         } else {
             let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(names));
@@ -2368,6 +2411,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
             return Err(StackError::new("start_failed", format!("{} did not become ready", pending.join(", ")))
                 .hint("`stack logs <service>` shows why; services may be running, `stack down` stops them"));
         }
+        last_pending = Some(pending);
         sleep(crate::process::bounded(pause.next(starting)));
     }
 }
@@ -2633,10 +2677,14 @@ impl Pause {
         Self { since: Instant::now(), slow: Duration::from_millis(25) }
     }
 
-    /// The next pause: 5 ms (while the supervisor reports a service starting) or 25 ms for the
-    /// first two seconds, then growing by half each time up to half a second.
+    /// Poll closely during a fast local start. Slow services back off to a
+    /// half second between checks after the first two seconds.
     fn next(&mut self, starting: bool) -> Duration {
-        if self.since.elapsed() < Duration::from_secs(2) {
+        let elapsed = self.since.elapsed();
+        if elapsed < Duration::from_millis(80) {
+            return Duration::from_millis(if starting { 1 } else { 4 });
+        }
+        if elapsed < Duration::from_secs(2) {
             return Duration::from_millis(if starting { 5 } else { 25 });
         }
         self.slow = (self.slow * 3 / 2).min(Duration::from_millis(500));
@@ -2664,6 +2712,7 @@ fn not_verified_in_time(report: &Report, name: &str) -> Check {
         checked_at: now(),
         data_dir: None,
         provider_id: None,
+        server_encoding: None,
     }
 }
 
@@ -4523,6 +4572,7 @@ fn not_launched(report: &Report) -> Vec<Check> {
             checked_at: now(),
             data_dir: None,
             provider_id: None,
+            server_encoding: None,
         })
         .collect()
 }

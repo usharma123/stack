@@ -709,7 +709,7 @@ fn snapshots_of_a_native_checkout_save_and_restore() {
     // Through MCP the same, from data changed again since.
     fs::write(data.join("dump.rdb"), b"changed again").unwrap();
     let [saved, restored]: [Value; 2] =
-        f.mcp(&[("stack_snapshot_save", json!({ "name": "again", "force": true })), ("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
+        f.mcp(&[("stack_snapshot_save", json!({ "name": "again", "force": true, "packed": true })), ("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"seeded");

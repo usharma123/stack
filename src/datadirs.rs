@@ -314,7 +314,7 @@ pub fn hold(entry: &Entry) -> Found {
 #[cfg(unix)]
 pub use imp::{exchange, named_mount_point, nested_mount_below, remove_tree, Held, Nested, Swapped};
 #[cfg(unix)]
-pub(crate) use imp::{inspect_below, open_regular};
+pub(crate) use imp::{inspect_below, open_child_dir, open_regular};
 #[cfg(all(unix, test))]
 pub(crate) use imp::{named_mount_point_within, nested_mount_below_within, NO_EXCHANGE};
 /// How data walks learn which mount an entry is on.
@@ -782,17 +782,29 @@ mod imp {
     /// Open a regular file named directly in a held directory, on that directory's mount.
     /// Check before opening (a device or FIFO must not be read), and again as opened.
     pub(crate) fn open_regular(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary) -> io::Result<std::fs::File> {
+        open_child(dir, name, boundary, libc::S_IFREG, 0).map(Into::into)
+    }
+
+    pub(crate) fn open_child_dir(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary) -> io::Result<OwnedFd> {
+        open_child(dir, name, boundary, libc::S_IFDIR, libc::O_DIRECTORY)
+    }
+
+    fn open_child(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary, kind: libc::mode_t, flags: libc::c_int) -> io::Result<OwnedFd> {
+        if matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a single snapshot entry name"));
+        }
         let mount = boundary.mount(dir, &fstat(dir)?)?;
         let st = stat_at(dir, name)?;
-        if !is(&st, libc::S_IFREG) || !boundary.entry_mount(dir, name, &st)?.same(&mount) {
-            return Err(io::Error::other("expected a regular file on the same mount as the snapshot"));
+        if !is(&st, kind) || !boundary.entry_mount(dir, name, &st)?.same(&mount) {
+            let expected = if kind == libc::S_IFREG { "regular file" } else { "directory" };
+            return Err(io::Error::other(format!("expected a {expected} on the same mount as the snapshot")));
         }
-        let file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+        let file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK | flags)?;
         let opened = fstat(&file)?;
-        if id(&opened) != id(&st) || !is(&opened, libc::S_IFREG) || !boundary.mount(&file, &opened)?.same(&mount) {
+        if id(&opened) != id(&st) || !is(&opened, kind) || !boundary.mount(&file, &opened)?.same(&mount) {
             return Err(io::Error::other("the file changed while it was opened"));
         }
-        Ok(file.into())
+        Ok(file)
     }
 
     type Visitor<'a> = dyn FnMut(&Path, &libc::stat) -> io::Result<()> + 'a;

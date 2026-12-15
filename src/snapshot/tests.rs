@@ -93,7 +93,7 @@ fn a_copied_restore_warns_with_its_bytes() {
     let r = Restore::new(&["db"], true);
     let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
     let mut warnings = Vec::new();
-    let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
+    let restored = restore_services(&r.ctx, "base", &r.snapshot, None, &r.plan(&snap), &mut warnings).unwrap();
     let how = restored[0]["copy"].as_str().unwrap();
     assert_eq!(warnings.len(), usize::from(how == "copy"), "{restored:?} {warnings:?}");
     if how == "copy" {
@@ -113,7 +113,7 @@ fn a_sparse_restore_warns_once_with_the_logical_size_of_all_copied_files() {
     let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 2, bytes, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
     let mut warnings = Vec::new();
     let _denied = crate::cow::deny(&[Step::TreeClone, Step::FileClone]);
-    let restored = restore_services(&r.ctx, "base", &r.snapshot, &r.plan(&snap), &mut warnings).unwrap();
+    let restored = restore_services(&r.ctx, "base", &r.snapshot, None, &r.plan(&snap), &mut warnings).unwrap();
     assert_eq!(restored[0]["copy"], "copy");
     assert_eq!(r.contents(), ["new-db"]);
     assert!(fs::read(&sparse).unwrap() == fs::read(r.target("db").join("sparse")).unwrap());
@@ -193,7 +193,7 @@ impl Restore {
 
     fn run(&self) -> Result<Vec<Value>> {
         let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
-        restore_services(&self.ctx, "base", &self.snapshot, &self.plan(&snap), &mut Vec::new())
+        restore_services(&self.ctx, "base", &self.snapshot, None, &self.plan(&snap), &mut Vec::new())
     }
 
     fn contents(&self) -> Vec<String> {
@@ -308,7 +308,7 @@ fn a_data_directory_replaced_after_its_check_is_never_swapped() {
     // Something else put at cache's place once it was checked and held.
     fs::rename(r.target("cache"), r.ctx.state.parent().unwrap().join("moved")).unwrap();
     write(&r.target("cache").join("file"), "intruder");
-    let e = restore_services(&r.ctx, "base", &r.snapshot, &plan, &mut Vec::new()).unwrap_err();
+    let e = restore_services(&r.ctx, "base", &r.snapshot, None, &plan, &mut Vec::new()).unwrap_err();
     assert_eq!(e.code, "snapshot_failed", "{e}");
     assert!(e.message.contains("replaced since it was checked"), "{e}");
     // Found by the checks before anything is journaled: nothing was swapped at all.
@@ -692,6 +692,35 @@ fn crashed(nanos: u64) -> String {
         pid
     });
     format!(".old-base-{pid}-{nanos}")
+}
+
+#[test]
+fn seed_readers_share_the_store_and_exclude_writers_until_the_last_copy_finishes() {
+    let state = tempfile::tempdir().unwrap();
+    let project = ProjectId::checkout(Path::new("/checkout"));
+    let path = state.path().join("snapshots").join(format!("{}.lock", project.id));
+    let first = seed_lock(state.path(), &project).unwrap();
+    let probe = fs::File::open(&path).unwrap();
+    fs2::FileExt::try_lock_shared(&probe).expect("a second reader must not wait");
+    assert!(FileLock::try_acquire(&path).unwrap().is_none());
+    drop(first);
+    assert!(FileLock::try_acquire(&path).unwrap().is_none());
+    drop(probe);
+    assert!(FileLock::try_acquire(&path).unwrap().is_some());
+}
+
+#[test]
+fn a_seed_reader_recovers_a_generation_left_aside_under_an_exclusive_lock() {
+    let state = tempfile::tempdir().unwrap();
+    let project = ProjectId::checkout(Path::new("/checkout"));
+    let base = store(state.path(), &project);
+    snapshot_dir(&base.join(crashed(1)), "base", 1, "old");
+    let _guard = seed_lock(state.path(), &project).unwrap();
+    let path = state.path().join("snapshots").join(format!("{}.lock", project.id));
+    let probe = fs::File::open(&path).unwrap();
+    assert_eq!(fs2::FileExt::try_lock_shared(&probe).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(entries(&base), ["base"]);
+    assert_eq!(fs::read_to_string(base.join("base/data/db/PG_VERSION")).unwrap(), "old");
 }
 
 #[test]
@@ -1429,7 +1458,7 @@ fn a_snapshot_saved_by_0_1_27_still_restores() {
     let generation = preflight(&r.ctx.state, &project, "base").unwrap();
     assert!(generation.meta.manifest_digest.is_none());
     let snap = generation.meta.services["db"].clone();
-    let restored = restore_services(&r.ctx, "base", &generation.dir, &r.plan(&snap), &mut Vec::new()).unwrap();
+    let restored = restore_services(&r.ctx, "base", &generation.dir, None, &r.plan(&snap), &mut Vec::new()).unwrap();
     assert_eq!(restored.len(), 1, "{restored:?}");
     assert_eq!(fs::read_to_string(r.target("db").join("base/1/1259")).unwrap(), "rows");
     assert!(r.leftovers().is_empty() && r.journal().is_none());
@@ -1686,4 +1715,178 @@ fn manifest_errors_bound_the_number_and_length_of_escaped_paths() {
     assert!(error.message.contains("bad\\n\\u{1b}"), "{error}");
     assert!(!error.message.chars().any(char::is_control) && error.message.len() < 800, "{error}");
     assert_eq!(error.message.matches("size changed").count(), 3);
+}
+
+fn packed_generation(r: &Restore) -> Generation {
+    let mut saved = indexed(r);
+    packed::seal(&r.snapshot, &mut saved.meta).unwrap();
+    assert_eq!(saved.meta.format, 2);
+    assert!(!r.snapshot.join("data").exists());
+    write_json(&r.snapshot.join(META), &saved.meta).unwrap();
+    let (meta, held) = meta_at(&r.snapshot, "base").unwrap().unwrap();
+    Generation::new((r.snapshot.clone(), meta, held)).unwrap()
+}
+
+#[test]
+fn packed_restores_multiple_services_with_sparse_files_modes_and_raw_names() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+    let r = Restore::new(&["db", "redis"], true);
+    // APFS rejects a non-UTF-8 component before Stack can see it.
+    #[cfg(target_os = "macos")]
+    let raw = std::ffi::OsStr::from_bytes(b"raw");
+    #[cfg(not(target_os = "macos"))]
+    let raw = std::ffi::OsStr::from_bytes(b"raw\xff");
+    let src = r.snapshot.join("data/db");
+    fs::create_dir_all(src.join("base/empty")).unwrap();
+    fs::set_permissions(src.join("base/empty"), fs::Permissions::from_mode(0o1750)).unwrap();
+    fs::write(src.join("base").join(raw), []).unwrap();
+    let file = fs::File::create(src.join("base/sparse")).unwrap();
+    file.write_all_at(b"after hole", 8 << 20).unwrap();
+    file.set_len(16 << 20).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o640)).unwrap();
+    let g = packed_generation(&r);
+    assert!(g.dir.join("image").metadata().unwrap().len() < 32 << 10);
+    let image = g.verify().unwrap().unwrap();
+    let applied = restore_services(&r.ctx, "base", &g.dir, Some(&image), &r.plan(&plain()), &mut vec![]).unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(r.contents(), ["new-db", "new-redis"]);
+    let dst = r.target("db").join("base");
+    assert!(dst.join("empty").is_dir() && dst.join(raw).is_file());
+    assert_eq!(dst.join("empty").metadata().unwrap().mode() & 0o7777, 0o1750);
+    let copied = fs::File::open(dst.join("sparse")).unwrap();
+    let meta = copied.metadata().unwrap();
+    assert_eq!(meta.len(), 16 << 20);
+    assert_eq!(meta.mode() & 0o7777, 0o640);
+    let mut data = [0u8; 12];
+    copied.read_exact_at(&mut data, (8 << 20) - 1).unwrap();
+    assert_eq!(&data, b"\0after hole\0");
+    fs::write(r.target("db").join("file"), "local").unwrap();
+    image.restore("db", &r.snapshot.join("again")).unwrap();
+    assert_eq!(fs::read_to_string(r.snapshot.join("again/file")).unwrap(), "new-db");
+}
+
+#[test]
+fn packed_refuses_replacement_links_and_equal_length_edits_before_swapping_data() {
+    use std::os::unix::fs::PermissionsExt;
+    for operation in ["hardlink", "symlink", "rewrite", "replace", "index", "truncate"] {
+        let r = Restore::new(&["db", "redis"], true);
+        let g = packed_generation(&r);
+        let image = g.verify().unwrap().unwrap();
+        let source = g.dir.join("image");
+        let other = g.dir.join("second");
+        let bytes = fs::read(&source).unwrap();
+        match operation {
+            "hardlink" => fs::hard_link(&source, other).unwrap(),
+            "index" => fs::write(g.dir.join("manifest.json"), b"{}").unwrap(),
+            "rewrite" | "truncate" => {
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+                let size = if operation == "truncate" { 0 } else { bytes.len() };
+                fs::write(&source, vec![0x61; size]).unwrap();
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            _ => {
+                fs::rename(&source, &other).unwrap();
+                if operation == "replace" {
+                    fs::copy(other, source).unwrap();
+                } else {
+                    std::os::unix::fs::symlink(other, source).unwrap();
+                }
+            }
+        }
+        assert!(matches!(g.verify(), Err(e) if e.code == "snapshot_invalid"), "{operation}");
+        if operation != "index" {
+            let err = restore_services(&r.ctx, "base", &g.dir, Some(&image), &r.plan(&plain()), &mut vec![]).unwrap_err();
+            assert_eq!(err.code, "snapshot_invalid", "{operation}");
+        }
+        assert_eq!(r.contents(), ["old-db", "old-redis"]);
+    }
+}
+
+#[test]
+fn packed_validates_names_and_offsets_even_with_a_matching_index_digest() {
+    let r = Restore::new(&["db"], false);
+    let mut g = packed_generation(&r);
+    let path = g.dir.join("manifest.json");
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (field, value) in [("name", json!("../other")), ("name", json!(".")), ("name", json!("a/b")),
+        ("name", json!("postmaster.pid")), ("name", json!("\0")), ("depth", json!(2)),
+        ("ranges", json!([[0, u64::MAX]])), ("mode", json!(0o4755)), ("size", json!(0))] {
+        let mut bad = original.clone();
+        bad["services"]["db"]["entries"][0][field] = value;
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        g.meta.manifest_digest = Some(format!("sha256:{}", sha256_hex(&bytes)));
+        assert!(matches!(g.verify(), Err(e) if e.code == "snapshot_invalid"), "{field}");
+    }
+}
+
+/// Swap a name at an exact point during the real mount checks.
+struct ReplaceOnLookup {
+    name: &'static std::ffi::CStr,
+    skip: std::cell::Cell<usize>,
+    replace: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl datadirs::imp_boundary::Boundary for ReplaceOnLookup {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+        datadirs::imp_boundary::Kernel.mount(dir, st)
+    }
+
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+        let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
+        if name == self.name {
+            if self.skip.get() > 0 {
+                self.skip.set(self.skip.get() - 1);
+            } else if let Some(replace) = self.replace.take() {
+                replace();
+            }
+        }
+        Ok(real)
+    }
+}
+
+#[test]
+fn packed_save_refuses_an_image_replaced_while_sealing() {
+    let r = Restore::new(&["db"], true);
+    let mut saved = indexed(&r);
+    let image = r.snapshot.join("image");
+    let _boundary = Boundary::set(ReplaceOnLookup { name: c"db", skip: 0.into(), replace: std::cell::RefCell::new(Some(Box::new(move || {
+        fs::rename(&image, image.with_extension("aside")).unwrap();
+        fs::write(&image, "substitution").unwrap();
+    }))) });
+    let err = packed::seal(&r.snapshot, &mut saved.meta).unwrap_err();
+    assert_eq!(err.code, "snapshot_invalid");
+    assert!(r.snapshot.join("image.aside").exists());
+}
+
+#[test]
+fn packed_restore_never_installs_or_deletes_a_substituted_copy() {
+    // Replace the first copy during its own image check, then while the second service restores.
+    for skip in [1, 2] {
+        let r = Restore::new(&["db", "cache"], true);
+        let g = packed_generation(&r);
+        let image = g.verify().unwrap().unwrap();
+        let data = r.ctx.data.clone();
+        let _boundary = Boundary::set(ReplaceOnLookup { name: c"image", skip: skip.into(), replace: std::cell::RefCell::new(Some(Box::new(move || {
+            let fresh = fs::read_dir(&data).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-")).unwrap().path();
+            fs::rename(&fresh, data.join("aside")).unwrap();
+            write(&fresh.join("file"), "substitution");
+        }))) });
+        let err = restore_services(&r.ctx, "base", &g.dir, Some(&image), &r.plan(&plain()), &mut vec![]).unwrap_err();
+        assert_eq!(err.code, "snapshot_failed");
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert!(!journal_path(&r.ctx.state, &r.ctx.root).exists());
+        let fresh = fs::read_dir(&r.ctx.data).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-")).unwrap().path();
+        assert_eq!(fs::read_to_string(fresh.join("file")).unwrap(), "substitution");
+    }
+}
+
+#[test]
+fn packed_save_refuses_setid_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Restore::new(&["db"], true);
+    fs::set_permissions(r.snapshot.join("data/db/file"), fs::Permissions::from_mode(0o4755)).unwrap();
+    let mut saved = indexed(&r);
+    assert_eq!(packed::seal(&r.snapshot, &mut saved.meta).unwrap_err().code, "snapshot_unsupported");
 }
