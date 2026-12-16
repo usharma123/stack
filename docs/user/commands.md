@@ -7,10 +7,10 @@
 | `stack inspect` | Show the composed stack without writing anything |
 | `stack skill <tool> [--name N]` | Print a pinned tool's [agent skill](skills.md) |
 | `stack install` | Install the locked tools and service binaries; start nothing |
-| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
+| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME \| --prepared] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--clean-env] [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
+| `stack run [--clean-env] [--timeout D] [--up [--ttl D] [--prepared]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
 | `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
@@ -331,6 +331,9 @@ as usual.
   [service data](data.md).
 - **Snapshots.** `--from-snapshot <name>` fills each data directory that does not exist yet from
   a snapshot before the first start. See [service data](data.md#snapshots).
+- **Prepared databases.** `--prepared` automatically reuses or builds a snapshot in fresh
+  checkouts. It requires declared init inputs and conflicts with `--from-snapshot`,
+  `--no-init` and `--reinit`. See [prepared databases](data.md#prepared-databases).
 - **Data from Stack 0.1.** Preset data an older Stack kept in the state directory of the tool it
   used to run services with is never written, moved or removed. When a service has no data where
   Stack keeps it now but has some there, `up` refuses to start it (`start_failed`), naming both
@@ -632,7 +635,8 @@ its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIE
 `unverified`, and a warning names it on stderr. A service that verifies keeps its endpoints,
 listed or not. `--up` still starts the whole stack when it needs it. A task gets the secrets it
 declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
-work as for [`exec`](#exec).
+work as for [`exec`](#exec). With `--up`, add `--prepared` before the task name to
+[reuse prepared data](data.md#prepared-databases) on startup.
 
 A body whose first characters are `#!` is a script: Stack writes it to a private file under its
 cache directory (`$STACK_CACHE_DIR`, else `$XDG_CACHE_HOME/stack`, else `~/.cache/stack`), runs it

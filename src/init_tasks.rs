@@ -132,7 +132,7 @@ pub(crate) fn check_inputs(root: &Path, stack: &Composed) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Digests {
     tasks: IndexMap<String, String>,
-    lists: IndexMap<String, String>,
+    pub(crate) lists: IndexMap<String, String>,
 }
 
 impl Digests {
@@ -463,7 +463,8 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         report.steps.push(json!({ "step": "init", "status": "skipped", "detail": { "reason": "--no-init" } }));
         return Ok(());
     }
-    let _run = run_lock(&ctx.state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
+    // Prepared startup already holds this across the build and snapshot.
+    let _run = (!options.prepared).then(|| run_lock(&ctx.state, &ctx.root)).transpose().map_err(|e| progress(report, "init", e, None))?;
     for service in &services {
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();

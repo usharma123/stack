@@ -1410,3 +1410,6 @@ fn changed_inputs_invalidate_a_completed_prefix_after_init_fails() {
     assert_eq!(f.applied(&a), "migrate\nmigrate\nseed\n");
     f.ok(&a, &["down"]);
 }
+
+#[path = "data_lifecycle/prepared.rs"]
+mod prepared;

@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 mod manifest;
 mod packed;
+pub(crate) mod prepared;
 
 /// Presets whose data directory Stack can copy, and whose instance check is the directory.
 const SUPPORTED: &[&str] = &["postgres", "redis"];
@@ -506,6 +507,9 @@ pub struct Meta {
     /// SHA-256 of the exact manifest.json bytes. Absent in older snapshots.
     #[serde(default, deserialize_with = "manifest::deserialize_digest", skip_serializing_if = "Option::is_none")]
     pub manifest_digest: Option<String>,
+    /// Only automatic builds set this. A user may freely choose a similar name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_key: Option<String>,
 }
 
 impl Meta {
@@ -1747,16 +1751,20 @@ fn chosen(report: &Report, named: &[String]) -> Result<Vec<String>> {
 }
 
 pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<SnapshotReport> {
-    save_as(ctx, name, named, force, false)
+    save_as(ctx, name, named, force, false, None)
 }
 
 /// Opt in to an image. The default tree layout can take advantage of native
 /// clones and remains readable by older versions of Stack.
 pub fn save_packed(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<SnapshotReport> {
-    save_as(ctx, name, named, force, true)
+    save_as(ctx, name, named, force, true, None)
 }
 
-fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -> Result<SnapshotReport> {
+fn save_as(
+    ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool,
+    preparing: Option<(&prepared::Build, &mut session::UpReport)>,
+) -> Result<SnapshotReport> {
+    let (build, startup) = preparing.unzip();
     valid_name(name)?;
     let project = project_id(&ctx.root);
     let report = compile_readonly(ctx)?;
@@ -1766,9 +1774,13 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
         return Err(StackError::new("snapshot_exists", format!("snapshot '{name}' already exists for this project"))
             .hint(format!("pick another name, `stack snapshot rm {name}`, or `stack snapshot save {name} --force` to replace it")));
     }
-    let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
+    // A prepared build already holds the init lock. Publish its staging
+    // directory only once the builder has successfully restarted and verified.
+    let _run = build.is_none().then(|| init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     let mut warnings = Vec::new();
-    let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
+    let mut staged = None;
+    let startup = startup.zip(build.map(|b| b.clean_env));
+    let stopped = session::with_stopped_for(ctx, &services, startup, |report, statuses, confirmed| {
         // Never a copy of data a restore left half done.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
@@ -1788,27 +1800,27 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
             for (service, data) in services.iter().zip(&dirs) {
                 let held = data.held.as_ref().expect("checked to exist");
                 let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
-                if !packed {
-                    warnings.extend(copy_warning(service, copy));
-                }
                 copies.push(copy);
             }
+            // Keep native clones cheap. On a non-cloning filesystem prepare
+            // one indexed image for the many checkouts that will restore it.
+            let packed = packed || (build.is_some() && copies.iter().any(|copy| copy.how == "copy"));
             let (digest, tallies) = manifest::save(&tmp, &services)?;
             let mut meta = Meta {
                 name: name.to_string(), format: 1, project: project.id.clone(), created_at: now(), source: ctx.root.clone(),
                 services: IndexMap::new(), manifest_digest: Some(digest),
+                prepared_key: build.map(|b| b.key.clone()),
             };
             let mut copied = Vec::new();
             for ((service, data), copy) in services.iter().zip(&dirs).zip(copies) {
                 let tally = tallies[service];
                 // Even if the staging tree was cloned, packing writes an independent image.
                 let copy = if packed {
-                    let physical = Copied { how: "copy", bytes: tally.bytes };
-                    warnings.extend(copy_warning(service, physical));
-                    physical
+                    Copied { how: "copy", bytes: tally.bytes }
                 } else {
                     copy
                 };
+                warnings.extend(copy_warning(service, copy));
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
                 let marker = markers.get(service);
@@ -1831,6 +1843,9 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
                 });
                 copied.push(json!({ "service": service, "from": dir, "copy": copy.how, "files": tally.files, "bytes": tally.bytes }));
             }
+            if let Some(build) = build {
+                build.verify(&project, report, &digests, &meta)?;
+            }
             if packed {
                 packed::seal(&tmp, &mut meta)?;
             }
@@ -1848,7 +1863,12 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
             remove_tree(&tmp);
             return Err(StackError::new("snapshot_exists", format!("snapshot '{name}' was created while this one was saved")));
         }
-        let published = publish(&base, name, &tmp, &final_dir).inspect_err(|_| remove_tree(&tmp))?;
+        let published = if build.is_some() {
+            staged = Some((_store, tmp));
+            "pending"
+        } else {
+            publish(&base, name, &tmp, &final_dir).inspect_err(|_| remove_tree(&tmp))?
+        };
         let mut out = json!({ "copied": copied, "meta": meta, "publish": published });
         if !recovered.is_empty() {
             out["recovered"] = json!(recovered);
@@ -1857,7 +1877,19 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
             out["interrupted_restore"] = interrupted;
         }
         Ok(out)
-    })?;
+    });
+    if let Some((_store, tmp)) = staged {
+        if stopped.is_err() || crate::process::expired() {
+            remove_tree(&tmp);
+            stopped?;
+            return Err(StackError::new("timed_out", "deadline reached before publishing prepared data"));
+        }
+        publish(&store(&ctx.state, &project), name, &tmp, &final_dir).inspect_err(|_| remove_tree(&tmp))?;
+        if let Err(e) = prepared::prune(&ctx.state, &project, name) {
+            warnings.push(format!("could not prune prepared snapshots: {e}"));
+        }
+    }
+    let stopped = stopped?;
     let meta = serde_json::from_value(stopped.result["meta"].clone()).ok();
     Ok(SnapshotReport { name: name.to_string(), project, services, steps: stopped.steps, restarted: stopped.restarted, checks: stopped.checks, meta, warnings })
 }
@@ -1912,6 +1944,12 @@ fn check_same(chosen: &Generation, now: &Generation, confirmed: &[String]) -> Re
 
 /// `up --from-snapshot`: refuse a missing, damaged or incompatible snapshot before installing.
 pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
+    if options.prepared {
+        if options.no_init || !options.reinit.is_empty() || options.from_snapshot.is_some() {
+            return Err(StackError::new("usage", "--prepared cannot be combined with --no-init, --reinit or --from-snapshot"));
+        }
+        return prepared::check(report);
+    }
     let Some(name) = options.from_snapshot.as_deref() else { return Ok(()) };
     valid_name(name)?;
     if report.stack.services.is_empty() {
@@ -2019,11 +2057,17 @@ pub fn rm(ctx: &Ctx, name: &str) -> Result<Value> {
     if !dir.join(META).is_file() {
         return Err(not_found(&ctx.state, &project, name));
     }
-    // Out of the listing in one step, then deleted.
-    let gone = unique(&store(&ctx.state, &project), &format!(".rm-{name}"));
+    remove_generation(&store(&ctx.state, &project), name)?;
+    Ok(json!({ "removed": name, "project": project }))
+}
+
+/// Out of the listing in one step, then deleted. Caller holds the store lock.
+fn remove_generation(base: &Path, name: &str) -> Result<()> {
+    let dir = base.join(name);
+    let gone = unique(base, &format!(".rm-{name}"));
     fs::rename(&dir, &gone).map_err(|e| io_error(dir.display(), e))?;
     remove_tree(&gone);
-    Ok(json!({ "removed": name, "project": project }))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1313,6 +1313,12 @@ pub struct UpReport {
     pub init: IndexMap<String, crate::init_tasks::Outcome>,
 }
 
+impl UpReport {
+    pub fn prepared(&self) -> Option<&Value> {
+        self.steps.iter().find(|s| s["step"] == "prepared").and_then(|s| s.get("detail"))
+    }
+}
+
 impl Serialize for UpReport {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         StartedView {
@@ -1437,6 +1443,9 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     };
     timings.mark("gc");
 
+    // A prepared build spans launch, init and the stopped copy. Follow
+    // snapshot's lock order even though init itself must release the project lock.
+    let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     let _guard = project_lock(&ctx.state, &ctx.root).map_err(|e| steps.clone().fail("lock", e, false))?;
     timings.mark("lock");
     let mut previous = load(ctx)?;
@@ -1467,7 +1476,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if let Err(e) = crate::init_tasks::check_options(&report.stack, opts).and_then(|()| crate::snapshot::check_up(ctx, &report, opts)) {
         return Err(steps.fail("compile", e, false));
     }
-    let digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, report.stack.services.keys())
+    let mut digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, report.stack.services.keys())
         .map_err(|e| steps.clone().fail("compile", e, false))?;
 
     steps.begin("install");
@@ -1521,7 +1530,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     // Installation may have taken long enough for another checkout to replace
     // the snapshot. Verify the generation we will use before stopping or claiming.
-    let seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
+    let mut builder = None;
+    let mut seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
         Ok(seed) => seed,
         Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
     };
@@ -1591,6 +1601,15 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             Ok(None) => {}
             Err(e) => return Err(steps.fail("recover_restore", e, false)),
         }
+        if opts.prepared {
+            use crate::snapshot::prepared::{begin, Decision};
+            steps.begin("prepared");
+            match begin(ctx, &report, &mut digests, &statuses).map_err(|e| steps.clone().fail("prepared", e, false))? {
+                Decision::Existing => steps.ok("prepared", json!({ "outcome": "existing" })),
+                Decision::Build(build) => builder = Some(build),
+                Decision::Hit(found) => seed = Some(*found),
+            }
+        }
         match claim_data(ctx, &report, &statuses, provider.as_ref()) {
             Ok(moved) => warnings.extend(moved),
             Err(e) => return Err(steps.fail("data", e, false)),
@@ -1601,6 +1620,9 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             match crate::snapshot::restore_seed(ctx, &statuses, seed) {
                 Ok((detail, copied_in_full)) => {
                     warnings.extend(copied_in_full);
+                    if opts.prepared {
+                        steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"] }));
+                    }
                     steps.ok("restore_snapshot", detail);
                 }
                 Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
@@ -1791,6 +1813,15 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // Init tasks run like `stack run`, which takes the project lock itself.
     drop(_guard);
     crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests)?;
+    if let Some(build) = builder {
+        let result = build.finish(ctx, &mut up);
+        let mut steps = Steps(up.steps);
+        match result {
+            Ok(detail) => steps.ok("prepared", detail),
+            Err(e) => return Err(steps.fail("prepared", e, true)),
+        }
+        up.steps = steps.0;
+    }
     Ok(up)
 }
 
@@ -2940,7 +2971,20 @@ pub fn with_stopped(
     names: &[String],
     operation: impl FnOnce(&Report, &[DaemonStatus], &[String]) -> Result<Value>,
 ) -> Result<StoppedReport> {
-    let _deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
+    with_stopped_for(ctx, names, None, operation)
+}
+
+/// A prepared save is still part of the original up. Respect its absolute
+/// deadline and environment and return the PIDs verified after the copy.
+pub(crate) fn with_stopped_for(
+    ctx: &Ctx,
+    names: &[String],
+    startup: Option<(&mut UpReport, bool)>,
+    operation: impl FnOnce(&Report, &[DaemonStatus], &[String]) -> Result<Value>,
+) -> Result<StoppedReport> {
+    let outer = startup.as_ref().and_then(|_| crate::process::deadline());
+    let deadline = || outer.map_or_else(|| startup_deadline(DEFAULT_STARTUP_TIMEOUT), Ok);
+    let _deadline = crate::process::deadline_scope(Some(deadline()?));
     let mut steps = Steps::default();
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
@@ -2953,7 +2997,13 @@ pub fn with_stopped(
     if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, session));
     }
-    let report = ctx.compile_locked(true)?;
+    let mut report = ctx.compile_locked(true)?;
+    if let Some((up, clean_env)) = &startup {
+        if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
+            return Err(StackError::new("session_stale", "the session changed while preparing data"));
+        }
+        report.clean_env |= *clean_env;
+    }
     for name in names {
         if !report.stack.services.contains_key(name) {
             return Err(unknown_service(&report, name));
@@ -2972,6 +3022,9 @@ pub fn with_stopped(
         statuses.iter().any(|d| d.name == *n && may_run(d))
             || session.as_ref().and_then(|s| s.services.get(n)).is_some_and(|r| r.pid.is_some_and(pid_alive))
     };
+    if startup.is_some() && !names.iter().all(live) {
+        return Err(StackError::new("session_stale", "a service stopped while preparing data"));
+    }
     let undefined: Vec<&str> = confirm.iter().filter(|n| !report.stack.services.contains_key(*n) && live(n)).map(String::as_str).collect();
     if !undefined.is_empty() {
         return Err(StackError::new(
@@ -3056,9 +3109,8 @@ pub fn with_stopped(
         }
     }
     if let (Some(mut session), Some((mut tools, grants))) = (session, resume) {
-    // A large copy (including a failed one) can spend the whole snapshot budget.
-        // Restart and verify what we stopped on a fresh budget, still subject to cancellation.
-        let _restart_deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
+        // Named snapshot commands get a fresh restart budget after a large copy.
+        let _restart_deadline = crate::process::deadline_scope(Some(deadline()?));
         let started_at = now_ms();
         for name in &stopping {
             if let Some(record) = session.services.get_mut(name) {
@@ -3091,6 +3143,10 @@ pub fn with_stopped(
                 }
                 session.launching = false;
                 save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
+                if let Some((up, _)) = startup {
+                    up.session = session;
+                    up.checks = verified.clone();
+                }
                 checks = verified;
             }
             Err((step, e)) => {
@@ -6723,7 +6779,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {
+pub(crate) fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {
     lock.map(|lock| sha256_hex(crate::runtime::lock::content(lock).as_bytes())).unwrap_or_default()
 }
 

@@ -670,7 +670,7 @@ fn restored_data_carries_the_init_state_it_was_saved_with() {
 
 /// A complete snapshot directory of `name`, created at `created_at`, holding `data`.
 fn snapshot_dir(path: &Path, name: &str, created_at: u64, data: &str) {
-    let meta = Meta { name: name.into(), format: 1, project: "p".into(), created_at, source: "/src".into(), services: IndexMap::new(), manifest_digest: None };
+    let meta = Meta { name: name.into(), format: 1, project: "p".into(), created_at, source: "/src".into(), services: IndexMap::new(), manifest_digest: None, prepared_key: None };
     write(&path.join("data/db/PG_VERSION"), data);
     write(&path.join(META), &serde_json::to_string(&meta).unwrap());
 }
@@ -1536,7 +1536,7 @@ fn indexed(r: &Restore) -> Generation {
     let services = tallies.into_iter().map(|(name, t)| (name, SnapService { files: t.files, bytes: t.bytes, ..plain() })).collect();
     let meta = Meta {
         name: "base".into(), format: 1, project: "p".into(), created_at: 1, source: r.ctx.root.clone(),
-        services, manifest_digest: Some(digest),
+        services, manifest_digest: Some(digest), prepared_key: None,
     };
     write_json(&r.snapshot.join(META), &meta).unwrap();
     let (meta, held) = meta_at(&r.snapshot, "base").unwrap().unwrap();

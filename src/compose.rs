@@ -35,6 +35,10 @@ pub struct OverrideRecord {
 pub struct Composed {
     pub tools: IndexMap<String, Entry<ToolSpec>>,
     pub env: IndexMap<String, Entry<String>>,
+    /// Only values that expand the checkout root. A prepared snapshot keys
+    /// these by declaration so otherwise identical worktrees can share it.
+    #[serde(skip)]
+    pub(crate) env_templates: IndexMap<String, String>,
     pub services: IndexMap<String, Entry<Service>>,
     pub tasks: IndexMap<String, Entry<Task>>,
     pub bin_paths: Vec<PathBuf>,
@@ -391,7 +395,10 @@ pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
             .hint(format!("write the value out in full; for a literal pair such as `{{{{`, there is no escape: move the value into a task, which may split it across shell quotes ({})", crate::runtime::task::LITERAL_ALTERNATIVE))
             .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
         }
-        e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+        if e.value.contains(PROJECT_ROOT_VAR) {
+            out.env_templates.insert(name.clone(), e.value.clone());
+            e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+        }
     }
     Ok(())
 }

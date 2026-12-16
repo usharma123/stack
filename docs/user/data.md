@@ -146,6 +146,47 @@ restarts a running service:
 
 `stack inspect` lists each init list under `init`, with the layer it came from.
 
+## Prepared databases
+
+Declare every migration, seed and other file that can affect init under the task's
+[`inputs`](#init-tasks). In each new worktree, run either of these commands.
+
+```sh
+stack up --prepared
+stack run --up --prepared test
+```
+
+Stack looks for a matching snapshot in the [project's store](#which-checkouts-share-snapshots).
+The `prepared` step in `stack up --json` reports one of three outcomes.
+
+- **`built`** means that this checkout started fresh, ran init, stopped the databases to copy
+  them and verified them again after restarting. Only then does Stack publish the snapshot.
+  Checkouts waiting for the same key share that build. If the builder exits or fails before
+  publishing, another waiter can build. After waiting, Stack checks the local inputs again
+  before choosing a snapshot. Waiting and building count against the startup deadline.
+- **`hit`** means Stack verified and restored the snapshot before first start. Its markers
+  satisfy init. Each worktree gets its own writable copy.
+- **`existing`** means at least one covered data directory already exists. Stack leaves
+  the entire set out of the cache and follows ordinary `up` rules, including stale markers
+  and retries after failed init. It never turns local edits into a shared baseline.
+
+The key includes the ordered init lists, task definitions and input digests, service definitions
+(including setup), declared environment, tool and bundle identities, locked releases and
+artifacts, platform, execution policy and Stack version. A checkout path substituted into
+`{{project_root}}`, assigned ports and instance tokens vary by checkout and stay out of the key.
+Use this mode only for reproducible init. Declare files read by scripts and setup too. Stack
+cannot infer dependencies on ambient variables, remote data, time or unpinned programs.
+Every init task must have non-empty `inputs`. Only PostgreSQL and Redis preset data can
+be prepared. Stack refuses secret grants to init tasks or service processes because a value
+could affect or end up in the shared database. Keep sensitive data out of the inputs as well.
+
+`stack snapshot list` shows automatic entries as `prepared-…` with a `prepared_key` in JSON.
+Remove one by name with `stack snapshot rm <name>`. Stack keeps four automatic builds per
+project, pruning older entries on publication. Named snapshots are independent, even ones
+whose names begin with `prepared-`. A build uses a directory on a cloning filesystem and a
+packed image when copying was necessary. Allow space for a staging copy and image.
+`--prepared` cannot be combined with `--from-snapshot`, `--no-init` or `--reinit`.
+
 ## Snapshots
 
 ```sh
@@ -156,7 +197,7 @@ stack snapshot rm <name>
 ```
 
 The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapshot_list` and
-`stack_snapshot_rm`, and `stack_up` takes `from_snapshot`, `no_init` and `reinit`.
+`stack_snapshot_rm`, and `stack_up` takes `from_snapshot`, `prepared`, `no_init` and `reinit`.
 
 For repeated restores on a worker without native file clones, try
 `stack snapshot save seeded --packed` or set `packed` to true in

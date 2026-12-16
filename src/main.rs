@@ -144,9 +144,12 @@ enum Cmd {
         #[arg(long, value_name = "SERVICE", conflicts_with = "no_init")]
         reinit: Vec<String>,
         /// Before the first start, fill each data directory that does not exist yet from this
-        /// snapshot (see `stack snapshot`); its init counts as done
+        /// snapshot (see `stack snapshot`); changed init inputs are reported as stale
         #[arg(long, value_name = "NAME")]
         from_snapshot: Option<String>,
+        /// Reuse or build a snapshot keyed by declared init inputs for new databases
+        #[arg(long, conflicts_with_all = ["no_init", "reinit", "from_snapshot"])]
+        prepared: bool,
         /// Record a label on the session, as KEY=VALUE (repeatable), e.g. --label agent=claude;
         /// added to the labels it has. `ps`, `status`, `logs` and `down` select checkouts by them
         #[arg(long = "label", value_name = "KEY=VALUE")]
@@ -230,6 +233,9 @@ enum Cmd {
         /// session without one gets `[session] default_ttl` of stack.toml, else 30m)
         #[arg(long, value_name = "DURATION", requires = "up")]
         ttl: Option<String>,
+        /// With --up, reuse or build a snapshot keyed by declared init inputs
+        #[arg(long, requires = "up")]
+        prepared: bool,
         /// Task name, as in [tasks.<name>], then extra arguments appended to the task's command.
         /// Every argument after the name is the task's, `--timeout` and `--json` included; a `--`
         /// right after the name is only a separator
@@ -651,7 +657,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 out::print(format_args!("{}", skill.text));
             })
         }),
-        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, labels } => ttl
+        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, prepared, labels } => ttl
             .as_deref()
             .map(parse_duration)
             .transpose()
@@ -660,7 +666,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Ok((ttl_secs, owner_pid.as_ref().map(stack::lease::Owner::resolve).transpose()?, timeout, stack::labels::parse_all(labels)?))
             })
             .and_then(|(ttl_secs, owner_pid, timeout, labels)| {
-                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels, ..Default::default() };
+                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), prepared: *prepared, labels, ..Default::default() };
                 session::up_with(&ctx, LeaseOptions { ttl_secs, owner_pid, ..LeaseOptions::default() }, timeout, opts)
             })
             .map(|r| {
@@ -671,6 +677,9 @@ fn dispatch(cli: Cli) -> ExitCode {
                     for c in &r.checks {
                         outln!("{:<12} port {:<5}  {}", c.service, c.port_label(), identity_label(c.identity));
                         print_endpoints(c);
+                    }
+                    if let Some(detail) = r.prepared() {
+                        outln!("prepared     {} {}", detail["outcome"].as_str().unwrap_or_default(), detail["snapshot"].as_str().unwrap_or_default());
                     }
                     for (service, o) in &r.init {
                         let ran = if o.ran.is_empty() { String::new() } else { format!(" (ran {})", o.ran.join(", ")) };
@@ -820,7 +829,8 @@ fn dispatch(cli: Cli) -> ExitCode {
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl, clean_env } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env, prepared } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|mut prepare| {
+            prepare.prepared = *prepared;
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                 prepare.task(&ctx, task, args, captured)

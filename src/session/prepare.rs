@@ -32,6 +32,8 @@ pub struct UpOptions {
     /// `--from-snapshot <name>`: fill data directories that do not exist yet from this
     /// snapshot before the first start (see [`crate::snapshot`]).
     pub from_snapshot: Option<String>,
+    /// Build or reuse a project snapshot for fresh data only.
+    pub prepared: bool,
     /// `--label KEY=VALUE`: labels to record on the session, added to (or replacing keys of)
     /// those it already has; none given keeps them as they are (see [`crate::labels`]).
     pub labels: std::collections::BTreeMap<String, String>,
@@ -92,6 +94,8 @@ pub struct Prepare {
     /// `--up`: start the stack first when there is no session, or it is stale, expired,
     /// incomplete, unhealthy or still needs initialization.
     pub up: bool,
+    /// Pass `--prepared` to implicit startup.
+    pub prepared: bool,
     /// `--ttl` with `--up`: the lease of a session `up` records. Without it a session that has
     /// no lease gets `[session] default_ttl`, else 30 minutes.
     pub ttl_secs: Option<u64>,
@@ -159,6 +163,9 @@ impl Prepare {
         required: &[&String],
         timings: &mut Timings,
     ) -> Result<ControlFlow<Step, Environment<'a>>> {
+        if self.prepared {
+            crate::snapshot::prepared::check(report)?;
+        }
         if self.up {
             if let Some(reason) = session_needs_up(session, report) {
                 return Ok(ControlFlow::Break(Step::Up(reason)));
@@ -244,14 +251,20 @@ fn start(ctx: &Ctx, prepare: Prepare, reason: &str) -> Result<Value> {
     if timeout.is_zero() {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
-    let started = up_with(ctx, lease, timeout, UpOptions { checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, ..UpOptions::default() })?;
-    Ok(json!({
+    let started = up_with(ctx, lease, timeout, UpOptions {
+        checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, prepared: prepare.prepared, ..UpOptions::default()
+    })?;
+    let mut detail = json!({
         "step": "up",
         "reason": reason,
         "session": started.session.id,
         "lease": crate::lease::LeaseSummary::of(started.session.lease.as_ref()),
         "warnings": started.warnings,
-    }))
+    });
+    if let Some(prepared) = started.prepared() {
+        detail["prepared"] = prepared.clone();
+    }
+    Ok(detail)
 }
 
 #[cfg(test)]

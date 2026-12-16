@@ -14,7 +14,7 @@ fn duration_schema() -> Value {
 }
 
 /// `dir` of a tool that acts on one checkout.
-const DIR_DESCRIPTION: &str = "Absolute dir";
+const DIR_DESCRIPTION: &str = "Absolute";
 
 /// `dir` of `stack_init`, which is never searched upward.
 const INIT_DIR: &str = "Absolute dir to write it in";
@@ -43,8 +43,8 @@ fn labels_schema(what: &str) -> Value {
 
 /// The fleet selection of `stack_status`, `stack_logs` and `stack_down`.
 fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
-    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL worktrees of dir's repo") });
-    props["labels"] = labels_schema("Match labels");
+    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL repo worktrees") });
+    props["labels"] = labels_schema("Filter");
     if all {
         props["all"] = json!({ "type": "boolean", "description": format!("{verb} all checkouts") });
     }
@@ -74,13 +74,16 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ("stack_run", "timeout", "timeout_secs"),
     ("stack_gc", "dry_run", "stop_orphans"),
     ("stack_up", "no_init", "reinit"),
+    ("stack_up", "prepared", "no_init"),
+    ("stack_up", "prepared", "reinit"),
+    ("stack_up", "prepared", "from_snapshot"),
     ("stack_status", "all", "project"),
     ("stack_down", "forget_unrecorded", "project"),
     ("stack_down", "forget_unrecorded", "labels"),
 ];
 
 /// Arguments of one tool that mean something only with another, as on the command line.
-const REQUIRES: &[(&str, &str, &str)] = &[("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up")];
+const REQUIRES: &[(&str, &str, &str)] = &[("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up"), ("stack_run", "prepared", "up")];
 
 /// Check a call's arguments against the tool's advertised `inputSchema` before anything else
 /// happens: no project is opened, no provider asked, nothing written. Unknown names, wrong
@@ -327,16 +330,16 @@ const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after q
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
-    props["clean_env"] = json!({ "type": "boolean", "description": "Limit inherited env" });
+    props["clean_env"] = json!({ "type": "boolean", "description": "Restrict env" });
     props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
-    props["ttl"] = json!({ "type": "string", "description": "Lease with up, e.g. 30m" });
+    props["ttl"] = json!({ "type": "string", "description": "With up, e.g. 30m" });
 }
 
 fn tool_definitions() -> Vec<Value> {
     let mut exec = json!({
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
-        "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
-        "require_all": { "type": "boolean", "description": "Require all services" },
+        "require": { "type": "array", "items": { "type": "string" }, "description": "Service names" },
+        "require_all": { "type": "boolean", "description": "All services" },
         "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox only, no built-in keys (redacted)" },
         "timeout_secs": seconds_schema(),
         "timeout": duration_schema(),
@@ -350,6 +353,7 @@ fn tool_definitions() -> Vec<Value> {
         "timeout": duration_schema()
     });
     prepare_schemas(&mut run);
+    run["prepared"] = json!({ "type": "boolean", "description": "With up, cache by init inputs" });
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Preview tools, skills, tasks, services, ports and env.",
@@ -372,10 +376,10 @@ fn tool_definitions() -> Vec<Value> {
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
         tool("stack_up", annotations("Start services", false, Some(false), true, true),
-            "Start and verify services. Unchanged services are kept, not restarted. Use stack_restart after edits.",
+            "Start and verify. Unchanged services are kept, not restarted. Use stack_restart after edits.",
             schema(json!({
                 "ttl": { "type": "string", "description": "Idle lease TTL" },
-                "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner PID" },
+                "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner" },
                 "owner_ancestor": { "type": "string", "description": "Lease ancestor name" },
                 "reassign_ports": { "type": "boolean", "description": "Move conflicting ports" },
                 "timeout_secs": seconds_schema(),
@@ -383,6 +387,7 @@ fn tool_definitions() -> Vec<Value> {
                 "no_init": { "type": "boolean" },
                 "reinit": { "type": "array", "items": { "type": "string" }, "description": "Re-run init tasks" },
                 "from_snapshot": { "type": "string", "description": "Seed from snapshot" },
+                "prepared": { "type": "boolean", "description": "Reuse or build from init inputs" },
                 "labels": labels_schema("Session labels")
             }), &[])),
         tool("stack_snapshot_save", annotations("Save snapshot", false, Some(false), false, false),
@@ -431,10 +436,10 @@ fn tool_definitions() -> Vec<Value> {
             "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            &format!("Run argv outside tasks with Stack env and no shell. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
+            &format!("Run argv outside tasks in Stack env, no shell. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(exec, &["command"])),
         tool("stack_run", annotations("Run task", false, None, false, true),
-            &format!("Run a declared task with its secrets after its services verify. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
+            &format!("Run a declared task with its secrets after services verify. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Extend a lease during idle work.",
@@ -459,7 +464,7 @@ fn tool_definitions() -> Vec<Value> {
                 "no_size": { "type": "boolean" },
                 "project": { "type": "boolean", "description": "Only dir's project" },
                 "state": { "type": "string", "description": "Filter by state" },
-                "labels": labels_schema("Match labels"),
+                "labels": labels_schema("Filter"),
                 "worktrees": { "type": "boolean", "description": "Include unstarted worktrees" }
             }), &[], "Base dir for project/worktrees")),
         tool("stack_mv", annotations("Move checkout", false, Some(false), false, false),

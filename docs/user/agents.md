@@ -54,7 +54,8 @@ calls if the registered directory has been replaced. Unresolvable or out-of-scop
 fail with `scope_denied`.
 
 In either profile, scoped servers omit and refuse `stack_gc`, `stack_ps`, `stack_mv`, all
-snapshot tools, `from_snapshot` on `stack_up` and fleet selectors on status, logs and down.
+snapshot tools, `from_snapshot` on `stack_up`, `prepared` on `stack_up` and `stack_run`, and fleet
+selectors on status, logs and down.
 Snapshots are shared across worktrees. Scoped startup also skips automatic machine-wide
 garbage collection. Session labels on `stack_up` still work. The server rejects
 `--allow-host-purge` together with `--scope`.
@@ -460,6 +461,11 @@ argument (`secret` instead of `secrets`, `required` instead of `require`), a wro
 missing required argument or a conflicting pair (`timeout` with `timeout_secs`) is a `usage` error, and the hint lists the
 accepted names. `command` must be an argv list such as `["sh", "-c", "echo hi"]`; a string is
 refused, not split. `null` counts as omitted.
+
+Pass `prepared: true` to `stack_up` or to `stack_run` with `up: true` for
+[prepared databases](data.md#prepared-databases). This requires declared inputs for every
+init task and excludes secret grants to init tasks and services. It conflicts with
+`no_init`, `reinit` and `from_snapshot`.
 
 `stack_up` takes `no_init`, `reinit` (a list of services) and `from_snapshot`, like the CLI's
 `--no-init`, `--reinit` and `--from-snapshot` (see [service data](data.md)); `no_init` and
