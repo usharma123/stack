@@ -1250,6 +1250,29 @@ cat "$MIGRATIONS""#);
 }
 
 #[test]
+fn gc_removes_a_deleted_checkouts_failed_stage_after_stopping_its_database() {
+    let project = PROJECT.replace("set -eu", "set -eu\ntest ! -e fail");
+    let (f, dirs) = worktrees(&project, 2);
+    let [repo, at] = &dirs[..] else { unreachable!() };
+    f.ok(at, &["up"]);
+    write_local(&f, at);
+    edit(at);
+    fs::write(at.join("fail"), "").unwrap();
+    assert_eq!(f.json(at, REPLACE)["error"]["code"], "init_failed");
+    let pending = f.sandbox.state().join("init").join(format!("{}.staging.json", stack::state::project_key(at)));
+    let record: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    let stage = PathBuf::from(record["dir"].as_str().unwrap());
+    let session: Value = serde_json::from_slice(&fs::read(at.join(".stack/session.json")).unwrap()).unwrap();
+    let pid = session["services"]["db"]["pid"].as_u64().unwrap() as u32;
+    assert!(stage.is_dir() && stack::state::pid_alive(pid));
+    git(repo, &["worktree", "remove", "--force", at.to_str().unwrap()]);
+    let gc = f.ok(repo, &["gc", "--reclaim-data"]);
+    assert!(!stack::state::pid_alive(pid), "{gc}");
+    assert!(!pending.exists() && !stage.exists() && !f.data_dir(at).exists(), "{gc}");
+    assert_eq!(f.ok(repo, &["gc", "--reclaim-data"])["reclaimed"], json!([]));
+}
+
+#[test]
 fn a_build_cannot_require_an_application_before_the_copy() {
     let app = "\n[services.app]\nrun='exit 1'\n";
     for project in [

@@ -4178,9 +4178,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
         }
         None => supervisor::shutdown(&dir)?,
     }
-    if let Some(pending) = crate::snapshot::prepared::Pending::read(ctx)? {
-        pending.clear(ctx)?;
-    }
+    crate::snapshot::prepared::Pending::clear_stopped(ctx)?;
 
     // A port still open once every recorded process is gone is held by something else: when
     // that is this checkout's own service process (see `Stray`), it is stopped here, before
@@ -5461,7 +5459,7 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
         if busy {
             return Ok(None);
         }
-        return Ok(Some(reclaim_gone(state, path, session, reason)));
+        return Ok(Some(reclaim_gone(&ctx, path, session, reason)));
     }
     let Some(reason) = session.lease.as_ref().and_then(|l| l.expired(now())) else {
         return Ok(None);
@@ -5765,7 +5763,8 @@ pub fn checkout_state(session: &Session) -> CheckoutState {
 /// Reconcile a gone project without signalling a process whose identity can be replaced: live
 /// or uncertain services retain their ownership record, and only confirmed terminal state
 /// permits releasing it.
-fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> GcEntry {
+fn reclaim_gone(ctx: &Ctx, index: &Path, session: Session, reason: &str) -> GcEntry {
+    let state = &ctx.state;
     let mut services = Vec::new();
     let mut problems = Vec::new();
     // Stack's own supervisor stops exactly the processes it recorded (pid and start time), so
@@ -5799,7 +5798,9 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
     // directory kept is then known to be a leftover (see [`reclaimed_leftover`]), however the
     // evidence used here is gone later. Nothing inside the checkout's directory is touched.
     if problems.is_empty() {
-        if let Err(e) = record_reclaimed(state, &session) {
+        // A deleted checkout will never run startup recovery. Retain the
+        // index for another pass if its private stage cannot be removed.
+        if let Err(e) = crate::snapshot::prepared::Pending::clear_stopped(ctx).and_then(|()| record_reclaimed(state, &session)) {
             problems.push(e.to_string());
         }
     }

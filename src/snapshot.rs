@@ -1869,9 +1869,7 @@ fn save_as(
                 let image = generation.verify()?;
                 let (_, copied) = restore_verified(ctx, &stage.targets, &generation, image.as_ref(), true, || build.recheck(ctx))?;
                 warnings.extend(copied);
-                if let Some(pending) = prepared::Pending::read(ctx)? {
-                    pending.clear(ctx)?;
-                }
+                prepared::Pending::clear_stopped(ctx)?;
             }
             Ok((meta, copied))
         })();

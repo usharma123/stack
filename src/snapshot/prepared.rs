@@ -177,6 +177,14 @@ impl Pending {
     }
 
     /// Only after confirming the staged services stopped, under the project lock.
+    pub(crate) fn clear_stopped(ctx: &Ctx) -> Result<()> {
+        if let Some(pending) = Self::read(ctx)? {
+            pending.clear(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Clear the exact stage whose services the caller stopped.
     pub(crate) fn clear(self, ctx: &Ctx) -> Result<()> {
         let root = staging_root(ctx);
         if self.dir.parent() != Some(root.as_path()) {
