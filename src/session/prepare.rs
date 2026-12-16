@@ -132,11 +132,11 @@ impl Prepare {
     }
 
     pub fn task(self, ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-        self.plan(ctx, Target::Task { name, args, captured, init_services: None })
+        self.plan(ctx, Target::Task { name, args, captured, init: None })
     }
 
-    pub(crate) fn init_task(self, ctx: &Ctx, name: &str, services: &[String]) -> Result<ExecPlan> {
-        self.plan(ctx, Target::Task { name, args: &[], captured: true, init_services: Some(services) })
+    pub(crate) fn init_task(self, ctx: &Ctx, name: &str, init: init_tasks::Invocation<'_>) -> Result<ExecPlan> {
+        self.plan(ctx, Target::Task { name, args: &[], captured: true, init: Some(init) })
     }
 
     pub(super) fn plan(mut self, ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
@@ -203,7 +203,7 @@ impl Prepare {
             let (env, checks) = releases.check(session, timings)?;
             // Init itself plans commands. Don't check or warn about the very
             // markers those tasks are updating.
-            let internal = matches!(target, Target::Task { init_services: Some(_), .. });
+            let internal = matches!(target, Target::Task { init: Some(_), .. });
             let needed = checks.iter().filter(|c| !internal && (self.up || required.contains(&&c.service)));
             let mut init_warnings = Vec::new();
             for (service, state) in super::init_states(ctx, report, needed)? {

@@ -83,7 +83,9 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 - **Failures.** A failing task fails `up` with `init_failed`, naming the service and task, with
   its exit code and the end of its output. In an ordinary startup, services stay running
   and verified. The next `up` resumes from the failed task, skipping tasks that completed with unchanged
-  definitions and inputs.
+  definitions and inputs. If an init task's definition changes between startup and
+  planning that task, Stack stops before running it and leaves it incomplete. Retry
+  `stack up` to use the current definition.
 - **Changes.** If the init list, a task or its inputs change after completion, `status`
   reports `stale` and ordinary `up` warns. A `run` or `exec` that requires the service
   still runs, with or without `--up`. The warning names the service and the fix on stderr

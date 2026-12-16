@@ -733,6 +733,42 @@ run = 'test ! -f fail-seed'
 }
 
 #[test]
+fn an_edited_init_definition_cannot_be_recorded_as_the_original_on_retry() {
+    let project = PROJECT.replace("init = [\"migrate\"]", r#"init = ["migrate", "seed"]
+ready_cmd = "touch waiting-ready; test -f ready""#)
+        .replace(r#"cat "$MIGRATIONS"/*.sql > "$D/applied""#, r#"echo body-v1 >> "$D/applied""#) + r#"
+[tasks.seed]
+services = ["db"]
+inputs = ["migrations/**"]
+run = 'test ! -f fail-seed'
+"#;
+    let legacy = project.replace(r#"inputs = ["migrations/**"]"#, "");
+    for (project, args) in [(&project, &["up"][..]), (&legacy, &["up"]), (&project, &["up", "--prepared"])] {
+        let (f, dirs) = worktrees(project, 1);
+        let at = &dirs[0];
+        fs::write(at.join("fail-seed"), "").unwrap();
+        let mut start = f.command(at, &["--json"]).args(args).args(["--timeout", "30s"])
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        wait_for_file(&mut start, &at.join("waiting-ready"));
+        assert!(f.tasks_log().is_empty());
+        f.rewrite_stack(at, &project.replace("body-v1", "body-v2"));
+        fs::write(at.join("ready"), "").unwrap();
+        let failed = result(&start.wait_with_output().unwrap());
+        assert_eq!(failed["error"]["code"], "init_failed", "{failed}");
+        assert!(failed["error"]["message"].as_str().unwrap().contains("definition changed"), "{failed}");
+        assert!(failed["error"]["details"].as_array().unwrap().iter().any(|d| d["task"] == "migrate" && d["completed"] == json!([])), "{failed}");
+        assert!(f.applied(at).is_empty(), "{failed}");
+        assert_eq!(f.ok(at, &["snapshot", "list"])["snapshots"], json!([]));
+
+        f.rewrite_stack(at, project);
+        fs::remove_file(at.join("fail-seed")).unwrap();
+        let retry = f.ok(at, args);
+        assert_eq!(retry["init"]["db"]["ran"], json!(["migrate", "seed"]), "{retry}");
+        assert_eq!(f.applied(at), "body-v1\n");
+    }
+}
+
+#[test]
 fn a_task_that_changes_its_inputs_is_never_certified_for_either_version() {
     let project = PROJECT.replace("> \"$D/applied\"", r#"> "$D/applied"
 if test -f edit; then echo 'schema v2' > migrations/001.sql; fi"#);

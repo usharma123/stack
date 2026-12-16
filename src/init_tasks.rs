@@ -535,6 +535,7 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         return Ok(());
     }
     let verified: Vec<_> = report.checks.iter().map(|c| c.service.clone()).collect();
+    let init = Invocation { stack, services: &verified };
     for service in &services {
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();
@@ -586,7 +587,7 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
-            match digests.checked_task(&ctx.root, stack, task, options.prepared, || run_task(ctx, task, options.clean_env, &verified)) {
+            match digests.checked_task(&ctx.root, stack, task, options.prepared, || run_task(ctx, task, options.clean_env, init)) {
                 Ok(result) => {
                     completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
@@ -646,9 +647,28 @@ fn tail(v: &Value) -> Value {
 
 type TaskResult = std::result::Result<Value, Box<(StackError, Option<Value>)>>;
 
+/// The compile whose definitions the marker records, and the services startup verified.
+#[derive(Clone, Copy)]
+pub(crate) struct Invocation<'a> {
+    stack: &'a Composed,
+    pub(crate) services: &'a [String],
+}
+
+impl Invocation<'_> {
+    /// Compare the very compile that supplies the command, requirements and grants.
+    /// Rereading the manifest after execution could miss an edit that was undone.
+    pub(crate) fn check(&self, task: &str, planned: &Composed) -> Result<()> {
+        if self.stack.tasks[task].value != planned.tasks[task].value
+            || self.stack.templates.tasks.get(task) != planned.templates.tasks.get(task) {
+            return Err(StackError::new("init_failed", "the task definition changed during startup. Stack left the task incomplete"));
+        }
+        Ok(())
+    }
+}
+
 /// One init task, exactly as `stack run <task>` runs it (captured, with its declared secrets),
 /// within what is left of `up`'s deadline. On failure, the error and the captured result.
-fn run_task(ctx: &Ctx, task: &str, clean_env: bool, services: &[String]) -> TaskResult {
+fn run_task(ctx: &Ctx, task: &str, clean_env: bool, init: Invocation<'_>) -> TaskResult {
     let remaining = crate::process::deadline().map_or(session::DEFAULT_STARTUP_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
     if remaining.is_zero() {
         return Err(Box::new((StackError::new("timed_out", format!("no time left to run init task '{task}'")), None)));
@@ -657,7 +677,7 @@ fn run_task(ctx: &Ctx, task: &str, clean_env: bool, services: &[String]) -> Task
         let message = format!("init task '{task}' could not start: {}", e.message);
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
-    let mut plan = session::Prepare { clean_env, ..Default::default() }.init_task(ctx, task, services).map_err(failed)?;
+    let mut plan = session::Prepare { clean_env, ..Default::default() }.init_task(ctx, task, init).map_err(failed)?;
     let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));

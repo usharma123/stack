@@ -4899,7 +4899,7 @@ pub fn not_started(timeout: Duration, raise: &str) -> StackError {
 enum Target<'a> {
     /// `register`: the command runs once planned, and is recorded as running until it ends.
     Command { cmd: &'a [String], require: &'a Require, grant: &'a Grant, register: bool },
-    Task { name: &'a str, args: &'a [String], captured: bool, init_services: Option<&'a [String]> },
+    Task { name: &'a str, args: &'a [String], captured: bool, init: Option<crate::init_tasks::Invocation<'a>> },
 }
 
 fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>> {
@@ -4916,7 +4916,7 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
 fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
     const INIT_EXECUTION: &str = "STACK_PREPARED_INIT";
-    let internal = matches!(target, Target::Task { init_services: Some(_), .. });
+    let internal = matches!(target, Target::Task { init: Some(_), .. });
     // Return session_busy even while the builder owns the project lock for
     // a slow setup. Recheck under that lock to close the admission race.
     if !internal && std::env::var_os(INIT_EXECUTION).is_none() {
@@ -4965,7 +4965,13 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     let mut report = match target {
         Target::Command { .. } => ctx.compile_locked(true),
         // An unknown task is refused before the compile writes anything.
-        Target::Task { name, .. } => ctx.compile_locked_with(true, &|stack, _| declared_task(stack, name).map(drop)),
+        Target::Task { name, init, .. } => ctx.compile_locked_with(true, &|stack, _| {
+            declared_task(stack, name)?;
+            if let Some(init) = init {
+                init.check(name, stack)?;
+            }
+            Ok(())
+        }),
     }.map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     // A shell export cannot clear its caller. Always verify that surface
     // with the caller's environment. A command flag may only tighten policy.
@@ -4979,7 +4985,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     let mut task_script = None;
     let (cmd, require, grant, origin) = match target {
         Target::Command { cmd, require, grant, .. } => (cmd, require, grant, secrets::Origin::Command),
-        Target::Task { name, args, captured, init_services } => {
+        Target::Task { name, args, captured, init } => {
             let task = declared_task(&report.stack, name)?;
             // Built from this compile's definition, under the lock: a shebang body is written
             // to its private file now, and removed with the plan.
@@ -4989,7 +4995,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured, refuse_store: false };
             task_require = match &task.value.services {
-                None => init_services.map_or(Require::All, |names| Require::Only(names.to_vec())),
+                None => init.map_or(Require::All, |init| Require::Only(init.services.to_vec())),
                 Some(services) if services.is_empty() => Require::Nothing,
                 Some(services) => Require::Only(services.clone()),
             };
