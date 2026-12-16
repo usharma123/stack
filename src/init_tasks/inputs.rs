@@ -49,26 +49,56 @@ pub(super) fn validate(task: &str, patterns: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn digest(root: &Path, task: &str, patterns: &[String]) -> Result<String> {
+pub(super) type Files = BTreeMap<PathBuf, (bool, String)>;
+
+/// Only the diagnostic reread after a failed build may have lost the
+/// last match of a pattern. Still report which files disappeared.
+pub(super) fn read(root: &Path, task: &str, patterns: &[String], require_matches: bool) -> Result<Files> {
     let dir = sys::open(root, OPEN | OFlags::DIRECTORY, Mode::empty()).map_err(|e| crate::error::io_error(root.display(), e.into()))?;
     let mut files = BTreeMap::new();
     for pattern in patterns {
         let parts = parse(task, pattern)?;
         let found = walk(&dir, Path::new(""), &parts, &[0], &mut files)
             .map_err(|e| invalid(task, pattern, &format!("could not be read: {e}")))?;
-        if !found {
+        if require_matches && !found {
             return Err(invalid(task, pattern, "matched no files"));
         }
     }
+    Ok(files)
+}
+
+pub(super) fn digest(files: &Files) -> String {
     // One entry per path even with overlapping patterns. NUL terminates the raw
     // path and each content digest is fixed width, so names cannot shift boundaries.
     let mut hash = Sha256::new();
     for (path, (executable, digest)) in files {
         hash.update(path.as_os_str().as_bytes());
-        hash.update([0, executable as u8]);
+        hash.update([0, *executable as u8]);
         hash.update(digest);
     }
-    Ok(hex(&hash.finalize()))
+    hex(&hash.finalize())
+}
+
+pub(super) fn changes(before: &Files, after: &Files) -> Option<String> {
+    const LIMIT: usize = 8;
+    let mut shown = Vec::new();
+    let mut total = 0;
+    for path in before.keys().chain(after.keys().filter(|p| !before.contains_key(*p))) {
+        let change = match (before.get(path), after.get(path)) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (Some(a), Some(b)) if a != b => "changed",
+            _ => continue,
+        };
+        total += 1;
+        if shown.len() < LIMIT {
+            shown.push(format!("{change} {}", shown_archive_text(&path.to_string_lossy())));
+        }
+    }
+    if total > LIMIT {
+        shown.push(format!("{} more", total - LIMIT));
+    }
+    (total > 0).then(|| shown.join(", "))
 }
 
 fn walk(
@@ -76,7 +106,7 @@ fn walk(
     prefix: &Path,
     parts: &[CString],
     positions: &[usize],
-    files: &mut BTreeMap<PathBuf, (bool, String)>,
+    files: &mut Files,
 ) -> io::Result<bool> {
     if prefix.components().count() > 256 {
         return Err(io::Error::other("input tree exceeds 256 directories in depth"));
@@ -151,6 +181,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    fn digest(root: &Path, task: &str, patterns: &[String]) -> Result<String> {
+        super::read(root, task, patterns, true).map(|files| super::digest(&files))
+    }
 
     #[test]
     fn explicit_generated_paths_are_rejected_even_when_another_pattern_matches() {

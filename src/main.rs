@@ -150,6 +150,9 @@ enum Cmd {
         /// Reuse or build a snapshot keyed by declared init inputs for new databases
         #[arg(long, conflicts_with_all = ["no_init", "reinit", "from_snapshot"])]
         prepared: bool,
+        /// With --prepared, discard local rows in all covered databases if any covered init is stale
+        #[arg(long, requires = "prepared")]
+        replace_stale: bool,
         /// Record a label on the session, as KEY=VALUE (repeatable), e.g. --label agent=claude;
         /// added to the labels it has. `ps`, `status`, `logs` and `down` select checkouts by them
         #[arg(long = "label", value_name = "KEY=VALUE")]
@@ -236,6 +239,9 @@ enum Cmd {
         /// With --up, reuse or build a snapshot keyed by declared init inputs
         #[arg(long, requires = "up")]
         prepared: bool,
+        /// With --prepared, discard local rows in all covered databases if any covered init is stale
+        #[arg(long, requires = "prepared")]
+        replace_stale: bool,
         /// Task name, as in [tasks.<name>], then extra arguments appended to the task's command.
         /// Every argument after the name is the task's, `--timeout` and `--json` included; a `--`
         /// right after the name is only a separator
@@ -657,7 +663,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 out::print(format_args!("{}", skill.text));
             })
         }),
-        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, prepared, labels } => ttl
+        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, prepared, replace_stale, labels } => ttl
             .as_deref()
             .map(parse_duration)
             .transpose()
@@ -666,7 +672,10 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Ok((ttl_secs, owner_pid.as_ref().map(stack::lease::Owner::resolve).transpose()?, timeout, stack::labels::parse_all(labels)?))
             })
             .and_then(|(ttl_secs, owner_pid, timeout, labels)| {
-                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), prepared: *prepared, labels, ..Default::default() };
+                let opts = session::UpOptions {
+                    reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(),
+                    prepared: *prepared, replace_stale: *replace_stale, labels, ..Default::default()
+                };
                 session::up_with(&ctx, LeaseOptions { ttl_secs, owner_pid, ..LeaseOptions::default() }, timeout, opts)
             })
             .map(|r| {
@@ -829,8 +838,9 @@ fn dispatch(cli: Cli) -> ExitCode {
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl, clean_env, prepared } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|mut prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env, prepared, replace_stale } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|mut prepare| {
             prepare.prepared = *prepared;
+            prepare.replace_stale = *replace_stale;
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                 prepare.task(&ctx, task, args, captured)
@@ -1439,6 +1449,9 @@ fn run_command(
     // plain CLI only managed endpoint passwords are filtered. The timeout covers planning too, and the
     // command gets what is left of it while the deadline scope lives.
     let (plan, _deadline) = session::plan_within(timeout, "raise --timeout", || plan(as_json))?;
+    for warning in &plan.init_warnings {
+        note(format_args!("stack: warning: {warning}"));
+    }
     if as_json {
         exec_json(ctx, plan, timeout)
     } else {

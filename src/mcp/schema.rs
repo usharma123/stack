@@ -83,7 +83,10 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
 ];
 
 /// Arguments of one tool that mean something only with another, as on the command line.
-const REQUIRES: &[(&str, &str, &str)] = &[("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up"), ("stack_run", "prepared", "up")];
+const REQUIRES: &[(&str, &str, &str)] = &[
+    ("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up"), ("stack_run", "prepared", "up"),
+    ("stack_run", "replace_stale", "prepared"), ("stack_up", "replace_stale", "prepared"),
+];
 
 /// Check a call's arguments against the tool's advertised `inputSchema` before anything else
 /// happens: no project is opened, no provider asked, nothing written. Unknown names, wrong
@@ -326,7 +329,7 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. If cut short, the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
+const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. On cutoff the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
@@ -354,6 +357,8 @@ fn tool_definitions() -> Vec<Value> {
     });
     prepare_schemas(&mut run);
     run["prepared"] = json!({ "type": "boolean", "description": "With up, cache by init inputs" });
+    let replace_stale = json!({ "type": "boolean", "description": "With prepared, drop all covered data on stale init" });
+    run["replace_stale"] = replace_stale.clone();
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Preview tools, skills, tasks, services, ports and env.",
@@ -375,19 +380,20 @@ fn tool_definitions() -> Vec<Value> {
                 "locked": { "type": "boolean", "description": "Fail instead of changing stack.lock" },
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
-        tool("stack_up", annotations("Start services", false, Some(false), true, true),
-            "Start and verify. Unchanged services are kept, not restarted. Use stack_restart after edits.",
+        tool("stack_up", annotations("Start services", false, Some(true), true, true),
+            "Start and verify. Unchanged services are kept, not restarted.",
             schema(json!({
-                "ttl": { "type": "string", "description": "Idle lease TTL" },
+                "ttl": { "type": "string", "description": "Idle TTL" },
                 "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner" },
-                "owner_ancestor": { "type": "string", "description": "Lease ancestor name" },
-                "reassign_ports": { "type": "boolean", "description": "Move conflicting ports" },
+                "owner_ancestor": { "type": "string", "description": "Ancestor name" },
+                "reassign_ports": { "type": "boolean", "description": "Move busy ports" },
                 "timeout_secs": seconds_schema(),
                 "timeout": duration_schema(),
                 "no_init": { "type": "boolean" },
-                "reinit": { "type": "array", "items": { "type": "string" }, "description": "Re-run init tasks" },
-                "from_snapshot": { "type": "string", "description": "Seed from snapshot" },
-                "prepared": { "type": "boolean", "description": "Reuse or build from init inputs" },
+                "reinit": { "type": "array", "items": { "type": "string" }, "description": "Rerun init" },
+                "from_snapshot": { "type": "string", "description": "Seed snapshot" },
+                "prepared": { "type": "boolean", "description": "Cache by init inputs" },
+                "replace_stale": replace_stale,
                 "labels": labels_schema("Session labels")
             }), &[])),
         tool("stack_snapshot_save", annotations("Save snapshot", false, Some(false), false, false),
@@ -411,7 +417,7 @@ fn tool_definitions() -> Vec<Value> {
             "Install pins on tools_not_installed.",
             schema(json!({}), &[])),
         tool("stack_restart", annotations("Restart services", false, Some(false), false, false),
-            "Restart and verify after edits. A watch reports changes but it never reloads.",
+            "Restart after edits. Watch reports changes but it never reloads.",
             schema(json!({
                 "services": { "type": "array", "items": { "type": "string" } },
                 "changed": { "type": "boolean", "description": "Watched-changed only" },
@@ -419,7 +425,7 @@ fn tool_definitions() -> Vec<Value> {
                 "timeout": duration_schema()
             }), &[])),
         tool("stack_logs", annotations("Service logs", true, None, true, false),
-            "Read service output after a failed check.",
+            "Read logs after a failed check.",
             schema(fleet_props(json!({
                 "service": { "type": "string" },
                 "tail": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Lines (100)" },
@@ -433,19 +439,19 @@ fn tool_definitions() -> Vec<Value> {
             "Env for unwrapped tools. Omits managed passwords.",
             schema(json!({}), &[])),
         tool("stack_status", annotations("Check services", true, None, true, false),
-            "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",
+            "Check and renew. When files change, nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            &format!("Run argv outside tasks in Stack env, no shell. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
+            &format!("Run argv outside tasks, no shell. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(exec, &["command"])),
-        tool("stack_run", annotations("Run task", false, None, false, true),
+        tool("stack_run", annotations("Run task", false, Some(true), false, true),
             &format!("Run a declared task with its secrets after services verify. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Extend a lease during idle work.",
             schema(json!({ "ttl": { "type": "string", "description": "New TTL" } }), &[])),
         tool("stack_down", annotations("Stop services", false, Some(true), true, false),
-            "Stop services after work. Keeps data unless purge. Active commands cause stop_unconfirmed.",
+            "Stop services. Keeps data unless purge. Active commands cause stop_unconfirmed.",
             schema(fleet_props(json!({
                 "stop_supervisor": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },

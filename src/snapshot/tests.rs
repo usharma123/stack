@@ -346,6 +346,58 @@ fn a_service_that_cannot_be_put_back_keeps_its_old_data_and_is_reported() {
 }
 
 #[test]
+fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
+    both_ways(|_| {
+        let r = Restore::new(&["db", "cache"], true);
+        let before = r.identities();
+        let mut meta = Meta {
+            format: 1, name: "prepared-test".into(), project: "p".into(), created_at: 1,
+            source: r.ctx.root.clone(), services: IndexMap::new(), manifest_digest: None, prepared_key: Some("key".into()),
+        };
+        let mut statuses = Vec::new();
+        for name in &r.names {
+            let dir = r.target(name);
+            write_json(&session::data_marker(&dir), &json!({ "checkout": r.token() })).unwrap();
+            statuses.push(DaemonStatus {
+                name: name.clone(), id: None, status: "stopped".into(), pid: None, port: None,
+                data_dir: Some(dir.to_str().unwrap().to_string()),
+            });
+            meta.services.insert(name.clone(), SnapService {
+                preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1,
+                init: InitState::Done, init_digest: Some("new".into()), init_resume: None, marker: None,
+            });
+        }
+        let generation = Generation::new((r.snapshot.clone(), meta, open_generation(&r.snapshot).unwrap())).unwrap();
+        let refused = restore_verified(&r.ctx, &statuses, &generation, None, true, || {
+            Err(StackError::new("snapshot_failed", "inputs changed during the copy"))
+        });
+        assert_eq!(refused.unwrap_err().code, "snapshot_failed");
+        assert_eq!(r.identities(), before);
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert!(r.journal().is_none());
+        let replace = || restore_verified(&r.ctx, &statuses, &generation, None, true, || Ok(()));
+        inject(None, None, Some(1), false);
+        let interrupted = replace();
+        inject(None, None, None, false);
+        interrupted.unwrap_err();
+        assert_eq!(r.contents(), ["new-db", "old-cache"]);
+        assert_eq!(recover_before_start(&r.ctx, &statuses).unwrap().unwrap()["interrupted_restore"], "rolled_back");
+        assert_eq!(r.identities(), before);
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        assert!(r.markers().is_empty());
+
+        inject(None, None, None, true);
+        let committed = replace();
+        inject(None, None, None, false);
+        assert_eq!(committed.unwrap_err().code, "restore_incomplete");
+        assert_eq!(recover_before_start(&r.ctx, &statuses).unwrap().unwrap()["interrupted_restore"], "completed");
+        assert_eq!(r.contents(), ["new-db", "new-cache"]);
+        assert_eq!(r.markers().len(), 2);
+        assert!(r.journal().is_none());
+    });
+}
+
+#[test]
 fn an_interrupted_restore_is_undone_before_it_commits_and_finished_after() {
     both_ways(|_| {
         // Crashed with two of three services swapped.

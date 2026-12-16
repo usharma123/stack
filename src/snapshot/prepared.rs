@@ -7,6 +7,30 @@ use std::io;
 
 const KEEP: usize = 4;
 
+// Init releases the project lock so its own commands can plan. Protect the
+// verified endpoints across that gap, the stopped copy and publication. A
+// dead builder cannot leave a checkout busy, even if killed between tasks.
+fn checkout_lock(state: &Path, root: &Path) -> PathBuf {
+    state.join("init").join(format!("{}.preparing", crate::state::project_key(root)))
+}
+
+pub(crate) fn active(ctx: &Ctx) -> Result<bool> {
+    FileLock::writer_active(&checkout_lock(&ctx.state, &ctx.root))
+}
+
+pub(crate) fn busy() -> StackError {
+    StackError::new("session_busy", "this checkout is building a prepared snapshot")
+        .hint("wait for the prepared startup to finish, then retry")
+}
+
+pub(crate) fn require_idle(ctx: &Ctx) -> Result<()> {
+    require_idle_at(&ctx.state, &ctx.root)
+}
+
+pub(crate) fn require_idle_at(state: &Path, root: &Path) -> Result<()> {
+    if FileLock::writer_active(&checkout_lock(state, root))? { Err(busy()) } else { Ok(()) }
+}
+
 pub(crate) fn check(report: &Report) -> Result<()> {
     for (service, def) in &report.stack.services {
         let refuse = |why: String| StackError::new("init_invalid", format!("--prepared: {why}"))
@@ -70,26 +94,145 @@ fn matches(meta: &Meta, project: &ProjectId, services: &[String], report: &Repor
 }
 
 pub(crate) enum Decision {
+    /// Drop the old compilation, including its installation and port checks.
+    Restart,
     Existing,
-    Hit(Box<Seed>),
+    Hit { seed: Box<Seed>, replace: bool },
     Build(Box<Build>),
+}
+
+/// Installation and store/key locks can outlive an edit. Compare the entire
+/// compiled declaration, including tasks and init lists deliberately omitted
+/// from a running session's fingerprint, before using the new input bytes.
+fn still_current(ctx: &Ctx, report: &Report) -> Result<bool> {
+    let current = ctx.compile_locked(false)?;
+    let declaration = |r: &Report| json!([
+        r.lock_digest, r.stack, r.stack.templates, r.init, r.security,
+        r.default_ttl_secs, r.skills_dir,
+    ]);
+    Ok(declaration(report) == declaration(&current))
+}
+
+/// Check again after potentially slow verification or a wait on the data
+/// ledger. An edit can make a pending replacement unnecessary.
+pub(crate) fn still_matches(ctx: &Ctx, report: &Report, digests: &Digests) -> Result<bool> {
+    Ok(still_current(ctx, report)? && Digests::read(&ctx.root, &report.stack, digests.lists.keys())?.lists == digests.lists)
+}
+
+/// Both the last check before swapping and the last check before publication
+/// must use the original environment policy and the current checkout.
+pub(super) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
+    let mut report = ctx.compile_locked(false)?;
+    report.clean_env |= clean_env;
+    let inputs = Digests::read(&ctx.root, &report.stack, report.stack.services.keys())?;
+    Ok(key(&report, &inputs))
+}
+
+/// A replacement miss runs the regular supervisor on empty, private data
+/// directories. Its claims and init markers live here too. The original
+/// directories and their records only change in the ordinary restore transaction.
+pub(crate) struct Stage {
+    pub(crate) data: Ctx,
+    pub(crate) targets: Vec<DaemonStatus>,
+}
+
+fn staging_root(ctx: &Ctx) -> PathBuf {
+    ctx.state.join("preparing").join(crate::state::project_key(&ctx.root))
+}
+
+pub(crate) fn staged(ctx: &Ctx, path: &Path) -> bool {
+    path.starts_with(staging_root(ctx))
+}
+
+fn pending_file(ctx: &Ctx) -> PathBuf {
+    ctx.state.join("init").join(format!("{}.staging.json", crate::state::project_key(&ctx.root)))
+}
+
+/// Written before a spec can refer to scratch data. A killed builder can
+/// leave a live supervisor, so never remove this directory on Drop.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Pending {
+    dir: PathBuf,
+    identity: [u64; 2],
+    pub(crate) services: Vec<String>,
+}
+
+pub(crate) fn refuse_pending(ctx: &Ctx) -> Result<()> {
+    if Pending::read(ctx)?.is_some() {
+        return Err(StackError::new("session_stale", "a prepared replacement was interrupted")
+            .hint("run `stack up` to stop the temporary databases and recover this checkout"));
+    }
+    Ok(())
+}
+
+impl Pending {
+    pub(crate) fn read(ctx: &Ctx) -> Result<Option<Self>> {
+        let file = pending_file(ctx);
+        match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some)
+                .map_err(|e| StackError::new("state_invalid", format!("cannot read {}: {e}", file.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(file.display(), e)),
+        }
+    }
+
+    /// Only after confirming the staged services stopped, under the project lock.
+    pub(crate) fn clear(self, ctx: &Ctx) -> Result<()> {
+        let root = staging_root(ctx);
+        if self.dir.parent() != Some(root.as_path()) {
+            return Err(StackError::new("state_invalid", "invalid prepared staging directory"));
+        }
+        let dir = root.canonicalize().map_err(|e| io_error(root.display(), e))?.join(self.dir.file_name().unwrap());
+        match datadirs::remove_tree(&dir, self.identity) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(dir.display(), e)),
+        }
+        let file = pending_file(ctx);
+        fs::remove_file(&file).map_err(|e| io_error(file.display(), e))
+    }
+}
+
+impl Stage {
+    fn new(ctx: &Ctx, services: &[String]) -> Result<Self> {
+        let base = staging_root(ctx);
+        fs::create_dir_all(&base).map_err(|e| io_error(base.display(), e))?;
+        let fresh = tempfile::Builder::new().prefix("build-").tempdir_in(&base).map_err(|e| io_error(base.display(), e))?;
+        let dir = fresh.path().to_owned();
+        let identity = dir_at(&dir).ok_or_else(|| StackError::new("snapshot_failed", "prepared staging directory vanished"))?;
+        write_json(&pending_file(ctx), &Pending { dir, identity, services: services.to_vec() })?;
+        let data = Ctx { root: ctx.root.clone(), state: fresh.keep(), data: ctx.data.clone(), cache: ctx.cache.clone() };
+        Ok(Self { data, targets: Vec::new() })
+    }
+
+    pub(crate) fn directory(&self, service: &str) -> PathBuf {
+        crate::supervisor::new_data_dir(&self.data.state, &self.data.root, service)
+    }
 }
 
 pub(crate) struct Build {
     _lock: FileLock,
+    _checkout: FileLock,
     project: ProjectId,
     name: String,
-    services: Vec<String>,
+    pub(crate) services: Vec<String>,
+    pub(crate) stage: Option<Stage>,
     pub(super) key: String,
-    pub(super) clean_env: bool,
+    pub(crate) clean_env: bool,
 }
 
 /// Called under this checkout's init and project locks. Never wait for a builder
 /// while holding the snapshot store lock: the builder needs it to publish.
 /// The kernel releases the key lock on exit, including SIGKILL. Waiting readers
 /// wake together and recheck the store, electing a new writer only on a miss.
-pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus]) -> Result<Decision> {
+pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
     let services = chosen(report, &[])?;
+    let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
+    let stale = |digests: &Digests| services.iter().find(|service| {
+        let dir = statuses.iter().find(|d| d.name == **service).and_then(|d| d.data_dir.as_deref());
+        digests.classify(service, markers.get(*service), dir) == InitState::Stale
+    });
+    let mut existing = false;
     for service in &services {
         let missing = || StackError::new("snapshot_failed", format!("cannot determine the data directory of '{service}'"));
         let status = statuses.iter().find(|d| d.name == *service).ok_or_else(missing)?;
@@ -97,20 +240,37 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
         // Never promote a user's database, including a previous failed or
         // partial build, into the shared store. Keep mixed sets together too.
         if session::may_run(status) {
-            return Ok(Decision::Existing);
+            existing = true;
         }
         match fs::symlink_metadata(dir) {
-            Ok(_) => return Ok(Decision::Existing),
+            Ok(_) => existing = true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_error(dir, e)),
+        }
+    }
+    if existing {
+        let Some(service) = stale(digests) else { return Ok(Decision::Existing) };
+        if !replace_stale {
+            return Err(init_tasks::stale_error(service));
+        }
+        // Validate recorded ownership before a claim could update it.
+        for service in &services {
+            let dir = statuses.iter().find(|d| d.name == *service).and_then(|d| d.data_dir.as_deref()).unwrap();
+            if fs::symlink_metadata(dir).is_ok() {
+                restore_target(ctx, statuses, service)?;
+            }
         }
     }
     let project = project_id(&ctx.root);
     loop {
         let reader = seed_lock(&ctx.state, &project)?;
-        // Installation or either lock may have taken minutes. An edit while
-        // waiting must select a new generation before this checkout has data.
+        if !still_current(ctx, report)? {
+            return Ok(Decision::Restart);
+        }
         *digests = Digests::read(&ctx.root, &report.stack, &services)?;
+        if existing && stale(digests).is_none() {
+            return Ok(Decision::Existing);
+        }
         let key = key(report, digests);
         let (name, found) = locate(&ctx.state, &project, &key)?;
         if let Some(generation) = found {
@@ -120,14 +280,33 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
             }
             compatible(&generation.meta, report)?;
             let image = generation.verify()?;
-            return Ok(Decision::Hit(Box::new(Seed { _store: reader, generation, image })));
+            // A replacement can be cancelled by an edit during verification.
+            // Check before stopping a live service as well as after the claim.
+            if existing && !still_matches(ctx, report, digests)? { return Ok(Decision::Restart); }
+            return Ok(Decision::Hit { seed: Box::new(Seed { _store: reader, generation, image }), replace: existing });
         }
         // Holding the reader makes the miss and nonblocking election atomic
         // with respect to publication. Lock inodes cannot be safely unlinked,
         // so unrelated keys sharing a byte may wait but never share a build.
         let path = ctx.state.join("snapshots").join(format!("{}-{}.lock", project.id, &key[..2]));
         if let Some(_lock) = FileLock::try_acquire(&path)? {
-            let build = Build { _lock, project, name, services, key, clean_env: report.clean_env };
+            // An application can write rows even from its setup. A database
+            // requiring one before the copy cannot be isolated.
+            for service in &services {
+                let definition = &report.stack.services[service].value;
+                let tasks = init_tasks::declared(&report.stack, service).into_iter().flatten();
+                let required = tasks.filter_map(|t| report.stack.tasks[t].value.services.as_ref()).flatten();
+                if let Some(app) = definition.depends_on.iter().chain(required).find(|n| !services.contains(n)) {
+                    return Err(StackError::new("snapshot_unsupported", format!("preparing '{service}' requires '{app}' before the snapshot can be copied"))
+                        .hint("start only postgres and redis during prepared init, or omit --prepared"));
+                }
+            }
+            let _checkout = FileLock::acquire(&checkout_lock(&ctx.state, &ctx.root))?;
+            let stage = existing.then(|| Stage::new(ctx, &services)).transpose()?;
+            let build = Build {
+                _lock, _checkout, project, name, services, key, clean_env: report.clean_env,
+                stage,
+            };
             return Ok(Decision::Build(Box::new(build)));
         }
         drop(reader);
@@ -165,11 +344,25 @@ impl Build {
         }
         let saved = save_as(ctx, &self.name, &self.services, false, false, Some((&self, up)))?;
         up.warnings.extend(saved.warnings);
-        Ok(json!({ "outcome": "built", "snapshot": self.name }))
+        // The stop, copy, restart and publication are startup time. Keep
+        // the checkout guard until both the record and the response agree.
+        if up.session.lease.is_some() {
+            up.session = session::renew_with(ctx, None)?;
+        }
+        Ok(json!({ "outcome": "built", "snapshot": self.name, "replaced_stale": self.stage.is_some() }))
     }
 
     pub(super) fn verify(&self, project: &ProjectId, report: &Report, digests: &Digests, meta: &Meta) -> Result<()> {
         if self.project.id != project.id || self.key != key(report, digests) || !matches(meta, project, &self.services, report, digests) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    /// Restarting services can run setup again. Check the key at the
+    /// publication boundary, including any changes made by deferred setup.
+    pub(super) fn recheck(&self, ctx: &Ctx) -> Result<()> {
+        if self.key != current_key(ctx, self.clean_env)? {
             return Err(changed());
         }
         Ok(())

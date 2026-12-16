@@ -1585,6 +1585,13 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
 /// A plain copy adds a warning to `warnings`.
 fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
+    restore_checked(ctx, name, snapshot, image, plan, warnings, || Ok(()))
+}
+
+fn restore_checked(
+    ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>,
+    before_swap: impl FnOnce() -> Result<()>,
+) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
     let token = first.token.clone();
     let path = journal_path(&ctx.state, &ctx.root);
@@ -1627,7 +1634,7 @@ fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packe
     }
     // Checked again once copied: a mount put in a data directory meanwhile refuses it before
     // anything is journaled (one put there later still meets `swap_in`'s check of the root).
-    if let Err(e) = all_replaceable(plan).and_then(|()| swaps.iter().try_for_each(check_copy)) {
+    if let Err(e) = all_replaceable(plan).and_then(|()| swaps.iter().try_for_each(check_copy)).and_then(|()| before_swap()) {
         swaps.iter().for_each(|s| discard(&s.fresh, s.new));
         return Err(refused_unchanged(e, untouched()));
     }
@@ -1765,6 +1772,9 @@ fn save_as(
     preparing: Option<(&prepared::Build, &mut session::UpReport)>,
 ) -> Result<SnapshotReport> {
     let (build, startup) = preparing.unzip();
+    if build.is_none() {
+        prepared::require_idle(ctx)?;
+    }
     valid_name(name)?;
     let project = project_id(&ctx.root);
     let report = compile_readonly(ctx)?;
@@ -1779,7 +1789,7 @@ fn save_as(
     let _run = build.is_none().then(|| init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     let mut warnings = Vec::new();
     let mut staged = None;
-    let startup = startup.zip(build.map(|b| b.clean_env));
+    let startup = startup.zip(build);
     let stopped = session::with_stopped_for(ctx, &services, startup, |report, statuses, confirmed| {
         // Never a copy of data a restore left half done.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
@@ -1791,10 +1801,11 @@ fn save_as(
         fs::create_dir(&tmp).map_err(|e| io_error(tmp.display(), e))?;
         fs::create_dir(tmp.join("data")).map_err(|e| io_error(tmp.display(), e))?;
         let built = (|| -> Result<(Meta, Vec<Value>)> {
-            let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
+            let source = build.and_then(|b| b.stage.as_ref()).map_or(ctx, |s| &s.data);
+            let markers = init_tasks::read_markers(&source.state, &source.root)?;
             let digests = init_tasks::Digests::read(&ctx.root, &report.stack, &services)?;
             // Every service's data directory is checked before any is copied.
-            let dirs = services.iter().map(|service| data_dir(ctx, statuses, service)).collect::<Result<Vec<_>>>()?;
+            let dirs = services.iter().map(|service| data_dir(source, statuses, service)).collect::<Result<Vec<_>>>()?;
             sources_on_one_mount(&services, &dirs)?;
             let mut copies = Vec::new();
             for (service, data) in services.iter().zip(&dirs) {
@@ -1850,6 +1861,18 @@ fn save_as(
                 packed::seal(&tmp, &mut meta)?;
             }
             write_json(&tmp.join(META), &meta)?;
+            if let Some((build, stage)) = build.and_then(|b| b.stage.as_ref().map(|s| (b, s))) {
+                // Restore exactly the verified image a waiting checkout will
+                // consume. All covered services are still confirmed stopped.
+                let held = open_generation(&tmp).map_err(|e| io_error(tmp.display(), e))?;
+                let generation = Generation::new((tmp.clone(), meta.clone(), held))?;
+                let image = generation.verify()?;
+                let (_, copied) = restore_verified(ctx, &stage.targets, &generation, image.as_ref(), true, || build.recheck(ctx))?;
+                warnings.extend(copied);
+                if let Some(pending) = prepared::Pending::read(ctx)? {
+                    pending.clear(ctx)?;
+                }
+            }
             Ok((meta, copied))
         })();
         let (meta, copied) = match built {
@@ -1884,6 +1907,9 @@ fn save_as(
             stopped?;
             return Err(StackError::new("timed_out", "deadline reached before publishing prepared data"));
         }
+        if let Some(build) = build {
+            build.recheck(ctx).inspect_err(|_| remove_tree(&tmp))?;
+        }
         publish(&store(&ctx.state, &project), name, &tmp, &final_dir).inspect_err(|_| remove_tree(&tmp))?;
         if let Err(e) = prepared::prune(&ctx.state, &project, name) {
             warnings.push(format!("could not prune prepared snapshots: {e}"));
@@ -1895,6 +1921,7 @@ fn save_as(
 }
 
 pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
+    prepared::require_idle(ctx)?;
     valid_name(name)?;
     let project = project_id(&ctx.root);
     let chosen = preflight(&ctx.state, &project, name)?;
@@ -1944,6 +1971,9 @@ fn check_same(chosen: &Generation, now: &Generation, confirmed: &[String]) -> Re
 
 /// `up --from-snapshot`: refuse a missing, damaged or incompatible snapshot before installing.
 pub fn check_up(ctx: &Ctx, report: &Report, options: &UpOptions) -> Result<()> {
+    if options.replace_stale && !options.prepared {
+        return Err(StackError::new("usage", "--replace-stale requires --prepared"));
+    }
     if options.prepared {
         if options.no_init || !options.reinit.is_empty() || options.from_snapshot.is_some() {
             return Err(StackError::new("usage", "--prepared cannot be combined with --no-init, --reinit or --from-snapshot"));
@@ -1982,11 +2012,35 @@ pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<See
 /// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
 /// With the result, a warning for each service that needed a plain copy.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
-    restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?)
+    restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?, None)
 }
 
-pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed) -> Result<(Value, Vec<String>)> {
-    let meta = &seed.generation.meta;
+/// Named seeds may only fill missing directories. Prepared startup may
+/// replace a stale set and must revalidate the key after copying.
+pub(crate) struct PreparedRestore {
+    pub(crate) replace: bool,
+    pub(crate) clean_env: bool,
+}
+
+pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mode: Option<PreparedRestore>) -> Result<(Value, Vec<String>)> {
+    let replace = mode.as_ref().is_some_and(|m| m.replace);
+    restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, || {
+        if let Some(mode) = mode {
+            let key = prepared::current_key(ctx, mode.clean_env)?;
+            if seed.generation.meta.prepared_key.as_ref() != Some(&key) {
+                return Err(StackError::new("snapshot_failed", "the project or init inputs changed during the prepared copy")
+                    .hint("no database was replaced; check the changes and retry startup"));
+            }
+        }
+        Ok(())
+    })
+}
+
+fn restore_verified(
+    ctx: &Ctx, statuses: &[DaemonStatus], generation: &Generation, image: Option<&packed::Image>, replace: bool,
+    before_swap: impl FnOnce() -> Result<()>,
+) -> Result<(Value, Vec<String>)> {
+    let meta = &generation.meta;
     let name = &meta.name;
     let unresolved = crate::supervisor::unresolved(&crate::supervisor::dir(&ctx.state, &ctx.root));
     if !unresolved.is_empty() {
@@ -1998,19 +2052,18 @@ pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed) -> 
     let mut plan = Vec::new();
     for (service, snap) in &meta.services {
         let data = restore_target(ctx, statuses, service)?;
-        if data.exists {
+        if data.exists && !replace {
             skipped.push(json!({ "service": service, "data_dir": data.dir, "reason": "data directory exists" }));
             continue;
         }
-        // Nothing can be running on a directory that does not exist; still, never copy under
-        // a running daemon.
+        // Never copy under a running daemon, even for a missing directory.
         if statuses.iter().any(|d| d.name == *service && session::may_run(d)) {
             return Err(StackError::new("snapshot_failed", format!("'{service}' is running; nothing was restored")).hint("run `stack down`, then retry"));
         }
         plan.push((service.clone(), snap.clone(), data));
     }
     let mut warnings = Vec::new();
-    let restored = restore_services(ctx, name, &seed.generation.dir, seed.image.as_ref(), &plan, &mut warnings)?;
+    let restored = restore_checked(ctx, name, &generation.dir, image, &plan, &mut warnings, before_swap)?;
     Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 

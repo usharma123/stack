@@ -245,7 +245,7 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
     for name in ["stack_inspect", "stack_status", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env"] {
         assert_eq!(annotation(name, "readOnlyHint"), true, "{name}");
     }
-    for name in ["stack_down", "stack_gc"] {
+    for name in ["stack_up", "stack_run", "stack_down", "stack_gc"] {
         assert_eq!(annotation(name, "destructiveHint"), true, "{name}");
     }
     for name in ["stack_up", "stack_down", "stack_compile", "stack_install"] {

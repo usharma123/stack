@@ -151,6 +151,21 @@ impl FileLock {
             Err(e) => Err(io_error(path.display(), e)),
         }
     }
+
+    /// Probe a writer without creating a lock file or contending with other
+    /// readers. The caller serializes the beginning of a write separately.
+    pub(crate) fn writer_active(path: &Path) -> Result<bool> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_error(path.display(), e)),
+        };
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(false),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
+            Err(e) => Err(io_error(path.display(), e)),
+        }
+    }
 }
 
 fn open_lock(path: &Path) -> Result<File> {

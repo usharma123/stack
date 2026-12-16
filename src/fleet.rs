@@ -1030,6 +1030,9 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let mut keys = [old.clone(), new.clone()];
     keys.sort_by_key(|p| project_key(p));
     let _locks: Vec<FileLock> = keys.iter().map(|p| project_lock(state, p)).collect::<Result<_>>()?;
+    for root in &keys {
+        crate::snapshot::prepared::require_idle_at(state, root)?;
+    }
 
     // A session at the new path is another checkout's running or recorded instance. Ports and
     // tokens alone are only what a compile there assigned (a worktree hook compiles before

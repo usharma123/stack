@@ -64,6 +64,175 @@ fn prepared(up: &Value) -> &Value {
     &up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "prepared").unwrap()["detail"]
 }
 
+fn edit(at: &Path) {
+    fs::write(at.join("migrations/001.sql"), "schema v2\n").unwrap();
+}
+
+const REPLACE: &[&str] = &["up", "--prepared", "--replace-stale"];
+
+fn write_local(f: &Fixture, at: &Path) {
+    fs::write(f.data_dir(at).join("applied"), "schema v1\nLOCAL_ROW\n").unwrap();
+    fs::write(f.data_dir(at).join("local"), "must not be published").unwrap();
+}
+
+#[test]
+fn replace_stale_replaces_only_when_stale_and_builds_from_empty_then_hits() {
+    let stack = PROJECT.replace("cat \"$MIGRATIONS\"", "test ! -e \"$D/local\"\ncat \"$MIGRATIONS\"");
+    let (f, dirs) = worktrees(&stack, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    for at in [a, b, c] {
+        f.ok(at, &["up", "--prepared"]);
+        write_local(&f, at);
+        assert_eq!(prepared(&f.ok(at, REPLACE))["outcome"], "existing");
+        let read = result(&f.command(at, &["--json", "run", "--up", "--prepared", "--replace-stale", "read"]).output().unwrap());
+        assert_eq!(read["data"]["stdout"], "schema v1\nLOCAL_ROW\n", "{read}");
+        edit(at);
+        assert_eq!(f.json(at, &["up", "--prepared"])["error"]["code"], "init_stale");
+        assert_eq!(f.applied(at), "schema v1\nLOCAL_ROW\n");
+    }
+    let read = result(&f.command(a, &["--json", "run", "--up", "--prepared", "--replace-stale", "read"]).output().unwrap());
+    let built = &read["data"]["prepared"][0]["prepared"];
+    assert_eq!(built["outcome"], "built", "{read}");
+    assert_eq!(built["replaced_stale"], true);
+    assert_eq!(read["data"]["stdout"], "schema v2\n");
+    f.ok(b, &["down"]);
+    let hit = native::mcp_session(f.command(b, &["mcp"]), b, &[("stack_up", json!({"prepared":true,"replace_stale":true}))]).remove(0);
+    assert_eq!(hit["ok"], true, "{hit}");
+    assert_eq!(prepared(&hit["data"])["outcome"], "hit");
+    assert_eq!(prepared(&hit["data"])["snapshot"], built["snapshot"]);
+    assert_eq!(prepared(&hit["data"])["replaced_stale"], true);
+    let hit = native::mcp_session(f.command(c, &["mcp"]), c, &[("stack_run", json!({"task":"read","up":true,"prepared":true,"replace_stale":true}))]).remove(0);
+    assert_eq!(hit["data"]["stdout"], "schema v2\n", "{hit}");
+    assert_eq!(hit["data"]["prepared"][0]["prepared"]["outcome"], "hit");
+    assert_eq!(f.tasks_log().lines().count(), 2);
+    for at in [a, b, c] {
+        assert_eq!(f.applied(at), "schema v2\n");
+        assert!(!f.data_dir(at).join("local").exists());
+        let status = f.ok(at, &["status"]);
+        assert_eq!(status["healthy"], true, "{status}");
+        assert_eq!(status["init"]["db"], "done");
+    }
+}
+
+#[test]
+fn ten_stale_worktrees_replace_from_one_clean_build() {
+    let (f, dirs) = worktrees(PROJECT, 10);
+    let first: Vec<_> = dirs.iter().map(|at| spawn_up(&f, at)).collect();
+    for (at, child) in dirs.iter().zip(first) {
+        wait_up(child);
+        write_local(&f, at);
+        edit(at);
+    }
+    assert_eq!(f.tasks_log().lines().count(), 1);
+    let children: Vec<_> = dirs.iter().map(|at| f.command(at, &["--json"]).args(REPLACE)
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    let results: Vec<_> = children.into_iter().map(wait_up).collect();
+    assert_eq!(results.iter().filter(|up| prepared(up)["outcome"] == "built").count(), 1);
+    assert_eq!(results.iter().filter(|up| prepared(up)["outcome"] == "hit").count(), 9);
+    assert_eq!(f.tasks_log().lines().count(), 2);
+    for (at, up) in dirs.iter().zip(&results) {
+        assert_eq!(prepared(up)["snapshot"], prepared(&results[0])["snapshot"]);
+        assert_eq!(f.applied(at), "schema v2\n");
+        assert!(!f.data_dir(at).join("local").exists());
+    }
+}
+
+#[test]
+fn interrupted_replacement_build_preserves_both_databases_until_the_journaled_restore() {
+    let stack = PROJECT.replace("cat \"$MIGRATIONS\"", r#"if test -f block; then
+    echo partial > "$D/applied"
+    exec "$REVIEW_PYTHON" -c 'import time,os,pathlib
+p = os.getppid()
+until = time.monotonic() + 30
+pathlib.Path("blocked").touch()
+while os.getppid() == p and p != 1 and time.monotonic() < until: time.sleep(.02)
+raise SystemExit(1)'
+fi
+cat "$MIGRATIONS""#) + "\n[services.cache]\npreset = 'redis'\nversion = '8'\n";
+    let (f, dirs) = worktrees(&stack, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up", "--prepared"]);
+    write_local(&f, a);
+    let local = f.data_of(a, "cache").join("local");
+    fs::write(&local, "cache row").unwrap();
+    edit(a);
+    fs::write(a.join("block"), "").unwrap();
+    let mut builder = f.command(a, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_file(&mut builder, &a.join("blocked"));
+    assert_eq!(f.json(a, &["env"])["error"]["code"], "session_busy");
+    builder.kill().unwrap();
+    assert!(!builder.wait().unwrap().success());
+    assert_eq!(f.json(a, &["env"])["error"]["code"], "session_stale");
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(fs::read_to_string(&local).unwrap(), "cache row");
+    fs::remove_file(a.join("block")).unwrap();
+    assert_eq!(f.json(a, &["up", "--prepared"])["error"]["code"], "init_stale");
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(fs::read_to_string(&local).unwrap(), "cache row");
+    assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "built");
+    edit(b);
+    assert_eq!(prepared(&f.ok(b, REPLACE))["outcome"], "hit");
+    for at in [a, b] {
+        assert_eq!(f.applied(at), "schema v2\n");
+        assert!(!f.data_of(at, "cache").join("local").exists());
+    }
+}
+
+#[test]
+fn stale_prepared_init_refuses_the_task_even_when_the_service_is_healthy() {
+    let project = PROJECT.replace("run = 'D=", "run = 'touch ran; D=");
+    let (f, dirs) = worktrees(&project, 1);
+    let a = &dirs[0];
+    f.ok(a, &["up", "--prepared"]);
+    edit(a);
+    for args in [&["run", "--up", "--prepared", "read"][..], &["up", "--prepared"]] {
+        let out = f.command(a, &["--json"]).args(args).output().unwrap();
+        let v = result(&out);
+        assert!(!out.status.success() && v["passed"] == false, "{v}");
+        assert_eq!(v["error"]["code"], "init_stale", "{v}");
+        let hint = v["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("stack up --reinit db") && hint.contains("--replace-stale"), "{v}");
+    }
+    for (tool, args) in [
+        ("stack_run", json!({"task":"read", "up":true, "prepared":true})),
+        ("stack_up", json!({"prepared":true})),
+    ] {
+        let v = native::mcp_session(f.command(a, &["mcp"]), a, &[(tool, args)]).remove(0);
+        assert_eq!(v["error"]["code"], "init_stale", "{v}");
+    }
+    assert!(!a.join("ran").exists());
+    assert_eq!(f.applied(a), "schema v1\n");
+    assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
+#[test]
+fn stale_required_init_warns_in_json_and_on_stderr_but_ordinary_commands_run() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let a = &dirs[0];
+    f.ok(a, &["up", "--prepared"]);
+    edit(a);
+    for args in [
+        &["run", "read"][..], &["run", "--up", "read"],
+        &["exec", "--require", "db", "--", "echo", "ran"], &["exec", "--up", "--require-all", "--", "echo", "ran"],
+    ] {
+        for json in [true, false] {
+            let mut cmd = f.command(a, &[]);
+            if json { cmd.arg("--json"); }
+            let out = cmd.args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {stderr}");
+            let warning = |s: &str| s.contains("stale") && s.contains("stack up --reinit db");
+            if json {
+                let v = result(&out);
+                assert!(warning(&v["data"]["warnings"].to_string()), "{v}");
+                assert_eq!(v["data"]["stdout"], if args[0] == "run" { "schema v1\n" } else { "ran\n" });
+            }
+            assert!(warning(&stderr), "{args:?}: {stderr}");
+        }
+    }
+    assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
 #[test]
 fn generated_files_during_init_are_ignored_and_another_worktree_hits() {
     let project = PROJECT.replace("set -eu", r#"set -eu
@@ -77,6 +246,125 @@ touch migrations/__pycache__/001.pyc migrations/__pycache__/index migrations/001
     assert_eq!(prepared(&hit)["outcome"], "hit", "{hit}");
     assert_eq!(prepared(&hit)["snapshot"], prepared(&built)["snapshot"]);
     assert_eq!(f.applied(&dirs[1]), "schema v1\n");
+    assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
+#[test]
+fn prepared_reports_bounded_relative_input_changes_even_when_the_last_match_is_removed() {
+    for (script, names) in [
+        ("echo v2 > migrations/001.sql; rm migrations/002.sql; touch migrations/003.sql",
+            &["changed migrations/001.sql", "removed migrations/002.sql", "added migrations/003.sql"][..]),
+        ("rm migrations/*.sql", &["removed migrations/001.sql", "removed migrations/002.sql"]),
+        ("for i in 0 1 2 3 4 5 6 7 8 9; do touch migrations/new-$i; done", &["added migrations/new-0", "2 more"]),
+    ] {
+        let project = PROJECT.replace("> \"$D/applied\"", &format!("> \"$D/applied\"\n{script}"));
+        let (f, dirs) = worktrees(&project, 1);
+        let at = &dirs[0];
+        fs::write(at.join("migrations/002.sql"), "v1").unwrap();
+        let error = &f.json(at, &["up", "--prepared"])["error"];
+        assert_eq!(error["code"], "snapshot_failed", "{error}");
+        let message = error["message"].as_str().unwrap();
+        for name in names {
+            assert!(message.contains(name), "missing {name} in {message}");
+        }
+        assert!(!message.contains("new-9") && !message.contains(at.to_str().unwrap()), "{message}");
+        assert_eq!(f.ok(at, &["snapshot", "list"])["snapshots"], json!([]));
+    }
+}
+
+#[test]
+fn an_input_edited_by_setup_after_the_copy_prevents_publication() {
+    let project = PROJECT.replace("[services.db]", r#"[services.db]
+setup = 'if test -f started; then echo updated > migrations/001.sql; fi; touch started'"#);
+    let (f, dirs) = worktrees(&project, 1);
+    let at = &dirs[0];
+    let error = &f.json(at, &["up", "--prepared"])["error"];
+    assert_eq!(error["code"], "snapshot_failed", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("changed migrations/001.sql"), "{error}");
+    assert_eq!(f.ok(at, &["snapshot", "list"])["snapshots"], json!([]));
+}
+
+fn wait_for_file(child: &mut Child, file: &Path) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !file.is_file() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= until {
+            let _ = child.kill();
+            panic!("builder did not reach {}", file.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_prepared_build_admits_nested_init_commands_but_not_outside_writers() {
+    let stack = PROJECT.replace("cat \"$MIGRATIONS\"/*.sql > \"$D/applied\"", r#"cat "$MIGRATIONS"/*.sql > "$D/applied"
+"$REVIEW_STACK" run --up read > nested
+"$REVIEW_STACK" exec --up --require db -- sh -c 'test -n "$DATABASE_URL"'
+echo "$STACK_PREPARED_INIT" > token
+touch "$REVIEW_FIXTURE/mid"
+exec "$REVIEW_PYTHON" -c 'import pathlib, os, time
+done = pathlib.Path(os.environ["REVIEW_FIXTURE"]) / "release"
+parent = os.getppid()
+until = time.monotonic() + 30
+while not done.exists() and os.getppid() == parent and time.monotonic() < until:
+    time.sleep(.02)
+raise SystemExit(not done.exists())'"#) + r#"
+[tasks.write]
+services = ["db"]
+run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo LOCAL_ROW >> "$D/applied"'
+"#;
+    let (f, dirs) = worktrees(&stack, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let mut builder = f.command(a, &["--json", "up", "--prepared"]).env("REVIEW_STACK", env!("CARGO_BIN_EXE_stack"))
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_file(&mut builder, &f.root.join("mid"));
+    let blocked = [
+        &["run", "write"][..], &["run", "--up", "write"], &["run", "--up", "--prepared", "write"],
+        &["exec", "--", "true"], &["exec", "--up", "--", "true"], &["env"],
+        &["up", "--timeout", "1s"], &["up", "--prepared", "--timeout", "1s"], &["restart", "db"], &["down"],
+        &["compile"], &["install"], &["snapshot", "save", "during-init"], &["snapshot", "restore", "during-init"],
+    ].map(|args| result(&f.command(a, &["--json"]).args(args).output().unwrap()));
+    let token = fs::read_to_string(a.join("token")).unwrap();
+    let copied = result(&f.command(a, &["--json", "run", "write"]).env("STACK_PREPARED_INIT", token.trim()).output().unwrap());
+    let mcp = native::mcp_session(f.command(a, &["mcp"]), a, &[
+        ("stack_run", json!({"task":"write"})), ("stack_exec", json!({"command":["true"],"up":true})),
+        ("stack_env", json!({})), ("stack_restart", json!({"services":["db"]})), ("stack_down", json!({})),
+    ]);
+    let status = f.json(a, &["status"]);
+    let logs = f.json(a, &["logs", "db"]);
+    let other = f.json(b, &["env"]);
+    fs::write(f.root.join("release"), "").unwrap();
+    let finished = builder.wait_with_output().unwrap();
+    for v in blocked.iter().chain(&mcp).chain([&copied]) {
+        assert_eq!(v["error"]["code"], "session_busy", "{v}");
+        assert_eq!(v["error"]["retryable"], true, "{v}");
+    }
+    for v in [status, logs, other] {
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    assert_eq!(fs::read_to_string(a.join("nested")).unwrap(), "schema v1\n");
+    assert_eq!(prepared(&result(&finished)["data"])["outcome"], "built", "{finished:?}");
+    assert_eq!(prepared(&f.ok(b, &["up", "--prepared"]))["outcome"], "hit");
+    assert_eq!(f.applied(b), "schema v1\n");
+    assert!(f.command(a, &["run", "write"]).status().unwrap().success());
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+}
+
+#[test]
+fn an_application_that_depends_on_the_database_cannot_seed_the_snapshot() {
+    let project = PROJECT.replace("> \"$D/applied\"", ">> \"$D/applied\"") + r#"
+[services.app]
+depends_on = ["db"]
+setup = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo APP_ROW >> "$D/applied"'
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)''''
+"#;
+    let (f, dirs) = worktrees(&project, 2);
+    for (dir, expected) in dirs.iter().zip(["built", "hit"]) {
+        let up = f.ok(dir, &["up", "--prepared"]);
+        assert_eq!(prepared(&up)["outcome"], expected);
+        assert_eq!(f.applied(dir), "schema v1\nAPP_ROW\n");
+        assert_eq!(f.ok(dir, &["status"])["healthy"], true);
+    }
     assert_eq!(f.tasks_log().lines().count(), 1);
 }
 
@@ -207,6 +495,7 @@ cat "$MIGRATIONS""#))
     assert!(dirs[1..].iter().all(|at| !f.data_dir(at).exists()));
     builder.kill().unwrap();
     assert!(!builder.wait().unwrap().success());
+    assert_ne!(f.json(&dirs[0], &["env"])["error"]["code"], "session_busy");
     let results: Vec<_> = waiters.into_iter().map(wait_up).collect();
     assert_eq!(results.iter().filter(|v| prepared(v)["outcome"] == "built").count(), 1);
     assert_eq!(f.tasks_log().lines().count(), 2); // the killed task and one replacement
@@ -237,8 +526,8 @@ fn failed_builder_does_not_publish_and_existing_data_is_never_promoted_or_replac
     f.ok(a, &["down"]);
     assert_eq!(prepared(&f.ok(a, &["up", "--prepared"]))["outcome"], "existing");
     fs::write(a.join("migrations/002.sql"), "new input").unwrap();
-    let stale = f.ok(a, &["up", "--prepared"]);
-    assert_eq!(stale["init"]["db"]["status"], "stale", "{stale}");
+    let stale = f.json(a, &["up", "--prepared"]);
+    assert_eq!(stale["error"]["code"], "init_stale", "{stale}");
     assert_eq!(f.applied(a), "local edits");
     assert_eq!(prepared(&f.ok(c, &["up", "--prepared"]))["outcome"], "hit");
     assert_eq!(f.applied(c), "schema v1\n");
@@ -277,6 +566,10 @@ fn cli_and_mcp_share_prepared_data_and_validate_options() {
         assert_eq!(mcp(a, "stack_up", args)["error"]["code"], "usage");
     }
     assert_eq!(mcp(a, "stack_run", json!({"task":"read", "prepared":true}))["error"]["code"], "usage");
+    assert_eq!(mcp(a, "stack_run", json!({"task":"read", "up":true, "replace_stale":true}))["error"]["code"], "usage");
+    assert_eq!(mcp(a, "stack_up", json!({"replace_stale":true}))["error"]["code"], "usage");
+    assert_eq!(f.json(a, &["up", "--replace-stale"])["error"]["code"], "usage");
+    assert_eq!(f.json(a, &["run", "--up", "--replace-stale", "read"])["error"]["code"], "usage");
     assert_eq!(f.json(a, &["up", "--prepared", "--no-init"])["error"]["code"], "usage");
     let first = mcp(a, "stack_up", json!({"prepared":true}));
     assert_eq!(first["ok"], true, "{first}");
@@ -375,6 +668,126 @@ fn a_changed_input_during_init_or_a_failed_restart_cannot_publish() {
 }
 
 #[test]
+fn a_finished_database_stays_private_while_redis_is_still_in_init() {
+    let project = PROJECT.to_owned() + r#"
+[services.cache]
+preset = "redis"
+version = "8"
+init = ["warm"]
+
+[tasks.warm]
+services = ["cache"]
+inputs = ["migrations/**"]
+run = 'touch warming; while test ! -f release; do sleep .05; done'
+
+[tasks.write]
+services = ["db"]
+run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo LOCAL_ROW >> "$D/applied"'
+"#;
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let mut builder = spawn_up(&f, a);
+    wait_for_file(&mut builder, &a.join("warming"));
+    let status = f.ok(a, &["status"]);
+    let edit = result(&f.command(a, &["--json", "run", "--up", "--timeout", "3s", "write"]).output().unwrap());
+    fs::write(a.join("release"), "").unwrap();
+    assert_eq!(status["init"]["db"], "done", "{status}");
+    assert_eq!(status["init"]["cache"], "pending", "{status}");
+    assert_eq!(edit["error"]["code"], "session_busy", "{edit}");
+    assert_eq!(prepared(&wait_up(builder))["outcome"], "built");
+    fs::write(b.join("release"), "").unwrap();
+    assert_eq!(prepared(&f.ok(b, &["up", "--prepared"]))["outcome"], "hit");
+    assert_eq!(f.applied(b), "schema v1\n");
+}
+
+#[test]
+fn an_edit_during_readiness_is_used_for_the_completed_prefix_when_seed_fails() {
+    let project = PROJECT.replace("init = [\"migrate\"]", "init = [\"migrate\", \"seed\"]") + r#"
+[services.barrier]
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)''''
+ready_cmd = "touch waiting-ready; test -f ready"
+
+[tasks.seed]
+services = ["db"]
+inputs = ["migrations/**"]
+run = 'test ! -f fail-seed'
+"#;
+    let (f, dirs) = worktrees(&project, 1);
+    let a = &dirs[0];
+    fs::write(a.join("fail-seed"), "").unwrap();
+    let mut start = f.command(a, &["--json", "up", "--timeout", "30s"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_file(&mut start, &a.join("waiting-ready"));
+    assert!(f.tasks_log().is_empty());
+    edit(a);
+    fs::write(a.join("ready"), "").unwrap();
+    let failed = result(&start.wait_with_output().unwrap());
+    assert_eq!(failed["error"]["code"], "init_failed", "{failed}");
+    assert_eq!(f.applied(a), "schema v2\n");
+    fs::write(a.join("migrations/001.sql"), "schema v1\n").unwrap();
+    fs::remove_file(a.join("fail-seed")).unwrap();
+    let retry = f.ok(a, &["up"]);
+    assert_eq!(retry["init"]["db"]["ran"], json!(["migrate", "seed"]), "{retry}");
+    assert_eq!(f.tasks_log().lines().count(), 2);
+    assert_eq!(f.applied(a), "schema v1\n");
+}
+
+#[test]
+fn a_task_that_changes_its_inputs_is_never_certified_for_either_version() {
+    let project = PROJECT.replace("> \"$D/applied\"", r#"> "$D/applied"
+if test -f edit; then echo 'schema v2' > migrations/001.sql; fi"#);
+    let (f, dirs) = worktrees(&project, 2);
+    for (i, at) in dirs.iter().enumerate() {
+        fs::write(at.join("edit"), "").unwrap();
+        let failed = f.json(at, &["up"]);
+        assert_eq!(failed["error"]["code"], "init_failed", "{failed}");
+        assert!(failed["error"]["message"].as_str().unwrap().contains("changed migrations/001.sql"), "{failed}");
+        assert_eq!(f.ok(at, &["status"])["init"]["db"], "failed");
+        fs::remove_file(at.join("edit")).unwrap();
+        if i == 0 {
+            fs::write(at.join("migrations/001.sql"), "schema v1\n").unwrap();
+        }
+        let retry = f.ok(at, &["up"]);
+        assert_eq!(retry["init"]["db"]["ran"], json!(["migrate"]), "{retry}");
+        assert_eq!(f.applied(at), if i == 0 { "schema v1\n" } else { "schema v2\n" });
+    }
+    assert_eq!(f.tasks_log().lines().count(), 4);
+}
+
+#[test]
+fn a_waiter_never_combines_an_old_manifest_with_new_inputs() {
+    let project = PROJECT.replace("[env]", "[env]\nLANGUAGE='es'")
+        .replace(r#"cat "$MIGRATIONS"/*.sql"#, r#"(echo "$LANGUAGE"; cat "$MIGRATIONS"/*.sql)"#);
+    let (f, dirs) = worktrees(&project, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    edit(a);
+    let old = f.ok(a, &["up", "--prepared"]);
+    assert_eq!(f.applied(a), "es\nschema v2\n");
+    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
+    let waiting = spawn_up(&f, b);
+    let until = Instant::now() + Duration::from_secs(30);
+    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
+        assert!(Instant::now() < until, "waiter did not enter startup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A second waiter timing out demonstrates that the store is still blocked.
+    assert_eq!(f.json(c, &["up", "--prepared", "--timeout", "1s"])["error"]["code"], "timed_out");
+    for at in [b, c] {
+        f.rewrite_stack(at, &project.replace("='es'", "='en'"));
+        edit(at);
+    }
+    drop(lock);
+    let current = wait_up(waiting);
+    assert_ne!(prepared(&current)["snapshot"], prepared(&old)["snapshot"]);
+    assert_eq!(prepared(&current)["outcome"], "built");
+    assert_eq!(f.applied(b), "en\nschema v2\n");
+    let control = f.ok(c, &["up", "--prepared"]);
+    assert_eq!(prepared(&control)["outcome"], "hit");
+    assert_eq!(f.applied(b), f.applied(c));
+}
+
+#[test]
 fn local_bundle_and_project_templates_share_a_generation_but_run_with_local_paths() {
     let (f, dirs) = worktrees(PROJECT, 2);
     let [a, b] = &dirs[..] else { unreachable!() };
@@ -412,4 +825,193 @@ command = 'test -r "{{bundle_dir}}/bundle.toml" && cat app-instance'
     assert_eq!(f.tasks_log().lines().count(), 1);
     assert_eq!(f.ok(b, &["status"])["init"]["db"], "done");
     assert_eq!(f.applied(b), "schema v1\n");
+}
+
+#[test]
+fn the_stopped_copy_and_restart_do_not_spend_the_idle_lease() {
+    let project = PROJECT.replace("[services.db]", "[services.db]\nsetup='if test -f second; then sleep 3; else touch second; fi'");
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let up = f.ok(a, &["up", "--prepared", "--ttl", "1s"]);
+    let pid = up["checks"][0]["pid"].as_u64().unwrap() as u32;
+    let gc = f.ok(a, &["gc"]);
+    assert!(stack::state::pid_alive(pid), "{gc}");
+    write_local(&f, a);
+    edit(b);
+    let read = result(&f.command(b, &["--json", "run", "--up", "--prepared", "--ttl", "1s", "--timeout", "30s", "read"]).output().unwrap());
+    assert_eq!(read["data"]["stdout"], "schema v2\n", "{read}");
+    assert_eq!(read["data"]["prepared"][0]["prepared"]["outcome"], "built");
+    // The second build took three seconds. The first checkout is now idle.
+    let gc = f.ok(a, &["gc"]);
+    assert!(!stack::state::pid_alive(pid), "{gc}");
+    assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+}
+
+#[test]
+fn a_hit_rechecks_the_generation_after_waiting_to_record_the_claim() {
+    let (f, dirs) = worktrees(PROJECT, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    let first = f.ok(a, &["up", "--prepared"]);
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut reader = spawn_up(&f, b);
+    wait_for_file(&mut reader, &f.data_of(b, "db.stack-checkout"));
+    edit(b);
+    drop(pause);
+    let next = wait_up(reader);
+    assert_eq!(prepared(&next)["outcome"], "built");
+    assert_ne!(prepared(&next)["snapshot"], prepared(&first)["snapshot"]);
+    assert_eq!(f.applied(b), "schema v2\n");
+    edit(c);
+    assert_eq!(prepared(&f.ok(c, &["up", "--prepared"]))["outcome"], "hit");
+    assert_eq!(f.applied(c), f.applied(b));
+}
+
+#[test]
+fn reverting_an_edit_while_a_replacement_hit_waits_keeps_local_rows() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    let before = f.ok(b, &["up"]);
+    let pid = before["checks"][0]["pid"].as_u64().unwrap() as u32;
+    let inode = ino(&f.data_dir(b));
+    write_local(&f, b);
+    edit(b);
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut reader = f.command(b, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while stack::state::pid_alive(pid) && Instant::now() < until {
+        assert!(reader.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stopped = !stack::state::pid_alive(pid);
+    fs::write(b.join("migrations/001.sql"), "schema v1\n").unwrap();
+    drop(pause);
+    let up = wait_up(reader);
+    assert!(stopped, "did not reach the stopped replacement");
+    assert_eq!(prepared(&up)["outcome"], "existing");
+    assert_eq!(ino(&f.data_dir(b)), inode);
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+}
+
+#[test]
+fn a_failed_replacement_discards_scratch_data_on_recovery_and_retries_from_empty() {
+    let project = PROJECT.replace("cat \"$MIGRATIONS\"", r#"test ! -e "$D/local"
+if test -f fail; then touch "$D/local"; exit 1; fi
+cat "$MIGRATIONS""#);
+    let (f, dirs) = worktrees(&project, 1);
+    let a = &dirs[0];
+    f.ok(a, &["up"]);
+    write_local(&f, a);
+    let inode = ino(&f.data_dir(a));
+    edit(a);
+    fs::write(a.join("fail"), "").unwrap();
+    let failed = f.json(a, REPLACE);
+    assert_eq!(failed["error"]["code"], "init_failed", "{failed}");
+    assert!(failed["error"]["hint"].as_str().unwrap().contains("original data is intact"), "{failed}");
+    assert_eq!(ino(&f.data_dir(a)), inode);
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(f.ok(a, &["snapshot", "list"])["snapshots"], json!([]));
+    fs::remove_file(a.join("fail")).unwrap();
+    let read = result(&f.command(a, &["--json", "run", "--up", "--prepared", "--replace-stale", "read"]).output().unwrap());
+    assert_eq!(read["data"]["stdout"], "schema v2\n", "{read}");
+    assert_eq!(f.tasks_log().lines().count(), 3);
+}
+
+#[test]
+fn a_build_cannot_require_an_application_before_the_copy() {
+    let app = "\n[services.app]\nrun='exit 1'\n";
+    for project in [
+        PROJECT.replace("version = \"17\"", "version = \"17\"\ndepends_on = [\"app\"]") + app,
+        PROJECT.replacen("services = [\"db\"]", "services = [\"db\", \"app\"]", 1) + app,
+    ] {
+        let (f, dirs) = worktrees(&project, 1);
+        let a = &dirs[0];
+        let error = f.json(a, &["up", "--prepared"]);
+        assert_eq!(error["error"]["code"], "snapshot_unsupported", "{error}");
+        assert!(error["error"]["message"].as_str().unwrap().contains("app"));
+        assert!(!f.data_dir(a).exists() && f.tasks_log().is_empty());
+    }
+}
+
+#[test]
+fn ordinary_commands_only_warn_for_required_services_and_reinit_keeps_rows() {
+    let project = PROJECT.to_owned() + "\n[tasks.unit]\nservices=[]\nrun='echo ok'\n";
+    let (f, dirs) = worktrees(&project, 1);
+    let a = &dirs[0];
+    f.ok(a, &["up", "--prepared"]);
+    write_local(&f, a);
+    let row = f.data_dir(a).join("local");
+    let inode = ino(&row);
+    edit(a);
+    for args in [&["run", "unit"][..], &["run", "--up", "unit"], &["exec", "--", "true"], &["exec", "--up", "--", "true"]] {
+        let out = f.command(a, &["--json"]).args(args).output().unwrap();
+        let v = result(&out);
+        assert!(out.status.success(), "{v}");
+        assert!(!v["data"]["warnings"].to_string().contains("stale"), "{v}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("stale"));
+    }
+    let refused = result(&f.command(a, &["--json", "run", "--up", "--prepared", "unit"]).output().unwrap());
+    assert_eq!(refused["error"]["code"], "init_stale");
+    let mcp = native::mcp_session(f.command(a, &["mcp"]), a, &[
+        ("stack_run", json!({"task":"read", "up":true})),
+        ("stack_exec", json!({"command":["true"], "require":["db"]})),
+    ]);
+    for v in mcp {
+        assert!(v["data"]["warnings"].to_string().contains("stack up --reinit db"), "{v}");
+    }
+    f.ok(a, &["up", "--reinit", "db"]);
+    assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
+    assert_eq!(f.applied(a), "schema v2\n");
+    assert_eq!(ino(&row), inode);
+    assert_eq!(f.tasks_log().lines().count(), 2);
+}
+
+#[test]
+fn prepared_setup_guards_the_checkout_before_registration() {
+    let project = PROJECT.replace("[services.db]", r#"[services.db]
+setup = '''
+touch starting
+exec "$REVIEW_PYTHON" -c 'import pathlib, time
+until = time.monotonic() + 20
+while not pathlib.Path("release").exists() and time.monotonic() < until: time.sleep(.02)
+raise SystemExit(not pathlib.Path("release").exists())'
+'''"#);
+    let (f, dirs) = worktrees(&project, 1);
+    let a = &dirs[0];
+    let mut builder = spawn_up(&f, a);
+    wait_for_file(&mut builder, &a.join("starting"));
+    let results = [
+        &["run", "--up", "--timeout", "1s", "read"][..], &["exec", "--timeout", "1s", "--", "true"],
+        &["env"], &["compile", "--reassign-ports"], &["restart", "db"], &["down", "--purge"],
+    ].map(|args| result(&f.command(a, &["--json"]).args(args).output().unwrap()));
+    fs::write(a.join("release"), "").unwrap();
+    assert_eq!(prepared(&wait_up(builder))["outcome"], "built");
+    for result in results {
+        assert_eq!(result["error"]["code"], "session_busy", "{result}");
+    }
+    assert_eq!(f.applied(a), "schema v1\n");
+}
+
+#[test]
+fn a_waiter_rechecks_a_changed_lock_before_restoring_a_hit() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let built = f.ok(a, &["up", "--prepared"]);
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut reader = spawn_up(&f, b);
+    wait_for_file(&mut reader, &f.data_of(b, "db.stack-checkout"));
+    let lock = b.join("stack.lock");
+    let original = fs::read(&lock).unwrap();
+    fs::write(&lock, "this is not a valid lockfile").unwrap();
+    drop(pause);
+    let out = reader.wait_with_output().unwrap();
+    let err = result(&out);
+    assert!(!out.status.success() && err["error"]["code"] == "lock_invalid", "{err}");
+    assert!(!f.data_dir(b).exists() && !f.journal(b).exists());
+    fs::write(&lock, original).unwrap();
+    let up = f.ok(b, &["up", "--prepared"]);
+    assert_eq!(prepared(&up)["outcome"], "hit");
+    assert_eq!(prepared(&up)["snapshot"], prepared(&built)["snapshot"]);
 }

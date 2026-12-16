@@ -7,7 +7,7 @@ use super::{
 #[cfg(test)]
 use super::Lease;
 use crate::error::{Result, StackError};
-use crate::init_tasks::InitState;
+use crate::init_tasks::{self, InitState};
 use crate::ports;
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -32,8 +32,10 @@ pub struct UpOptions {
     /// `--from-snapshot <name>`: fill data directories that do not exist yet from this
     /// snapshot before the first start (see [`crate::snapshot`]).
     pub from_snapshot: Option<String>,
-    /// Build or reuse a project snapshot for fresh data only.
+    /// Build or reuse a project snapshot for fresh data.
     pub prepared: bool,
+    /// Also replace the covered databases when a covered init is stale.
+    pub replace_stale: bool,
     /// `--label KEY=VALUE`: labels to record on the session, added to (or replacing keys of)
     /// those it already has; none given keeps them as they are (see [`crate::labels`]).
     pub labels: std::collections::BTreeMap<String, String>,
@@ -68,7 +70,11 @@ fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpR
     };
     // Only ports Stack assigned can move; a pinned one keeps the error and its hint.
     let Some(services) = error.movable_ports() else { return Err(error) };
-    let moved = ports::reassign(&ctx.state, &ctx.root, &services)?;
+    let moved = {
+        let _guard = crate::state::project_lock(&ctx.state, &ctx.root)?;
+        crate::snapshot::prepared::require_idle(ctx)?;
+        ports::reassign(&ctx.state, &ctx.root, &services)?
+    };
     let mut report = up_within(ctx, lease, &opts)?;
     report.reassigned_ports = moved.into_iter().map(|(service, old, new)| ReassignedPort { service, old, new }).collect();
     Ok(report)
@@ -96,6 +102,8 @@ pub struct Prepare {
     pub up: bool,
     /// Pass `--prepared` to implicit startup.
     pub prepared: bool,
+    /// Discard local rows only when covered init is stale and preparation was explicitly requested.
+    pub replace_stale: bool,
     /// `--ttl` with `--up`: the lease of a session `up` records. Without it a session that has
     /// no lease gets `[session] default_ttl`, else 30 minutes.
     pub ttl_secs: Option<u64>,
@@ -115,6 +123,7 @@ pub(super) struct Environment<'a> {
     pub env: IndexMap<String, String>,
     pub checks: Vec<Check>,
     pub releases: native::Releases<'a>,
+    pub init_warnings: Vec<String>,
 }
 
 impl Prepare {
@@ -123,7 +132,11 @@ impl Prepare {
     }
 
     pub fn task(self, ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-        self.plan(ctx, Target::Task { name, args, captured })
+        self.plan(ctx, Target::Task { name, args, captured, init_services: None })
+    }
+
+    pub(crate) fn init_task(self, ctx: &Ctx, name: &str, services: &[String]) -> Result<ExecPlan> {
+        self.plan(ctx, Target::Task { name, args: &[], captured: true, init_services: Some(services) })
     }
 
     pub(super) fn plan(mut self, ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
@@ -141,6 +154,8 @@ impl Prepare {
                             .hint("run `stack status` to check the session before retrying"));
                     }
                     prepared.push(start(ctx, self, &reason)?);
+                    // An edit after the replacement must be reported, never retried.
+                    self.replace_stale = false;
                     started = true;
                 }
                 ControlFlow::Break(Step::Install(missing)) => {
@@ -186,9 +201,28 @@ impl Prepare {
         }
         loop {
             let (env, checks) = releases.check(session, timings)?;
+            // Init itself plans commands. Don't check or warn about the very
+            // markers those tasks are updating.
+            let internal = matches!(target, Target::Task { init_services: Some(_), .. });
+            let needed = checks.iter().filter(|c| !internal && (self.up || required.contains(&&c.service)));
+            let mut init_warnings = Vec::new();
+            for (service, state) in super::init_states(ctx, report, needed)? {
+                match state {
+                    InitState::Stale if self.prepared && self.replace_stale => {
+                        return Ok(ControlFlow::Break(Step::Up(format!("initialization is stale for {service}"))));
+                    }
+                    InitState::Stale if self.prepared => return Err(init_tasks::stale_error(&service)),
+                    InitState::Stale if required.contains(&&service) => init_warnings.push(init_tasks::stale_warning(&service)),
+                    InitState::Pending | InitState::Failed if self.up => {
+                        return Ok(ControlFlow::Break(Step::Up(format!("initialization is {state} for {service}"))));
+                    }
+                    _ => {}
+                }
+            }
             if self.up {
-                if let Some(reason) = services_need_up(ctx, report, &checks)? {
-                    return Ok(ControlFlow::Break(Step::Up(reason)));
+                if let Some(c) = checks.iter().find(|c| !c.ready) {
+                    let why = c.reason.as_deref().unwrap_or("unknown");
+                    return Ok(ControlFlow::Break(Step::Up(format!("{} is not verified: {why}", c.service))));
                 }
                 if command {
                     releases.require_command_tools()?;
@@ -200,7 +234,7 @@ impl Prepare {
             // A task with unavailable requirements installs nothing. Under its
             // exclusive lock the first install fills every remaining row.
             if command || releases.install_missing(native::Trust::Lookup)?.is_empty() {
-                return Ok(ControlFlow::Continue(Environment { env, checks, releases }));
+                return Ok(ControlFlow::Continue(Environment { env, checks, releases, init_warnings }));
             }
             timings.mark("install");
         }
@@ -216,16 +250,6 @@ fn session_needs_up(session: Option<&Session>, report: &Report) -> Option<String
         return Some("the configuration changed since the services started".into());
     }
     session.lease.as_ref()?.expired(super::now())
-}
-
-fn services_need_up(ctx: &Ctx, report: &Report, checks: &[Check]) -> Result<Option<String>> {
-    for (service, state) in super::init_states(ctx, report, checks)? {
-        if matches!(state, InitState::Pending | InitState::Failed) {
-            return Ok(Some(format!("initialization is {state} for {service}")));
-        }
-    }
-    Ok(checks.iter().find(|c| !c.ready)
-        .map(|c| format!("{} is not verified: {}", c.service, c.reason.as_deref().unwrap_or("unknown"))))
 }
 
 /// The lease `--up` asks `up` for: `ttl_secs` when given, else preserve the session's current
@@ -252,7 +276,8 @@ fn start(ctx: &Ctx, prepare: Prepare, reason: &str) -> Result<Value> {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
     let started = up_with(ctx, lease, timeout, UpOptions {
-        checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, prepared: prepare.prepared, ..UpOptions::default()
+        checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, prepared: prepare.prepared,
+        replace_stale: prepare.replace_stale, ..UpOptions::default()
     })?;
     let mut detail = json!({
         "step": "up",

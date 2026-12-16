@@ -196,7 +196,9 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration, rais
     // Names only, and only for commands granted secrets, so other results keep their shape.
     if !plan.secrets.is_empty() {
         result["secrets"] = json!(plan.secrets);
-        result["warnings"] = json!(plan.secret_warnings);
+    }
+    if !plan.secrets.is_empty() || !plan.init_warnings.is_empty() {
+        result["warnings"] = json!(plan.secret_warnings.iter().chain(&plan.init_warnings).collect::<Vec<_>>());
     }
     Ok(result)
 }

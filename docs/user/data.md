@@ -60,14 +60,15 @@ idempotent migration run from the service that needs the database). Init tasks r
 database, after the service is up and verified, so they can reach it: migrations and seed data
 that must not run twice.
 
-A service lists the names of `[tasks.*]` under `init`. After every service verifies, `up` runs
-the init tasks of each service whose current data directory has not completed them, in the
-order listed. Each task runs the way [`stack run <task>`](commands.md#run) runs it: with the
-stack's environment, granted the secrets it declares (values under 8 bytes are refused, as for
-captured output), its output captured. Init tasks count against `up`'s `--timeout`, and each
+A service lists the names of `[tasks.*]` under `init`. Ordinary `up` verifies every service,
+then runs each service's pending init tasks in the order listed. Each task runs like
+[`stack run <task>`](commands.md#run) with the stack's environment and the secrets it
+declares. Stack captures output and refuses secret values under 8 bytes.
+Init tasks count against `up`'s `--timeout`, and each
 appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit_code"}}`.
 `up`'s result reports each service under `init`: its `status`, the tasks it `ran`, and
-`resumed_after` when it continued an earlier attempt.
+`resumed_after` when it continued an earlier attempt. During a
+[prepared build](#prepared-databases), application services start after the database copy.
 
 - **Once per database.** Stack records completion per checkout and service, in its machine
   state (never inside the data directory). Stack records the resolved path, device, inode
@@ -80,13 +81,15 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
   `stack gc --reclaim-data` does the same for a deleted checkout. `stack mv` carries the
   records to the new path with the data, so a moved database is not initialised twice.
 - **Failures.** A failing task fails `up` with `init_failed`, naming the service and task, with
-  its exit code and the end of its output. Services stay running and verified. The next `up`
-  resumes from the failed task, skipping tasks before it that completed with unchanged
+  its exit code and the end of its output. In an ordinary startup, services stay running
+  and verified. The next `up` resumes from the failed task, skipping tasks that completed with unchanged
   definitions and inputs.
-- **Changes.** Editing the init list, a task or its inputs after init completed does nothing
-  automatically: `status` reports the service as `stale` and `up` warns. Run
-  `stack up --reinit <service>` to run the whole list again. Make migrations idempotent, as
-  `--reinit` runs every task again.
+- **Changes.** If the init list, a task or its inputs change after completion, `status`
+  reports `stale` and ordinary `up` warns. A `run` or `exec` that requires the service
+  still runs, with or without `--up`. The warning names the service and the fix on stderr
+  and in JSON `data.warnings`. [Prepared startup](#prepared-databases) refuses stale init.
+  Run `stack up --reinit <service>` to keep the data and rerun the whole list. Make
+  migrations idempotent, as `--reinit` runs every task again.
 - **Existing databases.** Adding `init` to a project whose checkouts already have data runs the
   list once on each of them at the next `up` (they have no record yet). Use `--no-init` to skip
   it there.
@@ -123,6 +126,12 @@ files outside the patterns.
 Use regular files and directories only. Absolute paths, `..`, symlinks and special files
 are refused. Every pattern must match at least one file at compile time and when Stack
 checks init. A typo or a pattern that loses its last match gives `init_invalid`.
+
+Stack checks each task's inputs before and after it runs. If they change, startup
+fails and the next attempt reruns that task. The error lists up to eight added,
+removed or changed paths relative to the checkout and counts any others. A prepared
+build also checks the inputs before publication. These checks compare observations
+at those points and cannot catch an edit that is undone between them.
 
 Restoring a snapshot keeps the digest the database actually completed. If this worktree
 has a new migration, `stack up --from-snapshot seeded` copies the old schema, reports
@@ -164,13 +173,46 @@ The `prepared` step in `stack up --json` reports one of three outcomes.
 - **`built`** means that this checkout started fresh, ran init, stopped the databases to copy
   them and verified them again after restarting. Only then does Stack publish the snapshot.
   Checkouts waiting for the same key share that build. If the builder exits or fails before
-  publishing, another waiter can build. After waiting, Stack checks the local inputs again
-  before choosing a snapshot. Waiting and building count against the startup deadline.
+  publishing, another waiter can build. After waiting, Stack rechecks the manifest, lock
+  and inputs. A changed configuration restarts startup within the same deadline. The
+  idle lease starts after the save and restart finish.
 - **`hit`** means Stack verified and restored the snapshot before first start. Its markers
   satisfy init. Each worktree gets its own writable copy.
-- **`existing`** means at least one covered data directory already exists. Stack leaves
-  the entire set out of the cache and follows ordinary `up` rules, including stale markers
-  and retries after failed init. It never turns local edits into a shared baseline.
+- **`existing`** means at least one covered data directory already exists and Stack kept
+  the entire set. It retries failed init and never publishes existing local data.
+
+Both commands cover all PostgreSQL and Redis databases in the checkout. A task's
+`services` list determines which checks the task requires. `run --up` still starts
+the whole stack. If any covered init is stale, both prepared commands fail with
+`init_stale` before running the requested task. Choose how to handle local rows.
+
+- To **keep the data**, run `stack up --reinit <service>` for each stale service,
+  then retry. The init tasks themselves can change the data.
+- To **discard local rows in every covered database**, including those with current
+  init, use `stack up --prepared --replace-stale` or
+  `stack run --up --prepared --replace-stale test`. This option requires `--prepared`
+  and has no effect when no covered init is stale. Pending or failed init alone
+  never authorizes replacement.
+
+On a miss, one builder runs init against empty temporary databases. Stack uses the
+same verified generation and journaled replacement as `snapshot restore`. If interrupted,
+run `stack up` to stop any temporary databases and finish or roll back the entire set
+before starting services. A `built` or `hit` result with `replaced_stale: true` means
+the replacement took place. If init fails in a temporary database, the next startup
+cleans it up. A retry with `--replace-stale` builds from empty again on a miss.
+
+While a checkout builds a snapshot, other `run`, `exec`, `env` and service-changing
+commands there return retryable `session_busy`. This includes MCP and commands with
+`--up`. The guard lasts through publication or failure and releases if the builder
+dies. Init tasks can call nested `stack run` and `stack exec`. Other checkouts,
+`status` and `logs` remain available.
+
+On a build, Stack starts the covered databases first. Application setup and processes
+start only after the copy. Init tasks that omit `services` can use the databases at
+this stage. Stack refuses a build if a covered database depends on an application or
+an init task explicitly requires one. Keep other clients disconnected during a build.
+Stack cannot detect programs that connect directly to a database port outside Stack,
+including clients that saved an endpoint earlier. Their writes can enter the snapshot.
 
 The key includes the ordered init lists, task definitions and input digests, service definitions
 (including setup), declared environment, tool and bundle identities, locked releases and
@@ -200,7 +242,8 @@ stack snapshot rm <name>
 ```
 
 The MCP tools are `stack_snapshot_save`, `stack_snapshot_restore`, `stack_snapshot_list` and
-`stack_snapshot_rm`, and `stack_up` takes `from_snapshot`, `prepared`, `no_init` and `reinit`.
+`stack_snapshot_rm`, and `stack_up` takes `from_snapshot`, `prepared`, `replace_stale`,
+`no_init` and `reinit`.
 
 For repeated restores on a worker without native file clones, try
 `stack snapshot save seeded --packed` or set `packed` to true in

@@ -59,7 +59,9 @@ pub(crate) fn compile(opts: &Options, native: &Native) -> Result<Report> {
     if !opts.write {
         return compile_checked(opts, native, &|_, _| Ok(()));
     }
+    crate::snapshot::prepared::require_idle_at(&opts.state, &opts.root)?;
     let _guard = crate::state::project_lock(&opts.state, &opts.root)?;
+    crate::snapshot::prepared::require_idle_at(&opts.state, &opts.root)?;
     compile_checked(opts, native, &|stack, _| crate::init_tasks::check_inputs(&opts.root, stack))
 }
 

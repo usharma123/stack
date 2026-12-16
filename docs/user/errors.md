@@ -33,6 +33,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `host_purge_disabled` | This MCP server does not delete service data of checkouts selected machine-wide (`stack_down` by `labels` with `purge`); nothing was stopped or removed. | Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`. | no | - |
 | `init_failed` | An init task of a service failed, or its data directory vanished; services are still running. | Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task. | yes | `stack up` |
 | `init_invalid` | A service has an invalid `init` list or a task has invalid or unmatched `inputs`. | Check the task names, required services and input paths in stack.toml, then run `stack compile`. | no | - |
+| `init_stale` | Prepared startup found data initialized with a different init list, task or input. | Run `stack up --reinit <service>` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all covered databases. | no | `stack status` |
 | `invalid_env` | `[env]` sets a variable Stack reserves. | Remove the reserved variable (such as STACK_SESSION) from `[env]`. | no | - |
 | `invalid_path` | A configured path is not a directory inside the project. | Use a relative directory inside the project root, such as ".claude/skills". | no | - |
 | `invalid_secret` | A secret name cannot be granted. | Use an upper-case variable name that no service, `[env]` entry or Stack variable uses. | no | - |
@@ -79,7 +80,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `secret_unavailable` | fnox could not be run or could not resolve the secrets. | Run `stack doctor`, then `fnox env --json --describe` in the project to see fnox's own message. | yes | - |
 | `secret_unsupported` | A secret cannot be injected or redacted safely, or an ad-hoc MCP command requested a built-in key. | Use a declared task for built-in keys over MCP, a longer value for captured output, or `fnox exec` for files and leases. | no | - |
 | `service_unavailable` | A required service did not verify, so the command was not run. | Run `stack up` (or `stack restart <service>`), then retry. | no | `stack up` |
-| `session_busy` | Commands are still running in the session. | Wait for the running `stack exec`/`stack run` commands to finish, then retry. | yes | - |
+| `session_busy` | Commands or a prepared build are still running in this checkout. | Wait for the running commands or prepared startup to finish, then retry. | yes | - |
 | `session_conflict` | The session record belongs to a checkout at another path (it may have been moved). | Run `stack down` in the original directory, or remove the session record the message names, then `stack up`. | no | - |
 | `session_stale` | The compiled configuration changed since the session started. | Run `stack up` to restart and verify the services with the new configuration. | no | `stack up` |
 | `setup_failed` | A service's `setup` command could not run or failed, so the service was not started. | Read the setup's output in details, fix the command or what it needs, then run `stack up` again. | yes | - |

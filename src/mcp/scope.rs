@@ -33,9 +33,9 @@ impl Policy {
         } else if FLEET.contains(&name) {
             &["all", "project", "labels"]
         } else if name == "stack_up" {
-            &["from_snapshot", "prepared"]
+            &["from_snapshot", "prepared", "replace_stale"]
         } else if name == "stack_run" {
-            &["prepared"]
+            &["prepared", "replace_stale"]
         } else {
             &[]
         }

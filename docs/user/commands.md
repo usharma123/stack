@@ -7,10 +7,10 @@
 | `stack inspect` | Show the composed stack without writing anything |
 | `stack skill <tool> [--name N]` | Print a pinned tool's [agent skill](skills.md) |
 | `stack install` | Install the locked tools and service binaries; start nothing |
-| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME \| --prepared] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
+| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME \| --prepared [--replace-stale]] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
 | `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--clean-env] [--timeout D] [--up [--ttl D] [--prepared]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
+| `stack run [--clean-env] [--timeout D] [--up [--ttl D] [--prepared [--replace-stale]]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
 | `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
@@ -324,16 +324,20 @@ as usual.
 - **Failures** after the steps begin end with a progress record, `{steps, retry_safe,
   changed}`, saying what was done and whether a retry is safe. Service output in an error is
   cut to each service's last lines; `stack logs <service>` has the rest.
-- **Init tasks.** Once every service verifies, `up` runs the `init` tasks of each service whose
-  data directory has not completed them, and reports them in its steps and under `init`. A
-  failing one is `init_failed`, with services left running; the next `up` resumes from it.
-  `--no-init` skips them; `--reinit <service>` runs a service's list again. See
+- **Init tasks.** Ordinary `up` verifies every service, runs pending `init` tasks and reports
+  them in its steps and under `init`. If a task fails, `up` returns `init_failed` and leaves
+  services running. The next `up` resumes from the failure.
+  `--no-init` skips these tasks. `--reinit <service>` runs a service's list again. See
   [service data](data.md).
 - **Snapshots.** `--from-snapshot <name>` fills each data directory that does not exist yet from
   a snapshot before the first start. See [service data](data.md#snapshots).
 - **Prepared databases.** `--prepared` automatically reuses or builds a snapshot in fresh
-  checkouts. It requires declared init inputs and conflicts with `--from-snapshot`,
-  `--no-init` and `--reinit`. See [prepared databases](data.md#prepared-databases).
+  checkouts. On a build it starts applications after copying the databases.
+  It requires declared init inputs and conflicts with `--from-snapshot`,
+  `--no-init` and `--reinit`. Stale covered init gives `init_stale`. To keep local data,
+  run `stack up --reinit <service>`. Adding `--replace-stale` to `--prepared` discards
+  local rows in **all** covered databases only if a covered init is stale.
+  See [prepared databases](data.md#prepared-databases).
 - **Data from Stack 0.1.** Preset data an older Stack kept in the state directory of the tool it
   used to run services with is never written, moved or removed. When a service has no data where
   Stack keeps it now but has some there, `up` refuses to start it (`start_failed`), naming both
@@ -585,7 +589,8 @@ Programs that check for a terminal may disable prompts or buffer their output.
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
   changed), expired, incomplete or has a service that does not verify. It also runs pending
   init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
-  pending. Stale init tasks still require `stack up --reinit <service>`.
+  pending. With or without `--up`, a required service with stale init produces a warning
+  on stderr and in JSON `data.warnings`. Use `stack up --reinit <service>` to rerun init.
   The session keeps its lease (a TTL, or an owner still alive) unless `--ttl` gives
   it a new one. A session it starts without a lease to keep gets the project's `[session]
   default_ttl`, else 30 minutes, so a one-shot call never leaves services running forever. `up` gets what is left of `--timeout`, at most its usual 10 minutes. What it
@@ -636,7 +641,9 @@ its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIE
 listed or not. `--up` still starts the whole stack when it needs it. A task gets the secrets it
 declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
 work as for [`exec`](#exec). With `--up`, add `--prepared` before the task name to
-[reuse prepared data](data.md#prepared-databases) on startup.
+[reuse prepared data](data.md#prepared-databases) on startup. Ordinary runs warn about
+stale init for required services. Prepared runs fail with `init_stale` before the task.
+Add `--replace-stale` only to discard local rows in all covered databases on stale init.
 
 A body whose first characters are `#!` is a script: Stack writes it to a private file under its
 cache directory (`$STACK_CACHE_DIR`, else `$XDG_CACHE_HOME/stack`, else `~/.cache/stack`), runs it

@@ -336,6 +336,8 @@ codes! {
         "Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task.";
     "init_invalid", false, [], "A service has an invalid `init` list or a task has invalid or unmatched `inputs`.",
         "Check the task names, required services and input paths in stack.toml, then run `stack compile`.";
+    "init_stale", false, [STATUS], "Prepared startup found data initialized with a different init list, task or input.",
+        "Run `stack up --reinit <service>` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all covered databases.";
     "invalid_env", false, [], "`[env]` sets a variable Stack reserves.",
         "Remove the reserved variable (such as STACK_SESSION) from `[env]`.";
     "invalid_path", false, [], "A configured path is not a directory inside the project.",
@@ -428,8 +430,8 @@ codes! {
         "Use a declared task for built-in keys over MCP, a longer value for captured output, or `fnox exec` for files and leases.";
     "service_unavailable", false, [UP], "A required service did not verify, so the command was not run.",
         "Run `stack up` (or `stack restart <service>`), then retry.";
-    "session_busy", true, [], "Commands are still running in the session.",
-        "Wait for the running `stack exec`/`stack run` commands to finish, then retry.";
+    "session_busy", true, [], "Commands or a prepared build are still running in this checkout.",
+        "Wait for the running commands or prepared startup to finish, then retry.";
     "session_conflict", false, [], "The session record belongs to a checkout at another path (it may have been moved).",
         "Run `stack down` in the original directory, or remove the session record the message names, then `stack up`.";
     "session_stale", false, [UP], "The compiled configuration changed since the session started.",

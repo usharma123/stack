@@ -1096,6 +1096,7 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
         execution: None,
         secrets: Vec::new(),
         secret_warnings: Vec::new(),
+        init_warnings: Vec::new(),
         redactor: Default::default(),
         task_script: task.script,
         dir: None,

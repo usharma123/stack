@@ -121,7 +121,7 @@ pub fn validate(stack: &Composed) -> Result<()> {
 pub(crate) fn check_inputs(root: &Path, stack: &Composed) -> Result<()> {
     for (task, def) in &stack.tasks {
         if !def.value.inputs.is_empty() {
-            inputs::digest(root, task, &def.value.inputs)?;
+            inputs::read(root, task, &def.value.inputs, true)?;
         }
     }
     Ok(())
@@ -133,6 +133,7 @@ pub(crate) fn check_inputs(root: &Path, stack: &Composed) -> Result<()> {
 pub(crate) struct Digests {
     tasks: IndexMap<String, String>,
     pub(crate) lists: IndexMap<String, String>,
+    files: IndexMap<String, inputs::Files>,
 }
 
 impl Digests {
@@ -148,7 +149,9 @@ impl Digests {
                         if let Some(body) = stack.templates.tasks.get(task) {
                             entry["definition"]["run"] = json!(body);
                         }
-                        entry["inputs"] = json!(inputs::digest(root, task, &def.inputs)?);
+                        let files = inputs::read(root, task, &def.inputs, true)?;
+                        entry["inputs"] = json!(inputs::digest(&files));
+                        digests.files.insert(task.clone(), files);
                     }
                     let digest = sha256_hex(entry.to_string().as_bytes());
                     // Preserve both legacy digests byte for byte for existing databases.
@@ -164,6 +167,59 @@ impl Digests {
             digests.lists.insert(service.clone(), digest);
         }
         Ok(digests)
+    }
+
+    /// Only a task whose inputs agree on both sides of execution can enter
+    /// the resumable prefix. If it fails as well, keep its captured result.
+    fn checked_task(&self, root: &Path, stack: &Composed, task: &str, prepared: bool, run: impl FnOnce() -> TaskResult) -> TaskResult {
+        let Some(before) = self.files.get(task) else { return run() };
+        let check = || {
+            let current = inputs::read(root, task, &stack.tasks[task].value.inputs, false)?;
+            if let Some(changes) = inputs::changes(before, &current) {
+                let code = if prepared { "snapshot_failed" } else { "init_failed" };
+                return Err(StackError::new(code, format!("inputs changed during init of '{task}' ({changes})"))
+                    .hint(format!("check the inputs and retry startup to rerun '{task}'"))
+                    .with_detail(json!({ "input_changes": changes })));
+            }
+            Ok(())
+        };
+        check().map_err(|e| Box::new((e, None)))?;
+        let outcome = run();
+        if outcome.is_err() && crate::process::expired() {
+            return outcome;
+        }
+        if let Err(error) = check() {
+            return Err(Box::new(match outcome {
+                Ok(result) => (error, Some(result)),
+                Err(failed) => {
+                    let (cause, result) = *failed;
+                    (error.with_detail(json!({ "cause": cause })), result)
+                }
+            }));
+        }
+        outcome
+    }
+
+    /// Keep the original failure when the filesystem cannot be read. These
+    /// names come from the original patterns, never the contents of a file.
+    pub(crate) fn explain_changes(&self, root: &Path, stack: &Composed, mut error: StackError) -> StackError {
+        if self.files.is_empty() || crate::process::expired() || error.details.iter().any(|d| d["input_changes"].is_string()) {
+            return error;
+        }
+        let mut original = inputs::Files::new();
+        let mut current = inputs::Files::new();
+        for (task, before) in &self.files {
+            let Ok(files) = inputs::read(root, task, &stack.tasks[task].value.inputs, false) else { return error };
+            original.extend(before.clone());
+            current.extend(files);
+        }
+        if let Some(changes) = inputs::changes(&original, &current) {
+            if error.code == "init_invalid" {
+                error.code = "snapshot_failed";
+            }
+            error.message.push_str(&format!(" (init inputs: {changes})"));
+        }
+        error
     }
 }
 
@@ -369,6 +425,16 @@ impl std::fmt::Display for InitState {
     }
 }
 
+pub(crate) fn stale_warning(service: &str) -> String {
+    format!("init: {service}: init is stale; run `stack up --reinit {service}` to run it again")
+}
+
+pub(crate) fn stale_error(service: &str) -> StackError {
+    StackError::new("init_stale", format!("init is stale for '{service}': the init list, a task or its inputs changed"))
+        .hint(format!("run `stack up --reinit {service}` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all covered databases"))
+        .with_detail(json!({ "service": service, "init": "stale" }))
+}
+
 /// The marker that applies to the service's current data directory, if any. `data_dir` is
 /// what the supervisor reports for it; `None` for a service without one.
 fn applicable<'a>(marker: Option<&'a Marker>, data_dir: Option<&str>) -> Option<&'a Marker> {
@@ -398,9 +464,9 @@ pub fn statuses(state: &Path, root: &Path, stack: &Composed, data_dirs: &IndexMa
     if !stack.init.values().any(|e| !e.value.is_empty()) {
         return Ok(IndexMap::new());
     }
-    let digests = Digests::read(root, stack, stack.services.keys())?;
+    let digests = Digests::read(root, stack, data_dirs.keys())?;
     let markers = read_markers(state, root).unwrap_or_default();
-    Ok(stack.services.keys().map(|service| {
+    Ok(data_dirs.keys().map(|service| {
         let dir = data_dirs.get(service).and_then(Option::as_deref);
         (service.clone(), digests.classify(service, markers.get(service), dir))
     }).collect())
@@ -441,16 +507,18 @@ pub fn check_options(stack: &Composed, options: &UpOptions) -> Result<()> {
 /// Run every pending init task after `up` verified the stack. Steps are appended to
 /// `report.steps` and outcomes to `report.init`. A failing task fails with `init_failed`,
 /// leaving services running and the failure recorded for the next `up` to resume from.
-pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions, digests: &Digests) -> Result<()> {
+pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions, digests: &Digests, marker_state: &Path) -> Result<()> {
     let services: Vec<String> = digests.lists.keys().cloned().collect();
     if services.is_empty() {
         return Ok(());
     }
-    // Setup can create or edit migrations after the startup preflight. Use
-    // what init will see, including when --no-init only reports the state.
-    let has_inputs = digests.tasks.keys().any(|t| !stack.tasks[t].value.inputs.is_empty());
+    // Installation, readiness and another init can all outlive an edit.
+    // Prepared startup already holds this across the build and snapshot.
+    let _run = (!options.prepared && !options.no_init).then(|| run_lock(&ctx.state, &ctx.root)).transpose()
+        .map_err(|e| progress(report, "init", e, None))?;
+    let has_inputs = !digests.files.is_empty();
     let after_setup;
-    let digests = if has_inputs && (options.no_init || report.checks.iter().any(|c| stack.services[&c.service].value.setup.is_some())) {
+    let digests = if has_inputs {
         after_setup = Digests::read(&ctx.root, stack, &services).map_err(|e| progress(report, "init", e, None))?;
         &after_setup
     } else {
@@ -458,7 +526,7 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
     };
     let data_dir = |service: &str| report.session.services.get(service).and_then(|r| r.data_dir.clone());
     if options.no_init {
-        let markers = read_markers(&ctx.state, &ctx.root)?;
+        let markers = read_markers(marker_state, &ctx.root)?;
         for service in &services {
             let status = digests.classify(service, markers.get(service), data_dir(service).as_deref());
             report.init.insert(service.clone(), Outcome { status, ran: Vec::new(), resumed_after: Vec::new(), note: Some("skipped: --no-init".into()) });
@@ -466,14 +534,13 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         report.steps.push(json!({ "step": "init", "status": "skipped", "detail": { "reason": "--no-init" } }));
         return Ok(());
     }
-    // Prepared startup already holds this across the build and snapshot.
-    let _run = (!options.prepared).then(|| run_lock(&ctx.state, &ctx.root)).transpose().map_err(|e| progress(report, "init", e, None))?;
+    let verified: Vec<_> = report.checks.iter().map(|c| c.service.clone()).collect();
     for service in &services {
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();
         let digest = &digests.lists[service];
         // Read again under the run lock: another `up` may have just finished it.
-        let markers = read_markers(&ctx.state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
+        let markers = read_markers(marker_state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
         let marker = applicable(markers.get(service.as_str()), dir.as_deref());
         let forced = options.reinit.contains(service);
         let state = digests.classify(service, markers.get(service.as_str()), dir.as_deref());
@@ -484,8 +551,11 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
                 continue;
             }
             InitState::Stale if !forced => {
+                if options.prepared {
+                    return Err(progress(report, "init", stale_error(service), Some(service)));
+                }
                 outcome.note = Some(format!("the init list, a task or its inputs changed since it ran; `stack up --reinit {service}` runs it again"));
-                report.warnings.push(format!("init: {service}: init is stale; run `stack up --reinit {service}` to run it again"));
+                report.warnings.push(stale_warning(service));
                 report.init.insert(service.clone(), outcome);
                 continue;
             }
@@ -512,18 +582,18 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         }
         // A forced rerun invalidates the previous completion before any task can change data.
         if forced && marker.is_some() {
-            set_marker(&ctx.state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
+            set_marker(marker_state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
         }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
-            match run_task(ctx, task, options.clean_env) {
+            match digests.checked_task(&ctx.root, stack, task, options.prepared, || run_task(ctx, task, options.clean_env, &verified)) {
                 Ok(result) => {
                     completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
                     let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
                     // Durable after every task: an interrupted `up` resumes after the last one.
                     if completed.len() < list.len() {
-                        set_marker(&ctx.state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
+                        set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
                     }
                     report.steps.push(json!({ "step": "init", "status": "ok", "detail": {
                         "service": service, "task": task, "exit_code": result["exit_code"], "secs": started.elapsed().as_secs()
@@ -532,7 +602,7 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
                 Err(failure) => {
                     let (e, result) = *failure;
                     let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: Some(task.clone()), source: "up".into(), at: now() };
-                    let recorded = set_marker(&ctx.state, &ctx.root, service, Some(marker));
+                    let recorded = set_marker(marker_state, &ctx.root, service, Some(marker));
                     outcome.status = InitState::Failed;
                     report.init.insert(service.clone(), outcome);
                     let mut e = e.with_detail(json!({ "service": service, "task": task, "completed": completed.iter().map(|c| &c.task).collect::<Vec<_>>() }));
@@ -542,12 +612,13 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
                     if let Err(r) = recorded {
                         e = e.with_detail(json!({ "marker_error": r.to_string() }));
                     }
-                    return Err(progress(report, "init", e, Some(service)));
+                    let step = if e.code == "snapshot_failed" { "prepared" } else { "init" };
+                    return Err(progress(report, step, e, Some(service)));
                 }
             }
         }
         let marker = Marker { data_dir: identity, status: "done".into(), digest: digest.clone(), completed, failed_task: None, source: "up".into(), at: now() };
-        set_marker(&ctx.state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
+        set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
         outcome.status = InitState::Done;
         report.init.insert(service.clone(), outcome);
     }
@@ -573,9 +644,11 @@ fn tail(v: &Value) -> Value {
     json!(&s[start..])
 }
 
+type TaskResult = std::result::Result<Value, Box<(StackError, Option<Value>)>>;
+
 /// One init task, exactly as `stack run <task>` runs it (captured, with its declared secrets),
 /// within what is left of `up`'s deadline. On failure, the error and the captured result.
-fn run_task(ctx: &Ctx, task: &str, clean_env: bool) -> std::result::Result<Value, Box<(StackError, Option<Value>)>> {
+fn run_task(ctx: &Ctx, task: &str, clean_env: bool, services: &[String]) -> TaskResult {
     let remaining = crate::process::deadline().map_or(session::DEFAULT_STARTUP_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
     if remaining.is_zero() {
         return Err(Box::new((StackError::new("timed_out", format!("no time left to run init task '{task}'")), None)));
@@ -584,7 +657,7 @@ fn run_task(ctx: &Ctx, task: &str, clean_env: bool) -> std::result::Result<Value
         let message = format!("init task '{task}' could not start: {}", e.message);
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
-    let mut plan = session::Prepare { clean_env, ..Default::default() }.task(ctx, task, &[], true).map_err(failed)?;
+    let mut plan = session::Prepare { clean_env, ..Default::default() }.init_task(ctx, task, services).map_err(failed)?;
     let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));

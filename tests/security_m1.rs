@@ -198,6 +198,8 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
         call("stack_up", json!({"from_snapshot":"shared"})),
         call("stack_up", json!({"prepared":true})),
         call("stack_run", json!({"task":"test","up":true,"prepared":true})),
+        call("stack_up", json!({"replace_stale":true})),
+        call("stack_run", json!({"task":"test","replace_stale":true})),
     ];
     for profile in ["full", "core"] {
         let replies = f.mcp(&["--scope", ".", "--profile", profile], &requests);
@@ -209,7 +211,7 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
             let name = tool["name"].as_str().unwrap();
             assert!(!matches!(name, "stack_ps" | "stack_gc" | "stack_mv") && !name.starts_with("stack_snapshot_"));
             let props = &tool["inputSchema"]["properties"];
-            for key in ["project", "all", "labels", "from_snapshot", "prepared"] {
+            for key in ["project", "all", "labels", "from_snapshot", "prepared", "replace_stale"] {
                 if name != "stack_up" || key != "labels" {
                     assert!(props.get(key).is_none(), "{name}: {key}");
                 }

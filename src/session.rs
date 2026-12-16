@@ -882,10 +882,13 @@ fn data_dir_for(ctx: &Ctx, service: &str) -> PathBuf {
 /// The data directory a record of this checkout names for `service` (see [`data_dir_for`]).
 fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
     let dir = supervisor_dir(ctx);
-    if let Some(d) = supervisor::state_lossy(&dir).services.get(service).and_then(|i| i.data_dir.clone()) {
+    // A replacement builder can die while its supervisor still names scratch
+    // data. A normal start must always return to the checkout's recorded data.
+    let permanent = |d: &PathBuf| !crate::snapshot::prepared::staged(ctx, d);
+    if let Some(d) = supervisor::state_lossy(&dir).services.get(service).and_then(|i| i.data_dir.clone()).filter(permanent) {
         return Some(d);
     }
-    if let Some(d) = supervisor::read_spec(&dir).ok().flatten().and_then(|s| s.services.get(service).and_then(|i| i.data_dir.clone())) {
+    if let Some(d) = supervisor::read_spec(&dir).ok().flatten().and_then(|s| s.services.get(service).and_then(|i| i.data_dir.clone())).filter(permanent) {
         return Some(d);
     }
     if let Ok(entries) = crate::datadirs::entries(&ctx.state) {
@@ -893,7 +896,7 @@ fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
             return Some(e.dir.clone());
         }
     }
-    read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from)
+    read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from).filter(permanent)
 }
 
 /// Whether `dir`, wherever its links lead, is inside 0.1.x's preset state directory: both
@@ -1007,7 +1010,14 @@ fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
 /// What Stack's supervisor runs for this checkout, and every other configured service as
 /// `available`. Files only: no process is started.
 fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
-    supervisor::daemons(&supervisor_dir(ctx), &configured(ctx, report))
+    let mut services = supervisor::daemons(&supervisor_dir(ctx), &configured(ctx, report));
+    for d in &mut services {
+        if !may_run(d) && d.data_dir.as_ref().is_some_and(|dir| crate::snapshot::prepared::staged(ctx, Path::new(dir)))
+            && matches!(crate::snapshot::prepared::Pending::read(ctx), Ok(None)) {
+            d.data_dir = Some(data_dir_for(ctx, &d.name).to_string_lossy().into_owned());
+        }
+    }
+    services
 }
 
 /// [`listing`]. A session an older Stack started under its retired supervisor is not asked
@@ -1063,7 +1073,7 @@ fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
 
 /// Each preset runs its own release first on PATH. The supervisor leases every
 /// store entry left on a service's final PATH, including tools from the project.
-fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: Option<&crate::snapshot::prepared::Stage>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     // The base environment is recorded in spec.json. Even if the invoking shell exported
     // a declared key, never persist it here or pass it on to a different service or probe.
@@ -1098,7 +1108,10 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                     StackError::new("start_failed", format!("services.{name} uses preset {name_of:?}, which Stack does not run"))
                         .hint(format!("use one of {}, or give the service a `run` command", Preset::names()))
                 })?;
-                let dir = data_dir_for(ctx, name);
+                let dir = match stage.filter(|s| s.targets.iter().any(|d| d.name == *name)) {
+                    Some(stage) => stage.directory(name),
+                    None => data_dir_for(ctx, name),
+                };
                 writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
                 let pinned = service_pin(report, name);
                 // Its own pin's server first on its PATH, whatever other releases of the preset
@@ -1431,6 +1444,20 @@ pub fn up(ctx: &Ctx, lease: LeaseOptions, timeout: Duration) -> Result<UpReport>
 }
 
 fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpReport> {
+    loop {
+        if let Some(up) = up_attempt(ctx, &lease, opts)? {
+            return Ok(up);
+        }
+        if crate::process::expired() {
+            return Err(StackError::new("timed_out", "the project changed while waiting for prepared data"));
+        }
+    }
+}
+
+/// A changed prepared checkout must start again from compilation, with the
+/// same absolute deadline and without holding the old project's locks.
+fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Option<UpReport>> {
+    crate::snapshot::prepared::require_idle(ctx)?;
     if let Some(pid) = lease.owner_pid {
         owner_pid(pid.into())?;
     }
@@ -1447,6 +1474,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // snapshot's lock order even though init itself must release the project lock.
     let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     let _guard = project_lock(&ctx.state, &ctx.root).map_err(|e| steps.clone().fail("lock", e, false))?;
+    crate::snapshot::prepared::require_idle(ctx)?;
     timings.mark("lock");
     let mut previous = load(ctx)?;
     if let Some(session) = previous.as_mut() {
@@ -1461,6 +1489,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if let Some(session) = previous.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
         return Err(steps.fail("session", retired_supervisor(ctx, session), false));
     }
+    recover_preparation(ctx, previous.as_ref()).map_err(|e| steps.clone().fail("recover_prepared", e, false))?;
     // The artifact policy is checked against stack.lock before any install.
     steps.begin("compile");
     let mut report = match ctx.compile_to_install() {
@@ -1564,7 +1593,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     // between them starts or stops a daemon it tracks.
     let mut listed = None;
     if !report.stack.services.is_empty() {
-        let statuses = listing(ctx, &report);
+        let mut statuses = listing(ctx, &report);
         // This checkout's own service processes that no record accounts for are stopped, not
         // refused as another program's (see `Stray`).
         let token = crate::checkout::token(&ctx.root);
@@ -1601,27 +1630,55 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             Ok(None) => {}
             Err(e) => return Err(steps.fail("recover_restore", e, false)),
         }
+        let mut replace = false;
         if opts.prepared {
             use crate::snapshot::prepared::{begin, Decision};
             steps.begin("prepared");
-            match begin(ctx, &report, &mut digests, &statuses).map_err(|e| steps.clone().fail("prepared", e, false))? {
+            let decision = begin(ctx, &report, &mut digests, &statuses, opts.replace_stale)
+                .map_err(|e| steps.clone().fail("prepared", e, false))?;
+            match decision {
+                Decision::Restart => return Ok(None),
                 Decision::Existing => steps.ok("prepared", json!({ "outcome": "existing" })),
-                Decision::Build(build) => builder = Some(build),
-                Decision::Hit(found) => seed = Some(*found),
+                Decision::Build(build) => {
+                    stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)
+                        .map_err(|e| steps.clone().fail("stop", e, true))?;
+                    builder = Some(build);
+                }
+                Decision::Hit { seed: found, replace: replacing } => {
+                    replace = replacing;
+                    if replace {
+                        stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)
+                            .map_err(|e| steps.clone().fail("stop", e, true))?;
+                    }
+                    seed = Some(*found);
+                }
             }
         }
         match claim_data(ctx, &report, &statuses, provider.as_ref()) {
             Ok(moved) => warnings.extend(moved),
             Err(e) => return Err(steps.fail("data", e, false)),
         }
+        if let Some((names, stage)) = builder.as_mut().and_then(|b| b.stage.as_mut().map(|stage| (&b.services, stage))) {
+            stage.targets = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
+            let mut scratch = stage.targets.clone();
+            for d in &mut scratch {
+                d.data_dir = Some(stage.directory(&d.name).to_string_lossy().into_owned());
+            }
+            claim_data(&stage.data, &report, &scratch, provider.as_ref()).map_err(|e| steps.clone().fail("data", e, false))?;
+        }
         timings.mark("data");
         // After the claim: each data directory is recorded for this checkout and marked as its.
         if let Some(seed) = seed {
-            match crate::snapshot::restore_seed(ctx, &statuses, seed) {
+            if opts.prepared && !crate::snapshot::prepared::still_matches(ctx, &report, &digests)
+                .map_err(|e| steps.clone().fail("prepared", e, false))? {
+                return Ok(None);
+            }
+            let mode = opts.prepared.then_some(crate::snapshot::PreparedRestore { replace, clean_env: report.clean_env });
+            match crate::snapshot::restore_seed(ctx, &statuses, seed, mode) {
                 Ok((detail, copied_in_full)) => {
                     warnings.extend(copied_in_full);
                     if opts.prepared {
-                        steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"] }));
+                        steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"], "replaced_stale": replace }));
                     }
                     steps.ok("restore_snapshot", detail);
                 }
@@ -1646,6 +1703,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     let (ttl_secs, owner_pid) = lease.resolve_with_previous(report.default_ttl_secs, previous_lease, |_| previous_lease.is_some_and(|l| !l.owner_exited()));
     let owner = bind_owner(lease.owner_pid, owner_pid, previous_lease, crate::lease::OwnerIdentity::observe);
     let lease = (ttl_secs.is_some() || owner_pid.is_some()).then_some(Lease { ttl_secs, owner_pid, owner, renewed_at: stamp });
+    let stage = builder.as_ref().and_then(|b| b.stage.as_ref());
+    let data = stage.map_or(ctx, |stage| &stage.data);
     let mut checks = Vec::new();
     if let Some(mut tools) = services {
         // Ownership is recorded before anything starts. If start or verification fails, or the
@@ -1697,7 +1756,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         }
         record_launch_observations(ctx, &before).map_err(|e| steps.clone().fail("record_launch", e, false))?;
         timings.mark("record_launch");
-        let names: Vec<String> = report.stack.services.keys().cloned().collect();
+        // Defer application setup and processes until after the prepared copy.
+        let names: Vec<String> = builder.as_ref().map_or_else(|| report.stack.services.keys().cloned().collect(), |b| b.services.clone());
         // A service still running whose dependency is about to start again (it died, or never
         // ran) would keep its connections to the old one: stopped first, so it starts after it.
         let running = |name: &String| before.iter().any(|d| d.name == *name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive));
@@ -1730,7 +1790,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             && previous.as_ref().is_some_and(|p| p.provider == provider)
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
         steps.begin("start");
-        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants) };
+        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants, stage) };
         if let Err(start_error) = started {
             let observed = record_after_failed_start(ctx, &report);
             if let Err(error) = observed {
@@ -1742,7 +1802,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         timings.mark("start");
 
         steps.begin("verify");
-        checks = verify_launch(ctx, &report, &tools.env, "up_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+        checks = verify_launch(ctx, &report, &tools.env, builder.as_ref().map(|b| b.services.as_slice()), "up_verify")
+            .map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
         steps.ok(
             "verify",
             json!(checks
@@ -1752,7 +1813,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         );
         timings.mark("verify");
         warnings.extend(encoding_warnings(&report, &tools.env, &checks));
-        bind_data(ctx, &checks);
+        bind_data(data, &checks);
         timings.mark("encoding_bind");
     }
 
@@ -1812,17 +1873,31 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     };
     // Init tasks run like `stack run`, which takes the project lock itself.
     drop(_guard);
-    crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests)?;
+    let explain = |error| digests.explain_changes(&ctx.root, &report.stack, error);
+    let init = crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests, &data.state);
     if let Some(build) = builder {
-        let result = build.finish(ctx, &mut up);
+        if let Err(error) = init {
+            let error = explain(error);
+            return Err(if build.stage.is_some() {
+                error.hint("the original data is intact. Run `stack up` to recover it, or retry `stack up --prepared --replace-stale` to build from empty")
+            } else {
+                error
+            });
+        }
+        let result = build.finish(ctx, &mut up).map_err(explain);
         let mut steps = Steps(up.steps);
         match result {
             Ok(detail) => steps.ok("prepared", detail),
             Err(e) => return Err(steps.fail("prepared", e, true)),
         }
         up.steps = steps.0;
+    } else {
+        init?;
+        if let Some((service, _)) = up.init.iter().find(|(_, outcome)| opts.prepared && outcome.status == crate::init_tasks::InitState::Stale) {
+            return Err(Steps(up.steps).fail("prepared", crate::init_tasks::stale_error(service), true));
+        }
     }
-    Ok(up)
+    Ok(Some(up))
 }
 
 /// Whether `new` records the same finished launch as `previous`, apart from when its services
@@ -2065,6 +2140,7 @@ fn service_grants<'a>(
 fn start_in_order(
     ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv,
     mut grants: IndexMap<String, secrets::Resolved>,
+    stage: Option<&crate::snapshot::prepared::Stage>,
 ) -> Result<()> {
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
@@ -2085,7 +2161,7 @@ fn start_in_order(
         if ran_setup {
             tools.refresh_local().map_err(unpublished)?;
         }
-        let mut specs = service_specs(ctx, report, tools).map_err(unpublished)?;
+        let mut specs = service_specs(ctx, report, tools, stage).map_err(unpublished)?;
         for name in wave {
             let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
                 .map_err(|(_, why)| unpublished(StackError::new("dependency_not_ready", format!("{name}: {why}"))))?;
@@ -2371,6 +2447,37 @@ fn dependents_of(services: &IndexMap<String, Entry<Service>>, names: &[String]) 
     }
 }
 
+/// A prepared replacement swaps all covered databases. Quiesce the entire
+/// launch, including applications which could reconnect to the builder.
+fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, statuses: &mut Vec<DaemonStatus>) -> Result<()> {
+    let stopping: Vec<_> = statuses.iter().filter(|d| may_run(d)).map(|d| d.name.clone()).collect();
+    if stopping.is_empty() {
+        return Ok(());
+    }
+    stop_and_wait(ctx, &stopping, session)?;
+    *statuses = listing(ctx, report);
+    confirm_preparation_stopped(ctx, statuses, &stopping)
+}
+
+fn confirm_preparation_stopped(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
+    let unresolved = supervisor::unresolved(&supervisor_dir(ctx));
+    if !unresolved.is_empty() || statuses.iter().any(|d| names.contains(&d.name) && may_run(d)) {
+        return Err(StackError::new("stop_unconfirmed", "a service may still be using prepared data")
+            .hint("run `stack down`, then retry").details(unresolved));
+    }
+    Ok(())
+}
+
+/// The checkout lock is free, so this builder died or failed before the
+/// stopped copy. Its supervisor may still be serving the temporary data.
+fn recover_preparation(ctx: &Ctx, session: Option<&Session>) -> Result<()> {
+    let Some(pending) = crate::snapshot::prepared::Pending::read(ctx)? else { return Ok(()) };
+    stop_and_wait(ctx, &pending.services, session)?;
+    let statuses = supervisor::daemons(&supervisor_dir(ctx), &[]);
+    confirm_preparation_stopped(ctx, &statuses, &pending.services)?;
+    pending.clear(ctx)
+}
+
 /// Stop `names` through the supervisor and wait until the processes `session` recorded for them
 /// are gone and their ports closed (`stop_unconfirmed` otherwise).
 fn stop_and_wait(ctx: &Ctx, names: &[String], session: Option<&Session>) -> Result<()> {
@@ -2496,8 +2603,8 @@ type Verified = std::result::Result<Vec<Check>, (&'static str, StackError)>;
 
 /// Verify what a start launched, recording each supervisor listing as it is seen. Should the
 /// deadline end verification before any listing was seen, what launched is recorded anyway.
-fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, timings: &'static str) -> Verified {
-    verify_until_ready(ctx, report, env, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
+fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: Option<&[String]>, timings: &'static str) -> Verified {
+    verify_until_ready(ctx, report, env, names, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
         if crate::process::expired() {
             // Best effort: the launch record already names the provider that can stop them.
             let _ = record_after_failed_start(ctx, report);
@@ -2659,13 +2766,14 @@ fn verify_until_ready(
     ctx: &Ctx,
     report: &Report,
     env: &IndexMap<String, String>,
+    preparing: Option<&[String]>,
     timings: &'static str,
     mut observe: impl FnMut(&[DaemonStatus]) -> Result<()>,
 ) -> Verified {
     let window = Instant::now() + READY_TIMEOUT;
     let deadline = crate::process::deadline().map_or(window, |d| d.min(window));
     let timings = Timings::new(timings);
-    let names: Vec<String> = report.stack.services.keys().cloned().collect();
+    let names: Vec<String> = preparing.map_or_else(|| report.stack.services.keys().cloned().collect(), <[String]>::to_vec);
     let mut seen: Option<Vec<DaemonStatus>> = None;
     // Each service's last real check: a service the supervisor still reports starting is not
     // checked (it cannot pass), one that passed is kept (a service that exits after is caught
@@ -2680,7 +2788,7 @@ fn verify_until_ready(
             seen = Some(statuses.clone());
         }
         exited_on_start(ctx, &statuses, &names).map_err(|e| ("verify", e))?;
-        let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
+        let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting" && names.contains(&d.name)).map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
             for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(&due)) {
@@ -2810,7 +2918,10 @@ pub fn restart_changed(ctx: &Ctx, timeout: Duration) -> Result<RestartReport> {
 
 fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<RestartReport> {
     let mut steps = Steps::default();
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    crate::snapshot::prepared::require_idle(ctx)?;
+    crate::snapshot::prepared::refuse_pending(ctx)?;
     let mut session = load(ctx)?.ok_or_else(|| {
         StackError::new("no_session", "no session for this project").hint("run `stack up`")
     })?;
@@ -2912,7 +3023,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
     save(ctx, &session).map_err(|e| steps.clone().fail("record_launch", e, true))?;
     steps.begin("start");
-    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants) {
+    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants, None) {
         let observed = record_after_failed_start(ctx, &report);
         if let Err(error) = observed {
             return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
@@ -2921,7 +3032,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     }
     steps.ok("start", json!(names));
     steps.begin("verify");
-    let checks = verify_launch(ctx, &report, &tools.env, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+    let checks = verify_launch(ctx, &report, &tools.env, None, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
     steps.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
     bind_data(ctx, &checks);
 
@@ -2979,7 +3090,7 @@ pub fn with_stopped(
 pub(crate) fn with_stopped_for(
     ctx: &Ctx,
     names: &[String],
-    startup: Option<(&mut UpReport, bool)>,
+    startup: Option<(&mut UpReport, &crate::snapshot::prepared::Build)>,
     operation: impl FnOnce(&Report, &[DaemonStatus], &[String]) -> Result<Value>,
 ) -> Result<StoppedReport> {
     let outer = startup.as_ref().and_then(|_| crate::process::deadline());
@@ -2987,6 +3098,10 @@ pub(crate) fn with_stopped_for(
     let _deadline = crate::process::deadline_scope(Some(deadline()?));
     let mut steps = Steps::default();
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    if startup.is_none() {
+        crate::snapshot::prepared::require_idle(ctx)?;
+        crate::snapshot::prepared::refuse_pending(ctx)?;
+    }
     let mut session = load(ctx)?;
     if let Some(s) = session.as_mut() {
         settle_executions(ctx, s)?;
@@ -2998,11 +3113,11 @@ pub(crate) fn with_stopped_for(
         return Err(retired_supervisor(ctx, session));
     }
     let mut report = ctx.compile_locked(true)?;
-    if let Some((up, clean_env)) = &startup {
+    if let Some((up, build)) = &startup {
         if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
             return Err(StackError::new("session_stale", "the session changed while preparing data"));
         }
-        report.clean_env |= *clean_env;
+        report.clean_env |= build.clean_env;
     }
     for name in names {
         if !report.stack.services.contains_key(name) {
@@ -3095,8 +3210,10 @@ pub(crate) fn with_stopped_for(
     // Data a restore could not finish (or put back) is not started on: the services stay
     // stopped until the restore is finished or undone (see `snapshot::recover_restore`).
     // The final snapshot check can also fail before an earlier journal was recovered.
-    let left_stopped = matches!(&outcome, Err(e) if e.code == "restore_incomplete"
-        || crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart").is_err());
+    // A failed prepared copy must never launch deferred applications on uncertain data.
+    let left_stopped = matches!(&outcome, Err(e) if startup.is_some() || e.code == "restore_incomplete"
+        || crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart").is_err()
+        || crate::snapshot::prepared::refuse_pending(ctx).is_err());
     if left_stopped {
         if let Some(mut session) = session.take().filter(|_| !stopping.is_empty()) {
             for name in &stopping {
@@ -3109,6 +3226,19 @@ pub(crate) fn with_stopped_for(
         }
     }
     if let (Some(mut session), Some((mut tools, grants))) = (session, resume) {
+        if startup.is_some() && outcome.is_ok() {
+            // The database copy is complete. Only now may setup and application
+            // processes receive its endpoints. Prepared launches grant no secrets.
+            for name in report.stack.services.keys() {
+                if !stopping.contains(name) && !stopped.iter().any(|d| d.name == *name && may_run(d)) {
+                    stopping.push(name.clone());
+                    session.services.entry(name.clone()).or_insert_with(|| ServiceRecord {
+                        uds: report.security.uds(&report.stack.services[name].value), port: report.ports[name],
+                        pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 0, started_at_ms: None, provider_id: None,
+                    });
+                }
+            }
+        }
         // Named snapshot commands get a fresh restart budget after a large copy.
         let _restart_deadline = crate::process::deadline_scope(Some(deadline()?));
         let started_at = now_ms();
@@ -3123,12 +3253,12 @@ pub(crate) fn with_stopped_for(
         let restarted = save(ctx, &session)
             .map_err(|e| ("record_launch", e))
             .and_then(|()| {
-                start_in_order(ctx, &report, &stopping, &mut tools, grants).map_err(|e| {
+                start_in_order(ctx, &report, &stopping, &mut tools, grants, None).map_err(|e| {
                     let _ = record_after_failed_start(ctx, &report);
                     ("start", with_readiness_unless_cancelled(ctx, &report, &stopping, e))
                 })
             })
-            .and_then(|()| verify_launch(ctx, &report, &tools.env, "snapshot_verify"));
+            .and_then(|()| verify_launch(ctx, &report, &tools.env, None, "snapshot_verify"));
         match restarted {
             Ok(verified) => {
                 steps.ok("start", json!(stopping));
@@ -3194,7 +3324,9 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
 /// start would use. A plain install honors the project setting alone.
 fn install_for(ctx: &Ctx, clean_env: bool) -> Result<InstallReport> {
     let mut steps = Steps::default();
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    crate::snapshot::prepared::require_idle(ctx)?;
     steps.begin("compile");
     let mut report = match ctx.compile_to_install() {
         Ok(r) => r,
@@ -3280,7 +3412,7 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
     let lookup = templates.is_absolute() && templates.to_str().is_some() && templates.is_dir();
     let environment = releases.service_env();
     let specs = match &environment {
-        Ok(tools) => service_specs(ctx, report, tools).map(|specs| (tools, specs)).map_err(|e| e.message),
+        Ok(tools) => service_specs(ctx, report, tools, None).map(|specs| (tools, specs)).map_err(|e| e.message),
         Err(e) => Err(e.message.clone()),
     };
     for name in wanted {
@@ -3806,7 +3938,9 @@ fn down_inner(
     required_labels: Option<&crate::labels::Labels>,
     expected_session_id: Option<&str>,
 ) -> Result<DownReport> {
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    crate::snapshot::prepared::require_idle(ctx)?;
     let existing = load(ctx).ok().flatten();
     let existing_labels = existing
         .as_ref()
@@ -4032,6 +4166,9 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
             supervisor::shutdown_accounted(&dir, &supervisor::Expected { project: &ctx.root, token: &token, asked: &recovery.asked })?
         }
         None => supervisor::shutdown(&dir)?,
+    }
+    if let Some(pending) = crate::snapshot::prepared::Pending::read(ctx)? {
+        pending.clear(ctx)?;
     }
 
     // A port still open once every recorded process is gone is held by something else: when
@@ -4421,11 +4558,11 @@ pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, false)
 }
 
-fn init_states(ctx: &Ctx, report: &Report, checks: &[Check]) -> Result<IndexMap<String, crate::init_tasks::InitState>> {
+fn init_states<'a>(ctx: &Ctx, report: &Report, checks: impl IntoIterator<Item = &'a Check>) -> Result<IndexMap<String, crate::init_tasks::InitState>> {
     if report.stack.init.is_empty() {
         return Ok(IndexMap::new());
     }
-    let dirs = checks.iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
+    let dirs = checks.into_iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
     crate::init_tasks::statuses(&ctx.state, &ctx.root, &report.stack, &dirs)
 }
 
@@ -4657,6 +4794,8 @@ pub struct ExecPlan {
     pub secrets: Vec<String>,
     /// Requests a grant made that stack declined, such as removing a protected variable.
     pub secret_warnings: Vec<String>,
+    /// Stale initialization of services the command needs.
+    pub init_warnings: Vec<String>,
     /// Replaces granted values in captured output; empty without grants.
     pub redactor: crate::process::Redactor,
     /// A task's shebang body, written to a private file the plan runs (see
@@ -4760,7 +4899,7 @@ pub fn not_started(timeout: Duration, raise: &str) -> StackError {
 enum Target<'a> {
     /// `register`: the command runs once planned, and is recorded as running until it ends.
     Command { cmd: &'a [String], require: &'a Require, grant: &'a Grant, register: bool },
-    Task { name: &'a str, args: &'a [String], captured: bool },
+    Task { name: &'a str, args: &'a [String], captured: bool, init_services: Option<&'a [String]> },
 }
 
 fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>> {
@@ -4774,8 +4913,15 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
     })
 }
 
-fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
+fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
+    const INIT_EXECUTION: &str = "STACK_PREPARED_INIT";
+    let internal = matches!(target, Target::Task { init_services: Some(_), .. });
+    // Return session_busy even while the builder owns the project lock for
+    // a slow setup. Recheck under that lock to close the admission race.
+    if !internal && std::env::var_os(INIT_EXECUTION).is_none() {
+        crate::snapshot::prepared::require_idle(ctx)?;
+    }
     // Planning a command writes only what it writes holding the project's write lock (the
     // compiled configuration and its trust, then the session's record of this execution), so
     // commands in one checkout plan side by side while nothing that changes the project runs.
@@ -4792,6 +4938,27 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
     let mut writing = write_lock()?;
     timings.mark("lock");
     let mut session = load(ctx)?;
+    // A nested Stack must both inherit the init execution token and descend
+    // from its still-registered coordinator. A copied environment or a parallel
+    // MCP call is insufficient.
+    let building = crate::snapshot::prepared::active(ctx)?;
+    if !building {
+        if let Err(e) = crate::snapshot::prepared::refuse_pending(ctx) {
+            if prepare.up && e.code == "session_stale" {
+                return Ok(ControlFlow::Break(prepare::Step::Up("interrupted prepared startup".into())));
+            }
+            return Err(e);
+        }
+    } else if !internal {
+        let nested = std::env::var(INIT_EXECUTION).ok()
+            .and_then(|token| session.as_ref()?.active_executions.get(&token))
+            .is_some_and(|pid| crate::procinfo::ancestors().iter().any(|p| p.pid == *pid));
+        if !nested {
+            return Err(crate::snapshot::prepared::busy());
+        }
+        // Re-enter the verified session, never recursively start its pending init.
+        prepare.up = false;
+    }
     if let Some(legacy) = session.as_ref().filter(|s| prepare.up && legacy_provider(Some(s)).is_some()) {
         return Err(retired_supervisor(ctx, legacy));
     }
@@ -4812,7 +4979,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
     let mut task_script = None;
     let (cmd, require, grant, origin) = match target {
         Target::Command { cmd, require, grant, .. } => (cmd, require, grant, secrets::Origin::Command),
-        Target::Task { name, args, captured } => {
+        Target::Task { name, args, captured, init_services } => {
             let task = declared_task(&report.stack, name)?;
             // Built from this compile's definition, under the lock: a shebang body is written
             // to its private file now, and removed with the plan.
@@ -4822,7 +4989,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured, refuse_store: false };
             task_require = match &task.value.services {
-                None => Require::All,
+                None => init_services.map_or(Require::All, |names| Require::Only(names.to_vec())),
                 Some(services) if services.is_empty() => Require::Nothing,
                 Some(services) => Require::Only(services.clone()),
             };
@@ -4842,7 +5009,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
     }
     drop(writing.take());
 
-    let prepare::Environment { mut env, checks, releases } = match prepare.environment(ctx, &report, session.as_ref(), target, &required, &mut timings)? {
+    let prepare::Environment { mut env, checks, releases, init_warnings } = match prepare.environment(ctx, &report, session.as_ref(), target, &required, &mut timings)? {
         ControlFlow::Break(step) => return Ok(ControlFlow::Break(step)),
         ControlFlow::Continue(ready) => ready,
     };
@@ -4958,6 +5125,9 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
             lease.renewed_at = now();
         }
         let token = sha256_hex(format!("{:?}{}", Instant::now(), std::process::id()).as_bytes());
+        if building {
+            env.insert(INIT_EXECUTION.into(), token.clone());
+        }
         let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
         session
             .active_executions
@@ -5020,6 +5190,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         execution,
         secrets,
         secret_warnings,
+        init_warnings,
         redactor,
         task_script,
         dir: None,
@@ -5249,6 +5420,9 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
         state: state.to_path_buf(),
         data: crate::runtime::data_dir(),
     };
+    if crate::snapshot::prepared::active(&ctx)? {
+        return Ok(None);
+    }
     let consumed = reconcile_executions(state, &ctx.root, &mut session);
     let checkout = checkout_state(&session);
     // A checkout whose presence cannot be shown is neither reclaimed as gone nor stopped as

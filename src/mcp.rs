@@ -333,6 +333,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
                     reinit: strings(args, "reinit")?,
                     from_snapshot: args["from_snapshot"].as_str().map(String::from),
                     prepared: args["prepared"] == true,
+                    replace_stale: args["replace_stale"] == true,
                     labels: crate::labels::from_json(&args["labels"])?,
                 },
             )
@@ -509,7 +510,10 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> 
 /// `up`, `ttl` and (`stack_exec` only) `install`, checked before anything runs.
 fn prepare(args: &Value, install: bool, checkout_only: bool) -> Result<session::Prepare> {
     let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-    Ok(session::Prepare { up: args["up"] == true, prepared: args["prepared"] == true, ttl_secs, install, checkout_only, clean_env: args["clean_env"] == true })
+    Ok(session::Prepare {
+        up: args["up"] == true, prepared: args["prepared"] == true, replace_stale: args["replace_stale"] == true,
+        ttl_secs, install, checkout_only, clean_env: args["clean_env"] == true,
+    })
 }
 
 /// An array-of-strings argument: omitted (or `null`) is empty, and anything else is refused
