@@ -849,6 +849,214 @@ fn the_stopped_copy_and_restart_do_not_spend_the_idle_lease() {
 }
 
 #[test]
+fn an_in_flight_prepared_hit_keeps_its_generation_until_the_copy_finishes() {
+    let (f, dirs) = worktrees(PROJECT, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    let built = f.ok(a, &["up", "--prepared"]);
+    let name = prepared(&built)["snapshot"].as_str().unwrap();
+    let busy = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut reader = spawn_up(&f, b);
+    wait_for_file(&mut reader, &f.data_of(b, "db.stack-checkout"));
+    let mut remover = f.command(a, &["--json", "snapshot", "rm", name])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(remover.try_wait().unwrap().is_none());
+    drop(busy);
+    assert_eq!(prepared(&wait_up(reader))["outcome"], "hit");
+    wait_up(remover);
+    assert_eq!(f.applied(b), "schema v1\n");
+    assert!(!f.snapshot_dir(name).exists());
+    assert_eq!(prepared(&f.ok(c, &["up", "--prepared"]))["outcome"], "built");
+    assert_eq!(f.applied(c), f.applied(b));
+    assert_eq!(f.tasks_log().lines().count(), 2);
+}
+
+#[test]
+fn killing_a_prepared_hit_after_claim_before_copy_leaves_retryable_data() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up", "--prepared"]);
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut reader = spawn_up(&f, b);
+    wait_for_file(&mut reader, &f.data_of(b, "db.stack-checkout"));
+    assert!(!f.data_dir(b).exists());
+    reader.kill().unwrap();
+    assert!(!reader.wait().unwrap().success());
+    drop(pause);
+    assert_eq!(prepared(&f.ok(b, &["up", "--prepared"]))["outcome"], "hit");
+    assert_eq!(f.applied(b), "schema v1\n");
+    assert_eq!(f.tasks_log().lines().count(), 1);
+    assert!(!f.journal(b).exists());
+}
+
+#[test]
+fn a_named_restore_losing_its_source_while_waiting_keeps_local_data() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up"]);
+    f.ok(a, &["snapshot", "save", "base"]);
+    f.ok(b, &["up"]);
+    let user_file = f.data_dir(b).join("applied");
+    fs::write(&user_file, "keep me\n").unwrap();
+    let id = ino(&user_file);
+    let lock = stack::init_tasks::run_lock(&f.sandbox.state(), b).unwrap();
+    let mut restore = f.command(b, &["--json", "snapshot", "restore", "base"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(restore.try_wait().unwrap().is_none());
+    f.ok(a, &["snapshot", "rm", "base"]);
+    drop(lock);
+    let res = result(&restore.wait_with_output().unwrap());
+    assert_eq!(res["error"]["code"], "snapshot_not_found", "{res}");
+    assert_eq!(ino(&user_file), id);
+    assert_eq!(f.applied(b), "keep me\n");
+    assert_eq!(f.ok(b, &["status"])["healthy"], true);
+}
+
+#[test]
+fn an_interrupted_prune_discards_abandoned_generations_and_keeps_named_snapshots() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let first = f.ok(a, &["up", "--prepared"]);
+    let key = prepared(&first)["snapshot"].as_str().unwrap();
+    f.ok(a, &["snapshot", "save", "prepared-keep"]);
+    let path = f.snapshot_dir(key);
+    let mut stopped = Command::new("true").spawn().unwrap();
+    let id = stopped.id();
+    stopped.wait().unwrap();
+    let tomb = path.with_file_name(format!(".rm-{key}-{id}-12345"));
+    fs::rename(&path, &tomb).unwrap();
+    let staging = path.with_file_name(format!(".tmp-{key}-{id}-23456"));
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("meta.json"), "incomplete").unwrap();
+    assert_eq!(prepared(&f.ok(b, &["up", "--prepared"]))["outcome"], "built");
+    assert!(!staging.exists() && !tomb.exists());
+    assert_eq!(f.applied(b), "schema v1\n");
+    assert!(f.snapshot_dir("prepared-keep").exists());
+    assert_eq!(f.ok(a, &["snapshot", "list"])["snapshots"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_corrupt_prepared_manifest_fails_before_claim_or_replacement_and_can_be_removed() {
+    let (f, dirs) = worktrees(PROJECT, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    f.ok(c, &["up"]);
+    write_local(&f, c);
+    for at in &dirs {
+        edit(at);
+    }
+    let built = f.ok(a, &["up", "--prepared"]);
+    let name = prepared(&built)["snapshot"].as_str().unwrap();
+    fs::write(f.snapshot_dir(name).join("manifest.json"), b"not an index").unwrap();
+    for at in [b, c] {
+        let error = f.json(at, REPLACE);
+        assert_eq!(error["error"]["code"], "snapshot_invalid", "{error}");
+    }
+    assert!(!f.data_dir(b).exists() && !f.data_of(b, "db.stack-checkout").exists());
+    assert_eq!(f.applied(c), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(f.ok(c, &["status"])["healthy"], true);
+    f.ok(a, &["snapshot", "rm", name]);
+    assert_eq!(prepared(&f.ok(b, &["up", "--prepared"]))["outcome"], "built");
+    assert_eq!(f.applied(b), "schema v2\n");
+}
+
+#[test]
+fn two_starts_in_one_checkout_build_once_and_only_purge_discards_current_edits() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let a = &dirs[0];
+    let children = [spawn_up(&f, a), spawn_up(&f, a)];
+    let mut up = children.map(|child| {
+        let result = result(&child.wait_with_output().unwrap());
+        if result["error"]["code"] == "session_busy" {
+            return None;
+        }
+        assert_eq!(result["ok"], true, "{result}");
+        Some(result["data"].clone())
+    });
+    for item in &mut up {
+        item.get_or_insert_with(|| f.ok(a, &["up", "--prepared"]));
+    }
+    let [Some(first), Some(second)] = &up else { unreachable!() };
+    let mut outcomes = [first, second].map(|v| prepared(v)["outcome"].as_str().unwrap());
+    outcomes.sort();
+    assert_eq!(outcomes, ["built", "existing"]);
+    assert_eq!(first["checks"][0]["pid"], second["checks"][0]["pid"]);
+    write_local(&f, a);
+    f.ok(a, &["down"]);
+    assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
+    assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
+    f.ok(a, &["down", "--purge"]);
+    assert_eq!(prepared(&f.ok(a, &["up", "--prepared"]))["outcome"], "hit");
+    assert_eq!(f.applied(a), "schema v1\n");
+    assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
+#[test]
+fn a_missing_cache_does_not_authorize_replacing_an_existing_database() {
+    let project = PROJECT.to_owned() + "\n[services.cache]\npreset = 'redis'\nversion = '8'\n";
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up", "--prepared"]);
+    f.ok(b, &["up"]);
+    f.ok(b, &["down"]);
+    write_local(&f, b);
+    let before = ino(&f.data_dir(b));
+    fs::remove_dir_all(f.data_of(b, "cache")).unwrap();
+    assert_eq!(prepared(&f.ok(b, REPLACE))["outcome"], "existing");
+    assert_eq!(ino(&f.data_dir(b)), before);
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    assert!(f.data_of(b, "cache").is_dir());
+    assert_eq!(f.ok(b, &["snapshot", "list"])["snapshots"].as_array().unwrap().len(), 1);
+}
+
+/// The same sandbox, pins and project with a pre-inputs binary.
+fn previous(f: &Fixture, dir: &Path, args: &[&str]) -> Value {
+    let base = std::env::var_os("STACK_LEGACY_BINARY").expect("provide ff599415 binary");
+    let same = f.command(dir, &["--json"]);
+    let mut cmd = Command::new(base);
+    cmd.env_clear().args(same.get_args()).args(args);
+    for (k, v) in same.get_envs() {
+        if let Some(v) = v {
+            cmd.env(k, v);
+        }
+    }
+    result(&cmd.output().unwrap())
+}
+
+#[test]
+#[ignore = "set STACK_LEGACY_BINARY to a stack binary from ff599415"]
+fn legacy_sessions_and_snapshots_from_ff599415_are_reused() {
+    let (f, dirs) = worktrees(STACK, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    let old_up = previous(&f, a, &["up"]);
+    assert_eq!(old_up["ok"], true, "{old_up}");
+    let new_up = f.ok(a, &["up"]);
+    assert!(old_up["data"]["checks"][0]["pid"].is_number());
+    assert_eq!(new_up["checks"][0]["pid"], old_up["data"]["checks"][0]["pid"]);
+    assert_eq!(new_up["session"], old_up["data"]["session"]);
+    assert_eq!(new_up["init"]["db"]["status"], "done");
+    assert_eq!(f.tasks_log().lines().count(), 2);
+    let saved = previous(&f, a, &["snapshot", "save", "legacy"]);
+    assert_eq!(saved["ok"], true, "{saved}");
+    let hit = f.ok(b, &["up", "--from-snapshot", "legacy"]);
+    assert_eq!(hit["init"]["db"]["status"], "done");
+    assert_eq!(f.applied(b), "migrate\nseed\n");
+    fs::write(f.data_dir(b).join("applied"), "local\n").unwrap();
+    f.ok(b, &["snapshot", "restore", "legacy"]);
+    assert_eq!(f.applied(b), "migrate\nseed\n");
+    assert_eq!(f.tasks_log().lines().count(), 2);
+    fs::write(f.root.join("fail-seed"), "").unwrap();
+    let failure = previous(&f, c, &["up"]);
+    assert_eq!(failure["error"]["code"], "init_failed", "{failure}");
+    fs::remove_file(f.root.join("fail-seed")).unwrap();
+    let resumed = f.ok(c, &["up"]);
+    assert_eq!(resumed["init"]["db"]["ran"], json!(["seed"]));
+    assert_eq!(resumed["init"]["db"]["resumed_after"], json!(["migrate"]));
+    assert_eq!(f.tasks_log().lines().count(), 4);
+    assert_eq!(f.applied(c), "migrate\nseed\n");
+}
+
+#[test]
 fn a_hit_rechecks_the_generation_after_waiting_to_record_the_claim() {
     let (f, dirs) = worktrees(PROJECT, 3);
     let [a, b, c] = &dirs[..] else { unreachable!() };
