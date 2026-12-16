@@ -137,6 +137,13 @@ pub(crate) struct Digests {
 }
 
 impl Digests {
+    /// Project tasks and `[override.tasks]` both come from `stack.toml`. Check
+    /// the files this init task actually hashed, including glob matches.
+    pub(crate) fn covers_task(&self, caller: &str, task: &str) -> bool {
+        self.tasks.contains_key(task)
+            || self.files.get(caller).is_some_and(|files| files.contains_key(Path::new(crate::manifest::PROJECT_FILE)))
+    }
+
     pub(crate) fn read<'a>(root: &Path, stack: &Composed, services: impl IntoIterator<Item = &'a String>) -> Result<Self> {
         let mut digests = Self::default();
         for service in services {
@@ -507,7 +514,10 @@ pub fn check_options(stack: &Composed, options: &UpOptions) -> Result<()> {
 /// Run every pending init task after `up` verified the stack. Steps are appended to
 /// `report.steps` and outcomes to `report.init`. A failing task fails with `init_failed`,
 /// leaving services running and the failure recorded for the next `up` to resume from.
-pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions, digests: &Digests, marker_state: &Path) -> Result<()> {
+pub(crate) fn run(
+    ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions,
+    digests: &Digests, marker_state: &Path, build: Option<&crate::snapshot::prepared::Build>,
+) -> Result<()> {
     let services: Vec<String> = digests.lists.keys().cloned().collect();
     if services.is_empty() {
         return Ok(());
@@ -535,7 +545,7 @@ pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, o
         return Ok(());
     }
     let verified: Vec<_> = report.checks.iter().map(|c| c.service.clone()).collect();
-    let init = Invocation { stack, services: &verified };
+    let init = Invocation { stack, services: &verified, build };
     for service in &services {
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();
@@ -652,6 +662,7 @@ type TaskResult = std::result::Result<Value, Box<(StackError, Option<Value>)>>;
 pub(crate) struct Invocation<'a> {
     stack: &'a Composed,
     pub(crate) services: &'a [String],
+    pub(crate) build: Option<&'a crate::snapshot::prepared::Build>,
 }
 
 impl Invocation<'_> {

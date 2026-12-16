@@ -70,11 +70,14 @@ fn key(report: &Report, digests: &Digests) -> String {
     let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.templates.env.get(k).unwrap_or(&e.value))).collect();
     let services: IndexMap<_, _> = stack.services.iter().map(|(k, e)| (k, stack.templates.services.get(k).unwrap_or(e))).collect();
     let bundles: Vec<_> = report.bundles.iter().map(|b| (&b.name, &b.content_hash)).collect();
+    // An override can hide a previously callable bundle helper without
+    // changing the bundle hash. Unrelated project tasks stay out of the key.
+    let bundled_tasks: Vec<_> = stack.tasks.iter().filter(|(_, t)| t.origin.starts_with("bundle:")).map(|(name, _)| name).collect();
     let identity = json!({
-        "format": 1, "stack": env!("CARGO_PKG_VERSION"), "provider": report.provider,
+        "format": 2, "stack": env!("CARGO_PKG_VERSION"), "provider": report.provider,
         "platform": report.host.name(), "bun": report.host.bun_key(),
         "lock": session::normalized_lock_digest(report.native_lock.as_ref()), "versions": report.versions,
-        "bundles": bundles, "tools": stack.tools, "env": env, "services": services,
+        "bundles": bundles, "bundled_tasks": bundled_tasks, "tools": stack.tools, "env": env, "services": services,
         "security": report.security, "clean_env": report.clean_env, "init": digests.lists,
     });
     sha256_hex(identity.to_string().as_bytes())
@@ -229,6 +232,31 @@ pub(crate) struct Build {
     pub(crate) clean_env: bool,
 }
 
+/// Bound to the registered execution and carried through nested run and exec
+/// calls. Only the original init task can declare project files for this chain.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InitScope {
+    caller: String,
+    key: String,
+    clean_env: bool,
+}
+
+impl InitScope {
+    pub(crate) fn check(&self, ctx: &Ctx, report: &mut Report, name: &str) -> Result<()> {
+        let inputs = Digests::read(&ctx.root, &report.stack, report.stack.services.keys())?;
+        if !inputs.covers_task(&self.caller, name) && !report.stack.tasks[name].origin.starts_with("bundle:") {
+            return Err(StackError::new("init_invalid", format!("the prepared snapshot key does not cover nested task '{name}'"))
+                .hint(format!("add \"stack.toml\" to [tasks.{}] inputs or list '{name}' in init", self.caller)));
+        }
+        // A manifest edited during startup cannot grant itself coverage.
+        report.clean_env |= self.clean_env;
+        if key(report, &inputs) != self.key {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 /// Mirror the claim in ordinary startup. A stopped preset bootstraps an
 /// empty directory in place, even when its inode still matches an old marker.
 pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatus]) -> Result<Option<&'a str>> {
@@ -355,6 +383,10 @@ fn locate(state: &Path, project: &ProjectId, key: &str) -> Result<(String, Optio
 }
 
 impl Build {
+    pub(crate) fn scope(&self, caller: &str) -> InitScope {
+        InitScope { caller: caller.into(), key: self.key.clone(), clean_env: self.clean_env }
+    }
+
     pub(crate) fn finish(self, ctx: &Ctx, up: &mut session::UpReport) -> Result<Value> {
         if up.init.values().any(|o| o.status != InitState::Done || o.ran.is_empty() || !o.resumed_after.is_empty()) {
             return Err(changed());

@@ -210,13 +210,22 @@ temporary data once it confirms the services have stopped. A retry with
 While a checkout builds a snapshot, other `run`, `exec`, `env` and service-changing
 commands there return retryable `session_busy`. This includes MCP and commands with
 `--up`. The guard lasts through publication or failure and releases if the builder
-dies. Init tasks can call nested `stack run` and `stack exec`. Other checkouts,
-`status` and `logs` remain available.
+dies. Other checkouts, `status` and `logs` remain available.
+
+During a prepared build, an init task can use `stack exec -- command` directly.
+For a nested `stack run apply`, Stack checks that the snapshot key covers `apply`
+before running it. If `migrate` calls `apply`, add `stack.toml` to the `inputs` under
+`[tasks.migrate]` or list `apply` in a prepared database's `init`.
+Listing it also runs it as a separate init step. An unmodified bundle task is
+already covered by the bundle hash. A project override needs the same coverage
+as any other project task. Ordinary startup has no such restriction.
 
 On a build, Stack starts the covered databases first. Application setup and processes
 start only after the copy. Init tasks that omit `services` can use the databases at
-this stage. Stack refuses a build if a covered database depends on an application or
-an init task explicitly requires one. Keep other clients disconnected during a build.
+this stage. When applications start later, list the databases a nested task needs
+in its `services` so it does not require those applications. Stack refuses a build
+if a covered database depends on an application or an init task explicitly requires
+one. Keep other clients disconnected during a build.
 Stack cannot detect programs that connect directly to a database port outside Stack,
 including clients that saved an endpoint earlier. Their writes can enter the snapshot.
 

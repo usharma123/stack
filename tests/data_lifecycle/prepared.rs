@@ -343,6 +343,114 @@ fn wait_for_file(child: &mut Child, file: &Path) {
     }
 }
 
+const APPLY: &str = r#"
+[tasks.apply]
+services = ["db"]
+inputs = ["migrations/**"]
+run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo nested-v1 > "$D/applied"; cat "$MIGRATIONS"/*.sql >> "$D/applied"'
+"#;
+
+fn nested_project() -> String {
+    PROJECT.replace(r#"cat "$MIGRATIONS"/*.sql > "$D/applied""#, r#""$REVIEW_STACK" run apply"#)
+}
+
+fn nested_up(f: &Fixture, at: &Path, args: &[&str]) -> Value {
+    result(&f.command(at, &["--json", "up"]).args(args).env("REVIEW_STACK", env!("CARGO_BIN_EXE_stack")).output().unwrap())
+}
+
+#[test]
+fn a_prepared_build_refuses_an_uncovered_nested_task_before_it_runs() {
+    // Another init task's inputs cannot vouch for the task that called apply.
+    let project = nested_project().replace(r#"["migrate"]"#, r#"["migrate", "seed"]"#) + APPLY + r#"
+[tasks.seed]
+services = ["db"]
+inputs = ["stack.toml"]
+run = "true"
+"#;
+    let (f, dirs) = worktrees(&project, 2);
+    for (i, at) in dirs.iter().enumerate() {
+        if i == 1 {
+            f.rewrite_stack(at, &project.replace("run apply", r#"exec --require db -- "$REVIEW_STACK" run apply"#));
+        }
+        let refused = nested_up(&f, at, &["--prepared"]);
+        assert_eq!(refused["error"]["code"], "init_failed", "{refused}");
+        let error = refused["error"].to_string();
+        for text in ["nested task 'apply'", "stack.toml", "[tasks.migrate] inputs", "list 'apply' in init"] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(!f.data_dir(at).join("applied").exists());
+        assert_eq!(f.ok(at, &["snapshot", "list"])["snapshots"], json!([]));
+        let ordinary = nested_up(&f, at, &[]);
+        assert_eq!(ordinary["ok"], true, "{ordinary}");
+        assert_eq!(f.applied(at), "nested-v1\nschema v1\n");
+    }
+}
+
+#[test]
+fn an_init_task_cannot_add_its_helper_to_the_key_while_running() {
+    let project = nested_project().replace(r#""$REVIEW_STACK" run apply"#, r#"cp stack.toml original
+trap 'mv original stack.toml' EXIT
+cp expanded stack.toml
+"$REVIEW_STACK" run apply"#) + APPLY;
+    let (f, dirs) = worktrees(&project, 1);
+    let at = &dirs[0];
+    let manifest = fs::read_to_string(at.join("stack.toml")).unwrap();
+    fs::write(at.join("expanded"), manifest.replace(r#"["migrate"]"#, r#"["migrate", "apply"]"#)).unwrap();
+    let refused = nested_up(&f, at, &["--prepared"]);
+    assert_eq!(refused["error"]["code"], "init_failed", "{refused}");
+    assert!(refused["error"].to_string().contains("changed during preparation"), "{refused}");
+    assert_eq!(fs::read_to_string(at.join("stack.toml")).unwrap(), manifest);
+    assert!(!f.data_dir(at).join("applied").exists());
+}
+
+#[test]
+fn a_nested_task_covered_by_the_manifest_or_init_rebuilds_for_its_body() {
+    for via_init in [false, true] {
+        let project = if via_init {
+            nested_project().replace(r#"["migrate"]"#, r#"["migrate", "apply"]"#)
+        } else {
+            nested_project().replace(r#"["migrations/**"]"#, r#"["migrations/**", "*.toml"]"#)
+        } + APPLY;
+        let (f, dirs) = worktrees(&project, 3);
+        let [a, b, c] = &dirs[..] else { unreachable!() };
+        let built = nested_up(&f, a, &["--prepared"]);
+        assert_eq!(prepared(&built["data"])["outcome"], "built", "{built}");
+        assert_eq!(f.applied(a), "nested-v1\nschema v1\n");
+        f.rewrite_stack(b, &project.replace("nested-v1", "nested-v2"));
+        let rebuilt = nested_up(&f, b, &["--prepared"]);
+        assert_eq!(prepared(&rebuilt["data"])["outcome"], "built", "{rebuilt}");
+        assert_eq!(f.applied(b), "nested-v2\nschema v1\n");
+        if via_init {
+            f.rewrite_stack(c, &project.replace("[tasks.read]", "[tasks.read]\ndescription = 'unrelated change'"));
+        }
+        assert_eq!(prepared(&f.ok(c, &["up", "--prepared"]))["outcome"], "hit");
+        assert_eq!(f.applied(c), f.applied(a));
+    }
+}
+
+#[test]
+fn an_unmodified_bundle_helper_is_covered_until_a_project_overrides_it() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    for at in &dirs {
+        fs::create_dir(at.join("team")).unwrap();
+        fs::write(at.join("team/bundle.toml"), String::from("[bundle]\nname = 'team'\n") + APPLY).unwrap();
+        let mut project = format!("[[use]]\nbundle = 'path:team'\n{}", nested_project());
+        if at == b {
+            project += &APPLY.replace("[tasks.apply]", "[override.tasks.apply]").replace("nested-v1", "override");
+        }
+        f.rewrite_stack(at, &project);
+        f.compile(at);
+    }
+    let built = nested_up(&f, a, &["--prepared"]);
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(f.applied(a), "nested-v1\nschema v1\n");
+    let refused = nested_up(&f, b, &["--prepared"]);
+    assert_eq!(refused["error"]["code"], "init_failed", "{refused}");
+    assert!(refused["error"].to_string().contains("apply"), "{refused}");
+    assert!(!f.data_dir(b).join("applied").exists());
+}
+
 #[test]
 fn a_prepared_build_admits_nested_init_commands_but_not_outside_writers() {
     let stack = PROJECT.replace("cat \"$MIGRATIONS\"/*.sql > \"$D/applied\"", r#"cat "$MIGRATIONS"/*.sql > "$D/applied"
@@ -361,6 +469,7 @@ raise SystemExit(not done.exists())'"#) + r#"
 services = ["db"]
 run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo LOCAL_ROW >> "$D/applied"'
 "#;
+    let stack = stack.replace(r#"["migrations/**"]"#, r#"["migrations/**", "stack.toml"]"#);
     let (f, dirs) = worktrees(&stack, 2);
     let [a, b] = &dirs[..] else { unreachable!() };
     let mut builder = f.command(a, &["--json", "up", "--prepared"]).env("REVIEW_STACK", env!("CARGO_BIN_EXE_stack"))

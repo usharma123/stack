@@ -1881,7 +1881,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     // Init tasks run like `stack run`, which takes the project lock itself.
     drop(_guard);
     let explain = |error| digests.explain_changes(&ctx.root, &report.stack, error);
-    let init = crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests, &data.state);
+    let init = crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests, &data.state, builder.as_deref());
     if let Some(build) = builder {
         if let Err(error) = init {
             let error = explain(error);
@@ -4951,6 +4951,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     // from its still-registered coordinator. A copied environment or a parallel
     // MCP call is insufficient.
     let building = crate::snapshot::prepared::active(ctx)?;
+    let mut scope = None;
     if !building {
         if let Err(e) = crate::snapshot::prepared::refuse_pending(ctx) {
             if prepare.up && e.code == "session_stale" {
@@ -4958,13 +4959,19 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
             }
             return Err(e);
         }
-    } else if !internal {
-        let nested = std::env::var(INIT_EXECUTION).ok()
-            .and_then(|token| session.as_ref()?.active_executions.get(&token))
+    } else if let Target::Task { name, init: Some(init), .. } = target {
+        scope = Some(init.build.ok_or_else(crate::snapshot::prepared::busy)?.scope(name));
+    } else {
+        let inherited = std::env::var(INIT_EXECUTION).map_err(|_| crate::snapshot::prepared::busy())?;
+        let nested = session.as_ref()
+            .and_then(|s| s.active_executions.get(&sha256_hex(inherited.as_bytes())))
             .is_some_and(|pid| crate::procinfo::ancestors().iter().any(|p| p.pid == *pid));
         if !nested {
             return Err(crate::snapshot::prepared::busy());
         }
+        let (_, parent) = serde_json::from_str::<(String, crate::snapshot::prepared::InitScope)>(&inherited)
+            .map_err(|_| crate::snapshot::prepared::busy())?;
+        scope = Some(parent);
         // Re-enter the verified session, never recursively start its pending init.
         prepare.up = false;
     }
@@ -4982,6 +4989,9 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
             Ok(())
         }),
     }.map_err(|e| older_lock_with_session(e, session.as_ref()))?;
+    if let (Some(parent), Target::Task { name, init: None, .. }) = (&scope, target) {
+        parent.check(ctx, &mut report, name)?;
+    }
     // A shell export cannot clear its caller. Always verify that surface
     // with the caller's environment. A command flag may only tighten policy.
     report.clean_env = !matches!(target, Target::Command { register: false, .. })
@@ -5139,9 +5149,13 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         if let Some(lease) = session.lease.as_mut() {
             lease.renewed_at = now();
         }
-        let token = sha256_hex(format!("{:?}{}", Instant::now(), std::process::id()).as_bytes());
-        if building {
-            env.insert(INIT_EXECUTION.into(), token.clone());
+        let mut token = sha256_hex(format!("{:?}{}", Instant::now(), std::process::id()).as_bytes());
+        if let Some(scope) = scope {
+            // Bind the caller and original key to the execution. Editing the
+            // inherited scope must invalidate the existing identity check.
+            let inherited = json!([token, scope]).to_string();
+            token = sha256_hex(inherited.as_bytes());
+            env.insert(INIT_EXECUTION.into(), inherited);
         }
         let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
         session
