@@ -336,7 +336,7 @@ as usual.
   It requires declared init inputs and conflicts with `--from-snapshot`,
   `--no-init` and `--reinit`. Stale covered init gives `init_stale`. To keep local data,
   run `stack up --reinit <service>`. Adding `--replace-stale` to `--prepared` discards
-  local rows in **all** covered databases only if a covered init is stale.
+  local rows in **all prepared databases of this checkout** only if a covered init is stale.
   See [prepared databases](data.md#prepared-databases).
 - **Data from Stack 0.1.** Preset data an older Stack kept in the state directory of the tool it
   used to run services with is never written, moved or removed. When a service has no data where
@@ -643,7 +643,8 @@ declares, and installs any missing pinned tool before it starts. `unknown_task` 
 work as for [`exec`](#exec). With `--up`, add `--prepared` before the task name to
 [reuse prepared data](data.md#prepared-databases) on startup. Ordinary runs warn about
 stale init for required services. Prepared runs fail with `init_stale` before the task.
-Add `--replace-stale` only to discard local rows in all covered databases on stale init.
+If init is stale, add `--replace-stale` only to discard local rows in
+all prepared databases of this checkout.
 
 A body whose first characters are `#!` is a script: Stack writes it to a private file under its
 cache directory (`$STACK_CACHE_DIR`, else `$XDG_CACHE_HOME/stack`, else `~/.cache/stack`), runs it

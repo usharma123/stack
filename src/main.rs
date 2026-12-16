@@ -150,7 +150,7 @@ enum Cmd {
         /// Reuse or build a snapshot keyed by declared init inputs for new databases
         #[arg(long, conflicts_with_all = ["no_init", "reinit", "from_snapshot"])]
         prepared: bool,
-        /// With --prepared, discard local rows in all covered databases if any covered init is stale
+        /// With --prepared, discard local rows in all prepared databases of this checkout if any covered init is stale
         #[arg(long, requires = "prepared")]
         replace_stale: bool,
         /// Record a label on the session, as KEY=VALUE (repeatable), e.g. --label agent=claude;
@@ -239,7 +239,7 @@ enum Cmd {
         /// With --up, reuse or build a snapshot keyed by declared init inputs
         #[arg(long, requires = "up")]
         prepared: bool,
-        /// With --prepared, discard local rows in all covered databases if any covered init is stale
+        /// With --prepared, discard local rows in all prepared databases of this checkout if any covered init is stale
         #[arg(long, requires = "prepared")]
         replace_stale: bool,
         /// Task name, as in [tasks.<name>], then extra arguments appended to the task's command.

@@ -431,7 +431,7 @@ pub(crate) fn stale_warning(service: &str) -> String {
 
 pub(crate) fn stale_error(service: &str) -> StackError {
     StackError::new("init_stale", format!("init is stale for '{service}': the init list, a task or its inputs changed"))
-        .hint(format!("run `stack up --reinit {service}` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all covered databases"))
+        .hint(format!("run `stack up --reinit {service}` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all prepared databases of this checkout"))
         .with_detail(json!({ "service": service, "init": "stale" }))
 }
 

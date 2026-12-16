@@ -70,6 +70,18 @@ fn edit(at: &Path) {
 
 const REPLACE: &[&str] = &["up", "--prepared", "--replace-stale"];
 
+const CACHE: &str = r#"
+[services.cache]
+preset = "redis"
+version = "8"
+init = ["warm"]
+
+[tasks.warm]
+services = ["cache"]
+inputs = ["migrations/**"]
+run = 'echo v1 >> cache-inits'
+"#;
+
 fn write_local(f: &Fixture, at: &Path) {
     fs::write(f.data_dir(at).join("applied"), "schema v1\nLOCAL_ROW\n").unwrap();
     fs::write(f.data_dir(at).join("local"), "must not be published").unwrap();
@@ -1025,6 +1037,44 @@ fn two_starts_in_one_checkout_build_once_and_only_purge_discards_current_edits()
     assert_eq!(prepared(&f.ok(a, &["up", "--prepared"]))["outcome"], "hit");
     assert_eq!(f.applied(a), "schema v1\n");
     assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
+#[test]
+fn an_emptied_cache_cannot_authorize_replacing_current_postgres_rows() {
+    let project = PROJECT.to_owned() + CACHE;
+    let (f, dirs) = worktrees(&project, 3);
+    let [miss, stale, hit] = &dirs[..] else { unreachable!() };
+    for at in &dirs {
+        f.ok(at, &["up"]);
+        f.ok(at, &["down"]);
+        write_local(&f, at);
+        f.rewrite_stack(at, &project.replace("echo v1", "echo v2"));
+    }
+    // Try with and without a matching snapshot. Only the intact, stale cache
+    // in between can authorize replacing both databases.
+    for at in [miss, stale, hit] {
+        let db = ino(&f.data_dir(at));
+        if at == stale {
+            let up = f.ok(at, REPLACE);
+            assert_eq!(prepared(&up)["outcome"], "built", "{up}");
+            assert_eq!(prepared(&up)["replaced_stale"], true);
+            assert_eq!(f.applied(at), "schema v1\n");
+            continue;
+        }
+        let cache = f.data_of(at, "cache");
+        let before = ino(&cache);
+        for entry in fs::read_dir(&cache).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() { fs::remove_dir_all(path).unwrap(); } else { fs::remove_file(path).unwrap(); }
+        }
+        assert_eq!(ino(&cache), before);
+        let up = f.ok(at, REPLACE);
+        assert_eq!(prepared(&up)["outcome"], "existing", "{up}");
+        assert_eq!(up["init"]["cache"]["ran"], json!(["warm"]));
+        assert_eq!(ino(&f.data_dir(at)), db);
+        assert_eq!(f.applied(at), "schema v1\nLOCAL_ROW\n");
+        assert!(f.data_dir(at).join("local").is_file());
+    }
 }
 
 #[test]

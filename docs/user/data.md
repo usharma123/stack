@@ -190,11 +190,12 @@ the whole stack. If any covered init is stale, both prepared commands fail with
 
 - To **keep the data**, run `stack up --reinit <service>` for each stale service,
   then retry. The init tasks themselves can change the data.
-- To **discard local rows in every covered database**, including those with current
-  init, use `stack up --prepared --replace-stale` or
+- To **discard local rows in all prepared databases of this checkout**, including
+  those with current init, use `stack up --prepared --replace-stale` or
   `stack run --up --prepared --replace-stale test`. This option requires `--prepared`
   and has no effect when no covered init is stale. Pending or failed init alone
-  never authorizes replacement.
+  never authorizes replacement. Stack treats init as pending when a stopped
+  database's directory has been emptied in place.
 
 On a miss, one builder runs init against empty temporary databases. Stack uses the
 same verified generation and journaled replacement as `snapshot restore`. If interrupted,

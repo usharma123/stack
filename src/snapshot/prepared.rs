@@ -221,17 +221,26 @@ pub(crate) struct Build {
     pub(crate) clean_env: bool,
 }
 
+/// Mirror the claim in ordinary startup. A stopped preset bootstraps an
+/// empty directory in place, even when its inode still matches an old marker.
+pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatus]) -> Result<Option<&'a str>> {
+    let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
+    for status in statuses {
+        let Some(dir) = status.data_dir.as_deref() else { continue };
+        if digests.classify(&status.name, markers.get(&status.name), Some(dir)) == InitState::Stale
+            && (session::data_in_use(status) || !crate::supervisor::fresh_data_dir(Path::new(dir)).map_err(|e| io_error(dir, e))?) {
+            return Ok(Some(&status.name));
+        }
+    }
+    Ok(None)
+}
+
 /// Called under this checkout's init and project locks. Never wait for a builder
 /// while holding the snapshot store lock: the builder needs it to publish.
 /// The kernel releases the key lock on exit, including SIGKILL. Waiting readers
 /// wake together and recheck the store, electing a new writer only on a miss.
 pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
     let services = chosen(report, &[])?;
-    let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
-    let stale = |digests: &Digests| services.iter().find(|service| {
-        let dir = statuses.iter().find(|d| d.name == **service).and_then(|d| d.data_dir.as_deref());
-        digests.classify(service, markers.get(*service), dir) == InitState::Stale
-    });
     let mut existing = false;
     for service in &services {
         let missing = || StackError::new("snapshot_failed", format!("cannot determine the data directory of '{service}'"));
@@ -249,7 +258,7 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
         }
     }
     if existing {
-        let Some(service) = stale(digests) else { return Ok(Decision::Existing) };
+        let Some(service) = stale(ctx, digests, statuses)? else { return Ok(Decision::Existing) };
         if !replace_stale {
             return Err(init_tasks::stale_error(service));
         }
@@ -268,7 +277,7 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
             return Ok(Decision::Restart);
         }
         *digests = Digests::read(&ctx.root, &report.stack, &services)?;
-        if existing && stale(digests).is_none() {
+        if existing && stale(ctx, digests, statuses)?.is_none() {
             return Ok(Decision::Existing);
         }
         let key = key(report, digests);

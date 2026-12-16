@@ -470,7 +470,7 @@ init task and excludes secret grants to init tasks and services. It conflicts wi
 `no_init`, `reinit` and `from_snapshot`. A stale covered service gives `init_stale`
 before the requested task runs. Use `stack_up` with `reinit: ["db"]` for a service
 named `db` to keep its data and rerun init. With `prepared: true`, both tools accept
-`replace_stale: true` to **discard local rows in all covered databases** if any
+`replace_stale: true` to **discard local rows in all prepared databases of this checkout** if any
 covered init is stale. Leave it off to keep local rows. A concurrent call that would
 receive endpoints or change the launch during a build gets retryable `session_busy`.
 

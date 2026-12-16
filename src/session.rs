@@ -1658,6 +1658,13 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
             Ok(moved) => warnings.extend(moved),
             Err(e) => return Err(steps.fail("data", e, false)),
         }
+        // Stopping and claiming can invalidate the last stale marker. Never
+        // swap the set on the strength of a marker ordinary startup discarded.
+        let replacing = replace || builder.as_ref().is_some_and(|b| b.stage.is_some());
+        if replacing && crate::snapshot::prepared::stale(ctx, &digests, &statuses)
+            .map_err(|e| steps.clone().fail("prepared", e, false))?.is_none() {
+            return Ok(None);
+        }
         if let Some((names, stage)) = builder.as_mut().and_then(|b| b.stage.as_mut().map(|stage| (&b.services, stage))) {
             stage.targets = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
             let mut scratch = stage.targets.clone();
@@ -2004,6 +2011,10 @@ fn claim_data(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], provider: O
     result.and(recorded).map(|()| moved)
 }
 
+pub(crate) fn data_in_use(daemon: &DaemonStatus) -> bool {
+    matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive)
+}
+
 /// [`claim_data`] for each daemon, collecting the entries to record in `claimed`.
 fn claim_each(
     ctx: &Ctx,
@@ -2025,7 +2036,7 @@ fn claim_each(
         // directory: the one its service runs with is (see [`data_dir_for`]).
         let dir = if in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
         writable_natively(ctx, "start_failed", &daemon.name, &dir, &format!("{} was not started", daemon.name))?;
-        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
+        let running = data_in_use(daemon);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
         // Where this checkout's data is, so `gc` can find it once the checkout is deleted.

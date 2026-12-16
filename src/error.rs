@@ -337,7 +337,7 @@ codes! {
     "init_invalid", false, [], "A service has an invalid `init` list or a task has invalid or unmatched `inputs`.",
         "Check the task names, required services and input paths in stack.toml, then run `stack compile`.";
     "init_stale", false, [STATUS], "Prepared startup found data initialized with a different init list, task or input.",
-        "Run `stack up --reinit <service>` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all covered databases.";
+        "Run `stack up --reinit <service>` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all prepared databases of this checkout.";
     "invalid_env", false, [], "`[env]` sets a variable Stack reserves.",
         "Remove the reserved variable (such as STACK_SESSION) from `[env]`.";
     "invalid_path", false, [], "A configured path is not a directory inside the project.",

@@ -357,7 +357,7 @@ fn tool_definitions() -> Vec<Value> {
     });
     prepare_schemas(&mut run);
     run["prepared"] = json!({ "type": "boolean", "description": "With up, cache by init inputs" });
-    let replace_stale = json!({ "type": "boolean", "description": "With prepared, drop all covered data on stale init" });
+    let replace_stale = json!({ "type": "boolean", "description": "If stale, replace all prepared DBs in this checkout" });
     run["replace_stale"] = replace_stale.clone();
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
