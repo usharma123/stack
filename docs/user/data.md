@@ -117,7 +117,9 @@ init `stale`. A task without inputs keeps its original definition-only digest.
 Patterns start at the checkout root, even for tasks defined in bundles. Use `*` and `?`
 within a path component and `**` for recursive matches. For example, `migrations/**/*.sql`
 includes SQL files directly under `migrations` and below it. Untracked and Git-ignored
-files count. Stack skips `.git` and `.stack`. Keep generated files out of the patterns.
+files count. Stack skips `.git`, `.stack`, `__pycache__` directories, `*.pyc` and `.DS_Store`.
+Patterns that name these ignored paths explicitly are invalid. Keep other generated
+files outside the patterns.
 Use regular files and directories only. Absolute paths, `..`, symlinks and special files
 are refused. Every pattern must match at least one file at compile time and when Stack
 checks init. A typo or a pattern that loses its last match gives `init_invalid`.
@@ -172,8 +174,9 @@ The `prepared` step in `stack up --json` reports one of three outcomes.
 
 The key includes the ordered init lists, task definitions and input digests, service definitions
 (including setup), declared environment, tool and bundle identities, locked releases and
-artifacts, platform, execution policy and Stack version. A checkout path substituted into
-`{{project_root}}`, assigned ports and instance tokens vary by checkout and stay out of the key.
+artifacts, platform, execution policy and Stack version. Stack hashes the declarations
+of `{{project_root}}` and `{{bundle_dir}}` before expanding them to local paths. Assigned
+ports and instance tokens stay out of the key.
 Use this mode only for reproducible init. Declare files read by scripts and setup too. Stack
 cannot infer dependencies on ambient variables, remote data, time or unpinned programs.
 Every init task must have non-empty `inputs`. Only PostgreSQL and Redis preset data can

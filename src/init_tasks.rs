@@ -145,6 +145,9 @@ impl Digests {
                     let def = &stack.tasks[task].value;
                     let mut entry = json!({ "task": task, "definition": def });
                     if !def.inputs.is_empty() {
+                        if let Some(body) = stack.templates.tasks.get(task) {
+                            entry["definition"]["run"] = json!(body);
+                        }
                         entry["inputs"] = json!(inputs::digest(root, task, &def.inputs)?);
                     }
                     let digest = sha256_hex(entry.to_string().as_bytes());

@@ -64,6 +64,22 @@ fn prepared(up: &Value) -> &Value {
     &up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "prepared").unwrap()["detail"]
 }
 
+#[test]
+fn generated_files_during_init_are_ignored_and_another_worktree_hits() {
+    let project = PROJECT.replace("set -eu", r#"set -eu
+mkdir -p migrations/__pycache__
+touch migrations/__pycache__/001.pyc migrations/__pycache__/index migrations/001.pyc migrations/.DS_Store"#);
+    let (f, dirs) = worktrees(&project, 2);
+    let built = f.ok(&dirs[0], &["up", "--prepared"]);
+    assert_eq!(prepared(&built)["outcome"], "built", "{built}");
+    assert_eq!(f.ok(&dirs[0], &["status"])["init"]["db"], "done");
+    let hit = f.ok(&dirs[1], &["up", "--prepared"]);
+    assert_eq!(prepared(&hit)["outcome"], "hit", "{hit}");
+    assert_eq!(prepared(&hit)["snapshot"], prepared(&built)["snapshot"]);
+    assert_eq!(f.applied(&dirs[1]), "schema v1\n");
+    assert_eq!(f.tasks_log().lines().count(), 1);
+}
+
 fn concurrent(edited: Option<usize>, expected: usize) {
     let (f, dirs) = worktrees(PROJECT, 10);
     if let Some(i) = edited {
@@ -356,4 +372,44 @@ fn a_changed_input_during_init_or_a_failed_restart_cannot_publish() {
         assert_eq!(progress["steps"].as_array().unwrap().last().unwrap()["step"], "prepared");
         assert_eq!(f.ok(a, &["snapshot", "list"])["snapshots"], json!([]));
     }
+}
+
+#[test]
+fn local_bundle_and_project_templates_share_a_generation_but_run_with_local_paths() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let (declarations, read) = PROJECT.split_once("[tasks.read]").unwrap();
+    let bundle = String::from("[bundle]\nname = 'team'\n") + &declarations
+        .replace("[env]", r#"[env]
+TEAM_ROOT = "{{bundle_dir}}"
+BOTH = "{{project_root}}:{{bundle_dir}}""#)
+        .replace("set -eu", r#"set -eu
+test "$TEAM_ROOT" = "{{bundle_dir}}"
+test "$BOTH" = "$PWD:$PWD/team""#) + r#"
+[services.app]
+depends_on = ["db"]
+watch = ["{{bundle_dir}}/bundle.toml"]
+ready_cmd = 'test -r "{{bundle_dir}}/bundle.toml"'
+run = '''
+test -r "{{bundle_dir}}/bundle.toml" || exit 4
+echo "$STACK_IDENTITY_APP" > app-instance
+exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)'
+'''
+[services.app.identity]
+command = 'test -r "{{bundle_dir}}/bundle.toml" && cat app-instance'
+"#;
+    for at in &dirs {
+        fs::create_dir(at.join("team")).unwrap();
+        fs::write(at.join("team/bundle.toml"), &bundle).unwrap();
+        f.rewrite_stack(at, &format!("[[use]]\nbundle = 'path:team'\n[tasks.read]{read}"));
+        f.compile(at);
+    }
+    assert_eq!(fs::read(a.join("stack.lock")).unwrap(), fs::read(b.join("stack.lock")).unwrap());
+    let built = f.ok(a, &["up", "--prepared"]);
+    let hit = f.ok(b, &["up", "--prepared"]);
+    assert_eq!(prepared(&hit)["outcome"], "hit", "{hit}");
+    assert_eq!(prepared(&hit)["snapshot"], prepared(&built)["snapshot"]);
+    assert_eq!(f.tasks_log().lines().count(), 1);
+    assert_eq!(f.ok(b, &["status"])["init"]["db"], "done");
+    assert_eq!(f.applied(b), "schema v1\n");
 }

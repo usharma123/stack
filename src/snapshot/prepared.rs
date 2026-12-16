@@ -39,17 +39,18 @@ pub(crate) fn check(report: &Report) -> Result<()> {
 /// The service definitions (including setup), environment and tool order describe
 /// what runs. The canonical lock pins bundles, binaries and artifacts, and the host
 /// selects the build. Include runtime and policy changes, but never allocated ports,
-/// checkout paths substituted for {{project_root}}, credentials or session IDs.
+/// paths substituted for {{project_root}} or {{bundle_dir}}, credentials or session IDs.
 /// Like a migration itself, init must be deterministic given these declarations.
 fn key(report: &Report, digests: &Digests) -> String {
     let stack = &report.stack;
-    let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.env_templates.get(k).unwrap_or(&e.value))).collect();
+    let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.templates.env.get(k).unwrap_or(&e.value))).collect();
+    let services: IndexMap<_, _> = stack.services.iter().map(|(k, e)| (k, stack.templates.services.get(k).unwrap_or(e))).collect();
     let bundles: Vec<_> = report.bundles.iter().map(|b| (&b.name, &b.content_hash)).collect();
     let identity = json!({
         "format": 1, "stack": env!("CARGO_PKG_VERSION"), "provider": report.provider,
         "platform": report.host.name(), "bun": report.host.bun_key(),
         "lock": session::normalized_lock_digest(report.native_lock.as_ref()), "versions": report.versions,
-        "bundles": bundles, "tools": stack.tools, "env": env, "services": stack.services,
+        "bundles": bundles, "tools": stack.tools, "env": env, "services": services,
         "security": report.security, "clean_env": report.clean_env, "init": digests.lists,
     });
     sha256_hex(identity.to_string().as_bytes())

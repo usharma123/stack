@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 
 const OPEN: OFlags = OFlags::RDONLY.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC).union(OFlags::NONBLOCK);
 
+fn generated(name: &[u8]) -> bool {
+    name == b".DS_Store" || name.ends_with(b".pyc")
+}
+
 fn invalid(task: &str, pattern: &str, why: &str) -> StackError {
     StackError::new("init_invalid", format!("tasks.{task}.inputs: '{}' {why}", shown_archive_text(pattern)))
         .hint("use checkout-relative paths to regular files without '..' or symlinks, e.g. inputs = [\"migrations/**/*.sql\"]; each pattern must match")
@@ -28,6 +32,9 @@ fn parse(task: &str, pattern: &str) -> Result<Vec<CString>> {
         return Err(bad());
     }
     pattern.split('/').map(|part| {
+        if part == "__pycache__" || generated(part.as_bytes()) {
+            return Err(invalid(task, pattern, "names an ignored generated path (__pycache__, *.pyc or .DS_Store)"));
+        }
         if matches!(part, "" | "." | "..") || excluded(OsStr::new(part)) {
             return Err(bad());
         }
@@ -82,7 +89,7 @@ fn walk(
         let entry = entry?;
         let name = entry.file_name();
         let component = OsStr::from_bytes(name.to_bytes());
-        if matches!(name.to_bytes(), b"." | b"..") || excluded(component) {
+        if matches!(name.to_bytes(), b"." | b"..") || excluded(component) || generated(name.to_bytes()) {
             continue;
         }
         // A whole ** component can consume this directory or skip directly
@@ -115,7 +122,7 @@ fn walk(
         let path = prefix.join(component);
         let st = sys::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
         match FileType::from_raw_mode(st.st_mode) {
-            FileType::Directory if !next.is_empty() => {
+            FileType::Directory if !next.is_empty() && name.to_bytes() != b"__pycache__" => {
                 next.sort_unstable();
                 next.dedup();
                 let sub = sys::openat(dir, name, OPEN | OFlags::DIRECTORY, Mode::empty())?;
@@ -144,6 +151,15 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn explicit_generated_paths_are_rejected_even_when_another_pattern_matches() {
+        for path in ["migrations/__pycache__/**", "migrations/001.pyc", "migrations/*.pyc", ".DS_Store"] {
+            let error = validate("migrate", &["migrations/**".into(), path.into()]).unwrap_err();
+            assert_eq!(error.code, "init_invalid");
+            assert!(error.message.contains(path) && error.message.contains("ignored generated"), "{error}");
+        }
+    }
 
     #[test]
     fn matches_are_sorted_unique_and_sensitive_to_names_bytes_and_executability() {

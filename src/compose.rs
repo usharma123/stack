@@ -35,10 +35,10 @@ pub struct OverrideRecord {
 pub struct Composed {
     pub tools: IndexMap<String, Entry<ToolSpec>>,
     pub env: IndexMap<String, Entry<String>>,
-    /// Only values that expand the checkout root. A prepared snapshot keys
-    /// these by declaration so otherwise identical worktrees can share it.
+    /// Declarations before expansion, used only for portable init and snapshot
+    /// keys. Runtime configuration and session identity keep the expanded paths.
     #[serde(skip)]
-    pub(crate) env_templates: IndexMap<String, String>,
+    pub(crate) templates: Templates,
     pub services: IndexMap<String, Entry<Service>>,
     pub tasks: IndexMap<String, Entry<Task>>,
     pub bin_paths: Vec<PathBuf>,
@@ -48,6 +48,13 @@ pub struct Composed {
     /// reports show it beside the stack.
     #[serde(skip)]
     pub init: IndexMap<String, Entry<Vec<String>>>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Templates {
+    pub env: IndexMap<String, String>,
+    pub tasks: IndexMap<String, String>,
+    pub services: IndexMap<String, Entry<Service>>,
 }
 
 #[derive(Debug)]
@@ -61,6 +68,7 @@ struct Conflict {
 pub struct LoadedBundle {
     pub manifest: BundleManifest,
     pub dir: PathBuf,
+    templates: Templates,
 }
 
 impl LoadedBundle {
@@ -70,9 +78,18 @@ impl LoadedBundle {
         let dir_str = dir.to_string_lossy().to_string();
         let expand = |s: &mut String| *s = s.replace(BUNDLE_DIR_VAR, &dir_str);
 
-        manifest.env.values_mut().for_each(expand);
-        for task in manifest.tasks.values_mut() {
-            expand(&mut task.run);
+        let mut templates = Templates::default();
+        for (name, value) in &mut manifest.env {
+            if value.contains(BUNDLE_DIR_VAR) {
+                templates.env.insert(name.clone(), value.clone());
+                expand(value);
+            }
+        }
+        for (name, task) in &mut manifest.tasks {
+            if task.run.contains(BUNDLE_DIR_VAR) {
+                templates.tasks.insert(name.clone(), task.run.clone());
+                expand(&mut task.run);
+            }
         }
         for (name, service) in manifest.services.iter_mut() {
             service.validate(name, &origin)?;
@@ -83,17 +100,21 @@ impl LoadedBundle {
                 )
                 .hint("bundles must use port = \"auto\"; fixed ports belong in a project's [override.services]"));
             }
+            let original = service.clone();
             service.run.as_mut().map(expand);
             service.ready_cmd.as_mut().map(expand);
             if let Some(probe) = service.identity.as_mut() {
                 expand(&mut probe.command);
             }
             service.watch.iter_mut().for_each(expand);
+            if original != *service {
+                templates.services.insert(name.clone(), Entry { origin: origin.clone(), value: original });
+            }
         }
         for bin in &manifest.paths.bin {
             bin_dir(&dir, bin, &origin)?;
         }
-        Ok(Self { manifest, dir })
+        Ok(Self { manifest, dir, templates })
     }
 }
 
@@ -243,6 +264,27 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         .details(details));
     }
 
+    // Select the template of the layer that actually won composition. Never
+    // infer a template by replacing substrings in expanded or overridden values.
+    for b in bundles {
+        let origin = format!("bundle:{}", b.manifest.bundle.name);
+        let t = &b.templates;
+        for (name, value) in &t.env {
+            if out.env[name].origin == origin {
+                out.templates.env.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in &t.tasks {
+            if out.tasks[name].origin == origin {
+                out.templates.tasks.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in &t.services {
+            if out.services[name].origin == origin {
+                out.templates.services.insert(name.clone(), value.clone());
+            }
+        }
+    }
     validate_tasks(&out)?;
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
@@ -396,7 +438,7 @@ pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
             .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
         }
         if e.value.contains(PROJECT_ROOT_VAR) {
-            out.env_templates.insert(name.clone(), e.value.clone());
+            out.templates.env.entry(name.clone()).or_insert_with(|| e.value.clone());
             e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
         }
     }
