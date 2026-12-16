@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -58,7 +57,9 @@ pub(super) fn read(root: &Path, task: &str, patterns: &[String], require_matches
     let mut files = BTreeMap::new();
     for pattern in patterns {
         let parts = parse(task, pattern)?;
-        let found = walk(&dir, Path::new(""), &parts, &[0], &mut files)
+        // Only the root needs a fresh stream for each pattern.
+        let found = sys::Dir::read_from(&dir).map_err(io::Error::from)
+            .and_then(|entries| walk(entries, Path::new(""), &parts, &[0], &mut files))
             .map_err(|e| invalid(task, pattern, &format!("could not be read: {e}")))?;
         if require_matches && !found {
             return Err(invalid(task, pattern, "matched no files"));
@@ -102,7 +103,7 @@ pub(super) fn changes(before: &Files, after: &Files) -> Option<String> {
 }
 
 fn walk(
-    dir: &OwnedFd,
+    mut entries: sys::Dir,
     prefix: &Path,
     parts: &[CString],
     positions: &[usize],
@@ -112,7 +113,8 @@ fn walk(
         return Err(io::Error::other("input tree exceeds 256 directories in depth"));
     }
     let mut found = false;
-    for entry in sys::Dir::read_from(dir)? {
+    let mut next = Vec::new();
+    while let Some(entry) = entries.read() {
         if crate::process::expired() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "reading task inputs"));
         }
@@ -124,7 +126,7 @@ fn walk(
         }
         // A whole ** component can consume this directory or skip directly
         // to the next component. Keep all matching positions without backtracking.
-        let mut next = Vec::new();
+        next.clear();
         let mut leaf = false;
         for &start in positions {
             for (i, part) in parts.iter().enumerate().skip(start) {
@@ -149,18 +151,31 @@ fn walk(
         if !leaf && next.is_empty() {
             continue;
         }
-        let path = prefix.join(component);
-        let st = sys::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        match FileType::from_raw_mode(st.st_mode) {
+        // The stream owns the directory we already opened without following links.
+        // Use that same descriptor for lookups instead of reopening "." at every level.
+        let dir = entries.fd()?;
+        // A non-leaf regular file cannot contain a match. Descending still
+        // checks DIRECTORY | NOFOLLOW at open. Stat all potential matches,
+        // links, special files and entries with no type from readdir.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let listed = entry.file_type();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let listed = FileType::Unknown;
+        let kind = match (leaf, listed) {
+            (false, FileType::RegularFile) => continue,
+            (false, FileType::Directory) => FileType::Directory,
+            _ => FileType::from_raw_mode(sys::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode),
+        };
+        match kind {
             FileType::Directory if !next.is_empty() && name.to_bytes() != b"__pycache__" => {
                 next.sort_unstable();
                 next.dedup();
                 let sub = sys::openat(dir, name, OPEN | OFlags::DIRECTORY, Mode::empty())?;
-                found |= walk(&sub, &path, parts, &next, files)?;
+                found |= walk(sys::Dir::new(sub)?, &prefix.join(component), parts, &next, files)?;
             }
             FileType::RegularFile if leaf => {
                 found = true;
-                if let std::collections::btree_map::Entry::Vacant(slot) = files.entry(path) {
+                if let std::collections::btree_map::Entry::Vacant(slot) = files.entry(prefix.join(component)) {
                     let file = File::from(sys::openat(dir, name, OPEN, Mode::empty())?);
                     let meta = file.metadata()?;
                     if !meta.is_file() {
@@ -170,7 +185,10 @@ fn walk(
                 }
             }
             FileType::Directory | FileType::RegularFile => {}
-            _ => return Err(io::Error::other(format!("{} is a symlink or special file", shown_archive_text(&path.to_string_lossy())))),
+            _ => {
+                let path = prefix.join(component);
+                return Err(io::Error::other(format!("{} is a symlink or special file", shown_archive_text(&path.to_string_lossy()))));
+            }
         }
     }
     Ok(found)
@@ -211,7 +229,9 @@ mod tests {
         assert_eq!(original, read(&["migrations/sub/b.sql", "./migrations/a.sql"]));
         fs::write(root.join("migrations/scratch"), "ignored").unwrap();
         assert_eq!(original, sql());
+        let modified = fs::metadata(&a).unwrap().modified().unwrap();
         fs::write(&a, "v3").unwrap();
+        File::options().write(true).open(&a).unwrap().set_modified(modified).unwrap();
         assert_ne!(original, sql());
         fs::write(&a, "v1").unwrap();
         fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
@@ -226,6 +246,38 @@ mod tests {
         assert_eq!(original, sql());
         fs::write(&c, "v2").unwrap();
         assert_ne!(original, sql());
+    }
+
+    #[test]
+    fn recursive_matches_revisit_siblings_and_refuse_links_even_between_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let patterns = ["app/**/db/*.sql".into(), "settings".into()];
+        let scan = || super::read(root, "migrate", &patterns, true);
+        fs::write(root.join("settings"), "config").unwrap();
+        for sub in ["app/db", "app/a/db", "app/b/deep/db"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("001.sql"), sub).unwrap();
+        }
+        let other = root.join("app/other");
+        fs::write(&other, "ordinary file").unwrap();
+        let before = scan().unwrap();
+        assert_eq!(before.len(), 4);
+        fs::remove_file(&other).unwrap();
+        fs::create_dir_all(other.join("db")).unwrap();
+        fs::write(other.join("db/002.sql"), "new").unwrap();
+        let mut after = scan().unwrap();
+        assert!(after.remove(Path::new("app/other/db/002.sql")).is_some());
+        assert_eq!(before, after);
+        symlink("deep", root.join("app/b/link")).unwrap();
+        let error = scan().unwrap_err();
+        assert_eq!(error.code, "init_invalid");
+        assert!(error.message.contains("app/b/link"), "{error}");
+        fs::remove_file(root.join("app/b/link")).unwrap();
+        let pipe = CString::new(root.join("app/pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: pipe is a live NUL-terminated path under the test checkout.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        assert!(scan().unwrap_err().message.contains("app/pipe"));
     }
 
     #[test]
