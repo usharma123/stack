@@ -96,6 +96,10 @@ is not verified has its endpoints withheld from the task, as `stack exec --requi
 them. A layer that omits `services` and one that sets `services = []` define different tasks, so
 they conflict until `[override.tasks.<name>]` decides.
 
+A task's optional `inputs = ["migrations/**", "seed.sql"]` tracks checkout files for
+[init and snapshot freshness](data.md#tracking-migrations-and-seed-files). Paths are
+relative to the checkout root, including for a task declared in a bundle.
+
 A task or service can list `secrets = ["API_KEY"]`. Put only names in the bundle. Stack
 grants them to that task or service from the project's private store, with an optional
 pinned fnox for missing keys. It rejects names that conflict with service endpoints,

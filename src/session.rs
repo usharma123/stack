@@ -1467,6 +1467,8 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     if let Err(e) = crate::init_tasks::check_options(&report.stack, opts).and_then(|()| crate::snapshot::check_up(ctx, &report, opts)) {
         return Err(steps.fail("compile", e, false));
     }
+    let digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, report.stack.services.keys())
+        .map_err(|e| steps.clone().fail("compile", e, false))?;
 
     steps.begin("install");
     // Warm entries are used as sealed; `stack install` checks them in full.
@@ -1788,7 +1790,7 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
     };
     // Init tasks run like `stack run`, which takes the project lock itself.
     drop(_guard);
-    crate::init_tasks::run(ctx, &mut up, &report.stack, opts)?;
+    crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests)?;
     Ok(up)
 }
 
@@ -4363,9 +4365,9 @@ pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, false)
 }
 
-fn init_states(ctx: &Ctx, report: &Report, checks: &[Check]) -> IndexMap<String, crate::init_tasks::InitState> {
+fn init_states(ctx: &Ctx, report: &Report, checks: &[Check]) -> Result<IndexMap<String, crate::init_tasks::InitState>> {
     if report.stack.init.is_empty() {
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
     let dirs = checks.iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
     crate::init_tasks::statuses(&ctx.state, &ctx.root, &report.stack, &dirs)
@@ -4411,7 +4413,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
             renew_in_status(ctx, session)?;
         }
     }
-    let init = init_states(ctx, &report, &checks);
+    let init = init_states(ctx, &report, &checks)?;
     let (commands, commands_error) = match commands::listed(&ctx.state, &ctx.root) {
         Ok(listed) => listed,
         Err(e) => (Vec::new(), Some(e.message)),

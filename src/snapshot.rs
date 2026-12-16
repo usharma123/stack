@@ -1780,6 +1780,7 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
         fs::create_dir(tmp.join("data")).map_err(|e| io_error(tmp.display(), e))?;
         let built = (|| -> Result<(Meta, Vec<Value>)> {
             let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
+            let digests = init_tasks::Digests::read(&ctx.root, &report.stack, &services)?;
             // Every service's data directory is checked before any is copied.
             let dirs = services.iter().map(|service| data_dir(ctx, statuses, service)).collect::<Result<Vec<_>>>()?;
             sources_on_one_mount(&services, &dirs)?;
@@ -1811,7 +1812,7 @@ fn save_as(ctx: &Ctx, name: &str, named: &[String], force: bool, packed: bool) -
                 let dir = &data.dir;
                 let dir_str = dir.to_string_lossy().into_owned();
                 let marker = markers.get(service);
-                let init = init_tasks::classify(&report.stack, service, marker, Some(&dir_str));
+                let init = digests.classify(service, marker, Some(&dir_str));
                 let init_digest = matches!(init, InitState::Done | InitState::Stale).then(|| marker.map(|m| m.digest.clone())).flatten();
                 let init_resume = (init == InitState::Failed)
                     .then(|| marker.map(|m| Resume { digest: m.digest.clone(), completed: m.completed.clone(), failed_task: m.failed_task.clone() }))

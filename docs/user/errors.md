@@ -32,7 +32,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `git_unavailable` | git is not installed or cannot run. | Install git (git bundle sources need it), then retry; `stack doctor` checks it. | no | `stack doctor` |
 | `host_purge_disabled` | This MCP server does not delete service data of checkouts selected machine-wide (`stack_down` by `labels` with `purge`); nothing was stopped or removed. | Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`. | no | - |
 | `init_failed` | An init task of a service failed, or its data directory vanished; services are still running. | Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task. | yes | `stack up` |
-| `init_invalid` | A service's `init` list names an unknown or repeated task, or one that excludes the service. | Fix the `init` list in stack.toml (details name the service and task), then run `stack compile`. | no | - |
+| `init_invalid` | A service has an invalid `init` list or a task has invalid or unmatched `inputs`. | Check the task names, required services and input paths in stack.toml, then run `stack compile`. | no | - |
 | `invalid_env` | `[env]` sets a variable Stack reserves. | Remove the reserved variable (such as STACK_SESSION) from `[env]`. | no | - |
 | `invalid_path` | A configured path is not a directory inside the project. | Use a relative directory inside the project root, such as ".claude/skills". | no | - |
 | `invalid_secret` | A secret name cannot be granted. | Use an upper-case variable name that no service, `[env]` entry or Stack variable uses. | no | - |

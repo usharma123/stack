@@ -38,7 +38,7 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
     let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state"), data: dir.path().join("data") };
     let report = |services: Option<Vec<String>>| {
         let mut stack = Composed::default();
-        let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
+        let task = Task { run: "true".into(), description: None, services, inputs: Vec::new(), secrets: Vec::new() };
         stack.tasks.insert("unit".into(), Entry { value: task, origin: "project".into() });
         Report {
             bundles: Vec::new(),

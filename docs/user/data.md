@@ -22,10 +22,12 @@ init = ["migrate", "seed"]          # run in this order, once per database
 
 [tasks.migrate]
 run = "uv run alembic upgrade head"
+inputs = ["alembic.ini", "migrations/**/*.py"]
 services = ["postgres"]
 
 [tasks.seed]
 run = "uv run python -m app.seed"
+inputs = ["app/seed.py", "seed.sql"]
 services = ["postgres"]
 ```
 
@@ -70,7 +72,7 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 - **Once per database.** Stack records completion per checkout and service, in its machine
   state (never inside the data directory). Stack records the resolved path, device, inode
   and, where available, creation time, along with a digest of the init list and task
-  definitions. When a preset starts with a missing or empty data directory, Stack treats it
+  definitions and declared inputs. When a preset starts with a missing or empty data directory, Stack treats it
   as a new database even if the filesystem reuses an inode. Older records without creation
   times still apply to existing databases.
 - **Purge and move.** `stack down --purge` forgets the record of each service whose data it
@@ -80,8 +82,8 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 - **Failures.** A failing task fails `up` with `init_failed`, naming the service and task, with
   its exit code and the end of its output. Services stay running and verified. The next `up`
   resumes from the failed task, skipping tasks before it that completed with unchanged
-  definitions.
-- **Changes.** Editing the init list or one of its tasks after init completed does nothing
+  definitions and inputs.
+- **Changes.** Editing the init list, a task or its inputs after init completed does nothing
   automatically: `status` reports the service as `stale` and `up` warns. Run
   `stack up --reinit <service>` to run the whole list again. Make migrations idempotent, as
   `--reinit` runs every task again.
@@ -97,13 +99,33 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 
 | State | Meaning |
 |---|---|
-| `done` | every task ran against this data directory, from the current definitions |
+| `done` | every task ran against this data directory with the current definitions and inputs |
 | `pending` | init has not completed against this data directory, or it does not exist yet |
 | `failed` | a task failed; the next `up` resumes from it |
-| `stale` | init completed, but the list or a task changed since; `up --reinit <service>` |
+| `stale` | init completed, but the list, a task or an input changed since; `up --reinit <service>` |
 | `none` | the service declares no init tasks |
 
 `status` stays `healthy` whatever the init state: it describes the running services.
+
+### Tracking migrations and seed files
+
+Add `inputs = ["migrations/**", "seed.sql"]` to a task to include files in its init
+record. Stack hashes the relative path, contents and executable bit of each matching file
+once, in sorted order. Adding, removing, renaming or editing a match makes completed
+init `stale`. A task without inputs keeps its original definition-only digest.
+
+Patterns start at the checkout root, even for tasks defined in bundles. Use `*` and `?`
+within a path component and `**` for recursive matches. For example, `migrations/**/*.sql`
+includes SQL files directly under `migrations` and below it. Untracked and Git-ignored
+files count. Stack skips `.git` and `.stack`. Keep generated files out of the patterns.
+Use regular files and directories only. Absolute paths, `..`, symlinks and special files
+are refused. Every pattern must match at least one file at compile time and when Stack
+checks init. A typo or a pattern that loses its last match gives `init_invalid`.
+
+Restoring a snapshot keeps the digest the database actually completed. If this worktree
+has a new migration, `stack up --from-snapshot seeded` copies the old schema, reports
+`stale` and warns. Inspect the change before running `stack up --reinit postgres`.
+A plain `stack snapshot restore seeded` gives the same result on the next `stack status`.
 
 ### Validation and composition
 
@@ -287,11 +309,11 @@ layouts on your worker before switching.
   of each service's data when it was saved, and a restore gives the restored data that state,
   never more:
   - saved with init `done` (or `stale`): restored data counts as initialised for the init list
-    and task definitions it ran: `done` if they match the checkout's current ones, `stale`
+    and task definitions and inputs it ran with. The state is `done` if they match, `stale`
     otherwise. No init task runs (until `up --reinit`).
   - saved with init `failed` after completing some tasks (`init_resume` in the snapshot's
     metadata): restored data is `failed`, and the next `up` resumes from the failed task,
-    skipping the completed ones whose definitions have not changed, exactly as it would have
+    skipping the completed ones whose definitions and inputs have not changed, as it would have
     in the checkout it was saved from.
   - saved `pending`, or failed before completing a task: restored data has no init marker, and
     the next `up` runs the whole init list against it.
@@ -425,7 +447,7 @@ those regions. If the comparison fails, Stack discards the copy and runs
 
 | Code | When |
 |---|---|
-| `init_invalid` | An init list names an unknown task, repeats one, or names a task whose `services` exclude the service; or `--reinit` names a service without init tasks |
+| `init_invalid` | An init list names an unknown task, repeats one, or names a task whose `services` exclude the service; `--reinit` names a service without init tasks, or a task input is invalid or unmatched |
 | `init_failed` | An init task exited non-zero or could not start. Services stay running; fix it and run `stack up` |
 | `snapshot_not_found` | No snapshot of that name for this project; the hint lists the ones there are |
 | `snapshot_exists` | `save` to a name in use; pick another, `rm` it, or `--force` |

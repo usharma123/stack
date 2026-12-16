@@ -1316,3 +1316,97 @@ fn a_committed_restore_whose_copy_vanished_is_never_recorded() {
     f.ok(&a, &["up"]);
     f.ok(&a, &["down"]);
 }
+
+#[test]
+fn no_init_reports_a_migration_changed_by_setup_as_stale() {
+    let manifest = STACK.replace("[tasks.migrate]", "[tasks.migrate]\ninputs = ['migration.sql']")
+        .replace("[services.db]", "[services.db]\nsetup = 'if test -f update; then echo new > migration.sql; fi'");
+    let f = Fixture::with_presets(&manifest);
+    let a = f.repo();
+    fs::write(a.join("migration.sql"), "old").unwrap();
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    f.ok(&a, &["down"]);
+    fs::write(a.join("update"), "").unwrap();
+    let skipped = f.ok(&a, &["up", "--no-init"]);
+    assert_eq!(fs::read_to_string(a.join("migration.sql")).unwrap(), "new\n");
+    assert_eq!(skipped["init"]["db"]["status"], "stale", "{skipped}");
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "stale");
+    assert_eq!(f.applied(&a), "migrate\nseed\n");
+}
+
+#[test]
+fn edited_migration_makes_live_and_restored_init_stale_until_reinit() {
+    let manifest = STACK.replace("[tasks.migrate]", "[tasks.migrate]\ninputs = ['migrations/**']")
+        .replace("echo migrate >>", "cat migrations/*.sql >>");
+    let f = Fixture::with_presets(&manifest);
+    let a = f.repo();
+    let file = "migrations/001.sql";
+    let empty = f.json(&a, &["compile"]);
+    assert_eq!(empty["error"]["code"], "init_invalid", "{empty}");
+    assert!(empty["error"]["message"].as_str().unwrap().contains("migrations/**"));
+    fs::create_dir(a.join("migrations")).unwrap();
+    fs::write(a.join(file), "v1\n").unwrap();
+    git(&a, &["add", file]);
+    git(&a, &["commit", "-qm", "v1"]);
+    f.compile(&a);
+    f.ok(&a, &["up"]);
+    assert_eq!(f.applied(&a), "v1\nseed\n");
+    f.ok(&a, &["snapshot", "save", "base"]);
+    use std::os::unix::fs::PermissionsExt;
+    let renamed = a.join("migrations/renamed.sql");
+    fs::rename(a.join(file), &renamed).unwrap();
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "stale");
+    fs::rename(&renamed, a.join(file)).unwrap();
+    fs::set_permissions(a.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "stale");
+    fs::set_permissions(a.join(file), fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "done");
+    fs::write(a.join("migrations/002.sql"), "added\n").unwrap();
+    assert_eq!(f.ok(&a, &["status"])["init"]["db"], "stale");
+    assert_eq!(f.ok(&a, &["up"])["init"]["db"]["status"], "stale");
+    assert_eq!(f.ok(&a, &["snapshot", "save", "old"])["meta"]["services"]["db"]["init"], "stale");
+    assert_eq!(f.applied(&a), "v1\nseed\n");
+    f.ok(&a, &["down"]);
+
+    for (name, restore) in [("restored", true), ("fresh", false)] {
+        let b = f.root.join(name);
+        git(&a, &["worktree", "add", "-q", b.to_str().unwrap()]);
+        fs::write(b.join(file), "v2\n").unwrap();
+        f.compile(&b);
+        if restore {
+            let up = f.ok(&b, &["up", "--from-snapshot", "base"]);
+            assert_eq!(up["init"]["db"]["status"], "stale", "{up}");
+            assert!(up["init"]["db"].get("ran").is_none());
+            assert_eq!(f.ok(&b, &["status"])["init"]["db"], "stale");
+            assert_eq!(f.applied(&b), "v1\nseed\n");
+            f.ok(&b, &["up", "--reinit", "db"]);
+            assert_eq!(f.applied(&b), "v1\nseed\nv2\nseed\n");
+            f.ok(&b, &["snapshot", "restore", "old"]);
+            assert_eq!(f.ok(&b, &["status"])["init"]["db"], "stale");
+        } else {
+            assert_eq!(f.ok(&b, &["up"])["init"]["db"]["status"], "done");
+            assert_eq!(f.applied(&b), "v2\nseed\n");
+            fs::write(b.join("migrations/002.sql"), "added\n").unwrap();
+            f.ok(&b, &["up", "--reinit", "db"]);
+            fs::remove_file(b.join("migrations/002.sql")).unwrap();
+            assert_eq!(f.ok(&b, &["status"])["init"]["db"], "stale");
+        }
+        f.ok(&b, &["down", "--purge"]);
+    }
+}
+
+#[test]
+fn changed_inputs_invalidate_a_completed_prefix_after_init_fails() {
+    let f = Fixture::with_presets(&STACK.replace("[tasks.migrate]", "[tasks.migrate]\ninputs = ['migration.txt']"));
+    let a = f.repo();
+    fs::write(a.join("migration.txt"), "before").unwrap();
+    f.compile(&a);
+    fs::write(f.root.join("fail-seed"), "").unwrap();
+    assert_eq!(f.json(&a, &["up"])["error"]["code"], "init_failed");
+    fs::remove_file(f.root.join("fail-seed")).unwrap();
+    fs::write(a.join("migration.txt"), "after").unwrap();
+    assert_eq!(f.ok(&a, &["up"])["init"]["db"]["ran"], json!(["migrate", "seed"]));
+    assert_eq!(f.applied(&a), "migrate\nmigrate\nseed\n");
+    f.ok(&a, &["down"]);
+}

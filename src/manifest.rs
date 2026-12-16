@@ -146,6 +146,9 @@ pub struct Task {
     /// task does not require runs it either way, its endpoints withheld while it is unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// Checkout-relative file patterns that contribute to this task's init digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
     /// Names of secrets the task is granted (never values). Resolved by stack when the
     /// task runs; see `secrets.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

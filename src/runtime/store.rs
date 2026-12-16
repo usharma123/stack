@@ -1713,7 +1713,7 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
                 Some(known) => known.clone(),
                 None => {
                     let (file, _) = open_regular(&path).map_err(std::io::Error::other)?;
-                    let digest = hash_file(file)?;
+                    let digest = crate::hash::hash_file(file)?;
                     if meta.nlink() > 1 {
                         hashed.insert(id, digest.clone());
                     }
@@ -1733,23 +1733,6 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
     }
     lines.sort();
     Ok(Manifest { lines, bytes })
-}
-
-fn hash_file(mut file: fs::File) -> std::io::Result<(u64, String)> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        size += n as u64;
-        hasher.update(&buf[..n]);
-    }
-    Ok((size, crate::hash::hex(&hasher.finalize())))
 }
 
 /// `bytes` with every byte that is not printable ASCII, a space or a backslash written as

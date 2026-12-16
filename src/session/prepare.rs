@@ -180,7 +180,7 @@ impl Prepare {
         loop {
             let (env, checks) = releases.check(session, timings)?;
             if self.up {
-                if let Some(reason) = services_need_up(ctx, report, &checks) {
+                if let Some(reason) = services_need_up(ctx, report, &checks)? {
                     return Ok(ControlFlow::Break(Step::Up(reason)));
                 }
                 if command {
@@ -211,14 +211,14 @@ fn session_needs_up(session: Option<&Session>, report: &Report) -> Option<String
     session.lease.as_ref()?.expired(super::now())
 }
 
-fn services_need_up(ctx: &Ctx, report: &Report, checks: &[Check]) -> Option<String> {
-    for (service, state) in super::init_states(ctx, report, checks) {
+fn services_need_up(ctx: &Ctx, report: &Report, checks: &[Check]) -> Result<Option<String>> {
+    for (service, state) in super::init_states(ctx, report, checks)? {
         if matches!(state, InitState::Pending | InitState::Failed) {
-            return Some(format!("initialization is {state} for {service}"));
+            return Ok(Some(format!("initialization is {state} for {service}")));
         }
     }
-    checks.iter().find(|c| !c.ready)
-        .map(|c| format!("{} is not verified: {}", c.service, c.reason.as_deref().unwrap_or("unknown")))
+    Ok(checks.iter().find(|c| !c.ready)
+        .map(|c| format!("{} is not verified: {}", c.service, c.reason.as_deref().unwrap_or("unknown"))))
 }
 
 /// The lease `--up` asks `up` for: `ttl_secs` when given, else preserve the session's current

@@ -19,6 +19,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// Size and SHA-256 of an already opened regular file, with bounded memory.
+pub(crate) fn hash_file(mut file: fs::File) -> std::io::Result<(u64, String)> {
+    use std::io::Read;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        size += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((size, hex(&hasher.finalize())))
+}
+
 /// Directory names that are never bundle content, at any depth: not hashed, not archived,
 /// refused in OCI layers, and never read at compose time (see `paths.bin`).
 pub const EXCLUDED: [&str; 2] = [".git", ".stack"];

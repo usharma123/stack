@@ -60,7 +60,7 @@ pub(crate) fn compile(opts: &Options, native: &Native) -> Result<Report> {
         return compile_checked(opts, native, &|_, _| Ok(()));
     }
     let _guard = crate::state::project_lock(&opts.state, &opts.root)?;
-    compile_checked(opts, native, &|_, _| Ok(()))
+    compile_checked(opts, native, &|stack, _| crate::init_tasks::check_inputs(&opts.root, stack))
 }
 
 /// What `stack.lock` held before this compile.

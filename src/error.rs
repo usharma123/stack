@@ -334,8 +334,8 @@ codes! {
         "Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`.";
     "init_failed", true, [UP], "An init task of a service failed, or its data directory vanished; services are still running.",
         "Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task.";
-    "init_invalid", false, [], "A service's `init` list names an unknown or repeated task, or one that excludes the service.",
-        "Fix the `init` list in stack.toml (details name the service and task), then run `stack compile`.";
+    "init_invalid", false, [], "A service has an invalid `init` list or a task has invalid or unmatched `inputs`.",
+        "Check the task names, required services and input paths in stack.toml, then run `stack compile`.";
     "invalid_env", false, [], "`[env]` sets a variable Stack reserves.",
         "Remove the reserved variable (such as STACK_SESSION) from `[env]`.";
     "invalid_path", false, [], "A configured path is not a directory inside the project.",

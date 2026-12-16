@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err().code, "invalid_secret");
         // No grant, no requirement.
         validate(&[], &s, Origin::Command).unwrap();
-        s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, secrets: vec!["K".into()] }, origin: "bundle:b".into() });
+        s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, inputs: Vec::new(), secrets: vec!["K".into()] }, origin: "bundle:b".into() });
         let e = validate_declarations(&s, Security::default()).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);
     }

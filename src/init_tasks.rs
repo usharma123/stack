@@ -7,11 +7,11 @@
 //! completed-init marker matches the service's current data directory. The marker lives in
 //! machine state (never inside the data directory), keyed by checkout and service, and records
 //! where the data directory resolved and which directory it is, as [`crate::datadirs`] records
-//! them, and a digest of the init list and the task definitions it ran. So:
+//! them, and a digest of the init list, task definitions and declared inputs. So:
 //!
 //! - a data directory deleted and recreated runs init again, even if its inode is reused;
 //! - `up` on an initialised database never runs it again;
-//! - a changed init list or task definition is reported as `stale` and nothing runs until
+//! - a changed init list, task definition or input is reported as `stale` and nothing runs until
 //!   `up --reinit <service>`;
 //! - a failed task is recorded; the next `up` resumes from it, skipping the tasks before it
 //!   whose definitions have not changed.
@@ -27,6 +27,8 @@
 //! (the next `up` runs the whole list against the restored data). The markers of every restored
 //! service are written in one write once every service's data is in place, never before, and
 //! a restore that fails or is undone leaves them as they were.
+
+mod inputs;
 
 use crate::compose::{Composed, Entry};
 use crate::error::{Result, StackError};
@@ -63,6 +65,9 @@ fn invalid(message: String, hint: &str, detail: Value) -> StackError {
 
 /// Compile-time checks of the composed init lists.
 pub fn validate(stack: &Composed) -> Result<()> {
+    for (task, def) in &stack.tasks {
+        inputs::validate(task, &def.value.inputs)?;
+    }
     for (service, entry) in &stack.init {
         let origin = &entry.origin;
         if !stack.services.contains_key(service) {
@@ -111,17 +116,52 @@ pub fn validate(stack: &Composed) -> Result<()> {
     Ok(())
 }
 
-/// Digest of one task definition as init runs it.
-fn task_digest(stack: &Composed, task: &str) -> String {
-    let def = stack.tasks.get(task).map(|e| &e.value);
-    sha256_hex(json!({ "task": task, "definition": def }).to_string().as_bytes())[..16].to_string()
+/// Explicit compile checks every pattern before writing the lock. Lifecycle
+/// commands read just the inputs whose init state they need.
+pub(crate) fn check_inputs(root: &Path, stack: &Composed) -> Result<()> {
+    for (task, def) in &stack.tasks {
+        if !def.value.inputs.is_empty() {
+            inputs::digest(root, task, &def.value.inputs)?;
+        }
+    }
+    Ok(())
 }
 
-/// Digest of a service's init list and every task definition in it.
-pub fn list_digest(stack: &Composed, service: &str) -> Option<String> {
-    let list = declared(stack, service)?;
-    let parts: Vec<(String, String)> = list.iter().map(|t| (t.clone(), task_digest(stack, t))).collect();
-    Some(sha256_hex(json!(parts).to_string().as_bytes())[..16].to_string())
+/// A single reading of the inputs. A marker and its completed prefix must
+/// describe the same files, including when an init task itself edits them.
+#[derive(Default)]
+pub(crate) struct Digests {
+    tasks: IndexMap<String, String>,
+    lists: IndexMap<String, String>,
+}
+
+impl Digests {
+    pub(crate) fn read<'a>(root: &Path, stack: &Composed, services: impl IntoIterator<Item = &'a String>) -> Result<Self> {
+        let mut digests = Self::default();
+        for service in services {
+            let Some(list) = declared(stack, service) else { continue };
+            for task in list {
+                if !digests.tasks.contains_key(task) {
+                    let def = &stack.tasks[task].value;
+                    let mut entry = json!({ "task": task, "definition": def });
+                    if !def.inputs.is_empty() {
+                        entry["inputs"] = json!(inputs::digest(root, task, &def.inputs)?);
+                    }
+                    let digest = sha256_hex(entry.to_string().as_bytes());
+                    // Preserve both legacy digests byte for byte for existing databases.
+                    let n = if def.inputs.is_empty() { 16 } else { digest.len() };
+                    digests.tasks.insert(task.clone(), digest[..n].into());
+                }
+            }
+            let parts: Vec<_> = list.iter().map(|task| (task, &digests.tasks[task])).collect();
+            let mut digest = sha256_hex(json!(parts).to_string().as_bytes());
+            if list.iter().all(|task| stack.tasks[task].value.inputs.is_empty()) {
+                digest.truncate(16);
+            }
+            digests.lists.insert(service.clone(), digest);
+        }
+        Ok(digests)
+    }
 }
 
 /// The service's non-empty init list.
@@ -307,7 +347,7 @@ pub enum InitState {
     Pending,
     /// A task failed; the next `up` resumes from it.
     Failed,
-    /// Init completed, but the init list or a task definition changed since.
+    /// Init completed, but the list, a task definition or an input changed since.
     Stale,
     /// The service declares no init tasks.
     None,
@@ -337,31 +377,30 @@ fn applicable<'a>(marker: Option<&'a Marker>, data_dir: Option<&str>) -> Option<
     }
 }
 
-pub fn classify(stack: &Composed, service: &str, marker: Option<&Marker>, data_dir: Option<&str>) -> InitState {
-    let Some(digest) = list_digest(stack, service) else { return InitState::None };
-    match applicable(marker, data_dir) {
-        None => InitState::Pending,
-        Some(m) if m.status == "failed" => InitState::Failed,
-        Some(m) if m.digest == digest => InitState::Done,
-        Some(_) => InitState::Stale,
+impl Digests {
+    pub(crate) fn classify(&self, service: &str, marker: Option<&Marker>, data_dir: Option<&str>) -> InitState {
+        let Some(digest) = self.lists.get(service) else { return InitState::None };
+        match applicable(marker, data_dir) {
+            None => InitState::Pending,
+            Some(m) if m.status == "failed" => InitState::Failed,
+            Some(m) if m.digest == *digest => InitState::Done,
+            Some(_) => InitState::Stale,
+        }
     }
 }
 
 /// Per-service init state, given the data directory the supervisor reports for each service.
 /// Empty when no service declares init tasks.
-pub fn statuses(state: &Path, root: &Path, stack: &Composed, data_dirs: &IndexMap<String, Option<String>>) -> IndexMap<String, InitState> {
+pub fn statuses(state: &Path, root: &Path, stack: &Composed, data_dirs: &IndexMap<String, Option<String>>) -> Result<IndexMap<String, InitState>> {
     if !stack.init.values().any(|e| !e.value.is_empty()) {
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
+    let digests = Digests::read(root, stack, stack.services.keys())?;
     let markers = read_markers(state, root).unwrap_or_default();
-    stack
-        .services
-        .keys()
-        .map(|service| {
-            let dir = data_dirs.get(service).cloned().flatten();
-            (service.clone(), classify(stack, service, markers.get(service), dir.as_deref()))
-        })
-        .collect()
+    Ok(stack.services.keys().map(|service| {
+        let dir = data_dirs.get(service).and_then(Option::as_deref);
+        (service.clone(), digests.classify(service, markers.get(service), dir))
+    }).collect())
 }
 
 // ---- running ------------------------------------------------------------------------------
@@ -399,16 +438,26 @@ pub fn check_options(stack: &Composed, options: &UpOptions) -> Result<()> {
 /// Run every pending init task after `up` verified the stack. Steps are appended to
 /// `report.steps` and outcomes to `report.init`. A failing task fails with `init_failed`,
 /// leaving services running and the failure recorded for the next `up` to resume from.
-pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions) -> Result<()> {
-    let services: Vec<String> = stack.services.keys().filter(|s| declared(stack, s).is_some()).cloned().collect();
+pub(crate) fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options: &UpOptions, digests: &Digests) -> Result<()> {
+    let services: Vec<String> = digests.lists.keys().cloned().collect();
     if services.is_empty() {
         return Ok(());
     }
+    // Setup can create or edit migrations after the startup preflight. Use
+    // what init will see, including when --no-init only reports the state.
+    let has_inputs = digests.tasks.keys().any(|t| !stack.tasks[t].value.inputs.is_empty());
+    let after_setup;
+    let digests = if has_inputs && (options.no_init || report.checks.iter().any(|c| stack.services[&c.service].value.setup.is_some())) {
+        after_setup = Digests::read(&ctx.root, stack, &services).map_err(|e| progress(report, "init", e, None))?;
+        &after_setup
+    } else {
+        digests
+    };
     let data_dir = |service: &str| report.session.services.get(service).and_then(|r| r.data_dir.clone());
     if options.no_init {
         let markers = read_markers(&ctx.state, &ctx.root)?;
         for service in &services {
-            let status = classify(stack, service, markers.get(service), data_dir(service).as_deref());
+            let status = digests.classify(service, markers.get(service), data_dir(service).as_deref());
             report.init.insert(service.clone(), Outcome { status, ran: Vec::new(), resumed_after: Vec::new(), note: Some("skipped: --no-init".into()) });
         }
         report.steps.push(json!({ "step": "init", "status": "skipped", "detail": { "reason": "--no-init" } }));
@@ -418,12 +467,12 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
     for service in &services {
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();
-        let digest = list_digest(stack, service).unwrap_or_default();
+        let digest = &digests.lists[service];
         // Read again under the run lock: another `up` may have just finished it.
         let markers = read_markers(&ctx.state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
         let marker = applicable(markers.get(service.as_str()), dir.as_deref());
         let forced = options.reinit.contains(service);
-        let state = classify(stack, service, markers.get(service.as_str()), dir.as_deref());
+        let state = digests.classify(service, markers.get(service.as_str()), dir.as_deref());
         let mut outcome = Outcome { status: state, ran: Vec::new(), resumed_after: Vec::new(), note: None };
         match state {
             InitState::Done if !forced => {
@@ -431,7 +480,7 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
                 continue;
             }
             InitState::Stale if !forced => {
-                outcome.note = Some(format!("the init list or a task changed since it ran; `stack up --reinit {service}` runs it again"));
+                outcome.note = Some(format!("the init list, a task or its inputs changed since it ran; `stack up --reinit {service}` runs it again"));
                 report.warnings.push(format!("init: {service}: init is stale; run `stack up --reinit {service}` to run it again"));
                 report.init.insert(service.clone(), outcome);
                 continue;
@@ -442,7 +491,7 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
         let mut completed: Vec<CompletedTask> = Vec::new();
         if let (false, Some(m)) = (forced, marker.filter(|m| m.status == "failed")) {
             for (task, done) in list.iter().zip(&m.completed) {
-                if done.task == *task && done.digest == task_digest(stack, task) {
+                if done.task == *task && done.digest == digests.tasks[task] {
                     completed.push(done.clone());
                 } else {
                     break;
@@ -465,7 +514,7 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
             let started = Instant::now();
             match run_task(ctx, task, options.clean_env) {
                 Ok(result) => {
-                    completed.push(CompletedTask { task: task.clone(), digest: task_digest(stack, task) });
+                    completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
                     let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
                     // Durable after every task: an interrupted `up` resumes after the last one.
@@ -497,6 +546,15 @@ pub fn run(ctx: &Ctx, report: &mut session::UpReport, stack: &Composed, options:
         set_marker(&ctx.state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
         outcome.status = InitState::Done;
         report.init.insert(service.clone(), outcome);
+    }
+    if has_inputs {
+        let current = Digests::read(&ctx.root, stack, &services).map_err(|e| progress(report, "init", e, None))?;
+        for (service, outcome) in &mut report.init {
+            if outcome.status == InitState::Done && current.lists[service] != digests.lists[service] {
+                outcome.status = InitState::Stale;
+                report.warnings.push(format!("init: {service}: inputs changed during startup; check them before running `stack up --reinit {service}`"));
+            }
+        }
     }
     Ok(())
 }
@@ -556,6 +614,15 @@ mod tests {
 
     fn marker(data_dir: Option<DirIdentity>) -> Marker {
         Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 0 }
+    }
+
+    #[test]
+    fn task_and_list_without_inputs_keep_their_original_digests() {
+        let project = toml::from_str("[services.db]\nrun='db'\ninit=['migrate']\n[tasks.migrate]\nrun='go'\nservices=['db']").unwrap();
+        let stack = crate::compose::compose(&[], &project).unwrap();
+        let digests = Digests::read(Path::new("/unused"), &stack, stack.services.keys()).unwrap();
+        assert_eq!(digests.tasks["migrate"], "e853d2ef0ba220cd");
+        assert_eq!(digests.lists["db"], "64e5f54092d9a877");
     }
 
     #[test]
