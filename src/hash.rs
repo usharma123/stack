@@ -20,20 +20,22 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Size and SHA-256 of an already opened regular file, with bounded memory.
-pub(crate) fn hash_file(mut file: fs::File) -> std::io::Result<(u64, String)> {
-    use std::io::Read;
+pub(crate) fn hash_file(file: fs::File) -> std::io::Result<(u64, String)> {
+    use std::io::{BufRead, BufReader};
+    let mut file = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
+        let bytes = match file.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        let n = bytes.len();
         size += n as u64;
-        hasher.update(&buf[..n]);
+        hasher.update(bytes);
+        file.consume(n);
     }
     Ok((size, hex(&hasher.finalize())))
 }
@@ -48,6 +50,10 @@ pub const EXCLUDED: [&str; 2] = [".git", ".stack"];
 /// and the code points HFS+ ignores in names are dropped, as Git itself does when it protects
 /// `.git`. Folded on every platform, so a tree is the same bundle content wherever it is hashed.
 pub fn excluded(name: &std::ffi::OsStr) -> bool {
+    // The extra case folds and ignored code points below are all non-ASCII.
+    if name.is_ascii() {
+        return EXCLUDED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved));
+    }
     name.to_str().is_some_and(|name| {
         let folded: String = name
             .chars()
@@ -174,13 +180,31 @@ pub fn is_executable(_path: &Path) -> bool {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    out
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn file_hash_covers_empty_files_full_buffers_and_a_short_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        let bytes = (0..=255).cycle().take(2 * 65536 + 3).collect::<Vec<u8>>();
+        for n in [0, 65536, bytes.len()] {
+            fs::write(&path, &bytes[..n]).unwrap();
+            let hashed = hash_file(fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(hashed, (n as u64, sha256_hex(&bytes[..n])));
+        }
+    }
 
     fn tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
