@@ -191,6 +191,42 @@ cat "$MIGRATIONS""#) + "\n[services.cache]\npreset = 'redis'\nversion = '8'\n";
 }
 
 #[test]
+fn purge_finishes_a_committed_replacement_before_forgetting_the_data() {
+    let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 3);
+    let [miss, hit, source] = &dirs[..] else { unreachable!() };
+    for at in [miss, hit] {
+        f.ok(at, &["up"]);
+        write_local(&f, at);
+        edit(at);
+        if at == hit {
+            edit(source);
+            assert_eq!(prepared(&f.ok(source, REPLACE))["outcome"], "built");
+        }
+        // Hold the marker write immediately after both directories are swapped.
+        let lock = f.sandbox.state().join("init").join(format!("{}.markers.lock", stack::state::project_key(at)));
+        let pause = stack::state::FileLock::acquire(&lock).unwrap();
+        let mut child = f.command(at, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let journal = f.journal(at);
+        let committed = || fs::read(&journal).ok().is_some_and(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap()["phase"] == "committed");
+        let until = Instant::now() + Duration::from_secs(30);
+        while !committed() && Instant::now() < until {
+            assert!(child.try_wait().unwrap().is_none(), "replacement exited before the swap");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        drop(pause);
+        assert!(committed());
+        assert_eq!(f.applied(at), "schema v2\n");
+        let down = f.ok(at, &["down", "--purge"]);
+        assert_eq!(down["purge"]["complete"], true, "{down}");
+        assert!(!journal.exists() && !f.data_dir(at).exists() && !f.data_of(at, "cache").exists(), "{down}");
+        assert_eq!(f.ok(at, &["up"])["init"]["db"]["ran"], json!(["migrate"]));
+        assert_eq!(f.applied(at), "schema v2\n");
+    }
+}
+
+#[test]
 fn stale_prepared_init_refuses_the_task_even_when_the_service_is_healthy() {
     let project = PROJECT.replace("run = 'D=", "run = 'touch ran; D=");
     let (f, dirs) = worktrees(&project, 1);

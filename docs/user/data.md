@@ -201,7 +201,8 @@ On a miss, one builder runs init against empty temporary databases. Stack uses t
 same verified generation and journaled replacement as `snapshot restore`. If interrupted,
 run `stack up` to stop any temporary databases and finish or roll back the entire set
 before starting services. A `built` or `hit` result with `replaced_stale: true` means
-the replacement took place. If init fails in a temporary database, the next startup
+the replacement took place. After an interruption, `stack down --purge` resolves
+the swap before removing the data. If init fails in a temporary database, the next startup
 cleans it up. A retry with `--replace-stale` builds from empty again on a miss.
 
 While a checkout builds a snapshot, other `run`, `exec`, `env` and service-changing

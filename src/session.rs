@@ -5570,6 +5570,11 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
 /// not running and no process carrying the token), then release its port reservations and
 /// identity tokens. Data Stack never recorded is not touched.
 fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
+    // The swap may have committed before its new directory identities were
+    // recorded. Recovery needs the ledger that purge is about to forget.
+    if crate::snapshot::recover_before_start(ctx, &[])?.is_some() {
+        crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "down --purge")?;
+    }
     let token = crate::checkout::token(&ctx.root);
     let mut data = Vec::new();
     let mut settled = Vec::new();
