@@ -5355,6 +5355,36 @@ while True: c=s.accept()[0]; open(here+"/connections","a").write("+\n"); c.close
     fixture.ok(&["down"]);
 }
 
+/// A wanted service whose earlier process is still recorded as stopping is started once that ended:
+/// the supervisor paused here has done so, and recorded neither.
+#[test]
+fn up_never_stops_what_a_supervisor_started_after_a_slow_stop_and_has_not_recorded() {
+    let fixture = Fixture::with_bundle(WEB);
+    supervise_listener(&fixture, assigned_port(&fixture, "web"));
+    fixture.ok(&["up"]);
+    let service = service_pid(&fixture);
+    let record = fixture.supervisor_dir().join("state.json");
+    let current = fixture.supervisor_state();
+    let paused = Paused::new(&fixture);
+    let mut ended = Command::new("sleep").arg("60").spawn().unwrap();
+    let mut state = current.clone();
+    state["services"]["web"]["process"] = json!(stack::supervisor::Proc::observe(ended.id()));
+    state["services"]["web"]["group"] = json!(ended.id());
+    state["services"]["web"]["status"] = json!("stopping");
+    ended.kill().unwrap();
+    ended.wait().unwrap();
+    fs::write(&record, state.to_string()).unwrap();
+
+    let cut_short = json_result(&fixture.command(&["up", "--json", "--timeout", "2s"]).output().unwrap());
+    assert!(pid_alive(service), "a service its supervisor had not recorded yet was stopped: {cut_short}");
+    assert_eq!(cut_short["error"]["code"], "timed_out", "{cut_short}");
+    fs::write(&record, current.to_string()).unwrap();
+    drop(paused);
+    let up = json_result(&fixture.ok(&["up", "--json"]));
+    assert_eq!(up["data"]["checks"][0]["pid"], service, "{up}");
+    fixture.ok(&["down"]);
+}
+
 /// The supervisor dies once `up` has read its record and looked at the port a second time, or, when
 /// that record answers only an earlier request, once `up` has looked and has nothing to go by yet.
 #[test]

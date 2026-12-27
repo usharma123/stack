@@ -4274,7 +4274,8 @@ fn strays(root: &Path, ports: &IndexMap<String, u16>, exempt: &commands::Exempt)
 }
 
 /// The record in `dir`, read once it names every service started before: a live supervisor has acted
-/// on the last request, or none runs and its lifetime lock is in `unsupervised`, so that none starts
+/// on the last request, with no wanted service still to start once its earlier process has stopped,
+/// or none runs and its lifetime lock is in `unsupervised`, so that none starts
 /// while it is held. Nothing is written, started or stopped. A record that cannot be read is an
 /// error, and so is none by `until` or the command's deadline.
 fn settled_state(dir: &Path, unsupervised: &mut Option<crate::state::FileLock>, until: Instant) -> Result<supervisor::State> {
@@ -4291,8 +4292,11 @@ fn settled_state(dir: &Path, unsupervised: &mut Option<crate::state::FileLock>, 
         if unsupervised.is_some() {
             return Ok(state.unwrap_or_default());
         }
-        if let Some(state) = state.filter(|state| supervisor::alive(state) && spec.is_some_and(|spec| state.applied >= spec.revision)) {
-            return Ok(state);
+        if let (Some(state), Some(spec)) = (state, spec) {
+            let deferred = state.services.iter().any(|(name, i)| i.status == "stopping" && spec.services.get(name).is_some_and(|s| s.want));
+            if supervisor::alive(&state) && state.applied >= spec.revision && !deferred {
+                return Ok(state);
+            }
         }
         sleep(crate::process::bounded(Duration::from_millis(20)));
     }
