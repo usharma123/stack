@@ -60,22 +60,13 @@ pub fn accepting(port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok()
 }
 
-/// Whether one signal reached the observed process.
-enum Sent {
-    Delivered,
-    /// The process is gone, or is no longer the one observed.
-    Gone,
-    /// It could not be signalled in a bound way (Linux without pidfd support).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Unbound,
-}
-
-/// Outcome of attempting a kernel-bound kill of one process in a command's session.
+/// Outcome of signalling one observed process, or of a kernel-bound kill of one in a command's
+/// session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionSignal {
     /// A signal bound to this process (or its in-session group) was delivered.
     Delivered,
-    /// The process is already gone, or has left the session.
+    /// The process is already gone, is no longer the one observed, or has left the session.
     Gone,
     /// Could not be signalled in a bound way (e.g. kernel without pidfd, seccomp
     /// denying pidfd, permission denied, or no bound target available).
@@ -171,7 +162,7 @@ struct Bound(std::os::fd::OwnedFd);
 impl Bound {
     /// `Ok(None)` when the process is gone or is no longer the one observed; `Err` when this
     /// kernel or sandbox refuses `pidfd_open`.
-    fn open_reason(p: &Process) -> Result<Option<Bound>, String> {
+    fn open(p: &Process) -> Result<Option<Bound>, String> {
         use std::os::fd::FromRawFd;
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0) } as libc::c_int;
         if fd < 0 {
@@ -185,44 +176,30 @@ impl Bound {
         Ok(p.current().map(|_| Bound(fd)))
     }
 
-    /// `Ok(None)` when the process is gone or is no longer the one observed; `Err` when this
-    /// kernel cannot open a pidfd.
-    fn open(p: &Process) -> Result<Option<Bound>, ()> {
-        Self::open_reason(p).map_err(|_| ())
-    }
-
-    fn send_reason(&self, sig: i32) -> SessionSignal {
+    fn send(&self, sig: i32) -> SessionSignal {
         use std::os::fd::AsRawFd;
         match unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) } {
             0 => SessionSignal::Delivered,
             _ => classify_pidfd_send_error(&std::io::Error::last_os_error()),
         }
     }
-
-    fn send(&self, sig: i32) -> Sent {
-        match self.send_reason(sig) {
-            SessionSignal::Delivered => Sent::Delivered,
-            SessionSignal::Gone => Sent::Gone,
-            SessionSignal::Unbound(_) | SessionSignal::RefusedRetryable(_) => Sent::Unbound,
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
-fn signal_process(p: &Process, sig: i32) -> Sent {
+fn signal_process(p: &Process, sig: i32) -> SessionSignal {
     match Bound::open(p) {
         Ok(Some(bound)) => bound.send(sig),
-        Ok(None) => Sent::Gone,
-        Err(()) => Sent::Unbound,
+        Ok(None) => SessionSignal::Gone,
+        Err(reason) => SessionSignal::Unbound(reason),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn signal_process(p: &Process, sig: i32) -> Sent {
+fn signal_process(p: &Process, sig: i32) -> SessionSignal {
     if p.current().is_none() {
-        return Sent::Gone;
+        return SessionSignal::Gone;
     }
-    if unsafe { libc::kill(p.pid as libc::pid_t, sig) } == 0 { Sent::Delivered } else { Sent::Gone }
+    if unsafe { libc::kill(p.pid as libc::pid_t, sig) } == 0 { SessionSignal::Delivered } else { SessionSignal::Gone }
 }
 
 /// Kill `p` while it is in `session`, a session only the caller's own command and what it started
@@ -235,10 +212,10 @@ fn signal_process(p: &Process, sig: i32) -> Sent {
 pub(crate) fn kill_in_session(p: &Process, session: u32) -> SessionSignal {
     #[cfg(target_os = "linux")]
     {
-        match Bound::open_reason(p) {
+        match Bound::open(p) {
             Ok(Some(bound)) => {
                 if crate::procinfo::session(p.pid) == Some(session) {
-                    bound.send_reason(libc::SIGKILL)
+                    bound.send(libc::SIGKILL)
                 } else {
                     SessionSignal::Gone
                 }
@@ -292,14 +269,14 @@ fn signal_group(stray: &Stray, sig: i32, observe: &dyn Fn(u32) -> Vec<Process>) 
             match Bound::open(member) {
                 Ok(Some(fd)) => bound.push(fd),
                 Ok(None) => {}
-                Err(()) => unbound = true,
+                Err(_) => unbound = true,
             }
         }
         if !leads(top, group) {
             return GroupLook::default();
         }
         for fd in &bound {
-            unbound |= matches!(fd.send(sig), Sent::Unbound);
+            unbound |= matches!(fd.send(sig), SessionSignal::Unbound(_));
         }
         GroupLook { members, unbound }
     }
@@ -424,13 +401,13 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
             if !known.allows(p) {
                 continue;
             }
-            if let Sent::Unbound = signal_process(p, if kill { libc::SIGKILL } else { *sig }) {
+            if let SessionSignal::Unbound(_) = signal_process(p, if kill { libc::SIGKILL } else { *sig }) {
                 mark_unbound(unbound, p);
             }
         }
         if kill {
             for p in remembered.iter().flatten() {
-                if let Sent::Unbound = signal_process(p, libc::SIGKILL) {
+                if let SessionSignal::Unbound(_) = signal_process(p, libc::SIGKILL) {
                     mark_unbound(unbound, p);
                 }
             }
@@ -443,7 +420,7 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
             }
             released[i] = true;
             for p in &remembered[i] {
-                if let Sent::Unbound = signal_process(p, stray.signal) {
+                if let SessionSignal::Unbound(_) = signal_process(p, stray.signal) {
                     mark_unbound(unbound, p);
                 }
             }
@@ -462,7 +439,7 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
             if !known.allows(p) {
                 continue;
             }
-            if let Sent::Unbound = signal_process(p, if kill { libc::SIGKILL } else { libc::SIGTERM }) {
+            if let SessionSignal::Unbound(_) = signal_process(p, if kill { libc::SIGKILL } else { libc::SIGTERM }) {
                 mark_unbound(unbound, p);
             }
         }
@@ -711,7 +688,7 @@ mod tests {
         let mut worker = std::process::Command::new("sleep").arg("30").process_group(top.pid as i32).spawn().unwrap();
         leader.kill().unwrap();
         leader.wait().unwrap();
-        let result = Bound::open_reason(&top);
+        let result = Bound::open(&top);
         let alive = worker.try_wait().unwrap().is_none();
         let _ = worker.kill();
         worker.wait().unwrap();
