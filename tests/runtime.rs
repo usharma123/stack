@@ -4137,40 +4137,50 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     assert_eq!(fixture.index_files(), 0);
 }
 
+/// The recorded renewal is moved into the past instead of waiting for the lease to run out, so no
+/// command here has to finish within its time.
 #[test]
 fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one() {
+    use std::io::BufRead;
     let fixture = Fixture::with_bundle(WEB);
-    let running = fixture.start_web(&["--ttl", "2s"]);
-    let watch = || {
-        let mut command = fixture.command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--max-passes", "4", "--json"]);
-        let out = output_within(&mut command, None, "gc --watch", Duration::from_secs(30));
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "gc --watch: {}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
-        let passes: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(passes.len(), 4, "one JSON object per pass: {passes:?}");
-        assert!(passes.iter().all(|p| p["command"] == "gc" && p["passed"] == true && p["data"]["pass"].is_u64()), "{passes:?}");
-        passes
+    let mut running = fixture.start_web(&["--ttl", "1h"]);
+    let expire = || {
+        let mut session = fixture.session();
+        session["lease"]["renewed_at"] = json!(0);
+        for path in fixture.session_paths() {
+            let staged = fixture.dir.path().join("session.staged");
+            fs::write(&staged, session.to_string()).unwrap();
+            fs::rename(staged, path).unwrap();
+        }
+    };
+    let watch = |extra: &[&str]| {
+        let mut command = fixture.command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--json"]);
+        command.args(extra);
+        command
     };
 
+    expire();
     fixture.ok(&["renew"]);
-    let passes = thread::scope(|scope| {
-        let watcher = scope.spawn(watch);
-        loop {
-            thread::sleep(Duration::from_millis(500));
-            if watcher.is_finished() {
-                break watcher.join().unwrap();
-            }
-            fixture.ok(&["renew"]);
-        }
-    });
-    assert!(passes.iter().all(|p| p["ok"] == true && p["data"]["reclaimed"] == json!([])), "{passes:?}");
+    let out = output_within(&mut watch(&["--max-passes", "2"]), None, "gc --watch", Duration::from_secs(30));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "gc --watch: {}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let passes: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(passes.iter().map(|p| p["data"]["pass"].as_u64()).collect::<Vec<_>>(), [Some(1), Some(2)], "one JSON object per pass: {passes:?}");
+    assert!(passes.iter().all(|p| p["ok"] == true && p["command"] == "gc" && p["passed"] == true && p["data"]["reclaimed"] == json!([])), "{passes:?}");
     assert_eq!(fixture.index_files(), 1);
 
-    let mut running = running;
     drop(running.listener.take());
-    fixture.supervisor_tracks(running.service.0, running.port);
-    let passes = watch();
-    let reclaimed: Vec<_> = passes.iter().flat_map(|p| p["data"]["reclaimed"].as_array().unwrap()).collect();
+    let mut watcher = watch(&[]).stdout(Stdio::piped()).spawn().unwrap();
+    let output = watcher.stdout.take().unwrap();
+    let _watcher = Queued(Some(watcher));
+    let mut passes = std::io::BufReader::new(output).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+    let first = passes.next().unwrap();
+    assert!(first["ok"] == true && first["data"]["reclaimed"] == json!([]), "{first}");
+    fixture.ok(&["renew"]);
+    assert!(running.service.alive());
+    expire();
+    let pass = passes.find(|p| p["ok"] != true || p["data"]["reclaimed"] != json!([])).unwrap();
+    let reclaimed = pass["data"]["reclaimed"].as_array().unwrap_or_else(|| panic!("{pass}"));
     assert_eq!(reclaimed.len(), 1, "{reclaimed:?}");
     assert_eq!(reclaimed[0]["stopped"], true);
     assert!(reclaimed[0]["reason"].as_str().unwrap().contains("lease expired"));
