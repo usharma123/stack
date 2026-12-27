@@ -89,7 +89,6 @@ test('tarball identity and every platform binary are verified before publication
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// A tag dispatch can regenerate an unpublished artifact after GitHub's rerun window.
 test('exact-tag recovery accepts only successful CI for the release commit', () => {
   const tag = 'v0.1.3';
   const recovery = { ...run, id: 100, event: 'workflow_dispatch', head_branch: tag };

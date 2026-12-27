@@ -1,4 +1,3 @@
-// Assemble the exact npm payload from native CI artifacts. No registry dependencies.
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';

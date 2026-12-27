@@ -1,4 +1,3 @@
-// Retry registry reads, never blindly repeat an immutable publish.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -21,7 +20,6 @@ export async function publishPackage(file, {
   log = console.log,
   publish = args => spawnSync('npm', args, { stdio: 'inherit', timeout: 180000, killSignal: 'SIGKILL' })
 } = {}) {
-  // A bare two-part relative path is npm's GitHub repository shorthand.
   file = path.resolve(file);
   const manifest = JSON.parse(execFileSync('tar', ['-xOf', file, 'package/package.json'], {
     encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL'
@@ -42,7 +40,6 @@ export async function publishPackage(file, {
     if (!response.ok) throw new RegistryHttpError(response.status);
     return binary ? Buffer.from(await response.arrayBuffer()) : await response.json();
   }
-  // Fail closed if the registry cannot tell us whether this version already exists.
   let remote;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
@@ -61,7 +58,6 @@ export async function publishPackage(file, {
     log(`Verifying ${manifest.name}@${manifest.version} without publishing`);
   }
 
-  // One wall-clock budget includes requests, response bodies and backoff sleeps.
   const started = now();
   const deadline = started + 15 * 60 * 1000;
   let backoff = 10000;

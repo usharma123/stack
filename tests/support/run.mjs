@@ -1,12 +1,5 @@
-// Shared by the Node tests (not itself a test: tests/*.test.mjs does not match it).
 import { spawn } from 'node:child_process';
 
-// spawnSync's result, without blocking the event loop, so independent tests in one file can wait
-// on their children at once: { pid, status, signal, stdout, stderr, error }. `timeout`,
-// `killSignal` (SIGTERM by default) and `maxBuffer` (1 MiB by default) behave as spawnSync's: a
-// child past either is killed and the result carries ETIMEDOUT or ENOBUFS. Like spawnSync, a
-// killed child is reported when it exits, not when the last descendant holding its output
-// closes it. stdin is a pipe given `input` (or nothing), as spawnSync's is.
 export function run(command, args, { input, timeout, killSignal = 'SIGTERM', maxBuffer = 1024 * 1024, ...options } = {}) {
   return new Promise(resolve => {
     const child = spawn(command, args, { ...options, stdio: 'pipe' });
@@ -43,13 +36,11 @@ export function run(command, args, { input, timeout, killSignal = 'SIGTERM', max
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
-    // A child this helper killed is done when it exits; any other when its output has closed.
     child.on('exit', (status, signal) => { if (error) finish(status, signal); });
     child.on('close', finish);
   });
 }
 
-// Map ITEMS through the async FN, at most LIMIT at a time; results in ITEMS' order.
 export async function pool(items, limit, fn) {
   const results = new Array(items.length);
   let next = 0;
