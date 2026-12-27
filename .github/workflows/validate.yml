@@ -18,17 +18,12 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-      # Pinned actionlint, zizmor and shellcheck, each checked against its SHA-256.
       - run: scripts/ci/lint.sh
         timeout-minutes: 8
-      # The retired-tool proof's own tests: the whole-tree gate's, in throwaway repositories, and the
-      # runtime tripwire's harness and scenario table (no Stack binary needed).
       - run: verification/no-mise/self-test.sh
         timeout-minutes: 5
       - run: tests/e2e/no-mise-tripwire/self-test.sh
         timeout-minutes: 5
-      # The whole-tree gate on this commit: every occurrence of a retired tool's name is accounted
-      # for, and every allow-list entry still disposes of exactly what it names.
       - run: verification/no-mise/gate.sh --enforce
         timeout-minutes: 2
   dependencies:
@@ -44,13 +39,10 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
-      # Pinned cargo-deny against the pinned RustSec database, offline (see deny.toml).
       - run: scripts/ci/dependency-policy.sh pinned
         timeout-minutes: 8
         env:
           CARGO: cargo +1.93.1
-  # Tests and lints on each supported OS and CPU. Nothing waits on these but the result, so they
-  # run beside the release builds instead of before them.
   checks:
     permissions:
       contents: read
@@ -78,9 +70,6 @@ jobs:
         with:
           node-version: '24.16.0'
           package-manager-cache: false
-      # Node tests use stand-ins for Cargo. Overlap them with rustup except on Intel
-      # Macs, where contention can exhaust the cancellation tests' five-second limit.
-      # Intel lint runs on Arm, so only the other three runners need Clippy.
       - name: Install Rust and run Node tests
         timeout-minutes: 5
         run: |
@@ -95,23 +84,12 @@ jobs:
           node --test tests/*.test.mjs || result=$?
           if [ -n "$installer" ]; then wait "$installer" || result=$?; fi
           exit "$result"
-      # The compiled dependencies (never this crate's own output), keyed by runner, toolchain and
-      # Cargo.lock. Checks builds all targets, so it alone saves this platform's debug cache.
-      # OCI, formal-rust and Services can read it and build normally on a miss. Release builds
-      # use separate caches only on pull requests (see build-linux-x64).
-      # Test builds keep line tables (file:line backtraces) but no other debug info: smaller
-      # objects, faster links. Set per step because this job's env is the build jobs' too; the
-      # cache keys on CARGO* variables, so it sees the setting the test run builds with. The test
-      # profile inherits dev's; clippy emits no debug info.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
         with:
           shared-key: checks
         env: &test-debug
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      # This step has reached its timeout twice. Every apt command is bounded; only the network
-      # phases (update, download) retry, under the image's own apt acquire settings (on x64 they
-      # fail over between mirrors within seconds). Installing what was downloaded runs once.
       - &install-musl
         name: Install musl toolchain
         timeout-minutes: 13
@@ -130,18 +108,13 @@ jobs:
           [ "$fetched" = true ]
           sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools
           command -v musl-gcc
-      # darwin-x64 is linted on darwin-arm64 instead (below).
       - run: cargo +1.93.1 clippy --locked --all-targets -- -D warnings
         if: matrix.platform != 'darwin-x64'
         timeout-minutes: 15
-      # On Linux the host is glibc, the shipped binary musl: lint what ships too, with its libc.
       - name: Clippy for the musl release target
         if: runner.os == 'Linux'
         run: cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings
         timeout-minutes: 15
-      # cargo-nextest 0.9.152, checksum-pinned. It runs what `cargo test --all-targets` ran (the
-      # crate has no doctests, and --all-targets runs none), with the settings in
-      # .config/nextest.toml. --no-tests=fail (the default since 0.9.85) fails a run that ran none.
       - name: Install nextest
         timeout-minutes: 5
         run: |
@@ -157,19 +130,12 @@ jobs:
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
         env: *test-debug
-      # darwin-x64's lint, cross-checked on Apple Silicon: the Intel runner is the slowest, and
-      # checking needs no x64 host. Build scripts still compile and run for the x64 target.
-      # Last, and whatever the earlier steps did: when it ran on the Intel leg it neither stopped
-      # this leg's tests nor was stopped by this leg's own lint.
       - name: Clippy for darwin-x64
         if: ${{ !cancelled() && matrix.platform == 'darwin-arm64' }}
         timeout-minutes: 15
         run: |
           rustup target add --toolchain 1.93.1 x86_64-apple-darwin
           cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
-  # The release binaries, one job per platform so that each consumer waits only for the binary it
-  # takes: Services for its own platform's, package for all four. Each job is a one-row matrix and
-  # runs the same steps (a YAML alias of build-linux-x64's).
   build-linux-x64:
     permissions:
       contents: read
@@ -177,7 +143,6 @@ jobs:
     strategy:
       matrix:
         include:
-          # Linux binaries are static (musl), so they run on any distribution and libc.
           - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-musl }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -196,8 +161,6 @@ jobs:
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"
       - *install-musl
-      # Only pull requests restore compiled dependencies. Releases promote an artifact from a
-      # main push or a dispatch, both built from scratch.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ github.event_name == 'pull_request' }}
         timeout-minutes: 5
@@ -215,9 +178,6 @@ jobs:
           path: artifacts/${{ matrix.platform }}/
           if-no-files-found: error
           retention-days: 7
-      # A cache saved on a PR is private to that PR. After the clean artifact is uploaded,
-      # let main seed the same job's cache for new PRs. Lookup checks for an existing key
-      # without downloading it. On a miss the post step saves just the dependencies.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ github.event_name == 'push' }}
         timeout-minutes: 5
@@ -271,7 +231,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
-      # Readers never race to save a partial build before checks finishes.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
         with: &read-checks-cache
@@ -283,9 +242,6 @@ jobs:
         env: *test-debug
       - run: bash tests/e2e/ci-oci.sh target/debug/stack
         timeout-minutes: 10
-  # The TLA+ models (each skill's baseline, historical mutants, witnesses and limits, with the
-  # TLC jar pinned by SHA-256 and checked on every use), one job per skill. The Rust regressions
-  # linked to them run in formal-rust, all skills' in one build.
   formal:
     permissions:
       contents: read
@@ -324,12 +280,6 @@ jobs:
             !target/verification/**/*.states/**
           if-no-files-found: warn
           retention-days: 14
-  # Every skill's Rust regressions (the lists formal's models link to), in one job so the crate
-  # compiles once, from the dependencies rust-cache restores as in `checks`. VERIFY_TARGET_DIR
-  # puts the build in target/, the directory rust-cache saves and restores (the verifier's own
-  # default, target/verification/build, is one it would prune). check.sh with no skill runs them
-  # all and fails unless each runs its list. psql is required so the libpq check never passes by
-  # skipping.
   formal-rust:
     permissions:
       contents: read
@@ -360,7 +310,6 @@ jobs:
           psql --version
       - run: verification/check.sh
         timeout-minutes: 30
-        # Only the verifier needs this override. At restore it would change the cache key.
         env:
           CARGO: cargo +1.93.1
       - if: always()
@@ -371,15 +320,6 @@ jobs:
           path: target/verification/*.*/
           if-no-files-found: warn
           retention-days: 14
-  # Each platform tests its own packaged binary. The native Postgres and Valkey
-  # releases cover both Linux architectures and Apple Silicon.
-  # Scenario 5 (OCI) runs where Docker provides a registry (Linux); elsewhere it is reported as
-  # skipped. Each step that runs Stack gives it state of its own (a scenario's, a test's or the
-  # smoke's isolated HOME); none shares a STACK_STATE_DIR with another step. Within the scenario
-  # step, tests/e2e/native-shards.sh runs two shards at once that share one STACK_STATE_DIR (one
-  # port registry, as two worktrees on one machine do) and nothing else.
-  # One job per platform, so each waits only for its own build: each is a one-row matrix and
-  # runs the same steps (a YAML alias of services-linux-x64's).
   services-linux-x64:
     permissions:
       contents: read
@@ -419,18 +359,12 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then file -b dist-bin/stack | grep -Eq 'statically linked|static-pie linked'; fi
           dist-bin/stack --version
           mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"
-      # Nothing but the packaged binary: the smoke refuses a runner with a retired tool installed,
-      # and Stack installs PostgreSQL and Valkey itself.
       - name: Clean-machine smoke (setup, doctor, compile --locked, install, up, exec and run, down)
-        # Leave room for the command watchdog and a subsequent bounded down on failure.
         timeout-minutes: 25
         run: bash tests/e2e/clean-machine.sh dist-bin/stack
         env:
           STACK_SMOKE_EVIDENCE: ${{ runner.temp }}/evidence/smoke
           STACK_SMOKE_SECONDS: '660'
-      # Every scenario of the tripwire's scenarios.tsv, each from an empty store with failing
-      # stand-ins for the retired tools first on PATH and their directories unreadable; it fails
-      # if one ran or left a file. Each downloads the releases its lock pins.
       - name: Retired-tool tripwire (every scenario, from an empty store)
         timeout-minutes: 40
         run: tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack
@@ -454,8 +388,6 @@ jobs:
             exit 1
           fi
           echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"
-      # Every scenario, those added in pass 2 (13 port isolation, 14 run and log cursors, 15 MCP
-      # admission at input's end) included.
       - run: bash tests/e2e/native-shards.sh dist-bin/stack
         timeout-minutes: 25
         env:
@@ -495,8 +427,6 @@ jobs:
         timeout-minutes: 10
         env: *test-debug
         run: cargo +1.93.1 test --locked --no-run --test linux_namespaces
-      # Stack publishes 17. Keep this test-only 18 tree off PATH and out of STACK_TEST_RELEASES.
-      # Unpack before the full library run so its install timestamps have time to settle.
       - name: Prepare the PostgreSQL 18 library fixture
         if: runner.os == 'Linux'
         timeout-minutes: 5
@@ -509,8 +439,6 @@ jobs:
           scripts/ci/fetch-verified.sh "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-$arch-unknown-linux-gnu.tar.gz" "$sha" "$RUNNER_TEMP/pg18.tgz"
           mkdir "$RUNNER_TEMP/pg18"
           tar -xzf "$RUNNER_TEMP/pg18.tgz" --strip-components=1 -C "$RUNNER_TEMP/pg18"
-      # In both runs require the selected installation and positive evidence from the restarted
-      # server. Cargo exits successfully even if a filter stops matching every real-server test.
       - name: Library tests against the real PostgreSQL 17 and Valkey 8
         timeout-minutes: 15
         env:
@@ -536,16 +464,12 @@ jobs:
           set -o pipefail
           cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"
           grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"
-      # This build's binary, not the packaged one: the releases are served from a loopback origin
-      # (STACK_TEST_ARTIFACT_ORIGIN), which only a debug build reads.
       - name: Real multi-worktree isolation
         timeout-minutes: 15
         env:
           STACK_REQUIRE_WORKTREE_ISOLATION: '1'
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture
-      # Linux runners' filesystems refuse FICLONE (ext4), so the default path is a copy; macOS
-      # (APFS) clones with clonefile. The test fails if any other path ran.
       - name: Postgres template clone on the runner's filesystem (${{ matrix.clone }})
         timeout-minutes: 10
         env:
@@ -554,11 +478,6 @@ jobs:
           STACK_PGTEMPLATE_CLONE: ${{ matrix.clone }}
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture
-      # Snapshot save and restore copy data directories the same way: clonefile on APFS, a full
-      # copy (with its warning) on the Linux runners' ext4, which the step requires the fixture's
-      # directory to be. The test fails if any other path ran.
-      # The output must show the one test ran: a renamed test matches no filter and passes empty.
-      # This build's binary: the preset releases are served from a loopback origin.
       - name: Snapshot copy on the runner's filesystem (${{ matrix.clone }})
         timeout-minutes: 10
         env:
@@ -572,10 +491,6 @@ jobs:
           fi
           cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/snapshot-copy.log"
-      # A loop-mounted XFS image (reflink=1) in the runner's temp directory: the reflink path,
-      # its clones checked by FIEMAP to share extents. A filesystem that refuses FICLONE fails
-      # the test as unsupported, never as a pass. A snapshot save and restore on the same mount
-      # must report `reflink`, and no full-copy warning.
       - name: Postgres template clone and snapshot on XFS with reflink (FICLONE)
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -611,9 +526,6 @@ jobs:
           STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \
             cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/snapshot-reflink.log"
-      # The test re-runs its checks in a user, mount and PID namespace of their own, mounting
-      # nothing on the host. Ubuntu 24.04 restricts unprivileged user namespaces with AppArmor;
-      # this ephemeral runner lifts that restriction for the test.
       - name: Real bind mounts and PID namespace visibility (Linux namespaces)
         if: runner.os == 'Linux'
         timeout-minutes: 10
@@ -698,12 +610,6 @@ jobs:
           path: dist/*.tgz
           if-no-files-found: error
           retention-days: 30
-  # The npm package installed on each platform. The two macOS installs run one after the other
-  # (darwin-arm64's whatever darwin-x64's result, once package succeeds), and none waits for
-  # Services: however the runners' timing falls, at most four macOS jobs of a run are in progress
-  # at once (the two macOS checks with macOS Services and one macOS install, or with two of the
-  # macOS builds and Services), under the account's five. Each runs the same steps (a YAML alias
-  # of install-linux's).
   install-linux:
     permissions:
       contents: read
@@ -746,10 +652,6 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 10
     steps: *install-steps
-  # Every job above must succeed. A job skipped by a condition still lets the workflow succeed, so
-  # the workflow's result alone would not notice a job that stopped running; this verdict, which
-  # ci.yml's "CI passed" requires, counts a skipped job as a failure. No job is allowed to skip.
-  # It does not run in a cancelled (superseded) run, whose "CI passed" is cancelled, never a pass.
   verdict:
     name: Every validation job passed
     permissions: {}

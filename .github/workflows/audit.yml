@@ -1,7 +1,4 @@
 name: Dependency audit
-# The newest RustSec advisories and yanked crates against Cargo.lock. Pull requests check the
-# pinned database instead (validate.yml, job "Dependency policy"), so their result depends on
-# their content alone; a failure here is fixed in a pull request that moves the pin (deny.toml).
 on:
   schedule:
     - cron: '17 6 * * 1'
