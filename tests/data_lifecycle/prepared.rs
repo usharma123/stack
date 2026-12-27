@@ -2179,11 +2179,8 @@ fn the_mark_of_a_build_is_in_no_snapshot_and_no_later_start() {
     for (at, args) in [(fresh, &["up", "--prepared"][..]), (stale, REPLACE)] {
         let up = f.ok(at, args);
         assert_eq!(prepared(&up)["outcome"], "built");
-        let stored = f.snapshot_dir(prepared(&up)["snapshot"].as_str().unwrap()).join("data");
-        for service in ["db", "cache"] {
-            assert!(stored.join(service).join(".stack-daemon-version").exists());
-            assert!(!stored.join(service).join(".stack-origin").exists());
-        }
+        let stored = fs::read_to_string(f.snapshot_dir(prepared(&up)["snapshot"].as_str().unwrap()).join("manifest.json")).unwrap();
+        assert_eq!((stored.matches(".stack-daemon-version").count(), stored.matches(".stack-origin").count()), (2, 0), "{stored}");
         unmarked(at);
         f.ok(at, &["restart"]);
         f.ok(at, &["down"]);
