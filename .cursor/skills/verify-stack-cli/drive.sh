@@ -4,7 +4,6 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 originals=(1-independent-checkouts 2-wrong-instance 3-leases 4-mcp)
 pass2=(13-port-isolation 14-run-logs-cursor 15-mcp-eof)
-# Scenarios 1–4 share a fixture. The others need only the first scenario’s setup.
 others=(6-configuration-generation 7-deleted-project 8-identity-probe 9-occupied-port 10-secrets 11-field-regressions 12-locale-independent-postgres 16-task-deadline)
 excluded=(5-oci)
 case "${1:-}" in

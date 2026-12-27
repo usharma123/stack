@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Provision the real fnox pin next to the service-releases.sh fixture.
-# Keep downloads out of the test and the shared PostgreSQL / Valkey setup.
 set -euo pipefail
 dir=$(cd "${STACK_TEST_RELEASES:?}/.." && pwd -P)
 test -x "${STACK_TEST_BINARY:?}"

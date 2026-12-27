@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# Lint the GitHub workflows, the Dependabot configuration and the shell scripts CI runs, with
-# pinned tools, and fail on any finding:
-#   scripts/ci/lint.sh
-# - actionlint, with shellcheck on every `run:` script (config: .github/actionlint.yaml);
-# - zizmor, offline, over .github (workflows and dependabot.yml);
-# - shellcheck over tests/e2e, tests/fakes, verification, the verify skills and scripts/ci.
-# Each tool's archive is kept under target/ci-tools and checked against its pinned SHA-256 on
-# every use (scripts/ci/fetch-verified.sh). Linux x86_64 (CI) and macOS arm64.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"

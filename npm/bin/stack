@@ -1,5 +1,4 @@
 #!/bin/sh
-# Resolve npm's bin symlink and replace this process so signals go straight to Stack.
 set -eu
 launcher=$(command -p readlink -f "$0")
 machine=$(command -p uname -sm)

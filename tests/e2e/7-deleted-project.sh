@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
@@ -17,8 +16,6 @@ pids=$(recorded_pids "$T/up-appE.json")
 [[ -n "$pids" ]] || fail 'no service PIDs recorded'
 cd "$W" || exit 1
 rm -rf "$W/appE"
-# Native GC stops the deleted checkout's recorded services, releases its ports, and keeps data
-# until --reclaim-data asks to delete it.
 stack -C "$W" gc --json >"$T/gc-deleted.json"
 assert_json '.ok and (.data.reclaimed | length >= 1) and all(.data.reclaimed[]; .reason == "project directory deleted" and .stopped == true) and any(.data.reclaimed[].services[]; .outcome | test("^port [0-9]+ released$")) and any(.data.reclaimed[].services[]; .outcome | startswith("data kept in"))' "$T/gc-deleted.json"
 # shellcheck disable=SC2086

@@ -1,5 +1,4 @@
 #!/bin/sh
-# The clean execution test supplies this path through project env.
 if [ "$FNOX_PROFILE" = stack-test-canary ]; then
   echo ambient >>"$REVIEW_FIXTURE/fnox.log"
   exit 1

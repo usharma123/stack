@@ -1,21 +1,12 @@
 #!/usr/bin/env bash
-# Run the scenarios of scenarios.tsv, each through harness.sh against one Stack binary.
+
 #   tests/e2e/no-mise-tripwire/run.sh [--network] [--path-dir DIR]... <stack-binary> [id...]
 #   tests/e2e/no-mise-tripwire/run.sh --check
-# Without --network only the scenarios that need nothing beyond this machine run; a row that
-# needs the network (it downloads the releases stack.lock pins) is reported as skipped. With
-# --network every selected row runs. Naming ids runs only those. --path-dir is passed to the
-# harness (it refuses a directory holding mise or pitchfork). Each scenario's result is printed
-# and, when TRIPWIRE_RESULTS names a file, appended to it as one JSON line. Exit 0 only when
-# every scenario that ran passed; one failure does not stop the others.
-# --check validates scenarios.tsv alone and runs nothing: every row has a script that exists
-# and knows its id, `network` or `none` in `needs`, and no row is `pending`.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 table="$here/scenarios.tsv"
 usage() { sed -n '3,4p' "$0" | sed 's/^#  */usage: /' >&2; exit 2; }
 
-# The rows of the table, without comments and the header: id, script, needs, covers.
 rows() { awk -F'\t' '!/^#/ && NF && $1 != "id"' "$table"; }
 
 check() {
@@ -28,7 +19,6 @@ check() {
       */*|.*) echo "scenarios.tsv: $id: script $script is not a file in this directory" >&2; bad=1; continue ;;
     esac
     [ -f "$here/$script" ] || { echo "scenarios.tsv: $id: no script $script" >&2; bad=1; continue; }
-    # Its case label (`  a|b|c)`) names the id.
     grep -Eq "^  ([a-z-]+\|)*$id(\|[a-z-]+)*\)" "$here/$script" \
       || { echo "scenarios.tsv: $id: $script does not know it" >&2; bad=1; }
     case "$needs" in network|none) ;; *) echo "scenarios.tsv: $id: needs is '$needs', not network or none" >&2; bad=1 ;; esac

@@ -8,7 +8,6 @@ step setup_cold "flox activate -- true"
 step exec_python "$(X ~/proj 'python --version; command -v python')"
 step inspect_json "flox list --json"
 step svc_start_detached "flox services start"
-# Workaround an agent must discover: hold an activation open in the background
 step svc_start_bg "nohup flox activate --start-services -- sleep infinity > /tmp/flox-hold.log 2>&1 & echo \$! > /tmp/flox-hold.pid"
 wait_ready svc_ready_pg "$(X ~/proj 'pg_isready -q -h 127.0.0.1 -p 5432')" 90
 wait_ready svc_ready_redis "$(X ~/proj 'redis-cli -p 6379 ping | grep -q PONG')" 30

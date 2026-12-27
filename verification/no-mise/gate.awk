@@ -1,29 +1,9 @@
-# The scanner behind verification/no-mise/gate.sh (see README.md there). Run with LC_ALL=C and
-#   -v PAT=<lower-case ERE> -v PREFIXLEN=<length of "<sha>:">
-# over four inputs, each introduced by a `phase=` operand:
-#   phase=words   words.txt           ordinary words a matched token may be (filtered)
-#   phase=allow   allow.tsv           the allow-list (kind, path, key, reason)
-#   phase=tree    git ls-tree -r      "<mode> <type> <blob>\t<path>": blob IDs and the path scan
-#                                     (gate.sh has refused paths with control characters)
-#   phase=content git grep -z -a, NULs as \001 (\001s as \002), plus symlink targets as line 1
-#                                     "<sha>:<path>\001<line>\001<text>": the content scan
-# and -v BOUND=<ERE>: the names that count only as whole words (see gate.sh).
-# It prints tab-separated records for gate.sh to format:
-#   U  area kind path line token text   an undisposed occurrence (kind: path or content)
-#   E  area problem entry-kind path key where
-#                                       an allow-list entry that is stale, changed or ambiguous
-#   S  name count                        totals: occurrences, filtered, disposed, undisposed
-# A malformed data file is reported on stderr and ends the run with status 2.
-
 function trim(s) { sub(/^[ \t\r]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
 
 function area(p) { return index(p, "/") ? substr(p, 1, index(p, "/")) : "(root)" }
 
 function bad(msg) { print FILENAME ":" FNR ": " msg > "/dev/stderr"; malformed = 1 }
 
-# Whether characters i and j (= i + 1) of t belong to one token: both letters or digits, and not
-# a lower-case-to-upper-case step (camelCase), so `FakeMise` gives `Mise` and `PromiseLike`
-# gives `Promise`. Underscores, dots, dashes and every other character end a token.
 function joins(t, i, j,   a, b) {
   a = substr(t, i, 1); b = substr(t, j, 1)
   if (a !~ /[A-Za-z0-9]/ || b !~ /[A-Za-z0-9]/) return 0
@@ -31,14 +11,11 @@ function joins(t, i, j,   a, b) {
   return 1
 }
 
-# Every token occurrence of PAT in text: each match, widened to the token around it.
 function scan(kind, path, lineno, text,   lc, off, rest, s, e, n, m) {
   lc = tolower(text); n = length(text); off = 0; rest = lc
   while (match(rest, PAT)) {
     s = off + RSTART; e = s + RLENGTH - 1
     m = substr(lc, s, RLENGTH)
-    # A whole-word name: nothing word-like before it (unless it starts the line) or after it
-    # (unless it ends the line). substr(t, 0, 1) is t's first character, so guard both ends.
     if (m ~ ("^(" BOUND ")$") && ((s > 1 && substr(text, s - 1, 1) ~ /[A-Za-z0-9_]/) || (e < n && substr(text, e + 1, 1) ~ /[A-Za-z0-9_]/))) {
       off = e; rest = substr(lc, off + 1); continue
     }
@@ -60,14 +37,11 @@ function occurrence(kind, path, lineno, text, token,   id, key, t) {
     key = path SUBSEP trim(text)
     if (key in LINE_E) {
       id = LINE_E[key]; used[id] = 1; disposed++
-      # A line entry may cover one source line; a second matching line makes it ambiguous.
       if (!((id, lineno) in ON)) { ON[id, lineno] = 1; lines[id]++ }
       return
     }
   }
   undisposed++
-  # Printable output: control characters (tabs, NULs of a binary blob, ...) as ?, and at most
-  # 300 bytes of a line.
   t = text; gsub(/[\001-\037\177]/, "?", t)
   if (length(t) > 300) t = substr(t, 1, 300) "..."
   print "U\t" area(path) "\t" kind "\t" path "\t" lineno "\t" token "\t" t
@@ -102,7 +76,6 @@ phase == "allow" {
     if ((p in BLOB_E) || (p in FILE_E)) { bad("more than one blob or file entry for " p); next }
     BLOB_E[p] = entries
   } else if (k == "file") {
-    # Only the gate's own files and the tripwire may be exempted whole, unpinned.
     if (p !~ /^verification\/no-mise(\/|$)/ && p !~ /^tests\/e2e\/no-mise-tripwire(\/|$)/) { bad("file entries are only for the gate and the tripwire: " p); next }
     if (key != "-") { bad("file entry for " p " takes - as its key"); next }
     if ((p in BLOB_E) || (p in FILE_E)) { bad("more than one blob or file entry for " p); next }

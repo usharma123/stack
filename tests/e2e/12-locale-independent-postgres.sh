@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# A first `up` with no UTF-8 locale (CI, `env -i`, containers) used to create a SQL_ASCII
-# cluster, so the same commit passed on a laptop and failed in CI.
 mkdir -p "$W/appL"
 cd "$W/appL" || exit 1
 git init -q
