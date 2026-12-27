@@ -254,6 +254,14 @@ impl Session {
         }
     }
 
+    /// Record that `names`, which were stopped, are about to start again.
+    fn relaunch(&mut self, ctx: &Ctx, names: &[String]) -> Result<()> {
+        self.forget_processes(names);
+        self.launching = true;
+        self.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
+        save(ctx, self)
+    }
+
     /// `names`, and the services which verified and whose process still runs.
     fn with_running(&self, names: &[String]) -> Vec<String> {
         let runs = |r: &ServiceRecord| r.verified_at != 0 && r.pid.is_some_and(pid_alive);
@@ -1216,6 +1224,11 @@ impl Steps {
         crate::progress::started(step);
     }
 
+    /// The `verify` step passed: how strongly each service of `checks` was identified.
+    fn verified(&mut self, checks: &[Check]) {
+        self.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
+    }
+
     /// `[skills] dir`: link the stack's skills after install. Every outcome is a warning at
     /// worst; the returned messages are the result's `warnings`.
     fn skills(&mut self, ctx: &Ctx, report: &Report) -> Vec<String> {
@@ -1733,26 +1746,15 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
             && previous.as_ref().is_some_and(|p| p.provider == provider)
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
         steps.begin("start", true);
-        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants, stage) };
-        if let Err(start_error) = started {
-            if let Err(error) = record_after_failed_start(ctx, &report) {
-                steps.at("record_partial_start", true);
-                return Err(error.with_detail(json!({ "start_error": start_error })));
-            }
-            return Err(with_readiness_unless_cancelled(ctx, &report, &names, start_error));
+        if !settled {
+            start_or_explain(ctx, &report, &names, &mut tools, grants, stage, steps)?;
         }
         steps.ok("start", json!(null));
         timings.mark("start");
 
         steps.begin("verify", true);
         checks = verify_launch(ctx, &report, &tools.env, &names, "up_verify", steps).map_err(|e| with_readiness(ctx, &report, &names, e))?;
-        steps.ok(
-            "verify",
-            json!(checks
-                .iter()
-                .map(|c| (c.service.clone(), c.identity))
-                .collect::<IndexMap<_, _>>()),
-        );
+        steps.verified(&checks);
         timings.mark("verify");
         warnings.extend(encoding_warnings(&report, &tools.env, &checks));
         bind_data(data, &checks);
@@ -1765,13 +1767,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
         .as_ref()
         .filter(|p| !unverified && checks_match(p, &checks))
         .map(|p| (p.id.clone(), p.started_at));
-    records.extend(checks.iter().map(|c| {
-        let started = match previous.as_ref().and_then(|p| p.services.get(&c.service)) {
-            Some(r) if r.pid.is_some() && r.pid == c.pid => r.started_at_ms,
-            _ => Some(launched_at),
-        };
-        (c.service.clone(), record_of(c, started))
-    }));
+    record_checks(&mut records, &checks, launched_at);
     let session = Session {
         id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
         config_digest: recorded_digest(&report, &records),
@@ -2569,6 +2565,20 @@ fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nam
     })
 }
 
+/// [`start_in_order`]; when it fails, what it launched is recorded and the error says which requested services are not ready.
+fn start_or_explain(
+    ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv, grants: IndexMap<String, secrets::Resolved>,
+    stage: Option<&crate::snapshot::prepared::Stage>, steps: &mut Steps,
+) -> Result<()> {
+    start_in_order(ctx, report, names, tools, grants, stage).map_err(|start_error| {
+        if let Err(error) = record_after_failed_start(ctx, report) {
+            steps.at("record_partial_start", true);
+            return error.with_detail(json!({ "start_error": start_error }));
+        }
+        with_readiness_unless_cancelled(ctx, report, names, start_error)
+    })
+}
+
 /// Record whatever a failed or cut-short start launched. A start the deadline ended gets a
 /// short grace period for this: losing track of a launched service is worse than overrunning.
 fn record_after_failed_start(ctx: &Ctx, report: &Report) -> Result<()> {
@@ -2938,33 +2948,18 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mu
     steps.ok("stop", json!(names));
     let started_at = now_ms();
 
-    session.forget_processes(&names);
-    session.launching = true;
-    session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
     steps.at("record_launch", true);
-    save(ctx, &session)?;
+    session.relaunch(ctx, &names)?;
     steps.begin("start", true);
-    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants, None) {
-        if let Err(error) = record_after_failed_start(ctx, &report) {
-            steps.at("record_partial_start", true);
-            return Err(error.with_detail(json!({ "start_error": start_error })));
-        }
-        return Err(with_readiness_unless_cancelled(ctx, &report, &names, start_error));
-    }
+    start_or_explain(ctx, &report, &names, &mut tools, grants, None, steps)?;
     steps.ok("start", json!(names));
     steps.begin("verify", true);
     let checks = verify_launch(ctx, &report, &tools.env, &session.with_running(&names), "restart_verify", steps)
         .map_err(|e| with_readiness(ctx, &report, &names, e))?;
-    steps.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
+    steps.verified(&checks);
     bind_data(ctx, &checks);
 
-    for check in &checks {
-        let started = match session.services.get(&check.service) {
-            Some(r) if !names.contains(&check.service) && r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
-            _ => Some(started_at),
-        };
-        session.services.insert(check.service.clone(), record_of(check, started));
-    }
+    record_checks(&mut session.services, &checks, started_at);
     session.launching = false;
     if let Some(lease) = session.lease.as_mut() {
         lease.renewed_at = now();
@@ -3143,11 +3138,8 @@ pub(crate) fn with_stopped_for(
         }
         let _restart_deadline = crate::process::deadline_scope(Some(deadline()?));
         let started_at = now_ms();
-        session.forget_processes(&stopping);
-        session.launching = true;
-        session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
         steps.at("record_launch", true);
-        let restarted = save(ctx, &session)
+        let restarted = session.relaunch(ctx, &stopping)
             .and_then(|()| {
                 steps.at("start", true);
                 start_in_order(ctx, &report, &stopping, &mut tools, grants, None).map_err(|e| {
@@ -3159,15 +3151,9 @@ pub(crate) fn with_stopped_for(
         match restarted {
             Ok(verified) => {
                 steps.ok("start", json!(stopping));
-                steps.ok("verify", json!(verified.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
+                steps.verified(&verified);
                 bind_data(ctx, &verified);
-                for check in &verified {
-                    let started = match session.services.get(&check.service) {
-                        Some(r) if !stopping.contains(&check.service) && r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
-                        _ => Some(started_at),
-                    };
-                    session.services.insert(check.service.clone(), record_of(check, started));
-                }
+                record_checks(&mut session.services, &verified, started_at);
                 session.config_digest = recorded_digest(&report, &session.services);
                 session.launching = false;
                 steps.at("record_session", true);
@@ -3668,6 +3654,17 @@ fn new_session_id(ctx: &Ctx) -> String {
 /// Every service checked is the same process the previous record verified.
 fn checks_match(previous: &Session, checks: &[Check]) -> bool {
     checks.iter().all(|c| previous.services.get(&c.service).is_some_and(|r| r.pid == c.pid && Some(r.port) == c.port))
+}
+
+/// Record verified `checks`: a service whose recorded process still runs keeps its start time, any other started at `launched_at`.
+fn record_checks(records: &mut IndexMap<String, ServiceRecord>, checks: &[Check], launched_at: u64) {
+    for check in checks {
+        let started = match records.get(&check.service) {
+            Some(r) if r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
+            _ => Some(launched_at),
+        };
+        records.insert(check.service.clone(), record_of(check, started));
+    }
 }
 
 /// The session record of a verified check.
