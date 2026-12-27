@@ -2063,3 +2063,25 @@ fn a_restore_never_fills_a_directory_that_took_its_copys_place() {
     assert!(r.run().is_err());
     assert!(r.ctx.data.join("parked").exists() && live.join("local").exists() && !live.join("file").exists());
 }
+
+thread_local! {
+    /// Runs once in [`copy_tree`], between its check of the source and the copy.
+    pub(super) static LISTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn a_copy_that_misses_a_file_listed_before_it_is_refused() {
+    for staged in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("src"), dir.path().join("dst"));
+        for file in ["file", "sub/file", "postmaster.pid"] {
+            write(&src.join(file), "1");
+        }
+        if staged {
+            fs::create_dir(&dst).unwrap();
+        }
+        let gone = src.join("sub/file");
+        LISTED.with(|f| f.set(Some(Box::new(move || fs::remove_file(gone).unwrap()))));
+        assert_eq!(copy_tree(&src, &dst).unwrap_err().code, "snapshot_failed", "staged: {staged}");
+    }
+}

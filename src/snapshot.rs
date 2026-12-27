@@ -765,13 +765,16 @@ struct Tally {
 }
 
 /// Every entry under `dir` must be a directory or a regular file: a symbolic link (such as a
-/// Postgres tablespace in `pg_tblspc`) would point outside it, and is refused.
-fn check_tree(dir: &Path) -> Result<()> {
+/// Postgres tablespace in `pg_tblspc`) would point outside it, and is refused. Returns how many
+/// entries there are.
+fn check_tree(dir: &Path) -> Result<u64> {
     let mut stack = vec![dir.to_path_buf()];
+    let mut entries = 0;
     while let Some(d) = stack.pop() {
         for entry in fs::read_dir(&d).map_err(|e| io_error(d.display(), e))? {
             let entry = entry.map_err(|e| io_error(d.display(), e))?;
             let path = entry.path();
+            entries += 1;
             let kind = entry.file_type().map_err(|e| io_error(path.display(), e))?;
             if kind.is_dir() {
                 stack.push(path);
@@ -784,7 +787,7 @@ fn check_tree(dir: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// How [`copy_tree`] copied a directory.
@@ -803,19 +806,30 @@ struct Copied {
 /// already, and where that is refused, or on Linux, file by file ([`crate::cow::clone_file`]:
 /// `fclonefileat`, or `FICLONE` on Btrfs and XFS). A tree
 /// whose every file was cloned is `clonefile` or `reflink` by platform, however it was walked;
-/// one with any file written again is a `copy` of that file's bytes.
+/// one with any file written again is a `copy` of that file's bytes. `snapshot_failed` when it holds
+/// another number of entries than `src` did before.
 fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
-    check_tree(src)?;
+    let listed = check_tree(src)?;
+    #[cfg(test)]
+    tests::LISTED.with(|f| f.take()).into_iter().for_each(|f| f());
+    let complete = |copied: u64| {
+        if copied == listed {
+            return Ok(());
+        }
+        Err(StackError::new("snapshot_failed", format!("{} changed while it was copied: it held {listed} entries, and {copied} were copied", src.display()))
+            .hint("make sure nothing else changes the directory, then retry"))
+    };
     #[cfg(target_os = "macos")]
     if crate::cow::clonefile(src, dst).is_ok() {
+        complete(check_tree(dst)?)?;
         for name in RUN_FILES {
             let _ = fs::remove_file(dst.join(name));
         }
-        check_tree(dst)?;
         return Ok(Copied { how: "clonefile", bytes: 0 });
     }
     let mut tally = CopyTally::default();
     copy_dir(src, dst, true, &mut tally)?;
+    complete(tally.entries)?;
     Ok(match tally {
         CopyTally { shared: 1.., copied: 0, .. } => Copied { how: crate::cow::FILE_CLONE, bytes: 0 },
         CopyTally { bytes, .. } => Copied { how: "copy", bytes },
@@ -1015,9 +1029,10 @@ fn refused_unchanged(cause: StackError, services: Vec<Value>) -> StackError {
 }
 
 /// What [`copy_dir`] did with each file: cloned it (`shared`), or wrote it again (`copied`
-/// files, of `bytes` in logical size).
+/// files, of `bytes` in logical size), among `entries` met.
 #[derive(Debug, Default)]
 struct CopyTally {
+    entries: u64,
     shared: u64,
     copied: u64,
     bytes: u64,
@@ -1042,6 +1057,7 @@ fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<
     for entry in fs::read_dir(src).map_err(|e| io_error(src.display(), e))? {
         let entry = entry.map_err(|e| io_error(src.display(), e))?;
         let name = entry.file_name();
+        tally.entries += 1;
         if top && RUN_FILES.iter().any(|f| name == *f) {
             continue;
         }
@@ -1050,7 +1066,7 @@ fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<
         if m.is_dir() {
             #[cfg(target_os = "macos")]
             if crate::cow::clonefile(&from, &to).is_ok() {
-                check_tree(&to)?;
+                tally.entries += check_tree(&to)?;
                 tally.shared += 1;
                 continue;
             }
