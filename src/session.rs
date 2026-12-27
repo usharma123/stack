@@ -1576,27 +1576,36 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     }
     let mut listed = None;
     if !report.stack.services.is_empty() {
-        let mut statuses = listing(ctx, &report);
-        names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
+        steps.at("ports", false);
         let token = crate::checkout::token(&ctx.root);
         let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
-        let (mine, conflicts): (Vec<Stray>, Vec<PortConflict>) = port_conflicts(&report, &statuses, &names).into_iter().fold(
-            (Vec::new(), Vec::new()),
-            |(mut mine, mut others), c| {
+        let mut seen: Vec<crate::procinfo::Process> = Vec::new();
+        let mut unsupervised = None;
+        let (mut statuses, mine, conflicts) = loop {
+            let statuses = listing(ctx, &report);
+            names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
+            let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
+            for c in port_conflicts(&report, &statuses, &names) {
                 match token.as_deref().and_then(|t| stray(&c.service, c.port, t, &exempt)) {
                     Some(s) => mine.push(s),
-                    None => others.push(c),
+                    None => conflicts.push(c),
                 }
-                (mine, others)
-            },
-        );
-        steps.at("ports", false);
+            }
+            if mine.iter().all(|s| seen.iter().any(|p| p.same(&s.chain[0]))) {
+                break (statuses, mine, conflicts);
+            }
+            seen = mine.iter().map(|s| s.chain[0].clone()).collect();
+            if unsupervised.is_none() {
+                unsupervised = supervisor_settled(&supervisor_dir(ctx))?;
+            }
+        };
         let survivors = stop_strays(&mine, &[], None);
         if !survivors.is_empty() {
             return Err(StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
                 .hint("run `stack down`, then `stack up`")
                 .details(survivors));
         }
+        drop(unsupervised);
         if !conflicts.is_empty() {
             return Err(port_conflict_error(conflicts));
         }
@@ -4248,6 +4257,23 @@ fn stray(service: &str, port: u16, token: &str, exempt: &commands::Exempt) -> Op
 fn strays(root: &Path, ports: &IndexMap<String, u16>, exempt: &commands::Exempt) -> Vec<Stray> {
     let Some(token) = crate::checkout::token(root) else { return Vec::new() };
     ports.iter().filter(|(_, port)| accepting(**port)).filter_map(|(service, port)| stray(service, *port, &token, exempt)).collect()
+}
+
+/// Wait until every service a supervisor in `dir` started before this call is in its record, or no
+/// supervisor runs: then its lifetime lock is returned, and none can start a service while it is held.
+fn supervisor_settled(dir: &Path) -> Result<Option<crate::state::FileLock>> {
+    loop {
+        if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+            return Ok(Some(lock));
+        }
+        if supervisor::read_state(dir)?.is_some_and(|state| supervisor::alive(&state)) {
+            return supervisor::apply(dir, |_| {}).map(|_| None);
+        }
+        if crate::process::expired() {
+            return Err(StackError::new("timed_out", "the deadline passed before the service supervisor recorded what it started"));
+        }
+        sleep(crate::process::bounded(Duration::from_millis(20)));
+    }
 }
 
 /// Stop strays and `others` (more processes of this checkout, observed): see

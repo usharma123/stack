@@ -5281,6 +5281,38 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(pid_alive(lost.wrapper) && pid_alive(lost.listener), "a foreign process was signalled");
 }
 
+/// A paused supervisor whose record is set aside is one that has not recorded the service it
+/// started yet.
+#[test]
+fn up_waits_for_a_live_supervisor_to_record_a_listener_and_never_stops_it() {
+    let fixture = Fixture::with_bundle(WEB);
+    let port = assigned_port(&fixture, "web");
+    supervise_listener(&fixture, port);
+    fixture.ok(&["up"]);
+    let service = service_pid(&fixture);
+    let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as i32;
+    let (record, aside) = (fixture.supervisor_dir().join("state.json"), fixture.dir.path().join("aside.json"));
+    unsafe { libc::kill(supervisor, libc::SIGSTOP) };
+    fs::rename(&record, &aside).unwrap();
+
+    let started = Instant::now();
+    let cut_short = json_result(&fixture.command(&["up", "--json", "--timeout", "2s"]).output().unwrap());
+    let waited = started.elapsed();
+    let kept = pid_alive(service);
+    let up = fixture.command(&["up", "--json", "--timeout", "1m"]).stdout(Stdio::piped()).spawn().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    fs::rename(&aside, &record).unwrap();
+    unsafe { libc::kill(supervisor, libc::SIGCONT) };
+    let up = json_result(&up.wait_with_output().unwrap());
+
+    assert!(kept, "the service of a live supervisor was stopped: {cut_short}");
+    assert_eq!(cut_short["error"]["code"], "timed_out", "{cut_short}");
+    assert!(waited < Duration::from_secs(5), "waited {waited:?} for a deadline of 2s");
+    assert_eq!(up["data"]["checks"][0]["pid"], service, "{up}");
+    assert_eq!(service_pid(&fixture), service);
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_after_the_old_stops() {
     let fixture = Fixture::with_bundle(WEB);
