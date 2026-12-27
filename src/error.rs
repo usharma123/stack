@@ -68,8 +68,10 @@ impl StackError {
     }
 
     /// The registry's next steps for this code, as commands and MCP tool calls naming `dir`.
+    /// None for a pinned port, or for a lock a newer Stack wrote.
     pub fn next(&self, dir: Option<&Path>) -> Vec<serde_json::Value> {
-        if self.code == "port_conflict" && self.movable_ports().is_none() {
+        let newer_lock = self.code == "lock_invalid" && self.details.iter().any(|d| d.get("lock_version").is_some());
+        if newer_lock || self.code == "port_conflict" && self.movable_ports().is_none() {
             return Vec::new();
         }
         self.info().map(|i| i.next.iter().map(|n| n.render(dir)).collect()).unwrap_or_default()
@@ -267,6 +269,7 @@ impl Next {
 
 const UP: Next = Next::op("up");
 const STATUS: Next = Next::op("status");
+const INIT: Next = Next::op("init");
 const COMPILE: Next = Next::op("compile");
 const INSPECT: Next = Next::op("inspect");
 const INSTALL: Next = Next::op("install");
@@ -356,8 +359,8 @@ codes! {
         "Run `stack status` to see whether the service was launched; start it with `stack up`.";
     "manifest_invalid", false, [], "stack.toml is malformed or breaks a project rule.",
         "Fix stack.toml at the file, line and column the message names, then retry.";
-    "manifest_missing", false, [], "There is no readable stack.toml in the project directory.",
-        "Create a stack.toml in the project directory, or point `-C` (MCP: `dir`) at one that has it.";
+    "manifest_missing", false, [INIT], "There is no readable stack.toml in the project directory.",
+        "Run `stack init` to create one in the project directory, or point `-C` (MCP: `dir`) at one that has it.";
     "materialize_failed", true, [], "A fetched bundle commit could not be extracted.",
         "Retry; if it persists, delete the bundle's entry in Stack's cache directory and run `stack compile`.";
     "missing_path", false, [], "A bundle declares a path that is not in the bundle.",
@@ -682,6 +685,9 @@ mod tests {
         conflict.details.push(serde_json::json!({ "service": "db", "port": 5432, "pinned": true }));
         assert!(conflict.next(Some(dir)).is_empty());
         assert!(StackError::new("usage", "bad").next(Some(dir)).is_empty());
+        assert_eq!(StackError::new("lock_invalid", "bad").next(None)[0]["args"], serde_json::json!({ "update": true }));
+        assert!(crate::lock::newer(99).next(None).is_empty(), "--update would discard a newer Stack's lock");
+        assert_eq!(StackError::new("manifest_missing", "none").next(None)[0]["command"], serde_json::json!(["stack", "init"]));
     }
 
     #[test]

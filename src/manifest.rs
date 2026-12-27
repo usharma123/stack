@@ -352,10 +352,7 @@ impl Service {
 
 pub fn read_project(root: &Path) -> Result<ProjectManifest> {
     let path = root.join(PROJECT_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| {
-        StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display()))
-            .hint("create a stack.toml; see README.md for the format")
-    })?;
+    let text = fs::read_to_string(&path).map_err(|e| StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display())))?;
     let project: ProjectManifest = parse(&text).map_err(|e| e.into_error("manifest_invalid", &path, None))?;
     project.default_ttl_secs()?;
     Ok(project)

@@ -383,7 +383,7 @@ fn parse(text: &str) -> Result<Previous> {
             }
             Ok(Previous::Current(lock))
         }
-        Some(n) if n > 4 => Err(StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {n}")).hint("this stack.lock was written by a newer stack; upgrade stack")),
+        Some(n) if n > 4 => Err(crate::lock::newer(n)),
         Some(1..=3) => crate::lock::parse(text).map(Previous::Older),
         _ => Err(StackError::new("lock_invalid", format!("{LOCK_FILE} has no supported `version`"))),
     }

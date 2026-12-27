@@ -80,6 +80,13 @@ impl Lockfile {
     }
 }
 
+/// `lock_invalid` for a lock of a version only a newer Stack reads.
+pub(crate) fn newer(version: i64) -> StackError {
+    StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {version}"))
+        .hint("this stack.lock was written by a newer stack; upgrade stack")
+        .with_detail(serde_json::json!({ "lock_version": version }))
+}
+
 /// Parse legacy pins from the same bytes used to select the lock version.
 pub(crate) fn parse(text: &str) -> Result<Lockfile> {
     let lock: Lockfile = toml::from_str(text).map_err(|e| {
@@ -87,11 +94,7 @@ pub(crate) fn parse(text: &str) -> Result<Lockfile> {
         StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
     })?;
     if ![V3, V2, LEGACY_VERSION].contains(&lock.version) {
-        return Err(StackError::new(
-            "lock_invalid",
-            format!("unsupported {LOCK_FILE} version {}", lock.version),
-        )
-        .hint("this stack.lock was written by a newer stack; upgrade stack"));
+        return Err(newer(lock.version.into()));
     }
     if lock.version == LEGACY_VERSION && (!lock.tools.is_empty() || !lock.services.is_empty()) {
         return Err(StackError::new(

@@ -46,7 +46,7 @@ filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.
 | `locked_commit_missing` | A bundle commit stack.lock pins no longer exists upstream. | Run `stack compile --update` to re-resolve, then review the change. | no | `stack compile --update` |
 | `logs_failed` | The supervisor could not return the service's output. | Run `stack status` to see whether the service was launched; start it with `stack up`. | yes | `stack status` |
 | `manifest_invalid` | stack.toml is malformed or breaks a project rule. | Fix stack.toml at the file, line and column the message names, then retry. | no | - |
-| `manifest_missing` | There is no readable stack.toml in the project directory. | Create a stack.toml in the project directory, or point `-C` (MCP: `dir`) at one that has it. | no | - |
+| `manifest_missing` | There is no readable stack.toml in the project directory. | Run `stack init` to create one in the project directory, or point `-C` (MCP: `dir`) at one that has it. | no | `stack init` |
 | `materialize_failed` | A fetched bundle commit could not be extracted. | Retry; if it persists, delete the bundle's entry in Stack's cache directory and run `stack compile`. | yes | - |
 | `missing_path` | A bundle declares a path that is not in the bundle. | Add the directory to the bundle or remove it from `paths` in bundle.toml. | no | - |
 | `mv_data_unmovable` | `stack mv` could not move a service's data directory to the new path's location. | Fix what the message names (the data must be a plain directory Stack recorded, and its new location free and writable), then retry `stack mv <old> <new>`. | no | - |
