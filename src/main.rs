@@ -820,8 +820,16 @@ fn dispatch(cli: Cli) -> ExitCode {
             prepare.prepared = *prepared;
             prepare.replace_stale = *replace_stale;
             let (task, args) = task_and_args(task);
+            let limit = timeout.as_deref().map(parse_duration).transpose()?.map(Duration::from_secs);
+            let slot = stack::slots::take(&ctx.state, limit, || if !cli.json { note(format_args!("stack: waiting for a run slot")) })?;
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
-                prepare.task(&ctx, task, args, captured)
+                prepare.task(&ctx, task, args, captured).map(|mut plan| {
+                    if let Some(waited) = slot.as_ref().map(|slot| slot.waited).filter(|waited| !captured && waited.as_millis() >= 100) {
+                        note(format_args!("stack: waited {:.1}s for a run slot", waited.as_secs_f64()));
+                    }
+                    plan.slot = slot;
+                    plan
+                })
             })
         }),
         Cmd::Down { purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)

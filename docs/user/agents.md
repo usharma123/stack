@@ -392,6 +392,11 @@ and over MCP. A `timed_out` saying "nothing ran" means the requested command nev
 though preparation (`up: true`, `install: true`) may already have run. In that case there
 is no command session to clean up.
 
+Where [run slots](commands.md#run-slots) are on, a task first waits for one, at most as long as
+its timeout, and the timeout then starts anew. `data.waited_ms` is that wait. To keep many agents
+from starting their tests all at once, set `STACK_RUN_SLOTS` for each of them. Calls for the same
+checkout over one MCP connection wait behind a `stack_run` that is waiting, as they do behind one that runs.
+
 On the CLI, `--timeout` has no default. Over MCP the default is
 600 seconds (10 minutes), giving an unattended call a default command budget subject to
 the cooperative teardown limits in [guarantees](guarantees.md). `up` and `restart` default to

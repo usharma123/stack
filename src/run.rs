@@ -19,6 +19,9 @@ pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration
     if let (Some(receipt), Ok((result, _))) = (receipt, &mut outcome) {
         result["receipt"] = receipt.finish(ctx, &plan.redactor, result);
     }
+    if let (Some(slot), Ok((result, _))) = (&plan.slot, &mut outcome) {
+        result["waited_ms"] = json!(slot.waited.as_millis() as u64);
+    }
     reported(outcome, plan.finish())
 }
 

@@ -484,7 +484,13 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
     let task = args["task"].as_str().unwrap_or_default();
     let extra = strings(args, "args");
     let prepare = prepare(args, false, checkout_only)?;
-    captured(args, ctx, || prepare.task(ctx, task, &extra, true))
+    let slot = crate::slots::take(&ctx.state, Some(timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?), || ())?;
+    captured(args, ctx, || {
+        prepare.task(ctx, task, &extra, true).map(|mut plan| {
+            plan.slot = slot;
+            plan
+        })
+    })
 }
 
 /// Planning (including a task's install of missing pins) and the command share `timeout_secs`

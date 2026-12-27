@@ -4644,6 +4644,8 @@ pub struct ExecPlan {
     pub(crate) store_leases: Vec<crate::runtime::store::Lease>,
     /// What the result's receipt will say; a captured task has one.
     pub(crate) receipt: Option<crate::receipt::Receipt>,
+    /// The task's [run slot](crate::slots), held as long as the plan.
+    pub slot: Option<crate::slots::Slot>,
 }
 
 /// Which services a command needs. Unverified services are always withheld; required ones
@@ -4988,6 +4990,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         command,
         store_leases,
         receipt,
+        slot: None,
     }))
 }
 
