@@ -489,9 +489,10 @@ applies here too, including time spent stopping services. Fails with `no_session
 before `up`, `session_stale` when the configuration changed since `up` or a service it would
 restart has not verified since it was launched (run `up`), and
 `session_busy` while commands are running in the session. `session_busy` (from `up` too)
-lists each Stack process running a command (`details[].pid` and `command`). `down` is not
-refused while commands run: it is how you stop everything, and those commands lose their
-services.
+lists each Stack process running a command (`details[].pid` and `command`), or a `setup` whose
+Stack process was killed (`pid`, `null` when it was not recorded yet, and `started_by`; see
+[commands still running](#commands-still-running)). `down` is not refused while commands run: it is
+how you stop everything, and those commands lose their services.
 
 `restart` also restarts every launched service that `depends_on` one it restarts, and starts
 nothing else. A service it would restart that depends on one outside that set needs that service
@@ -908,7 +909,9 @@ may still run beside the services it starts; it does not clear it: a session the
 
 A `setup` that outlived the `up` or `restart` that ran it may still change the services' data. Until
 it has ended, `up`, `restart`, `snapshot save` and `snapshot restore` fail `session_busy`, with its
-`pid` in the details.
+`pid` and `started_by` in the details (after a `down`, `restart` fails `no_session` first). Only the
+setup's own process is looked at: wait for what it started too before you run the command again.
+`down` lists both, what the setup started only where it can be seen (see the command mark below).
 
 How Stack knows:
 

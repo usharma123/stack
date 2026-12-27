@@ -446,14 +446,14 @@ pub fn listed(state: &Path, root: &Path) -> Result<(Vec<RunningCommand>, Option<
     Ok((entries.iter().filter_map(|e| e.live().map(|p| from_entry(e, &p))).collect(), unknown))
 }
 
-/// `session_busy` for `operation` while a service's `setup` runs, or may, for the checkout at `root`.
+/// `session_busy` while a service's `setup` runs, or may, for the checkout at `root`.
 /// The caller holds the project lock, so the Stack process that ran it is gone.
-pub fn refuse_setup(state: &Path, root: &Path, operation: &str) -> Result<()> {
+pub fn refuse_setup(state: &Path, root: &Path) -> Result<()> {
     let entries = read(&files(state, root)?.0)?;
     let Some(e) = entries.iter().find(|e| e.started_by.starts_with("setup ") && !matches!(e.state(), State::Over)) else { return Ok(()) };
     let pid = e.command.as_ref().map(|c| c.pid);
     Err(StackError::new("session_busy", format!("a service's {} still runs, or may, though the Stack process that started it is gone", e.started_by))
-        .hint(format!("wait for it to finish or stop it, then retry `stack {operation}`; without a pid in the details, check that it is gone (`ps`) and run `stack down --forget-unrecorded`"))
+        .hint("wait until the setup and everything it started have ended (`stack down` stops the services and lists both), then run the command again; without a pid in the details, check that they are gone (`ps`) and run `stack down --forget-unrecorded`")
         .details(vec![json!({ "pid": pid, "started_by": e.started_by })]))
 }
 

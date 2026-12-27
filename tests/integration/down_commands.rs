@@ -1323,6 +1323,30 @@ fn a_setup_whose_up_was_killed_keeps_down_unconfirmed_until_it_ends() {
 }
 
 #[test]
+fn down_lists_what_a_setup_started_also_once_only_the_setups_shell_was_killed() {
+    let worker = r#"import os,time; open("worker.new","w").write(str(os.getpid())); os.rename("worker.new","worker-pid"); time.sleep(20)"#;
+    let python = crate::python::python().display();
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='sleep 600'\nsetup='''echo $$ > setup-pid; {python} -c '{worker}'; echo done'''\n"));
+    let reaper = Reaper::default();
+    let up = reaper.child(fixture.command(&["up"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let (setup, worker) = (reaper.pid(pid_in(&fixture.path("app/setup-pid"))), reaper.pid(pid_in(&fixture.path("app/worker-pid"))));
+    recorded(&fixture, &fixture.path("app"), setup);
+    unsafe { libc::kill(up as i32, libc::SIGKILL) };
+    reaper.wait(up);
+    let (code, down) = fixture.json(&["down"]);
+    assert_unconfirmed(code, &down);
+    assert_eq!(naming(&down["error"]["details"], setup)["found_by"], "registry", "{down}");
+    assert_eq!(naming(&down["error"]["details"], worker)["found_by"], "mark", "{down}");
+    end(setup);
+    let (code, down) = fixture.json(&["down"]);
+    assert_unconfirmed(code, &down);
+    assert_eq!(naming(&down["error"]["details"], worker)["found_by"], "mark", "{down}");
+    end(worker);
+    let (code, down) = fixture.json(&["down"]);
+    assert_confirmed(code, &down);
+}
+
+#[test]
 fn a_setup_that_ended_leaves_no_entry_however_it_ended() {
     for (setup, code) in [("true", None), ("exit 4", Some("setup_failed")), ("echo $$ > setup-pid; sleep 60", Some("cancelled")), ("exec sleep 60", Some("timed_out"))] {
         let web = format!("exec {} -m http.server $PORT --bind 127.0.0.1", crate::python::python().display());

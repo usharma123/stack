@@ -1514,7 +1514,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     timings.mark("lock");
     let mut previous = load(ctx)?;
     steps.at("session", false);
-    commands::refuse_setup(&ctx.state, &ctx.root, "up")?;
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     if let Some(session) = previous.as_mut() {
         settle_executions(ctx, session, "up")?;
     }
@@ -2890,7 +2890,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mu
         StackError::new("no_session", "no session for this project").hint("run `stack up`")
     })?;
     settle_executions(ctx, &mut session, "restart")?;
-    commands::refuse_setup(&ctx.state, &ctx.root, "restart")?;
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
@@ -3036,7 +3036,7 @@ pub(crate) fn with_stopped_for(
     if let Some(s) = session.as_mut() {
         settle_executions(ctx, s, "snapshot")?;
     }
-    commands::refuse_setup(&ctx.state, &ctx.root, "snapshot")?;
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     let mut report = ctx.compile_locked(true)?;
     if let Some((up, build)) = &startup {
         if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
