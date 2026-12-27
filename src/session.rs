@@ -2449,8 +2449,7 @@ fn dependents_of(services: &IndexMap<String, Entry<Service>>, names: &[String]) 
 }
 
 /// A prepared replacement swaps all covered databases. Quiesce the entire
-/// launch, including applications which could reconnect to the builder.
-/// Stop every running service before prepared data is built or restored: whether there was one.
+/// launch, including applications which could reconnect to the builder: whether anything ran.
 fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, statuses: &mut Vec<DaemonStatus>) -> Result<bool> {
     let stopping: Vec<_> = statuses.iter().filter(|d| may_run(d)).map(|d| d.name.clone()).collect();
     if stopping.is_empty() {

@@ -1925,6 +1925,25 @@ time.sleep(600)' '''
     assert!(stopped && failed["error"]["code"] == "timed_out" && restart["error"]["code"] == "session_stale");
 }
 
+/// Until `child` has a file named `name` open: with a lock file the test holds, it waits there.
+fn wait_until_open(child: &mut Child, name: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let open = if cfg!(target_os = "linux") {
+            let fds = fs::read_dir(format!("/proc/{}/fd", child.id())).unwrap();
+            fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|at| at.ends_with(name)))
+        } else {
+            let out = Command::new("/usr/sbin/lsof").args(["-nP", "-Fn", "-p", &child.id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().any(|line| line.ends_with(&format!("/{name}")))
+        };
+        if open {
+            return;
+        }
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < until, "never opened {name}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn spawn_waiting_for_the_store(f: &Fixture, at: &Path, args: &[&str]) -> (stack::state::FileLock, Child) {
     let id = f.ok(at, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
     let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
@@ -1934,8 +1953,7 @@ fn spawn_waiting_for_the_store(f: &Fixture, at: &Path, args: &[&str]) -> (stack:
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(waiting.try_wait().unwrap().is_none());
+    wait_until_open(&mut waiting, &format!("{id}.lock"));
     (lock, waiting)
 }
 
@@ -2024,7 +2042,6 @@ fn replacement_changed_after_the_stop(change: impl FnOnce(&Fixture, &Path)) -> V
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!stack::state::pid_alive(pid), "did not reach the stopped replacement");
-    std::thread::sleep(Duration::from_millis(300));
     change(&f, b);
     drop(pause);
     let failed = result(&replacing.wait_with_output().unwrap());
