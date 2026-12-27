@@ -370,7 +370,9 @@ fn one_supervisor_per_directory_and_it_exits_when_its_directory_goes() {
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(sup.state()["supervisor"]["pid"].as_u64().unwrap() as u32, first);
     let a = sup.pid("a").unwrap();
-    fs::remove_dir_all(sup.path()).unwrap();
+    while let Err(e) = fs::remove_dir_all(sup.path()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::DirectoryNotEmpty, "the supervisor writes there until it notices");
+    }
     assert!(gone_soon(first) && gone_soon(a));
 }
 
