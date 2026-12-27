@@ -863,6 +863,71 @@ fn an_unversioned_state_acknowledging_a_change_is_read_as_before_while_it_is_wai
     assert_eq!(state.unwrap().applied, 2);
 }
 
+/// The supervisor of a request takes its lock and starts `web` at the first look, and records both
+/// only 800 ms later: past the time after which one that never started is replaced. `web` is this test
+/// binary, whose environment macOS shows, so that a stop by token would find it.
+#[test]
+fn a_supervisor_slow_to_record_what_it_started_is_waited_for_and_its_service_not_stopped() {
+    let state = tempfile::tempdir().unwrap();
+    let (dir, project) = (state.path().join("supervisors/mine"), state.path().join("mine"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&project).unwrap();
+    let project = project.to_str().unwrap().to_string();
+    let token = format!("slow-{project}");
+    let mut ended = child(false);
+    let old = Proc::observe(ended.id());
+    ended.kill().unwrap();
+    ended.wait().unwrap();
+    write(&dir, &record(&project, &token, old, None, 1));
+    let web = std::rc::Rc::new(RefCell::new(None));
+    let (started, target, carried, mut since) = (web.clone(), dir.clone(), token.clone(), None);
+    let mut held = None;
+    EVIDENCE_SEAM.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move |at| {
+            if at != "apply_poll" {
+                return;
+            }
+            let since = *since.get_or_insert_with(|| {
+                held = crate::state::FileLock::try_acquire(&target.join("lock")).unwrap();
+                let mut web = std::process::Command::new(std::env::current_exe().unwrap());
+                web.args(["procinfo::tests::sleeper", "--exact", "--ignored"]).env(crate::checkout::TOKEN_VAR, &carried).stdout(std::process::Stdio::null());
+                *started.borrow_mut() = Some(web.spawn().unwrap());
+                Instant::now()
+            });
+            if held.is_some() && since.elapsed() >= Duration::from_millis(800) {
+                let service = Proc::observe(started.borrow().as_ref().unwrap().id());
+                let state = record(&project, &carried, service, Proc::observe(std::process::id()), 2).1;
+                replace(&state_path(&target), &serde_json::to_vec(&state).unwrap());
+            }
+        }))
+    });
+    let applied = apply(&dir, |_| {});
+    EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = None);
+    let web = web.borrow_mut().take().unwrap();
+    let runs = procinfo::environ_has(web.id(), crate::checkout::TOKEN_VAR, &token);
+    stop(web);
+    assert_eq!(applied.unwrap().applied, 2);
+    assert_eq!(runs, Some(true), "the service the starting supervisor had started was stopped");
+}
+
+/// What the dead supervisor left ignores its stop signal, so stopping it takes [`STOP_GRACE`], as
+/// long as a supervisor has to answer.
+#[test]
+fn a_supervisor_started_after_a_slow_stop_still_has_its_time_to_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut left = std::process::Command::new("sh").args(["-c", "trap '' TERM; echo; while :; do sleep 1; done"]).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(left.stdout.take().unwrap()), &mut String::new()).unwrap();
+    write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(left.id()), None, 1));
+    let target = state_path(dir.path());
+    let answer = move || {
+        let state = record("/checkouts/mine", "mine-token", None, Proc::observe(std::process::id()), 2).1;
+        replace(&target, &serde_json::to_vec(&state).unwrap());
+    };
+    let applied = at_seam("apply_poll", 2, answer, || apply(dir.path(), |_| {}));
+    assert!(!stop(left), "the service left behind still runs");
+    assert_eq!(applied.unwrap().applied, 2);
+}
+
 #[test]
 fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
     for names in [Some(vec!["web".to_string()]), None] {
