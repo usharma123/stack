@@ -54,13 +54,9 @@ fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
 /// `dir` of a machine-wide tool that only reports it.
 const REPORTED_DIR: &str = "Only echoed as `project`";
 
-/// The one `pattern` the tool schemas use: a fnox secret name.
+/// The one `pattern` the tool schemas use: a fnox secret name, which [`crate::secrets::malformed`]
+/// checks.
 pub(super) const SECRET_NAME_PATTERN: &str = "^[A-Z_][A-Z0-9_]*$";
-
-fn secret_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
 
 /// Arguments of one tool that cannot be given together, as on the command line.
 const CONFLICTS: &[(&str, &str, &str)] = &[
@@ -169,13 +165,7 @@ fn check_value(value: &Value, property: &Value) -> std::result::Result<(), Strin
         other => other.to_string(),
     };
     match kind {
-        "string" => {
-            let s = value.as_str().ok_or_else(|| format!("must be a string, not {}", shown(value)))?;
-            if property["pattern"].as_str() == Some(SECRET_NAME_PATTERN) && !secret_name(s) {
-                return Err(format!("{s:?} is not a secret name (uppercase letters, digits and _, not starting with a digit)"));
-            }
-            Ok(())
-        }
+        "string" => value.as_str().map(drop).ok_or_else(|| format!("must be a string, not {}", shown(value))),
         "boolean" => value.as_bool().map(drop).ok_or_else(|| format!("must be true or false, not {}", shown(value))),
         "integer" => {
             let Some(n) = value.as_i64().or_else(|| value.as_u64().map(|_| i64::MAX)) else {
