@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 
+from cases.lifecycle import ECHO_PY, service
 from cases.common import alive, compiled, kill, said, status, up
 from harness import PG, REDIS, WEB, case, check, wait_until
 
@@ -380,12 +381,36 @@ def _(box):
 
 @case("receipt.never_blocks_a_run")
 def _(box):
-    """Pipes where Stack or Git expects a file neither stop the command from starting nor hold its result for long."""
-    path = project(box, task("good", "echo ran") + task("pipes", "mkdir fresh; mkfifo fresh/.gitignore; echo ran"))
+    """Pipes where Stack or Git expects a file neither stop the command from starting nor hold its result for long, nor does a Git that never ends."""
+    path = project(box, task("good", "echo ran") + task("pipes", "mkdir fresh; mkfifo fresh/.gitignore; echo ran")
+                   + task("manifest", "mv stack.toml old.log; mkfifo stack.toml; echo ran"))
     os.mkfifo(path / ".git/stack-receipt")
+
+    def ran(name, env=None):
+        result = box.stack("run", "--json", "--timeout", "2s", name, cwd=path, timeout=20, env=env)
+        check(said(result)["data"]["stdout"] == "ran\n" and result.wall < 7, f"{name}: {result.wall} {result.brief}")
+        return result.data["receipt"]
+
     for name in ("good", "pipes"):
-        result = box.stack("run", "--json", "--timeout", "2s", name, cwd=path, timeout=20)
-        check(said(result)["data"]["stdout"] == "ran\n", f"{name}: {result.brief}")
+        ran(name)
+    pids = box.root / "pids"
+    for fails in ("exec sleep 60", "exec 1>&-; exec sleep 60", "sleep 60 & exit 0"):
+        found = ran("good", {"PATH": git_that(box, f"echo $$ >>{pids}; {fails}")["PATH"]})
+        check(found["outcome"] is None, f"{fails}: {found}")
+        left = [pid for pid in pids.read_text().split() if alive(int(pid))] + box.processes()
+        check(not left, f"{fails}: Git was left running: {left}")
+    check(ran("manifest")["changed"]["configuration"], "a manifest that is a pipe has changed")
+
+
+@case("receipt.slow_checks_are_not_changes")
+def _(box):
+    """A service whose identity probe takes longer than the rest of a receipt may is still the same service."""
+    probe = "[ -e slow.log ] && sleep 6; curl -s http://127.0.0.1:$A_PORT/"
+    toml = service("a", before="REPLY=$STACK_IDENTITY_A ") + f"[services.a.identity]\ncommand = {json.dumps(probe)}\ntimeout = \"9s\"\n"
+    path = project(box, toml + task("bad", "exit 7", '["a"]'), {"echo.py": ECHO_PY})
+    up(box, path)
+    (path / "slow.log").touch()
+    receipt(said(box.stack("run", "--json", "--timeout", "9s", "bad", cwd=path))["data"], "failed")
 
 
 @case("receipt.hides_granted_secrets")
@@ -409,9 +434,11 @@ open("closed.log", "w").close()
 time.sleep(60)
 """
     web = '[services.web]\nrun = "exec python3 server.py"\nport = "auto"\n'
-    path = project(box, web + task("probe", "touch close.log; while [ ! -e closed.log ]; do sleep 0.01; done; exit 7", '["web"]'), {"server.py": server})
-    up(box, path)
-    receipt(run(box, path, "probe"), "environment_changed", services=["web"])
+    closes = "touch close.log; while [ ! -e closed.log ]; do sleep 0.01; done; "
+    for name, rest, configuration, code in (("only", "exit 7", False, []), ("both", "echo '[env]' >>stack.toml; echo 'A = \"b\"' >>stack.toml", True, ["stack.toml"])):
+        path = project(box, web + task("probe", closes + rest, '["web"]'), {"server.py": server}, name)
+        up(box, path)
+        receipt(run(box, path, "probe"), "environment_changed", ["web"], configuration, code)
 
 
 @case("receipt.sparse_checkout")
@@ -437,6 +464,8 @@ def _(box):
     receipt(run(box, path), "passed")
     receipt(run(box, path, during=lambda: box.git(path / "vendored", "commit", "-q", "--allow-empty", "-m", "next")), "code_changed", code=["vendored"])
     check(receipt(run(box, path), "passed")["tree"] == worktree_id(box, path), "the tree")
+    box.git(path / "vendored", "refs", "migrate", "--ref-format=reftable")
+    receipt(run(box, path, during=lambda: box.git(path / "vendored", "commit", "-q", "--allow-empty", "-m", "last")), "code_changed", code=["vendored"])
 
 
 @case("receipt.git_settings")
@@ -446,8 +475,9 @@ def _(box):
     box.write(path, {"extra.py": "x\n", "spaced/.gitignore": " *\n", "spaced/kept.py": "x\n", "venv/.gitignore": "# made by a tool\n*\n", "venv/lib.py": "x\n"})
     (path / "new.txt").write_bytes(b"a\r\n")
     (path / '"app.py"').write_text("quoted\n")
-    excludes = box.home / "excludes"
+    excludes = box.home / "real-excludes"
     excludes.write_text("extra.py\n")
+    (box.home / "excludes").symlink_to(excludes)
     box.git(path, "config", "core.excludesFile", "~/excludes")
     same = lambda: check(receipt(run(box, path), "passed")["tree"] == worktree_id(box, path), "not the tree Git records")
     same()
@@ -459,21 +489,23 @@ def _(box):
     same()
     box.write(path, {".gitattributes": "*.txt text\n"})
     same()
-    box.git(path, "config", "core.filemode", "false")
     (path / "app.py").chmod(0o755)
+    box.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.filemode", GIT_CONFIG_VALUE_0="false")
     tree = run(box, path)["receipt"]["tree"]
     check(tree in (None, worktree_id(box, path)), "a tree Git would not record")
 
 
 @case("receipt.damaged_listing")
 def _(box):
-    """A stored listing that was cut short is not used."""
-    path = project(box, HELD)
+    """A stored listing that was cut short is not used, wherever the cut is."""
+    path = project(box, HELD, {"a-end": "x\n"})
     time.sleep(0.05)
-    run(box, path)
     stored = path / ".git/stack-receipt"
-    stored.write_bytes(stored.read_bytes().split(b"file ")[0])
-    receipt(run(box, path, during=write(path / "app.py", "x = 2\n")), "code_changed", code=["app.py"])
+    for turn, cut in enumerate((b"file ", b"a-end\0")):
+        run(box, path)
+        whole = stored.read_bytes()
+        stored.write_bytes(whole[:whole.index(cut) + (len(cut) if turn else 0)])
+        receipt(run(box, path, during=write(path / "app.py", f"x = {turn + 5}\n")), "code_changed", code=["app.py"])
 
 
 @case("receipt.large_repository")
