@@ -1715,6 +1715,16 @@ fn seal_link(_path: &Path) -> std::io::Result<()> {
 /// Removes `path` and everything under it, directories their owner cannot write or list included,
 /// following no link (a link at `path` is removed itself). Nothing there is fine.
 pub(crate) fn remove_forcibly(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => remove_dir_forcibly(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`remove_forcibly`] for a directory only: a file or link at `path` is left alone.
+pub(crate) fn remove_dir_forcibly(path: &Path) -> std::io::Result<()> {
     fn grant(path: &Path) {
         if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
@@ -1724,12 +1734,7 @@ pub(crate) fn remove_forcibly(path: &Path) -> std::io::Result<()> {
         }
     }
     grant(path);
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path) } else { Ok(()) }
 }
 
 /// The names of the real directories (not links) in `dir` that `valid` accepts (none if it is

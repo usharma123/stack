@@ -586,6 +586,28 @@ fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
 }
 
 #[test]
+fn clean_up_leaves_what_took_the_place_of_the_staging_directory() {
+    let blob = archive(bundle_dir().path()).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let elsewhere = cache.path().join("elsewhere");
+    fs::write(&elsewhere, "kept").unwrap();
+    for link in [false, true] {
+        let mut staged = std::path::PathBuf::new();
+        let failed = install_with(&blob, &cache.path().join("oci-x"), EXTRACT_LIMITS, |at| {
+            staged = at.to_path_buf();
+            fs::remove_dir_all(at).unwrap();
+            if link { std::os::unix::fs::symlink(&elsewhere, at).unwrap() } else { fs::write(at, "kept").unwrap() }
+            Err(StackError::new("io", "refused"))
+        });
+        assert_eq!(failed.unwrap_err().code, "io");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "kept", "link: {link}");
+        install(&blob, &cache.path().join("oci-x"), EXTRACT_LIMITS).unwrap();
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "kept", "link: {link}");
+        fs::remove_dir_all(cache.path().join("oci-x")).unwrap();
+    }
+}
+
+#[test]
 fn expansion_is_bounded_in_bytes_at_the_exact_limit() {
     let limits = ExtractLimits {
         bytes: 64 * 1024,

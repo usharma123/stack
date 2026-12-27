@@ -20,7 +20,7 @@
 
 use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, is_sha256_hex, list_files, sha256_hex};
-use crate::runtime::store::remove_forcibly;
+use crate::runtime::store::remove_dir_forcibly;
 use crate::state::FileLock;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Compression, GzBuilder};
@@ -1386,6 +1386,7 @@ impl Evidence {
 }
 
 /// A staging directory, removed with everything in it when dropped (under the install lock).
+/// Anything else that took its place is left alone.
 struct Staging(std::path::PathBuf);
 
 impl Staging {
@@ -1393,8 +1394,8 @@ impl Staging {
     /// there under the same prefix are removed.
     fn new(parent: &Path, prefix: &str) -> Result<Self> {
         for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(prefix) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = remove_forcibly(&entry.path());
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = remove_dir_forcibly(&entry.path());
             }
         }
         let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?;
@@ -1404,7 +1405,7 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = remove_forcibly(&self.0);
+        let _ = remove_dir_forcibly(&self.0);
     }
 }
 
