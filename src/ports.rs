@@ -199,32 +199,19 @@ fn paths(state: &Path) -> (PathBuf, PathBuf) {
 /// (a service Stack gave a port the project pins since is moved to another, in whatever order
 /// the services come). With `reassign` (`compile
 /// --reassign-ports`) every service that is not pinned gets a new port: the ports the project
-/// gives up stay excluded while new ones are chosen, as [`reassign`] keeps the old one.
-pub fn assign(state: &Path, project: &Path, requests: &[Request], reassign: bool) -> Result<IndexMap<String, u16>> {
-    assign_outside(state, project, requests, reassign, &ephemeral())
-}
-
-fn assign_outside(
-    state: &Path,
-    project: &Path,
-    requests: &[Request],
-    reassign: bool,
-    ephemeral: &RangeInclusive<u16>,
-) -> Result<IndexMap<String, u16>> {
-    assign_with_transport(state, project, requests, reassign, ephemeral, |_| false)
-}
-
-pub(crate) fn assign_project(
+/// gives up stay excluded while new ones are chosen, as [`reassign`] keeps the old one. `uds`
+/// says which services listen on a Unix socket, which their reservations record.
+pub fn assign(
     state: &Path,
     project: &Path,
     requests: &[Request],
     reassign: bool,
     uds: impl Fn(&str) -> bool,
 ) -> Result<IndexMap<String, u16>> {
-    assign_with_transport(state, project, requests, reassign, &ephemeral(), uds)
+    assign_outside(state, project, requests, reassign, &ephemeral(), uds)
 }
 
-fn assign_with_transport(
+fn assign_outside(
     state: &Path,
     project: &Path,
     requests: &[Request],
@@ -498,7 +485,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let (state, project) = (state.path(), project.path());
         let services = requests(&[("web", None), ("db", None)]);
-        let ports = assign(state, project, &services, false).unwrap();
+        let ports = assign(state, project, &services, false, |_| false).unwrap();
         let names = ["web".to_string()];
         let tokens = crate::identity::assign(state, project, &names).unwrap();
 
@@ -506,14 +493,14 @@ mod tests {
         let _identities = SharedLock::shared(&state.join("identities.lock")).unwrap();
         let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(500)));
         let reversed = requests(&[("db", None), ("web", None)]);
-        let reused = assign(state, project, &reversed, false).unwrap();
+        let reused = assign(state, project, &reversed, false, |_| false).unwrap();
         assert_eq!(reused, ports);
         assert_eq!(reused.keys().map(String::as_str).collect::<Vec<_>>(), ["db", "web"]);
         assert_eq!(crate::identity::assign(state, project, &names).unwrap(), tokens);
 
         let _expired = crate::process::deadline_scope(Some(Instant::now()));
-        assert_eq!(assign(state, project, &services, true).unwrap_err().code, "lock_busy");
-        assert_eq!(assign(state, project, &services[..1], false).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services, true, |_| false).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services[..1], false, |_| false).unwrap_err().code, "lock_busy");
         assert_eq!(crate::identity::assign(state, project, &[]).unwrap_err().code, "lock_busy");
         assert_eq!(lookup(state, project).unwrap(), ports);
         assert_eq!(crate::identity::lookup(state, project).unwrap(), tokens);
@@ -522,7 +509,7 @@ mod tests {
     #[test]
     fn reassign_moves_only_the_named_services_and_never_back_to_the_old_port() {
         let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let ports = assign(state.path(), project.path(), &requests(&[("web", None), ("db", None)]), false).unwrap();
+        let ports = assign(state.path(), project.path(), &requests(&[("web", None), ("db", None)]), false, |_| false).unwrap();
         let moved = reassign(state.path(), project.path(), &["web".to_string(), "missing".to_string()]).unwrap();
         assert_eq!(moved.len(), 1);
         let (service, old, new) = &moved[0];
@@ -536,9 +523,9 @@ mod tests {
     fn compile_reassign_gives_every_assigned_service_a_new_port_and_keeps_pins() {
         let (state, project, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let wanted = requests(&[("web", None), ("db", None), ("pinned", Some(40759))]);
-        let before = assign(state.path(), project.path(), &wanted, false).unwrap();
-        let theirs = assign(state.path(), other.path(), &requests(&[("web", None)]), false).unwrap();
-        let after = assign(state.path(), project.path(), &wanted, true).unwrap();
+        let before = assign(state.path(), project.path(), &wanted, false, |_| false).unwrap();
+        let theirs = assign(state.path(), other.path(), &requests(&[("web", None)]), false, |_| false).unwrap();
+        let after = assign(state.path(), project.path(), &wanted, true, |_| false).unwrap();
         for service in ["web", "db"] {
             assert_ne!(after[service], before[service], "{service} kept its port: {before:?} -> {after:?}");
             assert!(!before.values().any(|p| *p == after[service]), "{service} took a port this checkout gave up: {after:?}");
@@ -552,10 +539,10 @@ mod tests {
     #[test]
     fn a_service_is_never_assigned_the_port_another_service_of_its_checkout_pins() {
         let (scratch, state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let first = assign(scratch.path(), project.path(), &requests(&[("web", None)]), false).unwrap()["web"];
+        let first = assign(scratch.path(), project.path(), &requests(&[("web", None)]), false, |_| false).unwrap()["web"];
         let wanted = requests(&[("web", None), ("db", Some(first))]);
         for reassign in [false, true, false] {
-            let ports = assign(state.path(), project.path(), &wanted, reassign).unwrap_or_else(|e| panic!("reassign {reassign}: {}", e.message));
+            let ports = assign(state.path(), project.path(), &wanted, reassign, |_| false).unwrap_or_else(|e| panic!("reassign {reassign}: {}", e.message));
             assert_eq!(ports["db"], first, "reassign {reassign}");
             assert_ne!(ports["web"], first, "reassign {reassign}");
         }
@@ -576,24 +563,24 @@ mod tests {
                 requests(&all)
             };
             let ctx = format!("pinned first: {pinned_first}");
-            let before = assign(state, project, &requests(&[("web", None), ("db", None)]), false).unwrap();
-            let theirs = assign(state, other.path(), &requests(&[("api", None)]), false).unwrap()["api"];
+            let before = assign(state, project, &requests(&[("web", None), ("db", None)]), false, |_| false).unwrap();
+            let theirs = assign(state, other.path(), &requests(&[("api", None)]), false, |_| false).unwrap()["api"];
             let wanted = ordered(("db", before["web"]), &["web"]);
-            let after = assign(state, project, &wanted, false).unwrap_or_else(|e| panic!("{ctx}: {}: {}", e.code, e.message));
+            let after = assign(state, project, &wanted, false, |_| false).unwrap_or_else(|e| panic!("{ctx}: {}: {}", e.code, e.message));
             assert_eq!(after["db"], before["web"], "{ctx}");
             assert!(![before["web"], theirs].contains(&after["web"]), "{ctx}: {before:?} -> {after:?}");
             assert_eq!(lookup(state, project).unwrap(), after, "{ctx}");
             assert_eq!(lookup(state, other.path()).unwrap()["api"], theirs, "{ctx}");
-            assert_eq!(assign(state, project, &wanted, false).unwrap(), after, "{ctx}");
+            assert_eq!(assign(state, project, &wanted, false, |_| false).unwrap(), after, "{ctx}");
             let registry = std::fs::read(paths(state).0).unwrap();
             let mut conflict = ordered(("db", after["web"]), &["web"]);
             conflict.push(Request { service: "cache".into(), fixed: Some(theirs) });
-            let e = assign(state, project, &conflict, false).unwrap_err();
+            let e = assign(state, project, &conflict, false, |_| false).unwrap_err();
             assert_eq!(e.code, "port_conflict", "{ctx}: {}", e.message);
             assert!(e.message.contains("'api'"), "{ctx}: {}", e.message);
             assert_eq!(std::fs::read(paths(state).0).unwrap(), registry, "{ctx}: a failed compile changed the registry");
             let twice = requests(&[("web", Some(after["db"])), ("db", Some(after["db"]))]);
-            assert_eq!(assign(state, project, &twice, false).unwrap_err().code, "port_conflict", "{ctx}");
+            assert_eq!(assign(state, project, &twice, false, |_| false).unwrap_err().code, "port_conflict", "{ctx}");
             assert_eq!(std::fs::read(paths(state).0).unwrap(), registry, "{ctx}");
         }
     }
@@ -612,7 +599,7 @@ mod tests {
                 .map(|port| Reservation { uds: false, port, project: other.path().to_path_buf(), service: format!("s{port}"), project_at: Default::default() })
                 .collect();
             write_json(&paths(state).0, &Registry { reservations: held }).unwrap();
-            let before = assign_outside(state, project, &requests(&[("web", None), ("db", None)]), false, &ephemeral).unwrap();
+            let before = assign_outside(state, project, &requests(&[("web", None), ("db", None)]), false, &ephemeral, |_| false).unwrap();
             let registry = std::fs::read(paths(state).0).unwrap();
             match reassign_outside(state, project, &services, &ephemeral) {
                 Err(e) if blocked == 17 => {
@@ -634,11 +621,11 @@ mod tests {
     fn ports_come_from_outside_the_ports_outgoing_connections_take() {
         let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ephemeral = RANGE_START..=RANGE_END - 2;
-        let ports = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None)]), false, &ephemeral).unwrap();
+        let ports = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None)]), false, &ephemeral, |_| false).unwrap();
         let mut got: Vec<u16> = ports.values().copied().collect();
         got.sort_unstable();
         assert_eq!(got, [RANGE_END - 1, RANGE_END]);
-        let more = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None), ("c", None)]), false, &ephemeral);
+        let more = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None), ("c", None)]), false, &ephemeral, |_| false);
         assert_eq!(more.unwrap_err().code, "ports_exhausted");
     }
 
@@ -654,10 +641,10 @@ mod tests {
         };
         write_json(&paths(state.path()).0, &old).unwrap();
         let wanted = requests(&[("db", None), ("pinned", Some(40759))]);
-        let ports = assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999)).unwrap();
+        let ports = assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999), |_| false).unwrap();
         assert!((RANGE_START..=RANGE_END).contains(&ports["db"]), "{ports:?}");
         assert_eq!(ports["pinned"], 40759);
-        assert_eq!(assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999)).unwrap(), ports);
+        assert_eq!(assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999), |_| false).unwrap(), ports);
         assert_eq!(lookup(state.path(), project.path()).unwrap(), ports);
     }
 
@@ -793,7 +780,7 @@ mod tests {
                     0..=3 if usable => {
                         let reassign = op == 3;
                         let db_first = step % 2 == 0;
-                        match assign_outside(&state, &roots[c], &wanted(c, pin_on, db_first), reassign, &ephemeral) {
+                        match assign_outside(&state, &roots[c], &wanted(c, pin_on, db_first), reassign, &ephemeral, |_| false) {
                             Ok(ports) => {
                                 for (service, port) in &ports {
                                     if pinned(c, service, pin_on) {
@@ -956,7 +943,7 @@ mod tests {
                         start.wait();
                         let mut last = IndexMap::new();
                         for round in 0..5 {
-                            last = assign(state, root, &requests(&[("web", None), ("db", None)]), round == 2).unwrap();
+                            last = assign(state, root, &requests(&[("web", None), ("db", None)]), round == 2, |_| false).unwrap();
                         }
                         last
                     })

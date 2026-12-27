@@ -467,7 +467,7 @@ impl FixturePorts {
                 Request { service: name.clone(), fixed }
             }).collect();
             requests.extend(blocked.iter().map(|&p| Request { service: format!("blocked/{p}"), fixed: Some(p) }));
-            assign(state, project, &requests, false).unwrap();
+            assign(state, project, &requests, false, |_| false).unwrap();
         }
     }
 }

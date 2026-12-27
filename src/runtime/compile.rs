@@ -209,7 +209,7 @@ fn compile_texts(opts: &Options, native: &Native, preflight: Preflight, manifest
             (true, Some(lock)) => Some(v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?),
             _ => None,
         };
-        let ports = ports::assign_project(&opts.state, &opts.root, &requests, opts.reassign_ports, |name| {
+        let ports = ports::assign(&opts.state, &opts.root, &requests, opts.reassign_ports, |name| {
             stack.services.get(name).is_some_and(|entry| project.security.uds(&entry.value))
         })?;
         let identities = crate::identity::assign(&opts.state, &opts.root, &probed)?;

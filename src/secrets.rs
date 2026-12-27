@@ -98,7 +98,7 @@ fn shown_typo(key: &str) -> &str {
 }
 
 /// `invalid_secret` for names that are not environment variable names, before anything about
-/// the stack is known, as [`validate`] reports them: what MCP checks against a tool's schema
+/// the stack is known, as [`validate_for`] reports them: what MCP checks against a tool's schema
 /// before any planning gives the same error as `--secret` on the CLI.
 pub fn malformed(keys: &[String]) -> Result<()> {
     let bad: Vec<&str> = keys.iter().filter(|k| !valid_name(k)).map(|k| shown_typo(k)).collect();
@@ -109,13 +109,9 @@ pub fn malformed(keys: &[String]) -> Result<()> {
 }
 
 /// Check one grant's names against the stack: format, duplicates, protected variables, and
-/// an exact release if fnox is among the tools. `invalid_secret` lists every problem.
-pub fn validate(keys: &[String], stack: &Composed, origin: Origin<'_>) -> Result<()> {
-    validate_for(keys, stack, origin, Security::default())
-}
-
-/// Reject reserved endpoint names before consulting fnox, whether the
-/// service is running, stopped or has never been started.
+/// an exact release if fnox is among the tools. `invalid_secret` lists every problem. Reserved
+/// endpoint names are rejected before consulting fnox, whether the service is running, stopped
+/// or has never been started.
 pub(crate) fn validate_for(keys: &[String], stack: &Composed, origin: Origin<'_>, security: Security) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -809,22 +805,22 @@ mod tests {
     fn invalid_grants_fail_early_listing_every_problem() {
         let s = stack();
         let keys: Vec<String> = ["DEPLOY_KEY", "bad-name", "DATABASE_URL", "DEPLOY_KEY"].map(String::from).to_vec();
-        let e = validate(&keys, &s, Origin::Task("deploy")).unwrap_err();
+        let e = validate_for(&keys, &s, Origin::Task("deploy"), Security::default()).unwrap_err();
         assert_eq!(e.code, "invalid_secret");
         let reasons: Vec<(&str, &str)> = e.details.iter().map(|d| (d["key"].as_str().unwrap(), d["operation"].as_str().unwrap())).collect();
         assert_eq!(reasons, [("bad-name", "declare"), ("DATABASE_URL", "declare"), ("DEPLOY_KEY", "declare")]);
         assert_eq!(e.details[0]["task"], "deploy");
-        validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap();
+        validate_for(&["DEPLOY_KEY".into()], &s, Origin::Command, Security::default()).unwrap();
     }
 
     #[test]
     fn grants_allow_no_fnox_but_require_a_release_when_it_is_listed() {
         let mut s = stack();
         s.tools.shift_remove("fnox");
-        validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap();
+        validate_for(&["DEPLOY_KEY".into()], &s, Origin::Command, Security::default()).unwrap();
         s.tools.insert("fnox".into(), Entry { value: ToolSpec::new("system"), origin: "project".into() });
-        assert_eq!(validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err().code, "invalid_secret");
-        validate(&[], &s, Origin::Command).unwrap();
+        assert_eq!(validate_for(&["DEPLOY_KEY".into()], &s, Origin::Command, Security::default()).unwrap_err().code, "invalid_secret");
+        validate_for(&[], &s, Origin::Command, Security::default()).unwrap();
         s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, inputs: Vec::new(), secrets: vec!["K".into()] }, origin: "bundle:b".into() });
         let e = validate_declarations(&s, Security::default()).unwrap_err();
         assert!(e.message.ends_with("(bundle:b)"), "{}", e.message);

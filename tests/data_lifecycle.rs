@@ -286,7 +286,7 @@ fn snapshot_fixtures_avoid_reserved_ports_even_before_bind() {
     if let Ok(first) = std::env::var(RESERVED) {
         let first = first.parse::<u16>().unwrap();
         let db = stack::ports::Request { service: "db".into(), fixed: Some(first) };
-        stack::ports::assign(&f.sandbox.state(), &repo, &[db], false).unwrap();
+        stack::ports::assign(&f.sandbox.state(), &repo, &[db], false, |_| false).unwrap();
         let chosen = f.compile(&repo)["ports"]["db"].as_u64().unwrap() as u16;
         assert_ne!(chosen, first);
         assert_eq!(native::FixturePorts::default().hold([chosen]), Err(chosen));

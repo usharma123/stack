@@ -89,7 +89,7 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     let here = crate::checkout::Recorded::of(&root);
     let location = here.location.clone().expect("a temporary directory's mount can be learned");
     crate::identity::assign(&state, &root, &["web".to_string()]).unwrap();
-    ports::assign(&state, &root, &[ports::Request { service: "web".into(), fixed: None }], false).unwrap();
+    ports::assign(&state, &root, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
     let record = |at: &crate::checkout::Recorded| {
         let session = Session {
             id: "s1".into(),
@@ -146,7 +146,7 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     let other = tmp.path().join("other");
     fs::create_dir_all(&other).unwrap();
     crate::identity::assign(&state, &other, &["web".to_string()]).unwrap();
-    ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false).unwrap();
+    ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
     assert_eq!(crate::identity::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(ports::lookup(&state, &root).unwrap().len(), 1);
     let plan = gc_pass::gc_plan(&state, true).unwrap();
@@ -193,7 +193,7 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
         location: Some(crate::checkout::Location { mount_root: root.canonicalize().unwrap(), root: [dev, ino.wrapping_add(1000)], root_born: None, ..location }),
     };
     crate::identity::assign(&state, &root, &["web".to_string()]).unwrap();
-    ports::assign(&state, &root, &[ports::Request { service: "web".into(), fixed: None }], false).unwrap();
+    ports::assign(&state, &root, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
     let record = |at: &crate::checkout::Recorded| {
         let recorded = serde_json::to_value(at).unwrap();
         for (file, list) in [("ports.json", "reservations"), ("identities.json", "tokens")] {
@@ -222,7 +222,7 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
     let other = tmp.path().join("other");
     fs::create_dir_all(&other).unwrap();
     crate::identity::assign(&state, &other, &["web".to_string()]).unwrap();
-    ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false).unwrap();
+    ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
     assert_eq!(ports::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(crate::identity::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(crate::datadirs::entries(&state).unwrap().len(), 1);

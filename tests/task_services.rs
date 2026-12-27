@@ -248,7 +248,7 @@ fn task_fixtures_reserve_unbound_ports_and_report_unrelated_listeners() {
     let db = first.port("db");
     let second = Fixture::checkout(&bundle(), "", Vec::new(), Default::default());
     let request = stack::ports::Request { service: "db".into(), fixed: Some(db) };
-    stack::ports::assign(&second.state(), &second.app(), &[request], false).unwrap();
+    stack::ports::assign(&second.state(), &second.app(), &[request], false, |_| false).unwrap();
     second.compile(&second.app());
     assert_ne!(second.port("db"), db);
 

@@ -236,12 +236,7 @@ pub fn default_cache_dir() -> PathBuf {
 }
 
 /// `stack compile` (or `stack inspect`, when `opts.write` is false) on Stack's own runtime,
-/// with the store in Stack's data directory (see [`crate::runtime::data_dir`]).
-pub fn compile(opts: &Options) -> Result<Report> {
-    compile_in(opts, &crate::runtime::data_dir())
-}
-
-/// [`compile`]; `data` is Stack's data directory (the store's parent).
+/// with the store in `data`, Stack's data directory (see [`crate::runtime::data_dir`]).
 pub fn compile_in(opts: &Options, data: &Path) -> Result<Report> {
     let live = crate::runtime::resolve::Live::default();
     crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: crate::runtime::platform::Host::current(), data: data.to_path_buf() })

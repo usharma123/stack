@@ -52,8 +52,8 @@ pub struct DetectedItem {
 /// another `init` published meanwhile. Any of those is `project_exists`, and is left as it was.
 /// An interrupted write leaves at most a hidden temporary file, never a partial `stack.toml`.
 ///
-/// With `detect`, the tools and preset services the project's own files suggest are added (see
-/// [`detect`]); an explicit tool or service of the same name replaces a detected one.
+/// With `detect`, the tools and preset services the project's own files suggest are added; an
+/// explicit tool or service of the same name replaces a detected one.
 pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) -> Result<InitReport> {
     let path = root.join(PROJECT_FILE);
     let exists = || {
@@ -305,14 +305,6 @@ fn existing_versioned(d: &DetectedItem) -> bool {
     if d.kind == "tool" { d.value != "latest" } else { d.value.contains('@') }
 }
 
-/// The tools and preset services the files at the top of `root` suggest, without running
-/// anything: language version files and manifests, `.mise.toml` and `.tool-versions` pins, the
-/// images of a Compose file, and the URLs of an example `.env`. Each file is read at most
-/// [`READ_LIMIT`] bytes, and only when it is inside `root` (a link out of it is ignored).
-pub fn detect(root: &Path) -> Vec<DetectedItem> {
-    scan(root).items
-}
-
 /// Compare project requirements with resolved pins only on explicit diagnostic commands.
 pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<String> {
     let mut issues = Vec::new();
@@ -323,6 +315,10 @@ pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<Str
     issues
 }
 
+/// The tools and preset services the files at the top of `root` suggest, without running
+/// anything: language version files and manifests, `.mise.toml` and `.tool-versions` pins, the
+/// images of a Compose file, and the URLs of an example `.env`. Each file is read at most
+/// [`READ_LIMIT`] bytes, and only when it is inside `root` (a link out of it is ignored).
 fn scan(root: &Path) -> Found {
     let mut found = Found::default();
     let Some(tree) = Tree::new(root) else { return found };
@@ -553,7 +549,7 @@ mod tests {
 
     /// What detection found, as (kind, name, value, source).
     fn found(dir: &Path) -> Vec<(String, String, String, String)> {
-        detect(dir).into_iter().map(|d| (d.kind.to_string(), d.name, d.value, d.source)).collect()
+        scan(dir).items.into_iter().map(|d| (d.kind.to_string(), d.name, d.value, d.source)).collect()
     }
 
     fn item(kind: &str, name: &str, value: &str, source: &str) -> (String, String, String, String) {

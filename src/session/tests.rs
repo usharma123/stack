@@ -355,7 +355,7 @@ fn a_record_put_back_never_replaces_what_took_its_path() {
 fn recovery_without_a_supervisor_clears_a_record_only_when_no_port_is_reserved() {
     let (_dir, ctx, _) = recovering_with(|_, _| {});
     fs::write(ctx.index_file(), "").unwrap();
-    crate::ports::assign(&ctx.state, &ctx.root, &[crate::ports::Request { service: "db".into(), fixed: None }], false).unwrap();
+    crate::ports::assign(&ctx.state, &ctx.root, &[crate::ports::Request { service: "db".into(), fixed: None }], false, |_| false).unwrap();
     let e = down_purging(&ctx, true, false).unwrap_err();
     assert_eq!(e.code, "state_invalid");
     assert!(e.message.contains("ports are reserved") && e.message.contains("every record was kept"), "{e:?}");
