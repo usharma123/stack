@@ -1325,3 +1325,56 @@ fn forget_unrecorded_removes_only_unrecorded_entries() {
     let (code, down) = fixture.json(&["down"]);
     assert_confirmed(code, &down);
 }
+
+/// `gc` finds a running command by the registry of the directory the session recorded, or of the
+/// checkout as it is identified now: its filesystem got another device number, or kept no creation
+/// time and the checkout was deleted. A later process given the PID of a killed coordinator is not
+/// taken for it.
+#[test]
+fn gc_tells_a_running_command_from_a_reused_pid_whatever_identifies_the_checkout() {
+    for case in ["renumbered", "no birth time", "reused"] {
+        let (reaper, fixture) = (Reaper::default(), Fixture::new());
+        let app = fixture.path("app").canonicalize().unwrap();
+        let owner = reaper.child(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+        fixture.ok(&["up", "--owner-pid", &owner.to_string()]);
+        let index = fixture.path("state/sessions").join(format!("{}.json", stack::state::project_key(&app)));
+        let edit = |change: &dyn Fn(&mut Value)| {
+            let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+            change(&mut session);
+            fs::write(&index, session.to_string()).unwrap();
+            fs::write(app.join(".stack/session.json"), session.to_string()).unwrap();
+        };
+        if case == "renumbered" {
+            edit(&|s| s["project_dir_id"][0] = json!(s["project_dir_id"][0].as_u64().unwrap() + 1));
+        }
+        let pidfile = fixture.path("holder.pid");
+        let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
+        let holder = reaper.pid(pid_in(&pidfile));
+        recorded(&fixture, &app, holder);
+        for pid in [exec, owner] {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            reaper.wait(pid);
+        }
+        if case == "no birth time" {
+            edit(&|s| drop(s.as_object_mut().unwrap().remove("project_dir_created")));
+            let id = stack::checkout::identity_of(stack::session::dir_id(&app).unwrap(), None);
+            let file = registry(&fixture, &app);
+            fs::rename(&file, file.with_file_name(format!("{id}.json"))).unwrap();
+            fs::remove_dir_all(&app).unwrap();
+        }
+        if case == "reused" {
+            end(holder);
+            let me = json!(std::process::id());
+            edit(&|s| {
+                for of in ["active_executions", "coordinators"] {
+                    for (_, of) in s[of].as_object_mut().unwrap() {
+                        *(if of.is_object() { &mut of["pid"] } else { of }) = me.clone();
+                    }
+                }
+            });
+        }
+        let gc = fixture.json_at(&fixture.root, &["gc"]).1;
+        assert_eq!(gc["ok"], true, "{case}: {gc}");
+        assert_eq!(index.exists(), case != "reused", "{case}: {gc}");
+    }
+}

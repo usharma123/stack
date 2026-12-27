@@ -310,13 +310,15 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
             continue;
         }
         let Some(reason) = candidate(&session, &checkout, now) else { continue };
-        session.active_executions.retain(|_, pid| pid_alive(*pid));
+        for token in session.exited() {
+            session.forget_execution(&token);
+        }
         planned.push(GcPlanned {
             session: session.id.clone(),
             action: if checkout.gone().is_some() { "release_if_stopped" } else { "stop" },
             project: session.project.clone(),
             reason,
-            busy: super::command_running(state, &session),
+            busy: super::command_running(state, &session, &checkout),
             services: session
                 .services
                 .iter()

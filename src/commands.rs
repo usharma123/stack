@@ -45,12 +45,12 @@ pub struct Observed {
 }
 
 impl Observed {
-    fn of(p: &Process) -> Self {
+    pub(crate) fn of(p: &Process) -> Self {
         Self { pid: p.pid, started: p.started, boot: procinfo::boot_id() }
     }
 
     /// The process observed, while it is still that process.
-    fn current(&self) -> Option<Process> {
+    pub(crate) fn current(&self) -> Option<Process> {
         if self.boot.is_some() && self.boot != procinfo::boot_id() {
             return None;
         }

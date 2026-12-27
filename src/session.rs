@@ -92,6 +92,10 @@ pub struct Session {
     /// forgets those that have exited.
     #[serde(default)]
     pub active_executions: IndexMap<String, u32>,
+    /// Which process each of them is, by the same token, so that a later process given its PID is
+    /// not taken for it. An execution an older Stack recorded has none and is known by PID alone.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub coordinators: IndexMap<String, commands::Observed>,
     pub started_at: u64,
     /// Written before services start, so a failed or interrupted `up` still records what it may
     /// have launched. Cleared once every service verifies.
@@ -206,6 +210,19 @@ pub struct Lease {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::lease::OwnerIdentity>,
     pub renewed_at: u64,
+}
+
+impl Session {
+    /// The tokens of the recorded executions whose coordinator runs no more.
+    fn exited(&self) -> Vec<String> {
+        let runs = |token: &str, pid: u32| self.coordinators.get(token).map_or_else(|| pid_alive(pid), |c| c.current().is_some());
+        self.active_executions.iter().filter(|(token, pid)| !runs(token, **pid)).map(|(token, _)| token.clone()).collect()
+    }
+
+    fn forget_execution(&mut self, token: &str) {
+        self.active_executions.shift_remove(token);
+        self.coordinators.shift_remove(token);
+    }
 }
 
 impl Lease {
@@ -1646,6 +1663,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 config_digest: digest.clone(),
                 secondary_ports: report.secondary_ports.clone(),
                 active_executions: IndexMap::new(),
+                coordinators: IndexMap::new(),
                 started_at: stamp,
                 launching: true,
                 lease: lease.clone(),
@@ -1735,6 +1753,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         config_digest: digest,
         secondary_ports: report.secondary_ports.clone(),
         active_executions: IndexMap::new(),
+        coordinators: IndexMap::new(),
         started_at: reused.map_or(stamp, |(_, started)| started),
         launching: false,
         lease,
@@ -3886,7 +3905,10 @@ fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
     let session = load(ctx)?;
     let owns_services = !ports::lookup(&ctx.state, &ctx.root)?.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
     let recorded = session.as_ref().and_then(|s| s.provider.clone());
-    let executing: Vec<u32> = session.as_ref().map(|s| s.active_executions.values().copied().collect()).unwrap_or_default();
+    let executing: Vec<u32> = session.as_ref().map(|s| {
+        let exited = s.exited();
+        s.active_executions.iter().filter(|(token, _)| !exited.contains(token)).map(|(_, pid)| *pid).collect()
+    }).unwrap_or_default();
     let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
     let mut report = down_stopping(ctx, session, None, &exempt)?;
     let running = commands::after_down(&ctx.state, &ctx.root, &executing, &exempt);
@@ -4888,8 +4910,11 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         session
             .active_executions
             .insert(token.clone(), std::process::id());
+        if let Some(me) = crate::procinfo::process(std::process::id()) {
+            session.coordinators.insert(token.clone(), commands::Observed::of(&me));
+        }
         if let Err(e) = save_executions(ctx, session) {
-            session.active_executions.shift_remove(&token);
+            session.forget_execution(&token);
             let _ = write_json(&ctx.index_file(), session);
             return Err(e);
         }
@@ -5172,7 +5197,7 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
         save(&ctx, &session)?;
         forget_completions(&consumed);
     }
-    let Some(reason) = gc_pass::candidate(&session, &checkout, now()).filter(|_| !command_running(state, &session)) else {
+    let Some(reason) = gc_pass::candidate(&session, &checkout, now()).filter(|_| !command_running(state, &session, &checkout)) else {
         return Ok(None);
     };
     if checkout.gone().is_some() {
@@ -6179,15 +6204,10 @@ fn is_token(name: &str) -> bool {
 /// An execution seen running before the read stays recorded, and the session busy, until the next
 /// reconcile.
 fn reconcile_executions(state: &Path, root: &Path, session: &mut Session) -> Vec<PathBuf> {
-    let exited: Vec<String> = session
-        .active_executions
-        .iter()
-        .filter(|(_, pid)| !pid_alive(**pid))
-        .map(|(token, _)| token.clone())
-        .collect();
+    let exited = session.exited();
     let consumed = apply_completions(state, root, session);
     for token in &exited {
-        session.active_executions.shift_remove(token);
+        session.forget_execution(token);
     }
     consumed
 }
@@ -6210,7 +6230,7 @@ fn apply_completions(state: &Path, root: &Path, session: &mut Session) -> Vec<Pa
         }
         let recorded = session.active_executions.get(token).copied();
         if completion.session == session.id && recorded == Some(completion.pid) {
-            session.active_executions.shift_remove(token);
+            session.forget_execution(token);
             if let Some(lease) = session.lease.as_mut() {
                 lease.renewed_at = lease.renewed_at.max(completion.completed_at);
             }
@@ -6247,14 +6267,12 @@ fn has_active_executions(session: &Session) -> bool {
 
 /// Whether a command runs in `session`, or may, so that nothing reclaims it: an execution still
 /// recorded (see [`has_active_executions`]), or a command registered for the directory the session
-/// recorded (see [`commands::may_run`]), whatever became of the lease or the Stack process that
-/// started it.
-fn command_running(state: &Path, session: &Session) -> bool {
-    let identity = match (session.project_dir_id, session.project_dir_created) {
-        (Some(id), created @ Some(_)) => Some(crate::checkout::identity_of(id, created)),
-        _ => crate::checkout::identity(&session.project),
-    };
-    has_active_executions(session) || identity.is_some_and(|id| commands::may_run(state, &id))
+/// recorded or, while the checkout is there, for that directory as it is identified now (see
+/// [`commands::may_run`]), whatever became of the lease or the Stack process that started it.
+fn command_running(state: &Path, session: &Session, checkout: &CheckoutState) -> bool {
+    let recorded = session.project_dir_id.map(|id| crate::checkout::identity_of(id, session.project_dir_created));
+    let now = (*checkout == CheckoutState::Present).then(|| crate::checkout::identity(&session.project)).flatten();
+    has_active_executions(session) || recorded.into_iter().chain(now).any(|id| commands::may_run(state, &id))
 }
 
 /// `session_busy` for `operation`, naming each Stack process that is running a command in the
@@ -6537,7 +6555,7 @@ impl ExecutionGuard {
         if session.id != self.session_id {
             return Ok(());
         }
-        session.active_executions.shift_remove(&self.token);
+        session.forget_execution(&self.token);
         if let Some(lease) = session.lease.as_mut() {
             lease.renewed_at = lease.renewed_at.max(completed_at);
         }
