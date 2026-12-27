@@ -974,8 +974,11 @@ confirming the service is not running and no process carrying the checkout's tok
 else is kept, `purge.data[].kept` is true with the reason in `outcome`, and `purge.complete` is
 false; `down` itself still succeeds. That includes something other than the recorded directory
 found in its place (a copy, say). What is kept stays recorded, so the next `down --purge`
-reports it again. Data Stack never recorded, and data of an earlier
-directory at the same path (moved aside by `up` as `.replaced-<time>`), is never removed.
+reports it again. `down --purge` first finishes an interrupted [snapshot
+restore](data.md#snapshots). Old data that restore replaced and Stack cannot remove is also
+listed as kept, with its path in `dir`, but only this once: delete it by hand. Data Stack
+never recorded, and data of an earlier directory at the same path (moved aside by `up` as
+`.replaced-<time>`), is never removed.
 
 ## renew
 

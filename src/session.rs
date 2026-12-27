@@ -3707,10 +3707,11 @@ fn is_zero(n: &usize) -> bool {
 /// What `down --purge` did with this checkout's recorded data, ports and identity tokens.
 #[derive(Debug, Serialize)]
 pub struct PurgeReport {
-    /// Each data directory `up` recorded at this checkout's path, and what became of it.
+    /// Each data directory `up` recorded at this checkout's path, and what became of it; then
+    /// what finishing an interrupted restore left beside one.
     pub data: Vec<PurgedData>,
-    /// Nothing is left of any recorded data directory. When false, `data` says what was kept
-    /// and why.
+    /// Nothing is left of any recorded data directory or interrupted restore. When false,
+    /// `data` says what was kept and why.
     pub complete: bool,
     pub released_ports: Vec<Value>,
     pub released_identities: usize,
@@ -5296,11 +5297,11 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
 /// deleted checkout's (see [`reclaim_data`]: the recorded directory, reached with no link
 /// followed, its marker naming the checkout, the recorded supervisor confirming the service is
 /// not running and no process carrying the token), then release its port reservations and
-/// identity tokens. Data Stack never recorded is not touched.
+/// identity tokens. Data Stack never recorded is not touched. An interrupted restore is finished
+/// first, and what that could not remove is reported as kept.
 fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
-    if crate::snapshot::recover_before_start(ctx, &[])?.is_some() {
-        crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "down --purge")?;
-    }
+    let recovered = crate::snapshot::recover_before_start(ctx, &[])?.unwrap_or_default();
+    crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "down --purge")?;
     let token = crate::checkout::token(&ctx.root);
     let mut data = Vec::new();
     let mut settled = Vec::new();
@@ -5319,6 +5320,11 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
     crate::datadirs::forget(&ctx.state, |e| settled.contains(e))?;
     let kept: Vec<String> = data.iter().filter(|d| d.kept).map(|d| d.service.clone()).collect();
     crate::init_tasks::forget(&ctx.state, &ctx.root, &kept)?;
+    for left in ["kept", "services"].into_iter().filter_map(|k| recovered[k].as_array()).flatten() {
+        let Some(dir) = left["old_data_kept"].as_str().or(left["left_in_place"].as_str()) else { continue };
+        let why = left["why"].as_str().unwrap_or("it is not the copy the interrupted restore made");
+        data.push(PurgedData { service: left["service"].as_str().unwrap_or_default().into(), dir: dir.into(), outcome: format!("data kept in {dir}: {why}; check it and remove it by hand if it is no longer needed"), kept: true });
+    }
     supervisor::forget(&supervisor_dir(ctx));
     let released_ports = ports::release(&ctx.state, &ctx.root)?
         .into_iter()

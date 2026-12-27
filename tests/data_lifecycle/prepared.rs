@@ -191,7 +191,8 @@ cat "$MIGRATIONS""#) + "\n[services.cache]\npreset = 'redis'\nversion = '8'\n";
 }
 
 #[test]
-fn purge_finishes_a_committed_replacement_before_forgetting_the_data() {
+fn purge_finishes_a_committed_replacement_and_reports_old_data_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt;
     let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 3);
     let [miss, hit, source] = &dirs[..] else { unreachable!() };
     for at in [miss, hit] {
@@ -217,8 +218,25 @@ fn purge_finishes_a_committed_replacement_before_forgetting_the_data() {
         drop(pause);
         assert!(committed());
         assert_eq!(f.applied(at), "schema v2\n");
+        let swap = serde_json::from_slice::<Value>(&fs::read(&journal).unwrap()).unwrap()["swaps"][0].take();
+        let old = ["fresh", "aside"].map(|k| PathBuf::from(swap[k].as_str().unwrap())).into_iter().find(|p| p.exists()).unwrap();
+        let readonly = old.join("readonly");
+        if at == miss {
+            fs::create_dir(&readonly).unwrap();
+            fs::write(readonly.join("rows"), "old rows").unwrap();
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+        }
         let down = f.ok(at, &["down", "--purge"]);
-        assert_eq!(down["purge"]["complete"], true, "{down}");
+        assert_eq!(down["purge"]["complete"], at != miss, "{down}");
+        let kept: Vec<&Value> = down["purge"]["data"].as_array().unwrap().iter().filter(|d| d["kept"] == true).collect();
+        if at == miss {
+            assert!(kept.len() == 1 && kept[0]["service"] == swap["service"] && kept[0]["dir"] == json!(old), "{down}");
+            assert!(kept[0]["outcome"].as_str().unwrap().contains(old.to_str().unwrap()), "{down}");
+            assert!(readonly.join("rows").exists());
+            fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            assert!(kept.is_empty() && !old.exists(), "{down}");
+        }
         assert!(!journal.exists() && !f.data_dir(at).exists() && !f.data_of(at, "cache").exists(), "{down}");
         assert_eq!(f.ok(at, &["up"])["init"]["db"]["ran"], json!(["migrate"]));
         assert_eq!(f.applied(at), "schema v2\n");
@@ -1411,6 +1429,11 @@ fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
         fresh
     };
     let delete = |at: &Path| git(&dirs[0], &["worktree", "remove", "--force", at.to_str().unwrap()]);
+    let substitute = |fresh: &Path| {
+        fs::rename(fresh, fresh.with_file_name("moved")).unwrap();
+        fs::create_dir(fresh).unwrap();
+        fs::write(fresh.join("only-copy"), "important").unwrap();
+    };
     let gone = |at: &Path, fresh: &Path| !fresh.exists() && !f.data_dir(at).exists() && !f.journal(at).exists();
 
     let fresh = killed(&dirs[1]);
@@ -1418,6 +1441,12 @@ fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
     assert!(fresh.exists() && f.journal(&dirs[1]).exists(), "a present checkout's restore is its own to finish");
     f.ok(&dirs[1], &["down", "--purge"]);
     assert!(gone(&dirs[1], &fresh));
+
+    let fresh = killed(&dirs[1]);
+    substitute(&fresh);
+    let purge = f.ok(&dirs[1], &["down", "--purge"])["purge"].take();
+    assert!(purge["complete"] == false && purge["data"].as_array().unwrap().iter().any(|d| d["kept"] == true && d["dir"] == json!(fresh)), "{purge}");
+    assert!(fresh.join("only-copy").exists() && !f.data_dir(&dirs[1]).exists() && !f.journal(&dirs[1]).exists());
 
     let fresh = killed(&dirs[2]);
     let mode = |mode| fs::set_permissions(fresh.join("part"), fs::Permissions::from_mode(mode)).unwrap();
@@ -1431,9 +1460,7 @@ fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
     assert!(gone(&dirs[2], &fresh));
 
     let fresh = killed(&dirs[3]);
-    fs::rename(&fresh, fresh.with_file_name("moved")).unwrap();
-    fs::create_dir(&fresh).unwrap();
-    fs::write(fresh.join("only-copy"), "important").unwrap();
+    substitute(&fresh);
     delete(&dirs[3]);
     let left = f.ok(&dirs[0], &["gc"]);
     assert!(left.to_string().contains("left_in_place"), "{left}");

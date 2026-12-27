@@ -1151,8 +1151,8 @@ fn rename(from: &Path, to: &Path) -> std::result::Result<(), String> {
     fs::rename(from, to).map_err(|e| format!("renaming {} to {}: {e}", from.display(), to.display()))
 }
 
-/// Put `swap`'s old data back at its place, whatever step its swap reached, and remove the
-/// copy. `unchanged` when it was never swapped, `rolled_back` when it was swapped back; why
+/// Put `swap`'s old data back at its place, whatever step its swap reached; the copy is left
+/// beside it. `unchanged` when it was never swapped, `rolled_back` when it was swapped back; why
 /// not when neither can be shown, with everything left where it is.
 fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     let (target, fresh, aside) = (dir_at(&swap.target), dir_at(&swap.fresh), dir_at(&swap.aside));
@@ -1169,28 +1169,19 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     };
     let Some(old) = swap.old else {
         return match target {
-            _ if fresh == Some(swap.new) => {
-                discard(&swap.fresh, swap.new)?;
-                Ok("unchanged")
-            }
-            None => Ok("unchanged"),
             Some(t) if t == swap.new && fresh.is_none() => {
                 rename(&swap.target, &swap.fresh)?;
-                discard(&swap.fresh, swap.new)?;
                 Ok("rolled_back")
             }
-            Some(_) => Err(format!("{} is not the restored copy; it is left as it is", swap.target.display())),
+            Some(_) if fresh != Some(swap.new) => Err(format!("{} is not the restored copy; it is left as it is", swap.target.display())),
+            _ => Ok("unchanged"),
         };
     };
-    if target == Some(old) {
-        discard(&swap.fresh, swap.new)?;
+    if target == Some(old) || (fresh == Some(swap.new) && aside != Some(old)) {
         return Ok("unchanged");
     }
     if target.is_none() && aside == Some(old) {
         rename(&swap.aside, &swap.target)?;
-    } else if fresh == Some(swap.new) && aside != Some(old) {
-        discard(&swap.fresh, swap.new)?;
-        return Ok("unchanged");
     } else if target == Some(swap.new) && fresh == Some(old) {
         if !exchange(&swap.fresh, &swap.target).map_err(|e| format!("exchanging {} back: {e}", swap.target.display()))? {
             rename(&swap.target, &swap.aside)?;
@@ -1198,7 +1189,6 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
                 let _ = fs::rename(&swap.aside, &swap.target);
                 return Err(e);
             }
-            discard(&swap.aside, swap.new)?;
         }
     } else if target == Some(swap.new) && aside == Some(old) && fresh.is_none() {
         rename(&swap.target, &swap.fresh)?;
@@ -1212,7 +1202,6 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     if dir_at(&swap.target) != Some(old) {
         return Err(lost());
     }
-    discard(&swap.fresh, swap.new)?;
     Ok("rolled_back")
 }
 
@@ -1267,10 +1256,11 @@ thread_local! {
     static FAIL_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Every service's swap undone: the outcome of each, with what else was found where its copy
-/// was made and is left there (`left_in_place`), and whether all are back as they were.
-fn undo_all(swaps: &[Swap]) -> (Vec<Value>, bool) {
-    let mut whole = true;
+/// Every service's swap undone and its copy removed: the outcome of each, with what else was
+/// found where its copy was made and is left there (`left_in_place`) or the copy that could not
+/// be removed (`restored_copy`) and `why`; and each of those reasons.
+fn undo_all(swaps: &[Swap]) -> (Vec<Value>, Vec<String>) {
+    let mut stuck = Vec::new();
     let mut out = Vec::new();
     for (i, swap) in swaps.iter().enumerate().rev() {
         #[cfg(test)]
@@ -1278,17 +1268,22 @@ fn undo_all(swaps: &[Swap]) -> (Vec<Value>, bool) {
         #[cfg(not(test))]
         let undone = undo(swap);
         let _ = i;
-        out.push(match undone {
-            Ok(outcome) if fs::symlink_metadata(&swap.fresh).is_ok() => json!({ "service": swap.service, "outcome": outcome, "data_dir": swap.dir, "left_in_place": swap.fresh }),
-            Ok(outcome) => json!({ "service": swap.service, "outcome": outcome, "data_dir": swap.dir }),
-            Err(why) => {
-                whole = false;
-                manual_recovery(swap, why)
+        out.push(undone.map_or_else(|why| manual_recovery(swap, why), |outcome| {
+            let mut v = json!({ "service": swap.service, "outcome": outcome, "data_dir": swap.dir });
+            for at in [&swap.fresh, &swap.aside] {
+                if let Err(why) = discard(at, swap.new) {
+                    v["restored_copy"] = json!(at);
+                    v["why"] = json!(why);
+                    stuck.push(why);
+                } else if at == &swap.fresh && fs::symlink_metadata(at).is_ok() {
+                    v["left_in_place"] = json!(at);
+                }
             }
-        });
+            v
+        }));
     }
     out.reverse();
-    (out, whole)
+    (out, stuck)
 }
 
 /// A service whose data Stack leaves where it is for a person to sort out: why, and where its
@@ -1413,13 +1408,16 @@ fn commit(state: &Path, root: &Path, journal: &Journal, how: &[&str]) -> Result<
             kept.push(json!({ "service": swap.service, "old_data_kept": at, "why": e.to_string() }));
         }
     }
-    match fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(incomplete(format!("snapshot '{}' was restored and recorded, but its journal cannot be removed: {e}", journal.snapshot), restored(journal, how), &path))
-        }
-        _ => {}
-    }
+    remove_journal(&path).map_err(|why| incomplete(format!("snapshot '{}' was restored and recorded, but {why}", journal.snapshot), restored(journal, how), &path))?;
     Ok(kept)
+}
+
+/// Remove the journal at `path`, if there is one; why not, when it cannot be.
+fn remove_journal(path: &Path) -> std::result::Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("removing the journal {}: {e}", path.display())),
+        _ => Ok(()),
+    }
 }
 
 /// The journal of an interrupted restore of this checkout, if there is one. One that cannot be
@@ -1440,17 +1438,29 @@ fn read_journal(state: &Path, root: &Path) -> Result<Option<Journal>> {
 /// nothing touched, for any other. The caller holds the project lock, as a running restore does.
 pub fn discard_copies(state: &Path, root: &Path) -> Result<Option<Value>> {
     let nothing_replaced = |j: &Journal| j.phase == "swapping" && j.swaps.iter().all(|s| dir_at(&s.target) == s.old);
-    read_journal(state, root)?.filter(nothing_replaced).map(|j| undo_journal(&j, &journal_path(state, root))).transpose()
+    read_journal(state, root)?.filter(nothing_replaced).map(|j| undo_interrupted(&j, &journal_path(state, root))).transpose()
 }
 
 /// Undo every swap of `journal`, kept at `path`, and remove it: what became of each service.
-/// `restore_incomplete`, with the journal kept, when one cannot be put back or a copy removed.
-fn undo_journal(journal: &Journal, path: &Path) -> Result<Value> {
-    let (services, whole) = undo_all(&journal.swaps);
-    if !whole {
-        return Err(incomplete(format!("an interrupted restore of snapshot '{}' cannot be undone", journal.snapshot), services, path));
+/// `restore_incomplete`, its message beginning with `failed` and the journal kept, when data
+/// cannot be put back, or when it is back and a copy or the journal cannot be removed.
+fn undo_journal(journal: &Journal, path: &Path, failed: String) -> Result<Vec<Value>> {
+    let (services, mut stuck) = undo_all(&journal.swaps);
+    if services.iter().any(|s| s["outcome"] == "manual_recovery") {
+        return Err(incomplete(format!("{failed} and not every service could be put back as it was"), services, path));
     }
-    fs::remove_file(path).map_err(|e| io_error(path.display(), e))?;
+    if stuck.is_empty() {
+        stuck.extend(remove_journal(path).err());
+    }
+    if stuck.is_empty() {
+        return Ok(services);
+    }
+    Err(incomplete(format!("{failed}; every service's data is as it was, but cleaning up failed: {}", stuck.join("; ")), services, path)
+        .hint("fix the permissions of what could not be removed, then run the snapshot command again or `stack up`, which removes it first"))
+}
+
+fn undo_interrupted(journal: &Journal, path: &Path) -> Result<Value> {
+    let services = undo_journal(journal, path, format!("a restore of snapshot '{}' was interrupted", journal.snapshot))?;
     Ok(json!({ "snapshot": journal.snapshot, "interrupted_restore": "rolled_back", "services": services }))
 }
 
@@ -1479,7 +1489,7 @@ pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<
         let kept = commit(state, root, &journal, &[])?;
         return Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "completed", "kept": kept })));
     }
-    undo_journal(&journal, &path).map(Some)
+    undo_interrupted(&journal, &path).map(Some)
 }
 
 /// The services an interrupted restore of this checkout left, for the caller to confirm stopped
@@ -1611,13 +1621,10 @@ fn restore_checked(
 /// Undo every swap of a restore that failed at `failed`: `snapshot_failed` when every service
 /// is back as it was (the journal removed), `restore_incomplete` otherwise (the journal kept).
 fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) -> StackError {
-    let (services, whole) = undo_all(&journal.swaps);
-    if whole {
-        let _ = fs::remove_file(path);
-        return refused_unchanged(cause, services).with_detail(json!({ "failed": failed }));
+    match undo_journal(journal, path, format!("{}; restoring snapshot '{}' failed", cause.message, journal.snapshot)) {
+        Ok(services) => refused_unchanged(cause, services).with_detail(json!({ "failed": failed })),
+        Err(e) => e.with_detail(json!({ "failed": failed, "cause": cause.code })),
     }
-    incomplete(format!("{}; restoring snapshot '{}' failed and not every service could be put back as it was", cause.message, journal.snapshot), services, path)
-        .with_detail(json!({ "failed": failed, "cause": cause.code }))
 }
 
 /// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.

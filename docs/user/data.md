@@ -375,8 +375,9 @@ layouts on your worker before switching.
   restore interrupted while still copying has replaced nothing: its partial copies are removed
   then, by `down --purge`, or by `gc` once the checkout is deleted. Only the directories the
   journal recorded are removed. Anything else at such a path stays and is reported as
-  `left_in_place`. If a copy cannot be removed, the journal stays too (`restore_incomplete`, or
-  data kept by `gc`): make the copy removable, then retry.
+  `left_in_place`. If every service's data is back but a copy or the journal cannot be removed,
+  the journal stays too (`restore_incomplete` with the copy as `restored_copy`, or data kept by
+  `gc`). There is no data to move: fix the permissions of what the error names, then retry.
 - **Saving publishes whole.** `save` builds the snapshot in a staging directory of the store
   and writes its `meta.json` last. `save --force` then exchanges it with the published
   snapshot in one step where the filesystem can (`renameatx_np`/`renameat2`; the step reports
@@ -571,7 +572,7 @@ those regions. If the comparison fails, Stack discards the copy and runs
 | `snapshot_invalid` | Stack cannot read the snapshot's metadata, its format is unsupported, or its manifest or stored data failed verification |
 | `snapshot_unsupported` | A service that is not a postgres or redis preset, or data holding links or special files |
 | `snapshot_failed` | The supervisor reports no data directory, Stack has no record of it for this checkout, it is not the recorded directory or lacks this checkout's marker, or a service has no data yet (run `stack up`); or a restore failed and every service was put back (details list each as `unchanged` or `rolled_back`) |
-| `restore_incomplete` | A restore could not put every service back, could not be recorded, or was interrupted and cannot be undone; details list each service (`manual_recovery` with `old_data`), its services stay stopped, and `up` and `restart` refuse until it is resolved |
+| `restore_incomplete` | A restore could not put every service back, could not be recorded, or was interrupted and cannot be undone, or its copies could not be removed; details list each service (`manual_recovery` with `old_data`), its services stay stopped, and `up` and `restart` refuse until it is resolved |
 | `stop_unconfirmed` | A service could not be confirmed stopped; nothing was copied |
 
 [All docs](../README.md)

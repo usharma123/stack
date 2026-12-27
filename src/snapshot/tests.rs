@@ -638,21 +638,28 @@ fn undoing_a_swap_reads_where_each_directory_is() {
         Swap { service: "db".into(), dir: target.clone(), target: target.clone(), fresh: fresh.clone(), aside: aside.clone(), old: ids.0, new: ids.1 }
     };
     let content = |at: &Path| fs::read_to_string(at.join("file")).ok();
+    let undone = |swap: &Swap| {
+        let (services, stuck) = undo_all(std::slice::from_ref(swap));
+        assert!(stuck.is_empty(), "{stuck:?}");
+        services[0].clone()
+    };
     for (old_at, new_at, outcome) in [(&target, &fresh, "unchanged"), (&aside, &fresh, "rolled_back"), (&fresh, &target, "rolled_back"), (&aside, &target, "rolled_back")] {
         let swap = setup(Some(old_at), Some(new_at));
-        assert_eq!(undo(&swap), Ok(outcome), "old at {old_at:?}, new at {new_at:?}");
+        assert_eq!(undone(&swap)["outcome"], outcome, "old at {old_at:?}, new at {new_at:?}");
         assert_eq!((content(&target), dir_at(&target)), (Some("old".into()), swap.old));
         assert!(!fresh.exists() && !aside.exists());
     }
     for (new_at, outcome) in [(&fresh, "unchanged"), (&target, "rolled_back")] {
         let swap = setup(None, Some(new_at));
-        assert_eq!(undo(&swap), Ok(outcome));
+        assert_eq!(undone(&swap)["outcome"], outcome);
         assert!(!target.exists() && !fresh.exists());
     }
     let swap = setup(Some(&fresh), Some(&aside));
     write(&target.join("file"), "other");
-    let why = undo(&swap).unwrap_err();
-    assert!(why.contains(&format!("left at {}", fresh.display())), "{why}");
+    let lost = undone(&swap);
+    assert_eq!(lost["outcome"], "manual_recovery");
+    assert!(lost["why"].as_str().unwrap().contains(&format!("left at {}", fresh.display())), "{lost}");
+    assert_eq!(content(&aside), Some("new".into()), "nothing is removed while the old data is not back");
     assert_eq!(content(&target), Some("other".into()));
     assert_eq!(content(&fresh), Some("old".into()));
 }
@@ -1940,9 +1947,15 @@ fn a_journal_from_before_the_swaps_puts_the_old_data_back() {
 }
 
 #[test]
-fn a_copy_that_cannot_be_removed_keeps_its_journal_until_it_can() {
+fn a_copy_or_journal_that_cannot_be_removed_is_named_and_retried_with_no_data_to_move() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let only_removal_failed = |e: &StackError, at: &Path| {
+        assert_eq!(e.code, "restore_incomplete", "{e}");
+        assert!(e.message.contains("every service's data is as it was") && e.message.contains(at.to_str().unwrap()), "{e}");
+        let hint = e.hint.as_deref().unwrap();
+        assert!(hint.contains("permissions") && !hint.contains("by hand") && !hint.contains("journal"), "{hint}");
+    };
     for killed in [true, false] {
         let r = Restore::new(&["db", "cache"], true);
         let source = r.snapshot.join("data/db/readonly");
@@ -1952,17 +1965,48 @@ fn a_copy_that_cannot_be_removed_keeps_its_journal_until_it_can() {
             killed_copying(&r);
         } else {
             let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
-            assert_eq!(e.code, "restore_incomplete", "{e}");
+            only_removal_failed(&e, &r.journal().unwrap().swaps[0].fresh);
         }
         mode(&source, 0o755);
+        let fresh = r.journal().unwrap().swaps[0].fresh.clone();
         let refused = recover_before_start(&r.ctx, &[]).unwrap_err();
-        assert_eq!(refused.code, "restore_incomplete", "{refused}");
-        assert_eq!(Restore::outcomes(&refused), pairs(&[("db", "manual_recovery"), ("cache", "unchanged")]));
+        only_removal_failed(&refused, &fresh);
+        assert_eq!(Restore::outcomes(&refused), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+        assert!(refused.details.iter().any(|d| d["services"][0]["restored_copy"] == json!(fresh)), "{:?}", refused.details);
         assert_eq!(r.contents(), ["old-db", "old-cache"]);
-        mode(&r.journal().unwrap().swaps[0].fresh.join("readonly"), 0o755);
+        mode(&fresh.join("readonly"), 0o755);
         recover_before_start(&r.ctx, &[]).unwrap().unwrap();
         assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
     }
+
+    let r = Restore::new(&["db", "cache"], true);
+    inject(None, None, Some(1), false);
+    r.run().unwrap_err();
+    inject(None, None, None, false);
+    let swap = r.journal().unwrap().swaps.remove(0);
+    write(&swap.target.join("readonly/rows"), "rows");
+    mode(&swap.target.join("readonly"), 0o555);
+    datadirs::NO_EXCHANGE.with(|c| c.set(true));
+    let refused = recover_before_start(&r.ctx, &[]).unwrap_err();
+    datadirs::NO_EXCHANGE.with(|c| c.set(false));
+    only_removal_failed(&refused, &swap.aside);
+    assert_eq!(Restore::outcomes(&refused), pairs(&[("db", "rolled_back"), ("cache", "unchanged")]));
+    only_removal_failed(&recover_before_start(&r.ctx, &[]).unwrap_err(), &swap.aside);
+    mode(&swap.aside.join("readonly"), 0o755);
+    recover_before_start(&r.ctx, &[]).unwrap().unwrap();
+    assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+
+    let r = Restore::new(&["db", "cache"], true);
+    let path = journal_path(&r.ctx.state, &r.ctx.root);
+    let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || {
+        mode(path.parent().unwrap(), 0o555);
+        Err(StackError::new("snapshot_failed", "inputs changed"))
+    });
+    mode(path.parent().unwrap(), 0o755);
+    only_removal_failed(&e.unwrap_err(), &path);
+    assert!(r.leftovers().is_empty() && r.contents() == ["old-db", "old-cache"]);
+    recover_before_start(&r.ctx, &[]).unwrap().unwrap();
+    assert!(r.journal().is_none());
 }
 
 #[test]
