@@ -368,6 +368,17 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// Remove `name` from `dir`; nothing being there is no error.
+    fn unlink_if_there(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+            return Ok(());
+        }
+        match io::Error::last_os_error() {
+            e if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            e => Err(e),
+        }
+    }
+
     /// Open the directory `name` in `dir`: `Ok(None)` when nothing is there, an error saying
     /// what is there instead of a directory.
     fn open_dir(dir: &OwnedFd, name: &CStr, shown: &Path) -> std::result::Result<Option<OwnedFd>, String> {
@@ -431,13 +442,15 @@ mod imp {
     }
 
     impl Held {
+        /// The name of `suffix`'s file beside the directory.
+        fn sidecar(&self, suffix: &str) -> io::Result<CString> {
+            cstring(OsStr::from_bytes(&[self.name.as_bytes(), suffix.as_bytes()].concat()))
+        }
+
         /// The contents of `suffix`'s file beside the directory (`<name><suffix>`), read
         /// through the held parent; `None` when unreadable or not a regular file (a link included).
         pub fn beside(&self, suffix: &str) -> Option<Vec<u8>> {
-            let mut name = self.name.as_bytes().to_vec();
-            name.extend_from_slice(suffix.as_bytes());
-            let name = CString::new(name).ok()?;
-            let mut file = crate::supervisor::regular_file(&self.parent, &name, libc::O_RDONLY, false).ok()?;
+            let mut file = crate::supervisor::regular_file(&self.parent, &self.sidecar(suffix).ok()?, libc::O_RDONLY, false).ok()?;
             let mut bytes = Vec::new();
             io::Read::read_to_end(&mut file, &mut bytes).ok()?;
             Some(bytes)
@@ -496,16 +509,7 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             let Some(suffix) = suffix else { return Ok(bytes) };
-            let mut marker = self.name.as_bytes().to_vec();
-            marker.extend_from_slice(suffix.as_bytes());
-            let marker = CString::new(marker).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
-            if unsafe { libc::unlinkat(self.parent.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::NotFound {
-                    return Err(e);
-                }
-            }
-            Ok(bytes)
+            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0).map(|()| bytes)
         }
     }
 
@@ -554,16 +558,7 @@ mod imp {
                 unsafe { libc::renameat(libc::AT_FDCWD, target.as_ptr(), self.parent.as_raw_fd(), self.name.as_ptr()) };
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
             }
-            let mut marker = self.name.as_bytes().to_vec();
-            marker.extend_from_slice(suffix.as_bytes());
-            let marker = CString::new(marker).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
-            if unsafe { libc::unlinkat(self.parent.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::NotFound {
-                    return Err(e);
-                }
-            }
-            Ok(())
+            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0)
         }
     }
 
@@ -1076,13 +1071,7 @@ mod imp {
                 record(&shown, &st)?;
             }
             if mode == Walk::Remove {
-                let flag = if directory { libc::AT_REMOVEDIR } else { 0 };
-                if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e);
-                    }
-                }
+                unlink_if_there(dir, &name, if directory { libc::AT_REMOVEDIR } else { 0 })?;
             }
         }
         Ok(bytes)
