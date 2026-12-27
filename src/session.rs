@@ -1510,13 +1510,9 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     let mut previous = load(ctx)?;
     steps.at("session", false);
     if let Some(session) = previous.as_mut() {
-        settle_executions(ctx, session)?;
+        settle_executions(ctx, session, "up")?;
     }
     let previous = previous;
-    if let Some(session) = previous.as_ref().filter(|s| has_active_executions(s)) {
-        return Err(busy(session, "up"));
-    }
-    require_current(ctx, previous.as_ref())?;
     steps.at("recover_prepared", false);
     recover_preparation(ctx, previous.as_ref())?;
     steps.begin("compile", false);
@@ -2871,11 +2867,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mu
     let mut session = load(ctx)?.ok_or_else(|| {
         StackError::new("no_session", "no session for this project").hint("run `stack up`")
     })?;
-    settle_executions(ctx, &mut session)?;
-    if has_active_executions(&session) {
-        return Err(busy(&session, "restart"));
-    }
-    require_current(ctx, Some(&session))?;
+    settle_executions(ctx, &mut session, "restart")?;
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
@@ -2892,9 +2884,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mu
     }
     let mut names: Vec<String> = Vec::new();
     for name in services {
-        if !report.stack.services.contains_key(name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
         if !names.contains(name) {
             names.push(name.clone());
         }
@@ -3021,12 +3011,8 @@ pub(crate) fn with_stopped_for(
     }
     let mut session = load(ctx)?;
     if let Some(s) = session.as_mut() {
-        settle_executions(ctx, s)?;
-        if has_active_executions(s) {
-            return Err(busy(s, "snapshot"));
-        }
+        settle_executions(ctx, s, "snapshot")?;
     }
-    require_current(ctx, session.as_ref())?;
     let mut report = ctx.compile_locked(true)?;
     if let Some((up, build)) = &startup {
         if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
@@ -3035,9 +3021,7 @@ pub(crate) fn with_stopped_for(
         report.clean_env |= build.clean_env;
     }
     for name in names {
-        if !report.stack.services.contains_key(name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
     }
     refuse_root(&report)?;
     let mut confirm: Vec<String> = names.to_vec();
@@ -4728,9 +4712,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         Require::Only(names) => names.iter().collect(),
     };
     for name in &required {
-        if !report.stack.services.contains_key(*name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
     }
     drop(writing.take());
 
@@ -6157,14 +6139,18 @@ fn forget_completions(consumed: &[PathBuf]) {
 }
 
 /// [`reconcile_executions`] for a decision that may not save otherwise: the record is saved
-/// when a completion applied, then the completions are removed.
-fn settle_executions(ctx: &Ctx, session: &mut Session) -> Result<()> {
+/// when a completion applied, then the completions are removed. `operation` is refused while a
+/// command still runs in the session, and on one from Stack 0.1.23 or earlier.
+fn settle_executions(ctx: &Ctx, session: &mut Session, operation: &str) -> Result<()> {
     let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
     if !consumed.is_empty() {
         save(ctx, session)?;
         forget_completions(&consumed);
     }
-    Ok(())
+    if has_active_executions(session) {
+        return Err(busy(session, operation));
+    }
+    require_current(ctx, Some(session))
 }
 
 /// After [`reconcile_executions`], whose liveness observation this keeps: every execution still
