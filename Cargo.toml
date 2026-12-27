@@ -38,6 +38,7 @@ url = "2"
 zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
+codegen-units = 1
 strip = true
 
 [profile.release.build-override]
