@@ -289,7 +289,7 @@ impl Files {
         around.extend(rules);
         let stamps = self.stamps(&around).into_iter().map(|stamp| if stamp.0 >= began { UNSETTLED } else { stamp });
         next.around = around.iter().cloned().zip(stamps).collect();
-        let link = |mode: u32| mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFLNK);
+        let link = |mode: u32| mode & 0o170000 == 0o120000;
         let links: Vec<Name> = next.around.iter().filter(|(_, stamp)| link(stamp.2)).map(|(name, _)| [name, &b"/"[..]].concat()).collect();
         let stamps = self.stamps(next.files.keys());
         for ((name, file), stamp) in next.files.iter_mut().zip(stamps) {
@@ -427,7 +427,7 @@ impl Files {
     /// The tree's id, after reading the files whose object ids are not known.
     fn tree(&mut self) -> Option<String> {
         let began = moments_ago();
-        let regular = |mode: u32| mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG);
+        let regular = |mode: u32| mode & 0o170000 == 0o100000;
         if self.known.unlike {
             return None;
         }
