@@ -1074,8 +1074,6 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
         ("rust = { version = \"1.93\", mr_boxington = 1 }\nmbx = \"1.22.0\"", "project", "sets option `mr_boxington`"),
         ("rust = { mr_boxington = true }\nmbx = \"1.22.0\"", "project", "must set `version`"),
         ("jq = { version = \"1.7\", nested = { a = 1 } }", "project", "sets option `nested`"),
-        ("\"packslip:example.com/acme/tool\" = { version = \"2\", pubkey = \"keys/tool.pub\" }", "project", "sets option `pubkey`"),
-        ("\"github:jdx/fnox\" = { version = \"1\", identity = \"x\" }", "project", "sets option `identity`"),
         ("jq = { version = \"1.7\", identity = \"x\" }", "project", "sets option `identity`"),
         ("unlisted = { version = \"1\", issuer = \"x\" }", "project", "sets option `issuer`"),
         ("rust = { version = \"1.93\", mr_boxington = true }", "project", "sets option `mr_boxington`"),
@@ -1094,10 +1092,6 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     let root = sb.project(&format!(
         "[tools]\n\"packslip:example.com/acme/tool\" = {{ version = \"2\", pubkey = \"{key}\", identity = \"https://ci.example.com/acme\", issuer = \"https://token.example.com\" }}\n"
     ));
-    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
-    assert_eq!(e.code, "invalid_tool", "{e:?}");
-    assert!(e.message.contains("sets option `"), "{e:?}");
-    let root = sb.project("[tools]\n\"packslip:example.com/acme/tool\" = \"2\"\n");
     let e = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(e.code, "tool_unsupported", "{e:?}");
     assert!(e.message.contains("names the `packslip:` backend"), "{e:?}");

@@ -135,9 +135,9 @@ const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
 
 /// Whether the native runtime can honour the composed request `tools.<name>` (defined by
 /// `origin`), `artifact` saying whether it declares a verified artifact:
-/// - a key other than `version`, such as a 0.1.x option, is `invalid_tool`;
 /// - a backend-qualified name (`npm:`, `aqua:`, `core:`, ...) is `tool_unsupported`;
-/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) is `invalid_tool`;
+/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`), or a key other than `version` such as a
+///   0.1.x option, is `invalid_tool`;
 /// - `system` and `path:<dir>` are accepted for any name;
 /// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
 pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
@@ -149,12 +149,6 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
             crate::runtime::catalog::NAMES.join(", ")
         )
     };
-    if let Some(key) = spec.options.keys().next() {
-        let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
-        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
-            .hint(format!("remove `{key}` from tools.{name}"))
-            .with_detail(detail()));
-    }
     if let Some((backend, _)) = name.split_once(':') {
         return Err(StackError::new("tool_unsupported", format!("tools.{name} ({origin}) names the `{backend}:` backend, which Stack's own runtime does not install"))
             .hint(catalog_hint())
@@ -168,6 +162,12 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
     if let Some(selector) = retired {
         return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = {version:?} uses the `{selector}` selector, which Stack's own runtime does not support"))
             .hint("pin a release (`1.2`, `1.2.3` or `latest`) and run `stack compile`")
+            .with_detail(detail()));
+    }
+    if let Some(key) = spec.options.keys().next() {
+        let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
+        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
+            .hint(format!("remove `{key}` from tools.{name}"))
             .with_detail(detail()));
     }
     if artifact || version == "system" {
@@ -226,12 +226,10 @@ mod tests {
     fn options_of_0_1_still_parse_so_that_they_are_refused_by_name() {
         for (name, option) in [
             ("rust", "mr_boxington = true"),
-            ("core:rust", "mr_boxington = false"),
-            ("packslip:example.com/acme/tool", "pubkey = \"RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\""),
-            ("packslip:example.com/acme/tool", "identity = \"a\""),
-            ("packslip:example.com/acme/tool", "identity_prefix = \"b\""),
-            ("packslip:example.com/acme/tool", "issuer = \"c\""),
+            ("fnox", "pubkey = \"RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\""),
             ("fnox", "identity = \"https://ci/x\""),
+            ("fnox", "identity_prefix = \"b\""),
+            ("fnox", "issuer = \"c\""),
         ] {
             let text = format!("{{ version = \"1.39.0\", {option} }}");
             assert_ne!(parse(name, &text).unwrap(), ToolSpec::new("1.39.0"), "{name} {option}: differs from the plain request");
@@ -282,13 +280,7 @@ mod tests {
             ("rust", "{ version = \"1\", pin = \"x\" }", "pin"),
             ("rust", "{ version = \"1\", mr_boxington = \"yes\" }", "mr_boxington"),
             ("rust", "{ version = \"1\", mr_boxington = { a = 1 } }", "mr_boxington"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", identity = [\"a\"] }", "identity"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", pubkey = \"./keys/tool.pub\" }", "pubkey"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", issuer = \" \" }", "issuer"),
-            ("github:jdx/fnox", "{ version = \"1\", identity = \"a\" }", "identity"),
-            ("aqua:jqlang/jq", "{ version = \"1\", pubkey = \"x\" }", "pubkey"),
             ("fnox", "{ version = \"1\", identity = \"{{ exec(command='touch x') }}\" }", "identity"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", issuer = \"{# c #}\" }", "issuer"),
         ] {
             let e = refusal(name, text, "project");
             assert_eq!(e.code, "invalid_tool", "{name} {text}");
@@ -345,6 +337,10 @@ mod tests {
             let e = ok(name, "1", false).unwrap_err();
             assert_eq!(e.code, "tool_unsupported", "{name}");
             assert!(!e.retryable());
+        }
+        for (name, option) in [("core:rust", "mr_boxington = true"), ("packslip:x.dev/a/b", "pubkey = \"x\""), ("github:jdx/fnox", "identity = [\"a\"]")] {
+            let e = refusal(name, &format!("{{ version = \"1\", {option} }}"), "project");
+            assert_eq!(e.code, "tool_unsupported", "{name}: the backend is refused before its options");
         }
         let e = ok("ruby", "3.4", false).unwrap_err();
         assert_eq!(e.code, "tool_unsupported");
