@@ -515,10 +515,9 @@ fn command_from_args() -> String {
 /// and `-qC down` name a directory, whatever it is called).
 fn subcommand_in(words: &[String]) -> Option<usize> {
     let words = before_separator(words);
-    let names: Vec<String> = Cli::command().get_subcommands().map(|s| s.get_name().to_string()).collect();
     let mut at = 0;
     while let Some(word) = words.get(at).map(String::as_str) {
-        if names.iter().any(|n| n == word) {
+        if Cmd::has_subcommand(word) {
             return Some(at);
         }
         let short_dir = word.len() > 1 && word.starts_with('-') && !word.starts_with("--") && word.ends_with('C') && word[1..word.len() - 1].chars().all(|c| c == 'q');
