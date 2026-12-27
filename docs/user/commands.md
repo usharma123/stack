@@ -1283,7 +1283,8 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 `doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
 project, that it compiles against `stack.lock` without writing anything (a lock that needs
 `stack compile` is said in the `project` check, and an older lock version fails it with
-`lock_outdated`).
+`lock_outdated`). Each failing check has a `hint`, and without `--json`
+the failing ones are listed first.
 
 For tools and presets pinned for this machine, `doctor` compares each installed entry with
 its manifest, including each file's SHA-256. An available release that hasn't been installed

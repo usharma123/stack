@@ -136,7 +136,7 @@ impl Security {
             fields.push("no host probes on this platform".into());
         }
         let detail = format!("{} {}{release}, report only (no Stack containment active), {}", self.platform, self.arch, fields.join(", "));
-        Check { name: "security", ok: true, detail, hint: None, storage: None, security: Some(self) }
+        Check { security: Some(self), ..Check::new("security", true, detail, None) }
     }
 }
 
