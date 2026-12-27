@@ -100,7 +100,8 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
     Ok(EnvReport { env, unset, withheld, skipped, credentials })
 }
 
-fn sh_quote(value: &str) -> String {
+/// `value` as one single-quoted POSIX shell word.
+pub(crate) fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 

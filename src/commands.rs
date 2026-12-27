@@ -28,6 +28,7 @@
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo::{self, Process};
 use crate::state::{write_json_unsynced, FileLock};
+use crate::supervisor::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
@@ -166,10 +167,7 @@ fn update(path: &Path, lock: &Path, change: impl FnOnce(&mut Vec<Entry>)) -> Res
     entries.retain(|e| !matches!(e.state(), State::Over));
     change(&mut entries);
     if entries.is_empty() {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(path.display(), e)),
-            _ => Ok(()),
-        }
+        crate::session::remove_if_exists(path)
     } else {
         write_json_unsynced(path, &entries)
     }
@@ -397,10 +395,6 @@ pub struct RunningCommand {
     /// may be an MCP server) nor another checkout's process.
     #[serde(skip)]
     in_hint: bool,
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn age(p: &Process) -> Option<u64> {

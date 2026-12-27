@@ -24,9 +24,7 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 /// What `ps` checks per service.
 const PS_CHECKS: &str = "liveness only: the recorded pid exists and the port accepts connections. \
@@ -279,7 +277,7 @@ impl Records {
         let mut services: Vec<ServiceRow> = rows
             .into_values()
             .map(|mut row| {
-                row.port_accepting = !row.uds && row.port.is_some_and(accepting);
+                row.port_accepting = !row.uds && row.port.is_some_and(crate::stopping::accepting);
                 row
             })
             .collect();
@@ -513,10 +511,6 @@ fn indexed_sessions(state: &Path) -> Result<(Vec<Session>, IndexMap<PathBuf, Str
         out.push(session);
     }
     Ok((out, unreadable))
-}
-
-fn accepting(port: u16) -> bool {
-    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok()
 }
 
 /// Bytes a directory tree occupies on disk, without following symbolic links. `None` when the
@@ -1127,11 +1121,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             }
         }
         session::save_at(state, &new, session)?;
-        match fs::remove_file(&old_index) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(old_index.display(), e)),
-        }
+        session::remove_if_exists(&old_index)?;
     }
     let (old_completed, new_completed) = (session::completions_dir(state, &old), session::completions_dir(state, &new));
     if old_completed.exists() && !new_completed.exists() {
@@ -1199,7 +1189,7 @@ fn still_running(session: Option<&Session>, own: &[datadirs::Entry], token: Opti
             if let Some(pid) = record.pid.filter(|p| pid_alive(*p)) {
                 reasons.push(format!("{name}: pid {pid} is alive"));
             }
-            if !record.uds && record.port != 0 && accepting(record.port) {
+            if !record.uds && record.port != 0 && crate::stopping::accepting(record.port) {
                 reasons.push(format!("{name}: port {} accepts connections (possibly another program)", record.port));
             }
             if let Some(provider) = &session.provider {

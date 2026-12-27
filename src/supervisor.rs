@@ -1983,7 +1983,8 @@ pub fn main_supervise(dir: &Path) -> i32 {
     }
 }
 
-fn now_ms() -> u64 {
+/// The time now, in Unix milliseconds.
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -3069,7 +3070,7 @@ pub(crate) fn preset_ready(preset: Preset, port: u16, secondary: &Secondary) -> 
 
 /// The `sh -c` command that runs `exe`'s [`HTTP_PROBE`] mode for `port` and `path`.
 fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
-    format!("'{}' {HTTP_PROBE} {port} {path}", exe.to_string_lossy().replace('\'', r"'\''"))
+    format!("{} {HTTP_PROBE} {port} {path}", crate::shell::sh_quote(&exe.to_string_lossy()))
 }
 
 /// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout` with a status below 400 (a

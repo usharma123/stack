@@ -366,10 +366,7 @@ pub fn forget(state: &Path, root: &Path, kept: &[String]) -> Result<()> {
     let mut all: Markers = read_json(&path)?;
     all.services.retain(|service, _| kept.contains(service));
     if all.services.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(crate::error::io_error(path.display(), e)),
-            _ => Ok(()),
-        };
+        return crate::session::remove_if_exists(&path);
     }
     write_json(&path, &all)
 }

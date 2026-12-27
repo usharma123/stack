@@ -12,8 +12,9 @@ use crate::manifest::{Service, Task};
 use crate::ports;
 use crate::runtime::preset::Preset;
 use crate::project::{self, Ctx, Report};
-use crate::supervisor::{self, DaemonStatus, WARM_OUTPUT};
+use crate::supervisor::{self, now_ms, DaemonStatus, WARM_OUTPUT};
 use crate::secrets::{self, Grant};
+use crate::shell::sh_quote;
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
 use crate::lease::LeaseSummary;
@@ -207,7 +208,7 @@ pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> S
         .iter()
         .filter_map(|(name, r)| r.pid.map(|pid| json!({ "service": name, "pid": pid, "alive": pid_alive(pid) })))
         .collect();
-    let records: Vec<String> = records.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))).collect();
+    let records: Vec<String> = records.iter().map(|p| sh_quote(&p.to_string_lossy())).collect();
     StackError::new(
         "session_stale",
         format!("the session of {} was started by an older Stack under a retired supervisor, which this Stack does not control", session.project.display()),
@@ -981,7 +982,7 @@ fn legacy_kept(dir: &Path) -> Option<String> {
 /// (into an empty directory there, never under it); when `expected` resolves into the old
 /// state directory too, it says so instead.
 fn legacy_refusal(code: &'static str, service: &str, old: &Path, expected: &Path, outcome: &str) -> StackError {
-    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let quote = |p: &Path| sh_quote(&p.to_string_lossy());
     let error = StackError::new(
         code,
         format!("{service}: its existing data is in {}, the old provider's state directory, which Stack does not write to, so {outcome}", old.display()),
@@ -1935,6 +1936,7 @@ fn claim_data(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], provider: O
     result.and(recorded).map(|()| moved)
 }
 
+/// Whether `daemon` may be using its port and data: it runs, is starting, or its process lives.
 pub(crate) fn data_in_use(daemon: &DaemonStatus) -> bool {
     matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive)
 }
@@ -2223,7 +2225,7 @@ fn setup_outcome(
     });
     attach_setup_cleanup(&mut detail, out);
     Err(StackError::new("setup_failed", format!("{name}'s setup {how}, so {name} was not started"))
-        .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", shell_quote(setup)))
+        .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", crate::runtime::task::quote(setup)))
         .with_detail(detail))
 }
 
@@ -2246,18 +2248,9 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
         return Ok(false);
     }
     for (name, setup) in wanted {
-        let mut sh = Command::new("sh");
-        sh.args(["-c", setup]).current_dir(&ctx.root);
-        crate::security::base(&mut sh, report.clean_env);
-        omit_declared(&mut sh, &secrets::declared(&report.stack));
-        sh.envs(env);
-        if let Some(port) = report.ports.get(name) {
-            sh.env("PORT", port.to_string());
-        }
         cancelled(names)?;
-        let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, false)
-            .map_err(|(_, why)| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
-        access.apply(&mut sh);
+        let (mut sh, access) =
+            service_shell(ctx, report, env, name, setup, false).map_err(|why| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
         let timeout = crate::process::bounded(SETUP_TIMEOUT);
         if timeout.is_zero() {
             return Err(StackError::new("timed_out", format!("the deadline passed before {name}'s setup")));
@@ -2267,6 +2260,30 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
         setup_outcome(name, setup, names, &out, crate::process::passed_on(), crate::process::expired(), crate::process::cancelled())?;
     }
     Ok(true)
+}
+
+/// `sh -c script` for `name`, in the project with the stack's environment, `$PORT` and the
+/// endpoints the service may use, or with `ready` those its readiness check may. An error says
+/// which of them cannot be used.
+fn service_shell(
+    ctx: &Ctx,
+    report: &Report,
+    env: &IndexMap<String, String>,
+    name: &str,
+    script: &str,
+    ready: bool,
+) -> std::result::Result<(Command, managed::Access), String> {
+    let mut sh = Command::new("sh");
+    sh.args(["-c", script]).current_dir(&ctx.root);
+    crate::security::base(&mut sh, report.clean_env);
+    omit_declared(&mut sh, &secrets::declared(&report.stack));
+    sh.envs(env);
+    if let Some(port) = report.ports.get(name) {
+        sh.env("PORT", port.to_string());
+    }
+    let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, ready).map_err(|(_, why)| why)?;
+    access.apply(&mut sh);
+    Ok((sh, access))
 }
 
 /// `names` grouped by dependency depth among themselves (no dependency on another of `names`
@@ -2532,17 +2549,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
 /// stack's environment and `$PORT`, bounded at 5 seconds and 4 KiB of output. An error is a check
 /// that could not be run or read, and never counts as passing.
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
-    let mut sh = Command::new("sh");
-    sh.args(["-c", command]).current_dir(&ctx.root);
-    crate::security::base(&mut sh, report.clean_env);
-    omit_declared(&mut sh, &secrets::declared(&report.stack));
-    sh.envs(env);
-    if let Some(port) = report.ports.get(name) {
-        sh.env("PORT", port.to_string());
-    }
-    let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, true)
-        .map_err(|(_, why)| std::io::Error::other(why))?;
-    access.apply(&mut sh);
+    let (mut sh, access) = service_shell(ctx, report, env, name, command, true).map_err(std::io::Error::other)?;
     crate::process::capture_filtered(&mut sh, crate::process::bounded(Duration::from_secs(5)), 4096, Some(&access.redactor))
 }
 
@@ -4182,7 +4189,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
 fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16> {
     let mut ports = Vec::new();
     for d in statuses {
-        if !supervised(d) || session.and_then(|s| s.services.get(&d.name)).is_some_and(|r| r.uds) {
+        if !data_in_use(d) || session.and_then(|s| s.services.get(&d.name)).is_some_and(|r| r.uds) {
             continue;
         }
         let recorded = session.and_then(|s| s.services.get(&d.name)).map(|r| r.port).filter(|p| *p != 0);
@@ -4192,10 +4199,6 @@ fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16>
         ports.extend(session.services.values().filter(|s| !s.uds && s.pid.is_some_and(pid_alive)).map(|s| s.port));
     }
     ports
-}
-
-fn supervised(d: &DaemonStatus) -> bool {
-    matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive)
 }
 
 fn conflict(service: &str, port: u16, pinned: bool) -> PortConflict {
@@ -4223,7 +4226,7 @@ fn port_conflicts(report: &Report, statuses: &[DaemonStatus], names: &[String]) 
 fn service_port_conflicts(report: &Report, statuses: &[DaemonStatus], name: &str) -> Vec<PortConflict> {
     let mut conflicts = Vec::new();
     let Some(&port) = report.ports.get(name) else { return conflicts };
-    if statuses.iter().any(|d| d.name == name && d.port == Some(port) && supervised(d)) {
+    if statuses.iter().any(|d| d.name == name && d.port == Some(port) && data_in_use(d)) {
         return conflicts;
     }
     let service = &report.stack.services[name].value;
@@ -5713,15 +5716,6 @@ fn process_recovery(pid: u32, record: &ServiceRecord) -> Recovery {
     }
 }
 
-/// One POSIX shell word for `value`. Words that cannot be misread are left bare for legibility.
-fn shell_quote(value: &str) -> String {
-    let bare = |c: char| c.is_ascii_alphanumeric() || "_-./,:@+".contains(c);
-    if !value.is_empty() && value.chars().all(bare) {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// What a person runs to finish the cleanup GC refused, one service per paragraph.
 fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
     entries
@@ -6164,7 +6158,8 @@ fn save_with(ctx: &Ctx, session: &Session, sync: bool) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
+/// Remove the file at `path`, when there is one.
+pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -6638,12 +6633,6 @@ impl ExecPlan {
         command.args(&self.args).envs(&self.env).current_dir(self.dir.as_deref().unwrap_or(root));
         command
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 pub(crate) fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {

@@ -1015,7 +1015,7 @@ fn shell_quoted_words_reach_a_command_unchanged() {
             continue;
         }
         for value in AWKWARD {
-            let script = format!("printf '%s' {}", shell_quote(value));
+            let script = format!("printf '%s' {}", crate::runtime::task::quote(value));
             let out = Command::new(shell).args(["-c", &script]).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), *value, "{shell}: {script}");
         }
