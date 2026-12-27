@@ -7146,7 +7146,7 @@ fn snapshot(fixture: &Fixture) -> std::collections::BTreeMap<String, Option<Vec<
 
 #[test]
 fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordinary_compile_does_not() {
-    let other = if stack::runtime::platform::current_platform() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
+    let other = if stack::runtime::platform::Host::current().name() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
     let jq = served_jq();
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), std::slice::from_ref(&jq));
     fs::write(fixture.dir.path().join("app/stack.lock"), lock_for(&[jq], other)).unwrap();
@@ -7160,7 +7160,7 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
     let refused = |e: &Value, context: &str| {
         assert_eq!(e["code"], "artifact_unlocked", "{context}: {e}");
         let detail = e["details"].as_array().unwrap().iter().find(|d| d["state"] == "unlisted").unwrap_or_else(|| panic!("{context}: {e}"));
-        assert_eq!(detail["platform"], stack::runtime::platform::current_platform().as_str(), "{context}");
+        assert_eq!(detail["platform"], stack::runtime::platform::Host::current().name().as_str(), "{context}");
         assert_eq!(detail["platforms"], json!([other]), "{context}");
     };
     for args in [
@@ -7202,7 +7202,7 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
 /// was.
 #[test]
 fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pin_checked() {
-    let platform = stack::runtime::platform::current_platform();
+    let platform = stack::runtime::platform::Host::current().name();
     let jq = served_jq();
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), &[jq]);
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms=['current']\nartifacts='required'\n").unwrap();

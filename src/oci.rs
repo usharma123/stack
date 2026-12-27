@@ -1287,11 +1287,11 @@ impl Client {
         serde_json::to_vec(&manifest).expect("manifest serializes")
     }
 
-    fn upload(&self, r: &Reference, blob: &[u8]) -> Result<String> {
+    fn upload(&self, r: &Reference, blob: &[u8]) -> Result<()> {
         let digest = format!("sha256:{}", sha256_hex(blob));
         let head = format!("{}/blobs/{digest}", r.base());
         if self.send("HEAD", &head, None, None).is_ok() {
-            return Ok(digest);
+            return Ok(());
         }
         let start = format!("{}/blobs/uploads/", r.base());
         let resp = self.send(
@@ -1315,7 +1315,7 @@ impl Client {
             None,
             Some((blob, "application/octet-stream")),
         )?;
-        Ok(digest)
+        Ok(())
     }
 }
 

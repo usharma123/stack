@@ -138,7 +138,7 @@ pub(crate) fn discover_native(
             found.skills.push(Skill { status: Status::NoSkill, reason: Some(format!("`{}` names no release, so no skill can be matched to one", v.requested)), ..base(None) });
             continue;
         }
-        let target = if host.undetermined().is_some() { None } else { pin.target(&crate::runtime::compile::host_key(pin, host)) };
+        let target = if host.undetermined() { None } else { pin.target(&crate::runtime::compile::host_key(pin, host)) };
         let key = match target {
             Some(target) => Key::Entry(crate::runtime::store::request_for(pin, target)),
             None => Key::Release(tool.clone(), pin.resolved.clone()),
@@ -163,7 +163,7 @@ pub(crate) fn discover_native(
                 }
                 found.skills.push(Skill { status, reason: Some(why), ..base.clone() });
             };
-            if host.undetermined().is_some() {
+            if host.undetermined() {
                 unsettled(&mut found, Status::Unavailable, "Stack cannot tell which build stack.lock names for this machine (its C library is unknown)".into(), true);
                 break 'entry;
             }

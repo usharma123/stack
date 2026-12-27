@@ -241,12 +241,12 @@ fn oci_endpoints_reject_unexpected_2xx_status_codes() {
     assert!(err.message.contains(": HTTP 206"), "{}", err.message);
 
     seen.lock().unwrap().clear();
-    assert_eq!(client().upload(&reference("x:1"), &layer).unwrap(), layer_digest);
+    client().upload(&reference("x:1"), &layer).unwrap();
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[0], format!("HEAD {blob_path}"));
     assert_eq!(requests[1], "POST /v2/x/blobs/uploads/");
-    assert!(requests[2].starts_with("PUT /v2/x/blobs/uploads/session?digest=sha256"), "{requests:?}");
+    assert_eq!(requests[2], format!("PUT /v2/x/blobs/uploads/session?digest={}", layer_digest.replace(':', "%3A")));
 
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='t'\n").unwrap();

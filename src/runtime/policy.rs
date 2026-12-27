@@ -34,10 +34,6 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub fn from_settings(settings: &crate::manifest::LockSettings) -> Result<Self> {
-        Self::from_settings_on(settings, &Host::current())
-    }
-
     /// `"current"` expands to `host`'s platform name (`linux-x64-musl` on a musl Linux).
     pub fn from_settings_on(settings: &crate::manifest::LockSettings, host: &Host) -> Result<Self> {
         let invalid = |why: String| {
@@ -75,17 +71,14 @@ impl Policy {
     /// Locked operations under `required` refuse a machine `platforms` does not list: stack.lock
     /// commits nothing that says what may be installed or run there. Ordinary compile is not a
     /// locked operation and may lock other platforms from any machine.
-    pub fn check_runtime_platform(&self) -> Result<()> {
-        self.check_host(&Host::current())
-    }
-
+    ///
     /// A machine is listed when a listed platform is, or covers, its name or its Bun build's
     /// key: `linux-x64` lists a musl or non-AVX2 x64 Linux (it covers Bun's variants for them);
     /// `linux-x64-musl` lists a musl x64 Linux and nothing else. Whether each pin has its
     /// entry is coverage, checked separately. A Linux whose C library stack cannot tell is
     /// listed by any platform of its OS and architecture; its coverage is `missing`.
     pub fn check_host(&self, host: &Host) -> Result<()> {
-        let listed = if host.undetermined().is_some() {
+        let listed = if host.undetermined() {
             self.platforms.iter().any(|p| *p == host.base() || p.starts_with(&format!("{}-", host.base())))
         } else {
             [host.name(), host.bun_key()].iter().any(|k| self.platforms.iter().any(|t| t == k || bun_variants(t).iter().any(|v| v == k)))

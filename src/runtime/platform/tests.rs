@@ -2,12 +2,9 @@ use super::*;
 
 #[test]
 fn platform_names_are_canonical_and_validated() {
-    assert_eq!(platform_of("macos", "aarch64"), "macos-arm64");
-    assert_eq!(platform_of("linux", "x86_64"), "linux-x64");
-    assert_eq!(canonical_platform("macos-aarch64"), "macos-arm64");
-    assert_eq!(canonical_platform("linux-x86_64"), "linux-x64");
-    assert_eq!(canonical_platform("linux-x64"), "linux-x64");
-    assert!(valid_platform(&current_platform()), "{}", current_platform());
+    assert_eq!(arch_of("aarch64"), "arm64");
+    assert_eq!(arch_of("x86_64"), "x64");
+    assert_eq!(arch_of("x64"), "x64");
     for ok in ["macos-arm64", "linux-x64-musl", "linux-arm64-musl-baseline", "windows-x64", "linux-riscv64"] {
         assert!(valid_platform(ok), "{ok}");
     }
@@ -60,9 +57,8 @@ fn os_release_values_are_unquoted_as_a_shell_unquotes_them() {
 #[test]
 fn this_machine_is_named_by_its_os_architecture_and_c_library() {
     let host = Host::current();
-    assert_eq!(current_platform(), host.name());
     assert!(valid_platform(&host.name()), "{host:?}");
-    assert_eq!(host.base(), platform_of(std::env::consts::OS, std::env::consts::ARCH));
+    assert_eq!(host.base(), format!("{}-{}", std::env::consts::OS, arch_of(std::env::consts::ARCH)));
     if std::env::consts::OS != "linux" {
         assert_eq!(host.libc, None);
         assert_eq!(host.name(), host.base());

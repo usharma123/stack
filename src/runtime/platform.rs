@@ -7,33 +7,11 @@
 
 use std::path::Path;
 
-/// The platform this process runs on, as every tool but Bun names it:
-/// `<os>-<arch>`, with `-musl` on a musl Linux (`linux-x64-musl`). See [`Host`].
-pub fn current_platform() -> String {
-    Host::current().name()
-}
-
-pub(crate) fn platform_of(os: &str, arch: &str) -> String {
-    format!("{os}-{}", arch_of(arch))
-}
-
 fn arch_of(arch: &str) -> &str {
     match arch {
         "aarch64" => "arm64",
         "x86_64" => "x64",
         other => other,
-    }
-}
-
-/// A platform name in Stack's form. Version 2 locks recorded Rust's names (`macos-aarch64`).
-pub fn canonical_platform(name: &str) -> String {
-    match name.split_once('-') {
-        Some((os, rest)) => {
-            let (arch, suffix) = rest.split_once('-').map_or((rest, None), |(a, s)| (a, Some(s)));
-            let base = platform_of(os, arch);
-            suffix.map_or(base.clone(), |s| format!("{base}-{s}"))
-        }
-        None => name.to_string(),
     }
 }
 
@@ -91,7 +69,7 @@ impl Host {
         format!("{}-{}", self.os, self.arch)
     }
 
-    /// The key every release but Bun's is looked up by here.
+    /// The key every release but Bun's is looked up by here (`linux-x64-musl`).
     pub fn name(&self) -> String {
         match self.libc {
             Some(Libc::Musl) => format!("{}-musl", self.base()),
@@ -99,16 +77,14 @@ impl Host {
         }
     }
 
-    /// Why no key can be named here, if none can.
-    pub(crate) fn undetermined(&self) -> Option<String> {
-        (self.libc == Some(Libc::Undetected)).then(|| {
-            format!("stack cannot tell whether this {} machine uses glibc or musl (no /etc/os-release ID and no ld-linux-* or ld-musl-* loader in /lib or /lib64), so it cannot name the lock entry this machine needs", self.base())
-        })
+    /// Whether no key can be named here: a Linux whose C library cannot be told.
+    pub(crate) fn undetermined(&self) -> bool {
+        self.libc == Some(Libc::Undetected)
     }
 
     /// The key a Bun build is chosen by here: [`Host::base`] plus its variant, `-baseline` on
     /// an x64 CPU without AVX2, `-musl` or `-musl-baseline` on musl. Meaningless where
-    /// [`Host::undetermined`] says why no key can be named.
+    /// [`Host::undetermined`] says no key can be named.
     pub fn bun_key(&self) -> String {
         let musl = self.libc == Some(Libc::Musl);
         let variant = match self.arch.as_str() {

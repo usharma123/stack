@@ -47,7 +47,7 @@ fn current_names_the_simulated_machine_by_its_platform() {
 fn required_policies_list_machines_by_the_keys_they_need() {
     use stack::manifest::LockSettings;
     let policy = |platforms: &[&str]| {
-        Policy::from_settings(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }).unwrap()
+        Policy::from_settings_on(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }, &Host::current()).unwrap()
     };
     let listed = |p: &Policy, machine: &Host| p.check_host(machine).is_ok();
     assert!(listed(&policy(&["linux-x64"]), &alpine(true)));

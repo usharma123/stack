@@ -695,7 +695,7 @@ pub(crate) fn host_key(pin: &Pin, host: &Host) -> String {
 
 /// `lock_outdated` for a machine whose C library cannot be told, naming the keys it could be.
 pub(crate) fn undetermined_host(host: &Host, pins: &[&Pin]) -> Option<StackError> {
-    if pins.is_empty() || host.undetermined().is_none() {
+    if pins.is_empty() || !host.undetermined() {
         return None;
     }
     let candidates: std::collections::BTreeSet<String> = [crate::runtime::platform::Libc::Gnu, crate::runtime::platform::Libc::Musl]
@@ -758,7 +758,7 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &
     let mut not_locked = Vec::new();
     let mut unlocked = Vec::new();
     let mut on_host: Vec<Pin> = Vec::new();
-    let undetermined = host.undetermined().is_some();
+    let undetermined = host.undetermined();
     for (w, step) in wanted.iter().zip(steps) {
         let rows = if w.service.is_some() { &lock.services } else { &lock.tools };
         let pin = match step {
