@@ -175,14 +175,9 @@ fn identity(path: &Path) -> Option<[u64; 2]> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir()).map(|m| [m.dev(), m.ino()])
 }
 
-/// Bind the entry recording `dir` for `checkout` to where `dir` now resolves and which
-/// directory it is, now that it exists: `up` calls this once the service using it verified.
-pub fn bind(state: &Path, dir: &Path, checkout: &str) -> Result<()> {
-    bind_all(state, &[dir], checkout)
-}
-
-/// [`bind`] for several directories of one checkout, with at most one write of the ledger.
-/// Nothing is locked or written when every entry is already bound as found.
+/// Bind the entries recording `dirs` for `checkout` to where each now resolves and which
+/// directory it is, now that it exists, with at most one write of the ledger: `up` calls this once
+/// the services using them verified. Nothing is locked or written when every entry is already bound as found.
 pub fn bind_all(state: &Path, dirs: &[&Path], checkout: &str) -> Result<()> {
     let found: Vec<(&Path, Option<PathBuf>, [u64; 2])> = dirs
         .iter()
@@ -611,13 +606,6 @@ mod imp {
         /// Which directory this is (device, inode).
         pub fn identity(&self) -> [u64; 2] {
             self.identity
-        }
-
-        /// The directory named `name` beside the held one (device, inode), never following a
-        /// link; `None` when nothing, or no directory, is there.
-        pub fn sibling(&self, name: &OsStr) -> Option<[u64; 2]> {
-            let st = stat_at(&self.parent, &cstring(name).ok()?).ok()?;
-            is(&st, libc::S_IFDIR).then(|| id(&st))
         }
 
         /// Whether the held directory is on its parent's mount (no mount point itself), as
@@ -1746,12 +1734,12 @@ pub(crate) mod tests {
         let (location, identity) = locate(&dir);
         assert_eq!((location.as_deref(), identity), (Some(root.path().canonicalize().unwrap().join("later/data").as_path()), None));
         record(state.path(), Entry { location, identity, ..entry("/a", "pg", dir.to_str().unwrap(), "t1") }).unwrap();
-        bind(state.path(), &dir, "t1").unwrap();
+        bind_all(state.path(), &[&dir], "t1").unwrap();
         assert!(entries(state.path()).unwrap()[0].identity.is_none(), "nothing to bind yet");
         std::fs::create_dir_all(&dir).unwrap();
-        bind(state.path(), &dir, "other-checkout").unwrap();
+        bind_all(state.path(), &[&dir], "other-checkout").unwrap();
         assert!(entries(state.path()).unwrap()[0].identity.is_none(), "another checkout's");
-        bind(state.path(), &dir, "t1").unwrap();
+        bind_all(state.path(), &[&dir], "t1").unwrap();
         assert_eq!(entries(state.path()).unwrap()[0].identity, locate(&dir).1);
         assert!(locate(&dir).1.is_some());
     }

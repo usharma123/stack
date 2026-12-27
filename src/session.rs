@@ -2016,7 +2016,7 @@ pub(crate) fn marker_owner(bytes: &[u8]) -> Option<String> {
 
 /// Bind the data directories of verified services, which a first start may only now have
 /// created, to where they resolve and which directories they are (see
-/// [`crate::datadirs::bind`]), when their markers name this checkout. Best effort: data whose
+/// [`crate::datadirs::bind_all`]), when their markers name this checkout. Best effort: data whose
 /// directory was never bound is kept by `gc`, never removed.
 fn bind_data(ctx: &Ctx, checks: &[Check]) {
     let Some(token) = crate::checkout::token(&ctx.root) else { return };

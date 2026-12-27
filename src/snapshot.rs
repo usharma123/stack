@@ -1917,14 +1917,6 @@ pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<See
     Ok(Seed { _store, generation, image })
 }
 
-/// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
-/// snapshotted service whose data directory does not exist yet. A service that already has data
-/// keeps it (reported as skipped). With the result, a warning for each service that needed a plain
-/// copy.
-pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
-    restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?, None)
-}
-
 /// Named seeds may only fill missing directories. Prepared startup may
 /// replace a stale set and must revalidate the key after copying.
 pub(crate) struct PreparedRestore {
@@ -1932,6 +1924,10 @@ pub(crate) struct PreparedRestore {
     pub(crate) clean_env: bool,
 }
 
+/// Under `up`'s project lock and before the first start: restore each snapshotted service of
+/// `seed` whose data directory does not exist yet. A service that already has data keeps it
+/// (reported as skipped) unless `mode` replaces it. With the result, a warning for each service
+/// that needed a plain copy.
 pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mode: Option<PreparedRestore>) -> Result<(Value, Vec<String>)> {
     let replace = mode.as_ref().is_some_and(|m| m.replace);
     restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, || {
