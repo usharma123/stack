@@ -167,10 +167,12 @@ pub fn locate(dir: &Path) -> (Option<PathBuf>, Option<[u64; 2]>) {
         }
     };
     let location = rest.iter().rev().fold(resolved, |path, name| path.join(name));
-    (Some(location.clone()), identity(&location))
+    (Some(location.clone()), dir_at(&location))
 }
 
-fn identity(path: &Path) -> Option<[u64; 2]> {
+/// The directory at `path` (device, inode), not following a link; `None` when nothing, or no
+/// directory, is there.
+pub(crate) fn dir_at(path: &Path) -> Option<[u64; 2]> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir()).map(|m| [m.dev(), m.ino()])
 }
@@ -545,11 +547,7 @@ mod imp {
             if unsafe { libc::renameat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_FDCWD, target.as_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let moved = std::fs::symlink_metadata(to).ok().map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                [m.dev(), m.ino()]
-            });
-            if moved != Some(self.identity) {
+            if super::dir_at(to) != Some(self.identity) {
                 unsafe { libc::renameat(libc::AT_FDCWD, target.as_ptr(), self.parent.as_raw_fd(), self.name.as_ptr()) };
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
             }

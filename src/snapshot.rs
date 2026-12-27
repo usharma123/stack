@@ -22,7 +22,7 @@
 
 use crate::error::{io_error, shown_archive_display, shown_archive_text, Result, StackError};
 use crate::hash::sha256_hex;
-use crate::datadirs::{self, Found};
+use crate::datadirs::{self, dir_at, Found};
 use crate::init_tasks::{self, DirIdentity, InitState, Marker};
 use crate::project::Report;
 use crate::supervisor::DaemonStatus;
@@ -1125,13 +1125,6 @@ struct Journal {
 
 fn journal_path(state: &Path, root: &Path) -> PathBuf {
     state.join("init").join(format!("{}.restore.json", crate::state::project_key(root)))
-}
-
-/// The directory at `path` (device, inode), not following a link; `None` when nothing, or no
-/// directory, is there.
-fn dir_at(path: &Path) -> Option<[u64; 2]> {
-    use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path).ok().filter(|m| m.is_dir()).map(|m| [m.dev(), m.ino()])
 }
 
 /// Remove the directory at `path` if it is `identity`: a copy this restore made, never
