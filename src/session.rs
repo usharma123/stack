@@ -4052,7 +4052,8 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
                 }
                 found
             };
-            let survivors = stop_strays(&strays, &others, Some(&rescan));
+            let found = !strays.is_empty() || !others.is_empty();
+            let survivors = if found { stop_strays(&strays, &others, Some(&rescan)) } else { Vec::new() };
             if !survivors.is_empty() {
                 return Err(crate::stopping::unconfirmed(survivors));
             }
