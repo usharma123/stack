@@ -1336,16 +1336,12 @@ fn identity_label(identity: Option<session::Identity>) -> &'static str {
 
 fn report(as_json: bool, r: &Report) -> ExitCode {
     emit(as_json, r, || {
+        let short = |pin: &String| pin.chars().take(19).collect::<String>();
         for b in &r.bundles {
-            let pin = b
-                .commit
-                .as_deref()
-                .or(b.digest.as_deref())
-                .map(|c| &c[..19.min(c.len())])
-                .unwrap_or("local");
+            let pin = b.commit.as_ref().or(b.digest.as_ref()).map_or("local".into(), short);
             outln!("bundle {} @ {pin}  ({})", b.name, b.source);
             if let Some(from) = &b.moved_from {
-                outln!("  moved from {}", &from[..19.min(from.len())]);
+                outln!("  moved from {}", short(from));
             }
         }
         let s = &r.stack;

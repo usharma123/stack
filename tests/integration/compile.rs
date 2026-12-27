@@ -307,6 +307,26 @@ fn updating_a_bundle_from_a_hook_cannot_fetch_into_the_callers_repository() {
 }
 
 #[test]
+fn updating_a_lock_shows_any_recorded_commit_as_text() {
+    let sb = Sandbox::new();
+    let repo = sb.bundle("pybase", BARE);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let root = sb.project(&use_git(&repo, "v1"));
+    sb.compile(&root, Mode::UseLock).unwrap();
+    let lock = fs::read_to_string(root.join("stack.lock")).unwrap();
+    fs::write(root.join("stack.lock"), lock.replace(&head, "123456789012345678\u{e9}\\u001b[31mMARK")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stack"))
+        .arg("-C").arg(&root).args(["compile", "--update"])
+        .env("STACK_CACHE_DIR", sb.path("cache"))
+        .env("STACK_STATE_DIR", sb.path("state"))
+        .env("STACK_DATA_DIR", sb.path("data"))
+        .output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && !stderr.contains('\u{1b}'), "{stdout}{stderr:?}");
+    assert!(stdout.contains(&format!("@ {} ", &head[..19])) && stdout.contains("  moved from 123456789012345678\u{e9}\n"), "{stdout}");
+}
+
+#[test]
 fn compiles_git_bundle_with_services_files_and_pinned_commit() {
     let sb = Sandbox::new();
     let repo = sb.bundle("pybase", PYBASE);
