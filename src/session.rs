@@ -5240,6 +5240,7 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
+        let _ = crate::snapshot::discard_copies(state, &entry.project);
         let (outcome, left) = reclaim_data(&entry, (!remove_data).then_some("`stack gc --reclaim-data` removes it"));
         if left != Left::Kept {
             settled.push(entry.clone());

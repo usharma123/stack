@@ -1844,6 +1844,49 @@ fn packed_restore_never_installs_or_deletes_a_substituted_copy() {
     }
 }
 
+/// The kernel's answers, until something is asked while a copy named `.db.stack-restore-` exists.
+struct DiesCopying(PathBuf);
+
+impl datadirs::imp_boundary::Boundary for DiesCopying {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+        datadirs::imp_boundary::Kernel.mount(dir, st)
+    }
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+        let copying = fs::read_dir(&self.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-"));
+        assert!(!copying, "killed while copying (test)");
+        datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)
+    }
+}
+
+#[test]
+fn a_restore_killed_while_copying_is_journaled_and_its_copies_are_removed() {
+    for existing in [true, false] {
+        let r = Restore::new(&["db", "cache"], existing);
+        fs::create_dir_all(&r.ctx.data).unwrap();
+        let before = (r.contents(), r.identities());
+        {
+            let _boundary = Boundary::set(DiesCopying(r.ctx.data.clone()));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run())).unwrap_err();
+        }
+        assert!(!r.leftovers().is_empty());
+        assert_eq!(r.journal().unwrap().phase, "copying");
+        assert_eq!(refuse_pending(&r.ctx.state, &r.ctx.root, "restart").unwrap_err().code, "restore_incomplete");
+        let recovered = recover_restore(&r.ctx.state, &r.ctx.root, &r.names).unwrap().unwrap();
+        assert_eq!(recovered["interrupted_restore"], "rolled_back", "{recovered}");
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+        assert_eq!((r.contents(), r.identities()), before);
+        r.run().unwrap();
+        assert_eq!(r.contents(), ["new-db", "new-cache"]);
+        assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none());
+    }
+    let r = Restore::new(&["db"], true);
+    inject(None, None, Some(0), false);
+    r.run().unwrap_err();
+    inject(None, None, None, false);
+    assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none(), "a restore that began to swap is not only copies");
+    assert!(r.journal().is_some() && !r.leftovers().is_empty());
+}
+
 #[test]
 fn packed_save_refuses_setid_files() {
     use std::os::unix::fs::PermissionsExt;

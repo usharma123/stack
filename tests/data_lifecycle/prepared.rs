@@ -1393,6 +1393,33 @@ fn gc_removes_a_deleted_checkouts_failed_stage_after_stopping_its_database() {
 }
 
 #[test]
+fn purge_and_gc_remove_the_copies_of_a_restore_killed_while_copying() {
+    let (f, dirs) = worktrees(PROJECT, 3);
+    for at in &dirs[1..] {
+        f.ok(at, &["up"]);
+        f.ok(at, &["down"]);
+        let target = f.data_dir(at).canonicalize().unwrap();
+        let fresh = target.with_file_name(".db.stack-restore-99-1");
+        fs::create_dir(&fresh).unwrap();
+        fs::write(fresh.join("applied"), "partial").unwrap();
+        let journal = json!({
+            "snapshot": "x", "phase": "copying", "token": "t", "markers": {},
+            "swaps": [{ "service": "db", "dir": f.data_dir(at), "target": target, "fresh": fresh, "aside": target.with_file_name(".db.stack-old-99-1"), "old": ino(&target), "new": [0, 0] }],
+        });
+        fs::write(f.journal(at), journal.to_string()).unwrap();
+        f.ok(&dirs[0], &["gc", "--reclaim-data"]);
+        assert!(fresh.exists() && f.journal(at).exists(), "a present checkout's restore is its own to finish");
+        if at == &dirs[1] {
+            f.ok(at, &["down", "--purge"]);
+        } else {
+            git(&dirs[0], &["worktree", "remove", "--force", at.to_str().unwrap()]);
+            f.ok(&dirs[0], &["gc", "--reclaim-data"]);
+        }
+        assert!(!fresh.exists() && !target.exists() && !f.journal(at).exists());
+    }
+}
+
+#[test]
 fn a_build_cannot_require_an_application_before_the_copy() {
     let app = "\n[services.app]\nrun='exit 1'\n";
     for project in [

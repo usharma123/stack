@@ -1103,7 +1103,8 @@ struct Swap {
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     snapshot: String,
-    /// `swapping` until every copy is in place, then `committed`.
+    /// `copying` until every copy is complete (`new` and `markers` are not known yet), `swapping`
+    /// until every copy is in place, then `committed`.
     phase: String,
     token: String,
     swaps: Vec<Swap>,
@@ -1415,11 +1416,26 @@ fn read_journal(state: &Path, root: &Path) -> Result<Option<Journal>> {
     }
 }
 
+/// Remove the copies, whole or partial, and the journal of a restore of `root` that was
+/// interrupted before it replaced anything: what it reports, `None` when there is none. The caller
+/// holds the project lock, as a running restore does; no service ever ran on such a copy.
+pub fn discard_copies(state: &Path, root: &Path) -> Result<Option<Value>> {
+    let Some(journal) = read_journal(state, root)?.filter(|j| j.phase == "copying") else { return Ok(None) };
+    journal.swaps.iter().for_each(|s| remove_tree(&s.fresh));
+    let path = journal_path(state, root);
+    fs::remove_file(&path).map_err(|e| io_error(path.display(), e))?;
+    let services: Vec<Value> = journal.swaps.iter().map(|s| json!({ "service": s.service, "outcome": "unchanged", "data_dir": s.dir })).collect();
+    Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "rolled_back", "services": services })))
+}
+
 /// Finish a restore of this checkout that was interrupted: undone when it had not committed,
 /// recorded when it had. `None` when there is none. The caller holds the project lock and has
 /// confirmed `stopped` stopped, which must cover every service the journal names ([`journaled`]
 /// names them); otherwise nothing is touched.
 pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<Option<Value>> {
+    if let Some(discarded) = discard_copies(state, root)? {
+        return Ok(Some(discarded));
+    }
     let path = journal_path(state, root);
     let Some(journal) = read_journal(state, root)? else { return Ok(None) };
     let unconfirmed: Vec<&str> = journal.swaps.iter().map(|s| s.service.as_str()).filter(|s| !stopped.iter().any(|n| n == s)).collect();
@@ -1503,48 +1519,58 @@ fn restore_checked(
     }) {
         return Err(refused_unchanged(e, untouched()));
     }
-    let mut swaps: Vec<Swap> = Vec::new();
+    let swaps = plan
+        .iter()
+        .map(|(service, _, data)| {
+            let parent = data.location.parent().expect("checked absolute with a parent");
+            let label = data.location.file_name().unwrap_or_default().to_string_lossy();
+            let beside = |suffix: &str| unique(parent, &format!(".{label}.{suffix}"));
+            let old = data.held.as_ref().map(datadirs::Held::identity);
+            Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh: beside("stack-restore"), aside: beside("stack-old"), old, new: [0, 0] }
+        })
+        .collect();
+    let mut journal = Journal { snapshot: name.to_string(), phase: "copying".into(), token, swaps, markers: IndexMap::new() };
+    let abandon = |journal: &Journal, e: StackError| {
+        journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));
+        let _ = fs::remove_file(&path);
+        refused_unchanged(e, untouched())
+    };
+    write_json(&path, &journal).map_err(|e| abandon(&journal, e))?;
     let mut copies = Vec::new();
-    for (service, _, data) in plan {
-        let parent = data.location.parent().expect("checked absolute with a parent");
-        let label = data.location.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let fresh = unique(parent, &format!(".{label}.stack-restore"));
+    for swap in &mut journal.swaps {
+        let (service, fresh) = (&swap.service, &swap.fresh);
+        let parent = fresh.parent().expect("beside the data directory");
         let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| match image {
-            Some(image) => image.restore(service, &fresh),
+            Some(image) => image.restore(service, fresh),
             None => {
-                let how = copy_one_mount(Tree::Stored(snapshot, service), &fresh)?;
-                dir_at(&fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display())))
+                let how = copy_one_mount(Tree::Stored(snapshot, service), fresh)?;
+                dir_at(fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display())))
             }
         });
-        let (how, new) = match copied {
-            Ok(v) => v,
-            Err(e) => {
-                if image.is_none() { remove_tree(&fresh); }
-                swaps.iter().for_each(|s| discard(&s.fresh, s.new));
-                return Err(refused_unchanged(e, untouched()));
+        match copied {
+            Ok((how, new)) => {
+                swap.new = new;
+                copies.push(how);
             }
-        };
-        let old = data.held.as_ref().map(datadirs::Held::identity);
-        swaps.push(Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh, aside: unique(parent, &format!(".{label}.stack-old")), old, new });
-        copies.push(how);
+            Err(e) => {
+                if image.is_none() { remove_tree(fresh); }
+                return Err(abandon(&journal, e));
+            }
+        }
     }
-    if let Err(e) = all_replaceable(plan).and_then(|()| swaps.iter().try_for_each(check_copy)).and_then(|()| before_swap()) {
-        swaps.iter().for_each(|s| discard(&s.fresh, s.new));
-        return Err(refused_unchanged(e, untouched()));
+    if let Err(e) = all_replaceable(plan).and_then(|()| journal.swaps.iter().try_for_each(check_copy)).and_then(|()| before_swap()) {
+        return Err(abandon(&journal, e));
     }
-    let markers = plan
+    journal.markers = plan
         .iter()
-        .zip(&swaps)
+        .zip(&journal.swaps)
         .map(|((service, snap, data), swap)| {
             let dir = DirIdentity { location: data.location.clone(), identity: swap.new, created: crate::session::dir_created(&swap.fresh) };
             (service.clone(), restored_marker(name, snap, dir))
         })
         .collect();
-    let mut journal = Journal { snapshot: name.to_string(), phase: "swapping".into(), token, swaps, markers };
-    if let Err(e) = write_json(&path, &journal) {
-        journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));
-        return Err(unchanged(e, untouched()));
-    }
+    journal.phase = "swapping".into();
+    write_json(&path, &journal).map_err(|e| abandon(&journal, e))?;
     let mut how = Vec::new();
     for (i, (swap, (_, _, data))) in journal.swaps.iter().zip(plan).enumerate() {
         let _ = i;

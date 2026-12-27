@@ -329,7 +329,7 @@ layouts on your worker before switching.
   existing data directory is checked to be no mount point itself and to hold no mount; one
   that does is refused with `snapshot_unsupported`, every service unchanged, with no copy and no
   journal left (unmount it, then retry). They are checked again once every copy is made and
-  before the journal, as held and by name; found then, the copies are removed (as far as they
+  before any swap, as held and by name; found then, the copies are removed (as far as they
   can be), nothing is replaced and every service is unchanged. A mount there (at the data directory itself, or
   inside it) is `snapshot_unsupported`; a data directory replaced, or covered by another
   directory mounted over it, since it was checked is `snapshot_failed` ("replaced since it was
@@ -341,9 +341,10 @@ layouts on your worker before switching.
   service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes
   the copies: nothing changed). A journal (`$STACK_STATE_DIR/init/<checkout>.restore.json`)
-  then records each swap, and each data directory, held open and checked as `up` recorded it
-  and on its parent's mount, is exchanged with its copy in one step
-  (`renameatx_np`/`renameat2`; two renames where the filesystem has no exchange). The old data
+  names the copies before they are made and then records each swap, and each data directory,
+  held open and checked as `up` recorded it and on its parent's mount, is exchanged with its
+  copy in one step (`renameatx_np`/`renameat2`; two renames where the filesystem has no
+  exchange). The old data
   is kept until every service's copy is in place; only then, once the checkout is shown to be
   the one that restored and each copy and record to be as the restore left them, are the init
   markers written (in one write), the record bound to the new directories and the old data
@@ -367,7 +368,9 @@ layouts on your worker before switching.
   after, provided every service its journal names is confirmed stopped, whichever services
   the command named: `snapshot save` and `restore` stop those too, and a journaled service
   `stack.toml` no longer defines must already be shown not to run (`stop_unconfirmed`
-  otherwise). `restart` refuses with `restore_incomplete` while such a journal exists.
+  otherwise). `restart` refuses with `restore_incomplete` while such a journal exists. A
+  restore interrupted while still copying has replaced nothing: its partial copies are removed
+  then, by `down --purge`, or by `gc` once the checkout is deleted.
 - **Saving publishes whole.** `save` builds the snapshot in a staging directory of the store
   and writes its `meta.json` last. `save --force` then exchanges it with the published
   snapshot in one step where the filesystem can (`renameatx_np`/`renameat2`; the step reports
