@@ -289,30 +289,17 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
     match name {
         "stack_inspect" => ctx.inspect(args["all_skills"] == true).map(to_value),
         "stack_skill" => skill(args, ctx).map(to_value),
-        "stack_init" => {
-            let strings = |key: &str| -> Vec<String> { args[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect() };
-            crate::init::init(&ctx.root, &strings("tools"), &strings("services"), args["detect"] == true).map(to_value)
-        }
+        "stack_init" => crate::init::init(&ctx.root, &strings(args, "tools"), &strings(args, "services"), args["detect"] == true).map(to_value),
         "stack_compile" => ctx
             .compile(Mode::for_compile(args["update"] == true, args["locked"] == true), args["reassign_ports"] == true)
             .map(to_value),
         "stack_up" => {
-            let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-            let owner_pid = match &args["owner_pid"] {
-                Value::Null => None,
-                v => Some(
-                    v.as_u64()
-                        .ok_or_else(|| {
-                            StackError::new("usage", format!("owner_pid {v} is not a process ID"))
-                        })
-                        .and_then(session::owner_pid)?,
-                ),
-            };
+            let ttl_secs = seconds(args, "ttl")?;
             let owner_pid = match args["owner_ancestor"].as_str() {
                 Some(name) => Some(crate::lease::Owner::ancestor(name)?.resolve()?),
-                None => owner_pid,
+                None => args["owner_pid"].as_u64().map(session::owner_pid).transpose()?,
             };
-            let timeout = startup_timeout(args)?;
+            let timeout = timeout_arg(args, session::DEFAULT_STARTUP_TIMEOUT)?;
             session::up_with(
                 ctx,
                 LeaseOptions {
@@ -327,8 +314,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
                     clean_env: false,
                     reassign_ports: args["reassign_ports"] == true,
                     no_init: args["no_init"] == true,
-                    reinit: strings(args, "reinit")?,
-                    from_snapshot: args["from_snapshot"].as_str().map(String::from),
+                    reinit: strings(args, "reinit"),
+                    from_snapshot: text(args, "from_snapshot"),
                     prepared: args["prepared"] == true,
                     replace_stale: args["replace_stale"] == true,
                     labels: crate::labels::from_json(&args["labels"])?,
@@ -340,28 +327,20 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
         "stack_snapshot_save" => {
             let name = args["name"].as_str().unwrap_or_default();
             let save = if args["packed"] == true { crate::snapshot::save_packed } else { crate::snapshot::save };
-            save(ctx, name, &strings(args, "services")?, args["force"] == true).map(to_value)
+            save(ctx, name, &strings(args, "services"), args["force"] == true).map(to_value)
         }
         "stack_snapshot_restore" => crate::snapshot::restore(ctx, args["name"].as_str().unwrap_or_default()).map(to_value),
         "stack_snapshot_list" => crate::snapshot::list(ctx).map(to_value),
         "stack_snapshot_rm" => crate::snapshot::rm(ctx, args["name"].as_str().unwrap_or_default()),
         "stack_logs" => {
-            let tail = match &args["tail"] {
-                Value::Null => 100,
-                v => v.as_u64().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| StackError::new("usage", format!("tail {v} must be 1 to 10000")))? as usize,
-            };
             let q = crate::logs::Query {
-                services: args["service"].as_str().map(String::from).into_iter().collect(),
-                tail,
+                services: text(args, "service").into_iter().collect(),
+                tail: args["tail"].as_u64().unwrap_or(100) as usize,
                 since_start: args["since_start"] == true,
-                since_secs: args["since"].as_str().map(parse_duration).transpose()?,
-                grep: args["grep"].as_str().map(String::from),
+                since_secs: seconds(args, "since")?,
+                grep: text(args, "grep"),
                 ignore_case: args["ignore_case"] == true,
-                cursor: match &args["cursor"] {
-                    Value::Null => None,
-                    Value::String(c) => Some(crate::logs::Cursor::parse(c)?),
-                    v => return Err(StackError::new("usage", format!("cursor {v} must be a string a previous stack_logs result gave"))),
-                },
+                cursor: args["cursor"].as_str().map(crate::logs::Cursor::parse).transpose()?,
             };
             let fleet = fleet_filter(args, ctx)?;
             if fleet.active() && q.cursor.is_some() {
@@ -373,19 +352,11 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             crate::logs::fetch(ctx, &q).map(to_value)
         }
         "stack_restart" => {
-            let services: Vec<String> = match &args["services"] {
-                Value::Null => Vec::new(),
-                Value::Array(items) => items
-                    .iter()
-                    .map(|v| v.as_str().map(String::from).ok_or_else(|| StackError::new("usage", format!("service name {v} is not a string"))))
-                    .collect::<Result<_>>()?,
-                v => return Err(StackError::new("usage", format!("services must be an array of service names, not {v}"))),
-            };
-            let timeout = startup_timeout(args)?;
+            let timeout = timeout_arg(args, session::DEFAULT_STARTUP_TIMEOUT)?;
             if args["changed"] == true {
                 session::restart_changed(ctx, timeout).map(to_value)
             } else {
-                session::restart(ctx, &services, timeout).map(to_value)
+                session::restart(ctx, &strings(args, "services"), timeout).map(to_value)
             }
         }
         "stack_status" => match fleet_filter(args, ctx)? {
@@ -393,10 +364,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             _ => session::status(ctx).map(to_value),
         },
         "stack_env" => crate::shell::plan(ctx).map(to_value),
-        "stack_renew" => {
-            let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-            session::renew_with(ctx, ttl_secs).map(to_value)
-        }
+        "stack_renew" => session::renew_with(ctx, seconds(args, "ttl")?).map(to_value),
         "stack_down" => match fleet_filter(args, ctx)? {
             fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
             _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
@@ -412,7 +380,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             };
             let opts = crate::fleet::PsOptions {
                 project,
-                state: args["state"].as_str().map(String::from),
+                state: text(args, "state"),
                 labels: crate::labels::from_json(&args["labels"])?,
                 worktrees: args["worktrees"] == true,
                 cwd: given,
@@ -463,36 +431,23 @@ fn skill(args: &Value, ctx: &Ctx) -> Result<crate::skills::SkillText> {
     crate::skills::pinned(ctx, tool, name)
 }
 
-/// `timeout_secs` (whole seconds, at least 1) or `timeout` (a duration string, at least 1s) of
-/// `stack_up` and `stack_restart`. Omitted (or null) means the default. Checked before any
-/// lifecycle work.
-fn startup_timeout(args: &Value) -> Result<Duration> {
-    timeout_arg(args, session::DEFAULT_STARTUP_TIMEOUT)
-}
-
-/// The call's bound from `timeout_secs` or `timeout`, which [`validate`] refuses together;
-/// `default` when neither is given.
+/// The call's bound from `timeout_secs` or `timeout` (a duration string, at least 1s), which
+/// [`validate`] refuses together; `default` when neither is given.
 fn timeout_arg(args: &Value, default: Duration) -> Result<Duration> {
-    match (&args["timeout_secs"], &args["timeout"]) {
-        (Value::Null, Value::Null) => Ok(default),
-        (Value::Null, Value::String(text)) => match parse_duration(text)? {
-            0 => Err(StackError::new("usage", format!("timeout {text:?} must be at least 1s"))),
-            secs => Ok(Duration::from_secs(secs)),
-        },
-        (Value::Null, v) => Err(StackError::new("usage", format!("timeout {v} must be a duration string such as \"90s\" or \"5m\""))),
-        (v, Value::Null) => v
-            .as_u64()
-            .filter(|secs| *secs >= 1)
-            .map(Duration::from_secs)
-            .ok_or_else(|| StackError::new("usage", format!("timeout_secs {v} must be a whole number of seconds, at least 1"))),
-        _ => Err(StackError::new("usage", "`timeout` and `timeout_secs` cannot be given together")),
+    if let Some(secs) = args["timeout_secs"].as_u64() {
+        return Ok(Duration::from_secs(secs));
+    }
+    let Some(text) = args["timeout"].as_str() else { return Ok(default) };
+    match parse_duration(text)? {
+        0 => Err(StackError::new("usage", format!("timeout {text:?} must be at least 1s"))),
+        secs => Ok(Duration::from_secs(secs)),
     }
 }
 
 fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> Result<Value> {
-    let command = strings(args, "command")?;
-    let secrets = strings(args, "secrets")?;
-    let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")?) };
+    let command = strings(args, "command");
+    let secrets = strings(args, "secrets");
+    let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")) };
     let prepare = prepare(args, args["install"] == true, checkout_only)?;
     captured(args, ctx, || {
         prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
@@ -504,29 +459,30 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> 
 
 /// `up`, `ttl` and (`stack_exec` only) `install`, checked before anything runs.
 fn prepare(args: &Value, install: bool, checkout_only: bool) -> Result<session::Prepare> {
-    let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
     Ok(session::Prepare {
         up: args["up"] == true, prepared: args["prepared"] == true, replace_stale: args["replace_stale"] == true,
-        ttl_secs, install, checkout_only, clean_env: args["clean_env"] == true,
+        ttl_secs: seconds(args, "ttl")?, install, checkout_only, clean_env: args["clean_env"] == true,
     })
 }
 
-/// An array-of-strings argument: omitted (or `null`) is empty, and anything else is refused
-/// rather than read as less than it says. [`validate`] has already checked it.
-fn strings(args: &Value, key: &str) -> Result<Vec<String>> {
-    match &args[key] {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(items) => items
-            .iter()
-            .map(|v| v.as_str().map(String::from).ok_or_else(|| StackError::new("usage", format!("`{key}` item {v} is not a string"))))
-            .collect(),
-        v => Err(StackError::new("usage", format!("`{key}` must be an array of strings, not {v}"))),
-    }
+/// A string argument that [`validate`] has checked, if given.
+fn text(args: &Value, key: &str) -> Option<String> {
+    args[key].as_str().map(String::from)
+}
+
+/// A duration argument, such as `30m`, in seconds, if given.
+fn seconds(args: &Value, key: &str) -> Result<Option<u64>> {
+    args[key].as_str().map(parse_duration).transpose()
+}
+
+/// An array-of-strings argument that [`validate`] has checked: empty when omitted.
+fn strings(args: &Value, key: &str) -> Vec<String> {
+    args[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
 }
 
 fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
-    let task = args["task"].as_str().ok_or_else(|| StackError::new("usage", "task is required"))?;
-    let extra = strings(args, "args")?;
+    let task = args["task"].as_str().unwrap_or_default();
+    let extra = strings(args, "args");
     let prepare = prepare(args, false, checkout_only)?;
     captured(args, ctx, || prepare.task(ctx, task, &extra, true))
 }
@@ -535,8 +491,7 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
 /// or `timeout`. Admission and checkout discovery have already finished.
 fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::ExecPlan>) -> Result<Value> {
     let timeout = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
-    let (plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;
-    let mut plan = plan;
+    let (mut plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;
     let result = run_and_finish(ctx, &mut plan, timeout, "raise timeout_secs")?;
     if result["timed_out"] == true {
         return Err(timed_out(timeout, result, "raise timeout_secs"));

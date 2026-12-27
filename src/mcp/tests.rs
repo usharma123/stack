@@ -18,12 +18,16 @@ fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option
 
 #[test]
 fn startup_timeouts_are_whole_seconds_of_at_least_one() {
-    assert_eq!(startup_timeout(&json!({})).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": null })).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": 1 })).unwrap(), Duration::from_secs(1));
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": 86400 })).unwrap(), Duration::from_secs(86400));
+    let startup_timeout = |args: Value| {
+        validate("stack_up", &args)?;
+        timeout_arg(&args, session::DEFAULT_STARTUP_TIMEOUT)
+    };
+    assert_eq!(startup_timeout(json!({})).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
+    assert_eq!(startup_timeout(json!({ "timeout_secs": null })).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
+    assert_eq!(startup_timeout(json!({ "timeout_secs": 1 })).unwrap(), Duration::from_secs(1));
+    assert_eq!(startup_timeout(json!({ "timeout_secs": 86400 })).unwrap(), Duration::from_secs(86400));
     for bad in [json!(0), json!(-1), json!(1.5), json!("30"), json!(true), json!([5])] {
-        let e = startup_timeout(&json!({ "timeout_secs": bad })).unwrap_err();
+        let e = startup_timeout(json!({ "timeout_secs": bad })).unwrap_err();
         assert_eq!(e.code, "usage", "{bad}");
     }
 }
@@ -157,7 +161,8 @@ fn timeouts_take_seconds_or_a_duration_but_not_both() {
     assert_eq!(timeout_arg(&json!({ "timeout": null, "timeout_secs": null }), default).unwrap(), default);
     assert_eq!(timeout_arg(&json!({}), default).unwrap(), default);
     for bad in [json!({ "timeout": "0s" }), json!({ "timeout": "soon" }), json!({ "timeout": "5x" }), json!({ "timeout": 5 })] {
-        assert_eq!(timeout_arg(&bad, default).unwrap_err().code, "usage", "{bad}");
+        let refused = validate("stack_up", &bad).and_then(|()| timeout_arg(&bad, default));
+        assert_eq!(refused.unwrap_err().code, "usage", "{bad}");
     }
     for tool in ["stack_up", "stack_restart", "stack_exec", "stack_run"] {
         let mut args = json!({ "timeout": "5m", "timeout_secs": 300 });
