@@ -1262,7 +1262,7 @@ fn a_mount_found_while_a_restore_copies_discards_every_copy_and_keeps_its_code()
     let r = Restore::new(&["db", "cache"], true);
     write(&r.snapshot.join("data/cache/sub/more"), "45");
     let before = r.identities();
-    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 6)]));
+    let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 3)]));
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
     assert!(e.message.contains("sub is a mount point"), "{e}");
@@ -1401,7 +1401,7 @@ fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_jo
         let r = Restore::new(&["db", "cache"], false);
         assert!(!r.target("cache").exists());
         let trigger = fs::metadata(r.snapshot.join("data/cache/file")).unwrap().ino();
-        let appears = Appears { trigger, after: 3, appear: r.target("cache"), mounted, asked: Default::default(), made: Default::default() };
+        let appears = Appears { trigger, after: 2, appear: r.target("cache"), mounted, asked: Default::default(), made: Default::default() };
         let _b = Boundary::set(appears);
         let e = r.run().unwrap_err();
         assert!(r.target("cache").exists(), "it appeared during the restore");
