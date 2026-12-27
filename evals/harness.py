@@ -246,9 +246,9 @@ class Mcp:
             elif message.get("id") == self.serial and "method" not in message:
                 return message
 
-    def call(self, tool, timeout=120, **arguments):
+    def call(self, tool, /, **arguments):
         """Call a tool and return Stack's result envelope."""
-        response = self.request("tools/call", {"name": tool, "arguments": arguments}, timeout)
+        response = self.request("tools/call", {"name": tool, "arguments": arguments}, 120)
         check("result" in response, f"{tool}: {response}")
         return response["result"].get("structuredContent") or json.loads(response["result"]["content"][0]["text"])
 

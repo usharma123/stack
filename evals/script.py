@@ -1,6 +1,8 @@
 """Ten worktrees sharing migrated databases, run by Stack or by the best hand-written script."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
 import json
 from pathlib import Path
 import re
@@ -10,7 +12,7 @@ import statistics
 import subprocess
 import time
 
-from harness import PG, Result, Sandbox, check, wait_until
+from harness import PG, STORE, Result, Sandbox, check
 
 HERE = Path(__file__).resolve().parent
 WORKTREES = 10
@@ -37,6 +39,14 @@ done
 TEST = '''#!/bin/bash
 exec psql -qAtX "$DATABASE_URL" -c "select string_agg(table_name || ':' || character_maximum_length, ',' order by table_name) from information_schema.columns where table_schema = 'public' and column_name = 'v'"
 '''
+
+
+@contextlib.contextmanager
+def turn():
+    """Hold the machine-wide turn to run ten databases: macOS allows 32 Postgres servers in all."""
+    with open(STORE.parent / "fleet.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 class Fleet:
@@ -108,6 +118,15 @@ class Fleet:
             list(pool.map(lambda tree: self.box.stack("down", "--purge", cwd=tree).ok(), self.trees))
         self.clean()
 
+    def trial(self, edit):
+        """Run Stack in all checkouts after `edit`, verify every schema and stop the databases."""
+        self.fresh_stack()
+        edit(self)
+        result = self.race(self.stack_command)
+        self.verify(result)
+        self.fresh_stack()
+        return result
+
     def fresh_script(self):
         """Discard every script-owned database and edit, keeping shared seeds."""
         self.stop_script()
@@ -175,29 +194,26 @@ def versus(binary, rounds=5, migrations=60):
         theirs.seed_script()
 
         def stack(edit):
-            ours.fresh_stack()
-            edit(ours)
-            result = ours.race(ours.stack_command)
-            ours.verify(result)
-            return result.wall
+            return ours.trial(edit).wall
 
         def script(edit):
             theirs.fresh_script()
             edit(theirs)
             result = theirs.race(theirs.script_command)
             theirs.verify(result)
+            theirs.stop_script()
             return result.wall
 
         for name, edit in SCENARIOS.items():
             pairs = []
-            for turn in range(rounds + 1):
-                first, second = (stack, script) if turn % 2 else (script, stack)
-                times = {first: first(edit), second: second(edit)}
+            for number in range(rounds + 1):
+                first, second = (stack, script) if number % 2 else (script, stack)
+                with turn():
+                    times = {first: first(edit), second: second(edit)}
                 pairs.append((times[stack], times[script]))
             measured = pairs[1:]
             report[name] = dict(stack=statistics.median(a for a, _ in measured), script=statistics.median(b for _, b in measured),
                                 ratio=statistics.median(a / b for a, b in measured), pairs=measured)
-        theirs.stop_script()
     finally:
         for box in boxes:
             box.close()

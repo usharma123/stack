@@ -106,11 +106,8 @@ def fleet(name, edit):
     @metric(name, on="ten")
     def _(box):
         def operation():
-            box.fleet.fresh_stack()
-            edit(box.fleet)
-            result = box.fleet.race(box.fleet.stack_command)
-            box.fleet.verify(result)
-            return result
+            with script.turn():
+                return box.fleet.trial(edit)
         return operation
 
 
