@@ -478,6 +478,60 @@ fn a_command_running_without_a_session_is_not_reported_as_not_started() {
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()), (Some(0), "not started; run `stack up`\n".to_string()));
 }
 
+/// An expired session is left alone by `gc`, and by `up` in another checkout, while a command runs
+/// in it: whether its owner exited or its TTL ran out, also once the Stack process that started
+/// the command was killed, and also when the checkout was deleted. Once the command ended, `gc`
+/// reclaims it.
+#[test]
+fn no_pass_reclaims_an_expired_session_while_a_command_runs_in_it() {
+    for (owned, killed, deleted) in [(true, false, false), (true, true, false), (false, true, false), (true, true, true)] {
+        let case = format!("owned {owned}, killed {killed}, deleted {deleted}");
+        let reaper = Reaper::default();
+        let fixture = Fixture::new();
+        let (app, other) = (fixture.path("app").canonicalize().unwrap(), fixture.add_project("other"));
+        let mut owner = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = owner.id().to_string();
+        let lease = if owned { ["--owner-pid", &pid] } else { ["--ttl", "1s"] };
+        fixture.ok(&[&["up"][..], &lease].concat());
+        let pidfile = fixture.path("holder.pid");
+        let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
+        let holder = reaper.pid(pid_in(&pidfile));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture.json(&["status"]).1["data"]["commands"][0]["pid"] != holder {
+            assert!(Instant::now() < deadline, "{case}: the registry never recorded pid {holder}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        if killed {
+            unsafe { libc::kill(exec as i32, libc::SIGKILL) };
+            assert_eq!(reaper.wait(exec), None, "{case}");
+        }
+        if !owned {
+            thread::sleep(Duration::from_millis(2100));
+        }
+        if deleted {
+            fs::remove_dir_all(&app).unwrap();
+        }
+
+        let gc = |args: &[&str]| fixture.json_at(&fixture.root, &[&["gc"], args].concat()).1["data"].clone();
+        let plan = gc(&["--dry-run"]);
+        assert_eq!(plan["would_reclaim"][0]["project"], json!(app), "{case}: {plan}");
+        assert_eq!(plan["would_reclaim"][0]["busy"], true, "{case}: {plan}");
+        let up = fixture.json_at(&other, &["up"]).1;
+        assert!(up["ok"] == true && up["data"].get("reaped").is_none_or(|r| r == &json!([])), "{case}: {up}");
+        assert_eq!(gc(&[])["reclaimed"], json!([]), "{case}");
+        assert!(alive(holder), "{case}");
+
+        end(holder);
+        if !killed {
+            reaper.wait(exec);
+        }
+        let done = gc(&[]);
+        assert_eq!(done["reclaimed"][0]["project"], json!(app), "{case}: {done}");
+    }
+}
+
 /// What a command started and left running when it exited (a child in a process group or a
 /// session of its own) carries the checkout's command mark: `down` finds it by that.
 #[test]

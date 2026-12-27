@@ -93,7 +93,7 @@ the lease is kept and `owner_unknown` says
   why; a lease Stack 0.1.24 or earlier recorded is checked by PID alone (see
   [leases](commands.md#leases)). Expired sessions
   are reclaimed by `stack gc` and by every `stack up`, but never while a command is running in
-  them. The pass in `up` never waits for, or fails because of, another checkout. A checkout counts as
+  them, whether a TTL ran out or the owner exited. The pass in `up` never waits for, or fails because of, another checkout. A checkout counts as
   deleted only once its path is gone and the mount it was on is there to show it: a lookup
   refused or failing, a volume that is not mounted, or a bind mount that is not mounted (even
   one of the same filesystem), leaves everything of it as it is, and so does a record that

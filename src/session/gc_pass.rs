@@ -209,8 +209,8 @@ pub struct GcPlanned {
     /// replaced checkout: its record is dropped once the supervisor confirms each service
     /// stopped; nothing is stopped).
     pub action: &'static str,
-    /// A command was executing in it when read; GC leaves a busy session alone (unless its
-    /// owner process exited).
+    /// A command was running in it when read (see [`super::command_running`]); GC leaves a busy
+    /// session alone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub busy: bool,
     pub services: Vec<PlannedService>,
@@ -292,7 +292,7 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
     let mut unavailable_checkouts = Vec::new();
     let now = now();
     for path in index_files(state) {
-        let session: Session = match readable_session(state, &path) {
+        let mut session: Session = match readable_session(state, &path) {
             Ok(Ok(Some(s))) => s,
             Ok(Ok(None)) => continue,
             Ok(Err((checkout, e))) => {
@@ -310,14 +310,13 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
             continue;
         }
         let Some(reason) = candidate(&session, &checkout, now) else { continue };
-        let owner_dead = session.lease.as_ref().is_some_and(super::Lease::owner_exited);
-        let busy = !owner_dead && session.active_executions.values().any(|pid| pid_alive(*pid));
+        session.active_executions.retain(|_, pid| pid_alive(*pid));
         planned.push(GcPlanned {
             session: session.id.clone(),
             action: if checkout.gone().is_some() { "release_if_stopped" } else { "stop" },
             project: session.project.clone(),
             reason,
-            busy,
+            busy: super::command_running(state, &session),
             services: session
                 .services
                 .iter()

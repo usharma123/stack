@@ -31,8 +31,12 @@ pub const COMMAND_VAR: &str = "STACK_COMMAND_MARK";
 /// reuses the inode). Commands are registered under it (see `crate::commands`).
 pub fn identity(root: &Path) -> Option<String> {
     let root = &root.canonicalize().ok()?;
-    let (dev, ino) = crate::session::dir_id(root)?;
-    Some(sha256_hex(format!("checkout\0{dev}\0{ino}\0{}", created(root)).as_bytes())[..32].to_string())
+    Some(identity_of(crate::session::dir_id(root)?, crate::session::dir_created(root)))
+}
+
+/// [`identity`] for a directory's device and inode, and its creation time.
+pub fn identity_of((dev, ino): (u64, u64), created: Option<std::time::SystemTime>) -> String {
+    sha256_hex(format!("checkout\0{dev}\0{ino}\0{}", stamp(created)).as_bytes())[..32].to_string()
 }
 
 /// The mark of the commands Stack starts for the checkout at `root`, derived from its
@@ -46,10 +50,8 @@ pub fn command_mark_of(identity: &str) -> String {
     sha256_hex(format!("stack-command\0{identity}").as_bytes())[..32].to_string()
 }
 
-fn created(dir: &Path) -> String {
-    std::fs::metadata(dir)
-        .ok()
-        .and_then(|m| m.created().ok())
+fn stamp(created: Option<std::time::SystemTime>) -> String {
+    created
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(String::new, |d| format!("{}.{:09}", d.as_secs(), d.subsec_nanos()))
 }
@@ -64,7 +66,7 @@ pub fn token(root: &Path) -> Option<String> {
 /// a move keeps a directory's device, inode and creation time, and only its path changes.
 pub fn token_as(path: &Path, dir: &Path) -> Option<String> {
     let (dev, ino) = crate::session::dir_id(dir)?;
-    let created = created(dir);
+    let created = stamp(crate::session::dir_created(dir));
     Some(sha256_hex(format!("{}\0{dev}\0{ino}\0{created}", path.display()).as_bytes())[..32].to_string())
 }
 

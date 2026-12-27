@@ -251,9 +251,10 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   Commands register active executions under the lifecycle lock and renew on completion. A
   command that cannot retake the lock within a second leaves an atomic completion record
   (session, token, PID) instead; the next lifecycle operation applies it, but only once it has
-  seen that command's process exit, so a running command is never forgotten. GC ignores TTL
-  expiry while an execution it saw running is recorded. An explicit runner-death policy still
-  takes precedence over a surviving command.
+  seen that command's process exit, so a running command is never forgotten. GC
+  reclaims no session, whatever ended its lease, while an execution it saw running is recorded
+  or the command registry holds an entry that runs or was never recorded
+  (`session::command_running`).
 - **Commands and `down`.** `down` stops the services whatever runs, but is not confirmed
   while a command Stack started for the checkout still runs (`src/commands.rs`). It fails
   `stop_unconfirmed`, one `kind: "command"` detail per command (`pid`, `program` name,

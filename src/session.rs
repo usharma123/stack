@@ -5173,26 +5173,15 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
     }
     let consumed = reconcile_executions(state, &ctx.root, &mut session);
     let checkout = checkout_state(&session);
-    if let CheckoutState::Unavailable(_) = checkout {
-        return Ok(None);
-    }
     if !consumed.is_empty() && checkout == CheckoutState::Present {
         save(&ctx, &session)?;
         forget_completions(&consumed);
     }
-    let owner_dead = session.lease.as_ref().is_some_and(Lease::owner_exited);
-    let busy = !owner_dead && has_active_executions(&session);
-    if let Some(reason) = checkout.gone() {
-        if busy {
-            return Ok(None);
-        }
-        return Ok(Some(reclaim_gone(&ctx, path, session, reason)));
-    }
-    let Some(reason) = session.lease.as_ref().and_then(|l| l.expired(now())) else {
+    let Some(reason) = gc_pass::candidate(&session, &checkout, now()).filter(|_| !command_running(state, &session)) else {
         return Ok(None);
     };
-    if busy {
-        return Ok(None);
+    if checkout.gone().is_some() {
+        return Ok(Some(reclaim_gone(&ctx, path, session, &reason)));
     }
     let result = down_locked(&ctx);
     Ok(Some(GcEntry {
@@ -6241,6 +6230,18 @@ fn settle_executions(ctx: &Ctx, session: &mut Session) -> Result<()> {
 /// recorded was running when its records were read.
 fn has_active_executions(session: &Session) -> bool {
     !session.active_executions.is_empty()
+}
+
+/// Whether a command runs in `session`, or may, so that nothing reclaims it: an execution still
+/// recorded (see [`has_active_executions`]), or a command registered for the directory the session
+/// recorded (see [`commands::may_run`]), whatever became of the lease or the Stack process that
+/// started it.
+fn command_running(state: &Path, session: &Session) -> bool {
+    let identity = match (session.project_dir_id, session.project_dir_created) {
+        (Some(id), created @ Some(_)) => Some(crate::checkout::identity_of(id, created)),
+        _ => crate::checkout::identity(&session.project),
+    };
+    has_active_executions(session) || identity.is_some_and(|id| commands::may_run(state, &id))
 }
 
 /// `session_busy` for `operation`, naming each Stack process that is running a command in the

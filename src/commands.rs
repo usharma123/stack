@@ -442,6 +442,12 @@ pub fn listed(state: &Path, root: &Path) -> Result<(Vec<RunningCommand>, Option<
     Ok((entries.iter().filter_map(|e| e.live().map(|p| from_entry(e, &p))).collect(), unknown))
 }
 
+/// Whether a command registered for the checkout `identity` runs, or may: one whose process was
+/// never recorded counts, and so does a registry that cannot be read.
+pub fn may_run(state: &Path, identity: &str) -> bool {
+    read(&dir(state).join(format!("{identity}.json"))).map_or(true, |entries| entries.iter().any(|e| !matches!(e.state(), State::Over)))
+}
+
 /// Most searches of every process's environment for the mark before `down` settles for what it
 /// found.
 const MARK_PASSES: usize = 5;

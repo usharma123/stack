@@ -1031,7 +1031,10 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 
 ## gc
 
-Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
+Stops sessions whose lease expired, by TTL or because the owner process exited. While a command
+Stack started in the session still runs (`exec`, `run`, an MCP call), or cannot be shown to have
+ended (see [commands still running](#commands-still-running)), no pass reclaims it, `up`'s in
+another checkout included; one after the command ended does. For a checkout that was deleted, it drops the session
 once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped.
 After `--max-passes`, the exit code is 70 if the last pass failed. Collection continues
 even if a text summary cannot be printed. With `--json`, each pass produces one object
