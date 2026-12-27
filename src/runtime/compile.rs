@@ -34,7 +34,6 @@ use crate::runtime::platform::Host;
 use crate::runtime::preset::Preset;
 use crate::runtime::resolve::{self, Fetch, Session, Step, Update, Wanted};
 use crate::source::{Mode, Source};
-use crate::tool::ToolOptions;
 use indexmap::IndexMap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -839,7 +838,6 @@ fn versions(requests: &[Wanted], stack: &Composed, lock: Option<&Lock>, previous
                 name: w.name.clone(),
                 tool: w.service.clone(),
                 requested: w.requested.clone(),
-                options: ToolOptions::new(),
                 moved_from: before.filter(|b| !b.is_empty() && pinned.as_ref().is_some_and(|p| p != b)),
                 resolved: pinned,
                 origin: origin(w, stack).to_owned(),

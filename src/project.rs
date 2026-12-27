@@ -7,7 +7,6 @@ use crate::lock;
 use crate::manifest::Service;
 use crate::runtime::preset::Preset;
 use crate::source::Mode;
-use crate::tool::ToolOptions;
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use std::fs;
@@ -115,9 +114,6 @@ pub struct VersionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     pub requested: String,
-    /// Allowlisted provider options declared with the request; omitted when there are none.
-    #[serde(skip_serializing_if = "ToolOptions::is_empty")]
-    pub options: ToolOptions,
     /// `None` only when nothing is locked yet and the command may not resolve (`inspect`).
     pub resolved: Option<String>,
     /// `bundle:<name>`, `project` or `override`.

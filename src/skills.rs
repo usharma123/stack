@@ -1163,7 +1163,6 @@ mod tests {
             name: name.into(),
             tool: tool.map(Into::into),
             requested: resolved.unwrap_or("1").into(),
-            options: Default::default(),
             resolved: resolved.map(Into::into),
             origin: origin.into(),
             moved_from: None,

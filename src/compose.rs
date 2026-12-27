@@ -5,7 +5,7 @@
 
 use crate::error::{shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::manifest::{BundleManifest, Overrides, ProjectManifest, Service, Task};
-use crate::tool::{self, ToolSpec};
+use crate::tool::ToolSpec;
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::json;
@@ -281,32 +281,14 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
     validate_tasks(&out)?;
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
-    validate_tool_options(&out)?;
     crate::secrets::validate_declarations(&out, project.security)?;
     Ok(out)
 }
 
-/// Each `tools.<name>` of one layer in canonical form; a value outside the allowlist is
+/// Each `tools.<name>` of one layer in canonical form; a value that is no version request is
 /// `invalid_tool` naming the layer.
 fn tool_specs(tools: &IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, ToolSpec>> {
     tools.iter().map(|(name, value)| Ok((name.clone(), ToolSpec::parse(name, value, origin)?))).collect()
-}
-
-/// A stack that sets the 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) without Mr
-/// Boxington among the tools is refused for that reason.
-fn validate_tool_options(out: &Composed) -> Result<()> {
-    let has_mbx = out.tools.keys().any(|name| tool::is_cache_wrapper(name));
-    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.wraps_cargo()) {
-        if !has_mbx {
-            return Err(StackError::new(
-                "invalid_tool",
-                format!("tools.{name} ({}) sets {}, but no layer adds Mr Boxington, which that option needs", e.origin, tool::CACHE_WRAPPER_OPTION),
-            )
-            .hint(format!("remove `{}` from tools.{name}: Stack's own runtime does not support it", tool::CACHE_WRAPPER_OPTION))
-            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::CACHE_WRAPPER_OPTION })));
-        }
-    }
-    Ok(())
 }
 
 fn merge<T: Clone + PartialEq>(

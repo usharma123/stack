@@ -1049,10 +1049,20 @@ fn layers_that_disagree_on_an_option_conflict_until_overridden() {
     let report = sb.compile(&root, Mode::UseLock).unwrap();
     let rust = &report.stack.tools["rust"];
     assert_eq!((rust.origin.as_str(), rust.value.version.as_str()), ("override", "1.92"));
-    assert!(!rust.value.wraps_cargo());
+    assert!(rust.value.options.is_empty());
     let record = report.stack.overrides.iter().find(|o| o.key == "rust").unwrap();
     assert_eq!(record.replaced, ["bundle:rust-mbx", "project"]);
     assert_eq!(resolved(&report, "rust"), "1.92.0");
+}
+
+#[test]
+fn an_override_replaces_a_request_with_any_unsupported_option() {
+    let sb = Sandbox::new();
+    let uses = sb.path_bundle("bad", "[bundle]\nname = \"bad\"\n[tools]\nrust = { version = \"1.93\", mr_boxington = \"yes\" }\n");
+    let root = sb.project(&format!("{uses}[override.tools]\nrust = \"1.92\"\n"));
+    sb.pin(&root, &[tool("rust", "1.92")]);
+    let report = sb.compile(&root, Mode::UseLock).unwrap();
+    assert_eq!((report.stack.tools["rust"].origin.as_str(), resolved(&report, "rust").as_str()), ("override", "1.92.0"));
 }
 
 #[test]
@@ -1060,15 +1070,15 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     let sb = Sandbox::new();
     let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
     for (tools, origin, why) in [
-        ("rust = { version = \"1.93\", pin = \"x\" }\nmbx = \"1.22.0\"", "project", "`pin` is not supported"),
-        ("rust = { version = \"1.93\", mr_boxington = 1 }\nmbx = \"1.22.0\"", "project", "must be a boolean"),
+        ("rust = { version = \"1.93\", pin = \"x\" }\nmbx = \"1.22.0\"", "project", "sets option `pin`"),
+        ("rust = { version = \"1.93\", mr_boxington = 1 }\nmbx = \"1.22.0\"", "project", "sets option `mr_boxington`"),
         ("rust = { mr_boxington = true }\nmbx = \"1.22.0\"", "project", "must set `version`"),
-        ("jq = { version = \"1.7\", nested = { a = 1 } }", "project", "`nested` is not supported"),
-        ("\"packslip:example.com/acme/tool\" = { version = \"2\", pubkey = \"keys/tool.pub\" }", "project", "literal minisign"),
-        ("\"github:jdx/fnox\" = { version = \"1\", identity = \"x\" }", "project", "packslip backend"),
+        ("jq = { version = \"1.7\", nested = { a = 1 } }", "project", "sets option `nested`"),
+        ("\"packslip:example.com/acme/tool\" = { version = \"2\", pubkey = \"keys/tool.pub\" }", "project", "sets option `pubkey`"),
+        ("\"github:jdx/fnox\" = { version = \"1\", identity = \"x\" }", "project", "sets option `identity`"),
         ("jq = { version = \"1.7\", identity = \"x\" }", "project", "sets option `identity`"),
         ("unlisted = { version = \"1\", issuer = \"x\" }", "project", "sets option `issuer`"),
-        ("rust = { version = \"1.93\", mr_boxington = true }", "project", "no layer adds Mr Boxington"),
+        ("rust = { version = \"1.93\", mr_boxington = true }", "project", "sets option `mr_boxington`"),
     ] {
         let root = sb.project(&format!("[tools]\n{tools}\n"));
         let e = sb.compile(&root, Mode::UseLock).unwrap_err();
@@ -1079,11 +1089,15 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     }
     let uses = sb.path_bundle("bad", "[bundle]\nname = \"bad\"\n[tools]\nrust = { version = \"1.93\", mr_boxington = \"yes\" }\n");
     let e = sb.compile(&sb.project(&uses), Mode::UseLock).unwrap_err();
-    assert!(e.code == "invalid_tool" && e.message.starts_with("tools.rust in bundle:bad: "), "{e:?}");
+    assert!(e.code == "invalid_tool" && e.message.starts_with("tools.rust (bundle:bad) sets option `mr_boxington`"), "{e:?}");
 
     let root = sb.project(&format!(
         "[tools]\n\"packslip:example.com/acme/tool\" = {{ version = \"2\", pubkey = \"{key}\", identity = \"https://ci.example.com/acme\", issuer = \"https://token.example.com\" }}\n"
     ));
+    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
+    assert_eq!(e.code, "invalid_tool", "{e:?}");
+    assert!(e.message.contains("sets option `"), "{e:?}");
+    let root = sb.project("[tools]\n\"packslip:example.com/acme/tool\" = \"2\"\n");
     let e = sb.compile(&root, Mode::UseLock).unwrap_err();
     assert_eq!(e.code, "tool_unsupported", "{e:?}");
     assert!(e.message.contains("names the `packslip:` backend"), "{e:?}");

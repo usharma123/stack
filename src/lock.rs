@@ -3,8 +3,8 @@
 //! can refuse them by name. Version 4 is [`crate::runtime::lock`].
 
 use crate::error::{Result, StackError};
-use crate::tool::ToolOptions;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const LOCK_FILE: &str = "stack.lock";
 /// Version 3 also embedded an artifact table of 0.1.x's own, which Stack no longer reads.
@@ -52,6 +52,14 @@ pub struct LockedBundle {
     pub content_hash: String,
 }
 
+/// One option value: a boolean or a string.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Bool(bool),
+    String(String),
+}
+
 /// One version request and the exact version it resolved to.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LockedVersion {
@@ -67,7 +75,7 @@ pub struct LockedVersion {
     /// Options declared with the request. Part of the pin's identity: a pin with options is
     /// resolved afresh on migration.
     #[serde(default)]
-    pub options: ToolOptions,
+    pub options: BTreeMap<String, OptionValue>,
 }
 
 impl Lockfile {
@@ -163,6 +171,6 @@ mod tests {
     fn toml_1_1_syntax_is_read() {
         let text = "version = 3\n[[tool]]\nname = \"rust\"\nrequested = \"1\"\nresolved = \"1.93.1\"\noptions = {\n  strip = \"k\\e\\x41\",\n}\n";
         let lock = parse(text).unwrap();
-        assert_eq!(lock.tools[0].options.get("strip"), Some(&crate::tool::OptionValue::String("k\u{1b}A".into())));
+        assert_eq!(lock.tools[0].options.get("strip"), Some(&OptionValue::String("k\u{1b}A".into())));
     }
 }
