@@ -1097,10 +1097,10 @@ fn worktrees_of_one_repository_share_an_identity() {
 struct Unanswerable;
 
 impl datadirs::imp_boundary::Boundary for Unanswerable {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
-    fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, _: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, _: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         Err(std::io::Error::from_raw_os_error(libc::EIO))
     }
 }
@@ -1114,10 +1114,10 @@ struct AnsweredUntil {
 }
 
 impl datadirs::imp_boundary::Boundary for AnsweredUntil {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
-    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         #[allow(clippy::unnecessary_cast)]
         if st.st_ino as u64 == self.at {
             self.asked.set(self.asked.get() + 1);
@@ -1312,11 +1312,11 @@ struct NamedBind {
 }
 
 impl datadirs::imp_boundary::Boundary for NamedBind {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
         Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
     }
-    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
         let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
         #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
@@ -1359,11 +1359,11 @@ struct Appears {
 }
 
 impl datadirs::imp_boundary::Boundary for Appears {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         let real = datadirs::imp_boundary::Kernel.mount(dir, st)?;
         Ok(datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real })
     }
-    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         use std::os::unix::fs::MetadataExt;
         let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
         let real = datadirs::imp_boundary::Mount { id: real.id.or(Some(0)), ..real };
@@ -1819,11 +1819,11 @@ struct ReplaceOnLookup {
 }
 
 impl datadirs::imp_boundary::Boundary for ReplaceOnLookup {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
 
-    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         let real = datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)?;
         if name == self.name {
             if self.skip.get() > 0 {
@@ -1875,10 +1875,10 @@ fn packed_restore_never_installs_or_deletes_a_substituted_copy() {
 struct DiesCopying(PathBuf);
 
 impl datadirs::imp_boundary::Boundary for DiesCopying {
-    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
-    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
+    fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
         let copying = fs::read_dir(&self.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-") && fs::read_dir(e.path()).unwrap().next().is_some());
         assert!(!copying, "killed while copying (test)");
         datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)

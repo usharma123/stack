@@ -295,9 +295,11 @@ pub(crate) mod imp_boundary {
 
 mod imp {
     use super::{Component, Found, Path};
+    use rustix::fs::{fstat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Dir, DirEntry, FileType, Mode, OFlags, RenameFlags, Stat, CWD};
+    use rustix::io::Errno;
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
 
     /// A recorded data directory, open, and the directory holding it and its marker. Whatever
@@ -313,53 +315,29 @@ mod imp {
         CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))
     }
 
-    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
-        unsafe {
-            let mut st: libc::stat = std::mem::zeroed();
-            match libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) {
-                0 => Ok(st),
-                _ => Err(io::Error::last_os_error()),
-            }
-        }
+    fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Stat> {
+        Ok(statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?)
     }
 
-    fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
-        unsafe {
-            let mut st: libc::stat = std::mem::zeroed();
-            match libc::fstat(fd.as_raw_fd(), &mut st) {
-                0 => Ok(st),
-                _ => Err(io::Error::last_os_error()),
-            }
-        }
-    }
-
-    fn is(st: &libc::stat, kind: libc::mode_t) -> bool {
-        st.st_mode & libc::S_IFMT == kind
+    fn is(st: &Stat, kind: FileType) -> bool {
+        FileType::from_raw_mode(st.st_mode) == kind
     }
 
     #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
-    fn id(st: &libc::stat) -> [u64; 2] {
+    fn id(st: &Stat) -> [u64; 2] {
         [st.st_dev as u64, st.st_ino as u64]
     }
 
-    /// Open `name` in `dir` (the root when `None`), never following a link.
-    fn open_at(dir: Option<&OwnedFd>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
-        let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
-        let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    /// Open `name` in `dir` for reading, never following a link.
+    fn open_at(dir: impl AsFd, name: &CStr, flags: OFlags) -> io::Result<OwnedFd> {
+        Ok(openat(dir, name, flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?)
     }
 
     /// Remove `name` from `dir`; nothing being there is no error.
-    fn unlink_if_there(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
-            return Ok(());
-        }
-        match io::Error::last_os_error() {
-            e if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            e => Err(e),
+    fn unlink_if_there(dir: &OwnedFd, name: &CStr, flags: AtFlags) -> io::Result<()> {
+        match unlinkat(dir, name, flags) {
+            Err(e) if e != Errno::NOENT => Err(e.into()),
+            _ => Ok(()),
         }
     }
 
@@ -371,13 +349,13 @@ mod imp {
             Err(e) => return Err(format!("{} cannot be checked ({e})", shown.display())),
             Ok(st) => st,
         };
-        if is(&st, libc::S_IFLNK) {
+        if is(&st, FileType::Symlink) {
             return Err(format!("{} is now a link", shown.display()));
         }
-        if !is(&st, libc::S_IFDIR) {
+        if !is(&st, FileType::Directory) {
             return Err(format!("{} is no longer a directory", shown.display()));
         }
-        open_at(Some(dir), name, libc::O_RDONLY | libc::O_DIRECTORY)
+        open_at(dir, name, OFlags::DIRECTORY)
             .map(Some)
             .map_err(|e| format!("{} changed while it was checked ({e})", shown.display()))
     }
@@ -393,7 +371,7 @@ mod imp {
         if !location.is_absolute() {
             return Err(format!("{} is not a resolved path", location.display()));
         }
-        let mut parent = open_at(None, c"/", libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| format!("cannot open / ({e})"))?;
+        let mut parent = open_at(CWD, c"/", OFlags::DIRECTORY).map_err(|e| format!("cannot open / ({e})"))?;
         let mut walked = std::path::PathBuf::from("/");
         for component in parent_path.components() {
             let part = match component {
@@ -462,7 +440,7 @@ mod imp {
         /// after a check that did not finish. A link is removed itself, never followed.
         pub fn remove(self, suffix: &str) -> io::Result<u64> {
             let bytes = self.remove_dir()?;
-            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0).map(|()| bytes)
+            unlink_if_there(&self.parent, &self.sidecar(suffix)?, AtFlags::empty()).map(|()| bytes)
         }
 
         /// [`Held::remove`], leaving what is beside the directory.
@@ -481,9 +459,7 @@ mod imp {
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced while it was being removed; what replaced it is left alone"));
             }
-            if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            unlinkat(&self.parent, &self.name, AtFlags::REMOVEDIR)?;
             Ok(bytes)
         }
     }
@@ -518,14 +494,12 @@ mod imp {
                 return Err(io::Error::other("the directory was replaced since it was checked; what replaced it is left alone"));
             }
             let target = cstring(to.as_os_str())?;
-            if unsafe { libc::renameat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_FDCWD, target.as_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            renameat(&self.parent, &self.name, CWD, &target)?;
             if super::dir_at(to) != Some(self.identity) {
-                unsafe { libc::renameat(libc::AT_FDCWD, target.as_ptr(), self.parent.as_raw_fd(), self.name.as_ptr()) };
+                let _ = renameat(CWD, &target, &self.parent, &self.name);
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
             }
-            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0)
+            unlink_if_there(&self.parent, &self.sidecar(suffix)?, AtFlags::empty())
         }
     }
 
@@ -535,34 +509,24 @@ mod imp {
         pub(crate) static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    /// Exchange `a` in `dir_a` and `b` in `dir_b` (`None`: resolved from the working directory)
-    /// in one step: `renameatx_np(RENAME_SWAP)` on macOS, `renameat2(RENAME_EXCHANGE)` on Linux
-    /// (by syscall number: musl declares no wrapper). `Ok(false)` when the platform or the
-    /// filesystem has no exchange, so the caller falls back.
-    fn exchange_at(dir_a: Option<&OwnedFd>, a: &CStr, dir_b: Option<&OwnedFd>, b: &CStr) -> io::Result<bool> {
+    /// Exchange `a` and `b` in `dir` in one step: `renameatx_np(RENAME_SWAP)` on macOS,
+    /// `renameat2(RENAME_EXCHANGE)` on Linux. `Ok(false)` when the platform or the filesystem has
+    /// no exchange, so the caller falls back.
+    fn exchange_at(dir: impl AsFd, a: &CStr, b: &CStr) -> io::Result<bool> {
         #[cfg(test)]
         if NO_EXCHANGE.with(std::cell::Cell::get) {
             return Ok(false);
         }
-        let (fa, fb) = (dir_a.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()), dir_b.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()));
-        #[cfg(target_os = "macos")]
-        let rc = unsafe { libc::renameatx_np(fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_SWAP) };
-        #[cfg(target_os = "linux")]
-        let rc = unsafe { libc::syscall(libc::SYS_renameat2, fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_EXCHANGE) };
-        if rc == 0 {
-            return Ok(true);
+        match renameat_with(&dir, a, &dir, b, RenameFlags::EXCHANGE) {
+            Ok(()) => Ok(true),
+            Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => Ok(false),
+            Err(e) => Err(e.into()),
         }
-        let e = io::Error::last_os_error();
-        let code = e.raw_os_error().unwrap_or(0);
-        if [libc::ENOSYS, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code) {
-            return Ok(false);
-        }
-        Err(e)
     }
 
     /// [`exchange_at`] of two absolute paths.
     pub fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
-        exchange_at(None, &cstring(a.as_os_str())?, None, &cstring(b.as_os_str())?)
+        exchange_at(CWD, &cstring(a.as_os_str())?, &cstring(b.as_os_str())?)
     }
 
     /// How [`Held::swap_in`] put a directory in the held directory's place.
@@ -630,28 +594,23 @@ mod imp {
             if id(&stat_at(&self.parent, &self.name)?) != self.identity {
                 return Err(io::Error::other("the data directory was replaced since it was checked; nothing was swapped"));
             }
-            let renameat = |from: &CStr, to: &CStr| {
-                match unsafe { libc::renameat(self.parent.as_raw_fd(), from.as_ptr(), self.parent.as_raw_fd(), to.as_ptr()) } {
-                    0 => Ok(()),
-                    _ => Err(io::Error::last_os_error()),
-                }
-            };
+            let rename = |from: &CStr, to: &CStr| renameat(&self.parent, from, &self.parent, to);
             let at = |name: &CStr| stat_at(&self.parent, name).ok().map(|st| id(&st));
-            if exchange_at(Some(&self.parent), &fresh, Some(&self.parent), &self.name)? {
+            if exchange_at(&self.parent, &fresh, &self.name)? {
                 if at(&fresh) != Some(self.identity) {
-                    let _ = exchange_at(Some(&self.parent), &fresh, Some(&self.parent), &self.name);
+                    let _ = exchange_at(&self.parent, &fresh, &self.name);
                     return Err(io::Error::other("the data directory changed while it was swapped; it was swapped back"));
                 }
                 return Ok(Swapped::Exchanged);
             }
-            renameat(&self.name, &aside)?;
+            rename(&self.name, &aside)?;
             if at(&aside) != Some(self.identity) {
-                let _ = renameat(&aside, &self.name);
+                let _ = rename(&aside, &self.name);
                 return Err(io::Error::other("the data directory changed while it was set aside; it was put back"));
             }
-            if let Err(e) = renameat(&fresh, &self.name) {
-                let _ = renameat(&aside, &self.name);
-                return Err(e);
+            if let Err(e) = rename(&fresh, &self.name) {
+                let _ = rename(&aside, &self.name);
+                return Err(e.into());
             }
             Ok(Swapped::Renamed)
         }
@@ -664,7 +623,7 @@ mod imp {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} names nothing", path.display())));
         };
-        let parent = open_at(None, &cstring(parent.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let parent = open_at(CWD, &cstring(parent.as_os_str())?, OFlags::DIRECTORY)?;
         let name = cstring(name)?;
         let st = stat_at(&parent, &name)?;
         let (at, holding) = (boundary().entry_mount(&parent, &name, &st)?, mount(&parent)?);
@@ -676,31 +635,31 @@ mod imp {
     /// that directory itself, or anything under it, as [`Held::nested_mount`] checks; `at` is
     /// below `root`. A link or anything but a directory on the way is an error.
     pub fn nested_mount_below(root: &Path, below: &Path) -> io::Result<Option<Nested>> {
-        let dir = open_at(None, &cstring(root.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
+        let dir = open_at(CWD, &cstring(root.as_os_str())?, OFlags::DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
         inspect_below(dir, root, below, None)
     }
 
     /// Open a regular file named directly in a held directory, on that directory's mount.
     /// Check before opening (a device or FIFO must not be read), and again as opened.
     pub(crate) fn open_regular(dir: &OwnedFd, name: &CStr) -> io::Result<std::fs::File> {
-        open_child(dir, name, libc::S_IFREG, 0).map(Into::into)
+        open_child(dir, name, FileType::RegularFile, OFlags::empty()).map(Into::into)
     }
 
     pub(crate) fn open_child_dir(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
-        open_child(dir, name, libc::S_IFDIR, libc::O_DIRECTORY)
+        open_child(dir, name, FileType::Directory, OFlags::DIRECTORY)
     }
 
-    fn open_child(dir: &OwnedFd, name: &CStr, kind: libc::mode_t, flags: libc::c_int) -> io::Result<OwnedFd> {
+    fn open_child(dir: &OwnedFd, name: &CStr, kind: FileType, flags: OFlags) -> io::Result<OwnedFd> {
         if matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a single snapshot entry name"));
         }
         let mount = mount(dir)?;
         let st = stat_at(dir, name)?;
         if !is(&st, kind) || !boundary().entry_mount(dir, name, &st)?.same(&mount) {
-            let expected = if kind == libc::S_IFREG { "regular file" } else { "directory" };
+            let expected = if kind == FileType::RegularFile { "regular file" } else { "directory" };
             return Err(io::Error::other(format!("expected a {expected} on the same mount as the snapshot")));
         }
-        let file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK | flags)?;
+        let file = open_at(dir, name, OFlags::NONBLOCK | flags)?;
         let opened = fstat(&file)?;
         if id(&opened) != id(&st) || !is(&opened, kind) || !boundary().mount(&file, &opened)?.same(&mount) {
             return Err(io::Error::other("the file changed while it was opened"));
@@ -708,7 +667,7 @@ mod imp {
         Ok(file)
     }
 
-    type Visitor<'a> = dyn FnMut(&Path, &libc::stat) -> io::Result<()> + 'a;
+    type Visitor<'a> = dyn FnMut(&Path, &Stat) -> io::Result<()> + 'a;
 
     /// The mount check from a held root. A visitor sees the directory at `below` and
     /// its descendants, relative to `root`, using the very stats checked by the walk.
@@ -726,10 +685,10 @@ mod imp {
             if !entry.same(&within) {
                 return Ok(Some(Nested { differs: entry.differs(&within), at, mode: Walk::Check }));
             }
-            if !is(&st, libc::S_IFDIR) {
+            if !is(&st, FileType::Directory) {
                 return Err(io::Error::other(format!("{} is not a directory", root.join(&at).display())));
             }
-            let child = open_at(Some(&dir), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            let child = open_at(&dir, &name, OFlags::DIRECTORY)?;
             let opened = fstat(&child)?;
             if id(&opened) != id(&st) {
                 return Err(io::Error::other(format!("{} changed while it was checked", root.join(&at).display())));
@@ -756,55 +715,20 @@ mod imp {
         }
     }
 
-    /// The names in `dir`, without `.` and `..`; with `directories`, without those listed as
+    /// The entries of `dir`, without `.` and `..`; with `directories`, without those listed as
     /// anything else.
-    fn names(dir: &OwnedFd, directories: bool) -> io::Result<Vec<CString>> {
-        unsafe {
-            let copy = libc::dup(dir.as_raw_fd());
-            if copy < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let stream = libc::fdopendir(copy);
-            if stream.is_null() {
-                let e = io::Error::last_os_error();
-                libc::close(copy);
-                return Err(e);
-            }
-            libc::rewinddir(stream);
-            let mut names = Vec::new();
-            loop {
-                set_errno(0);
-                let entry = libc::readdir(stream);
-                if entry.is_null() {
-                    let e = io::Error::last_os_error();
-                    if e.raw_os_error().is_some_and(|code| code != 0) {
-                        libc::closedir(stream);
-                        return Err(io::Error::new(e.kind(), format!("the directory cannot be listed whole ({e})")));
-                    }
-                    break;
-                }
-                let name = CStr::from_ptr((*entry).d_name.as_ptr());
-                let kept = !directories || matches!((*entry).d_type, libc::DT_DIR | libc::DT_UNKNOWN);
-                if kept && name != c"." && name != c".." {
-                    names.push(name.to_owned());
-                }
-            }
-            libc::closedir(stream);
-            Ok(names)
-        }
-    }
-
-    fn set_errno(value: libc::c_int) {
-        unsafe {
-            #[cfg(target_os = "linux")]
-            {
-                *libc::__errno_location() = value;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                *libc::__error() = value;
+    fn names(dir: &OwnedFd, directories: bool) -> io::Result<Vec<DirEntry>> {
+        let mut stream = Dir::new(dir.try_clone()?)?;
+        stream.rewind();
+        let mut names = Vec::new();
+        for entry in stream {
+            let entry = entry.map_err(|e| io::Error::new(e.kind(), format!("the directory cannot be listed whole ({e})")))?;
+            let kept = !directories || matches!(entry.file_type(), FileType::Directory | FileType::Unknown);
+            if kept && !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                names.push(entry);
             }
         }
+        Ok(names)
     }
 
     /// Device plus the Linux mount ID or the real filesystem ID on macOS.
@@ -866,16 +790,16 @@ mod imp {
     /// directory is listed: from the kernel, or as a test says.
     pub(crate) trait Boundary {
         /// The mount `dir` (whose `fstat` is `st`) is on; an error when it cannot be told.
-        fn mount(&self, dir: &OwnedFd, st: &libc::stat) -> io::Result<Mount>;
+        fn mount(&self, dir: &OwnedFd, st: &Stat) -> io::Result<Mount>;
         /// The mount the entry `name` in `dir` (whose `fstatat`, not following a link, is `st`)
         /// is on: a file mounted over is on its own; an error when it cannot be told.
-        fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &libc::stat) -> io::Result<Mount>;
+        fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &Stat) -> io::Result<Mount>;
         /// Whether a mount can cover anything but a directory.
         fn mounts_on_files(&self) -> bool {
             true
         }
-        /// The names in `dir`, all of them, or an error.
-        fn list(&self, dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        /// The entries of `dir`, all of them, or an error.
+        fn list(&self, dir: &OwnedFd) -> io::Result<Vec<DirEntry>> {
             names(dir, false)
         }
     }
@@ -887,11 +811,11 @@ mod imp {
     pub(crate) struct Kernel;
 
     impl Boundary for Kernel {
-        fn mount(&self, dir: &OwnedFd, st: &libc::stat) -> io::Result<Mount> {
+        fn mount(&self, dir: &OwnedFd, st: &Stat) -> io::Result<Mount> {
             Ok(Mount { dev: id(st)[0], id: crate::mounts::of(dir)?.map(|m| m.id) })
         }
 
-        fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &libc::stat) -> io::Result<Mount> {
+        fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &Stat) -> io::Result<Mount> {
             Ok(Mount { dev: id(st)[0], id: crate::mounts::at(dir, name)?.map(|m| m.id) })
         }
 
@@ -971,23 +895,24 @@ mod imp {
             }
         }
         let mut bytes = 0;
-        for name in entries {
-            let st = match stat_at(dir, &name) {
+        for entry in entries {
+            let name = entry.file_name();
+            let st = match stat_at(dir, name) {
                 Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
                 other => other?,
             };
-            let directory = is(&st, libc::S_IFDIR);
-            let shown = at.join(OsStr::from_bytes(name.as_bytes()));
+            let directory = is(&st, FileType::Directory);
+            let shown = at.join(OsStr::from_bytes(name.to_bytes()));
             let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(within), mode });
             if directory {
-                let named = boundary().entry_mount(dir, &name, &st)?;
+                let named = boundary().entry_mount(dir, name, &st)?;
                 if !named.same(within) {
                     if mode == Walk::Size {
                         continue;
                     }
                     return Err(refuse(&named));
                 }
-                let child = open_at(Some(dir), &name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                let child = open_at(dir, name, OFlags::DIRECTORY)?;
                 let opened = fstat(&child)?;
                 if id(&opened) != id(&st) {
                     return Err(io::Error::other(format!("{} changed while it was walked; left alone", shown.display())));
@@ -999,10 +924,10 @@ mod imp {
                     }
                     return Err(refuse(&mount));
                 }
-                let named = (mode != Walk::Size).then_some(NamedDir { parent: dir, name: &name, identity: id(&opened) });
+                let named = (mode != Walk::Size).then_some(NamedDir { parent: dir, name, identity: id(&opened) });
                 bytes += walk(&child, mode, within, &shown, named, visit.as_deref_mut())?;
                 if mode == Walk::Remove {
-                    match stat_at(dir, &name) {
+                    match stat_at(dir, name) {
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Ok(now) if id(&now) == id(&opened) => {}
                         Ok(_) => return Err(io::Error::other(format!("{} was replaced while it was removed; what replaced it is left alone", shown.display()))),
@@ -1011,7 +936,7 @@ mod imp {
                 }
             } else {
                 let mount = if files || id(&st)[0] != within.dev {
-                    match boundary().entry_mount(dir, &name, &st) {
+                    match boundary().entry_mount(dir, name, &st) {
                         Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
                         other => other?,
                     }
@@ -1024,7 +949,7 @@ mod imp {
                     }
                     return Err(refuse(&mount));
                 }
-                if is(&st, libc::S_IFREG) {
+                if is(&st, FileType::RegularFile) {
                     bytes += u64::try_from(st.st_size).unwrap_or(0);
                 }
             }
@@ -1032,7 +957,7 @@ mod imp {
                 record(&shown, &st)?;
             }
             if mode == Walk::Remove {
-                unlink_if_there(dir, &name, if directory { libc::AT_REMOVEDIR } else { 0 })?;
+                unlink_if_there(dir, name, if directory { AtFlags::REMOVEDIR } else { AtFlags::empty() })?;
             }
         }
         Ok(bytes)
@@ -1244,7 +1169,7 @@ pub(crate) mod tests {
     }
 
     impl Mounted {
-        fn answer(&self, real: imp::Mount, st: &libc::stat) -> imp::Mount {
+        fn answer(&self, real: imp::Mount, st: &rustix::fs::Stat) -> imp::Mount {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
             let ino = st.st_ino as u64;
             let mut asked = self.asked.borrow_mut();
@@ -1260,10 +1185,10 @@ pub(crate) mod tests {
     }
 
     impl imp::Boundary for Mounted {
-        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             Ok(self.answer(imp::Kernel.mount(dir, st)?, st))
         }
-        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             Ok(self.answer(imp::Kernel.entry_mount(dir, name, st)?, st))
         }
     }
@@ -1306,13 +1231,13 @@ pub(crate) mod tests {
     }
 
     impl imp::Boundary for Unlistable {
-        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             imp::Kernel.mount(dir, st)
         }
-        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             imp::Kernel.entry_mount(dir, name, st)
         }
-        fn list(&self, dir: &std::os::fd::OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+        fn list(&self, dir: &std::os::fd::OwnedFd) -> std::io::Result<Vec<rustix::fs::DirEntry>> {
             use std::os::unix::fs::MetadataExt;
             let file = std::fs::File::from(dir.try_clone()?);
             if file.metadata()?.ino() == self.at {
@@ -1352,11 +1277,11 @@ pub(crate) mod tests {
         }
 
         impl imp::Boundary for Covered {
-            fn mount(&self, dir: &OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            fn mount(&self, dir: &OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
                 imp::Kernel.mount(dir, st)
             }
 
-            fn entry_mount(&self, dir: &OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+            fn entry_mount(&self, dir: &OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
                 let mut mount = imp::Kernel.entry_mount(dir, name, st)?;
                 #[allow(clippy::unnecessary_cast)]
                 if st.st_ino as u64 == self.inode && self.listed.get() >= self.after_lists {
@@ -1365,7 +1290,7 @@ pub(crate) mod tests {
                 Ok(mount)
             }
 
-            fn list(&self, dir: &OwnedFd) -> std::io::Result<Vec<std::ffi::CString>> {
+            fn list(&self, dir: &OwnedFd) -> std::io::Result<Vec<rustix::fs::DirEntry>> {
                 let entries = imp::Kernel.list(dir)?;
                 if std::fs::File::from(dir.try_clone()?).metadata()?.ino() == self.inode {
                     self.listed.set(self.listed.get() + 1);
@@ -1447,11 +1372,11 @@ pub(crate) mod tests {
     }
 
     impl imp::Boundary for Ids {
-        fn mount(&self, _: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn mount(&self, _: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
             Ok(imp::Mount { dev: st.st_dev as u64, id: self.dir })
         }
-        fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn entry_mount(&self, _: &std::os::fd::OwnedFd, _: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
             let (dev, ino) = (st.st_dev as u64, st.st_ino as u64);
             Ok(if ino == self.at { (self.entry)(dev) } else { imp::Mount { dev, id: self.dir } })
@@ -1540,10 +1465,10 @@ pub(crate) mod tests {
     struct Vanishing(u64);
 
     impl imp::Boundary for Vanishing {
-        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn mount(&self, dir: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             imp::Kernel.mount(dir, st)
         }
-        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
+        fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<imp::Mount> {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
             if st.st_ino as u64 == self.0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
@@ -1709,11 +1634,7 @@ pub(crate) mod tests {
         };
         let mount = |p: &Path| {
             let fd = open(p);
-            let st = unsafe {
-                let mut st: libc::stat = std::mem::zeroed();
-                assert_eq!(libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&fd), &mut st), 0);
-                st
-            };
+            let st = rustix::fs::fstat(&fd).unwrap();
             imp::Boundary::mount(&imp::Kernel, &fd, &st).unwrap()
         };
         assert_eq!(mount(root.path()), mount(&root.path().join("a/b")));

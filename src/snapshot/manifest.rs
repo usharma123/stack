@@ -77,7 +77,7 @@ pub(super) mod path {
 /// Walk the generation's data exactly once. The service root itself is ".".
 fn scan<'a>(dir: &Path, held: OwnedFd, services: impl Iterator<Item = &'a String>, code: &'static str) -> Result<Manifest> {
     let mut manifest = Manifest { services: services.map(|s| (s.clone(), Vec::new())).collect() };
-    let mut record = |at: &Path, st: &libc::stat| {
+    let mut record = |at: &Path, st: &rustix::fs::Stat| {
         let mut parts = at.strip_prefix("data").expect("walk below data").iter();
         let Some(service) = parts.next() else { return Ok(()) };
         let entries = service

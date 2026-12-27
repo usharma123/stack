@@ -264,13 +264,13 @@ fn reclaimed_data_holding_a_mount_is_kept_with_its_record() {
     let mounted = fs::symlink_metadata(dir.join("mounted")).unwrap().ino();
     struct Bind(u64);
     impl crate::datadirs::imp_boundary::Boundary for Bind {
-        fn mount(&self, fd: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<crate::datadirs::imp_boundary::Mount> {
+        fn mount(&self, fd: &std::os::fd::OwnedFd, st: &rustix::fs::Stat) -> std::io::Result<crate::datadirs::imp_boundary::Mount> {
             let real = crate::datadirs::imp_boundary::Kernel.mount(fd, st)?;
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
             let bind = st.st_ino as u64 == self.0;
             Ok(if bind { crate::datadirs::imp_boundary::Mount { id: Some(real.id.unwrap_or(0) + 1000), ..real } } else { real })
         }
-        fn entry_mount(&self, fd: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<crate::datadirs::imp_boundary::Mount> {
+        fn entry_mount(&self, fd: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &rustix::fs::Stat) -> std::io::Result<crate::datadirs::imp_boundary::Mount> {
             crate::datadirs::imp_boundary::Kernel.entry_mount(fd, name, st)
         }
     }
