@@ -144,8 +144,19 @@ impl Fixture {
         if !pins.is_empty() {
             lock_tools(&fixture, pins);
         }
-        fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
+        fixture.compile();
         fixture
+    }
+
+    /// The report of a compile whose ports are all claimed for this fixture.
+    fn compile(&self) -> Value {
+        json!({ "data": self.ports.compile(&self.dir.path().join("state"), || json_result(&self.ok(&["compile", "--json"]))["data"].take()) })
+    }
+
+    /// [`Fixture::compile`] with other ports than before.
+    fn reassign_ports(&self) -> Value {
+        self.ok(&["compile", "--reassign-ports"]);
+        self.compile()
     }
 
     fn checkout(bundle: &str) -> Self {
@@ -4279,7 +4290,7 @@ fn a_foreign_listener_on_an_assigned_port_is_a_port_conflict_not_a_stop_failure(
     assert_eq!(result["data"]["confirmed"], true);
     assert_eq!(result["data"]["conflicts"][0]["port"], port);
 
-    fixture.ok(&["compile", "--reassign-ports"]);
+    fixture.reassign_ports();
     let moved = assigned_port(&fixture, "web");
     assert_ne!(moved, port);
     supervise_listener(&fixture, moved);
@@ -5511,7 +5522,7 @@ fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_afte
     fixture.ok(&["up", "--json"]);
     let pid: u32 = fs::read_to_string(fixture.dir.path().join("pf-tracked-pid")).unwrap().trim().parse().unwrap();
 
-    fixture.ok(&["compile", "--reassign-ports"]);
+    fixture.reassign_ports();
     let new = assigned_port(&fixture, "web");
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", new)).unwrap();
 
@@ -5534,7 +5545,7 @@ fn down_during_a_changed_generation_stops_the_old_service_and_reports_the_new_po
     supervise_listener(&fixture, old);
     fixture.ok(&["up", "--json"]);
     let pid: u32 = fs::read_to_string(fixture.dir.path().join("pf-tracked-pid")).unwrap().trim().parse().unwrap();
-    fixture.ok(&["compile", "--reassign-ports"]);
+    fixture.reassign_ports();
     let new = assigned_port(&fixture, "web");
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", new)).unwrap();
 
@@ -5636,8 +5647,7 @@ fn a_foreign_listener_on_a_preset_port_moves_only_that_reservation_on_request() 
 fn a_kept_primary_does_not_grant_ownership_of_a_recompiled_preset_port() {
     let (fixture, client, monitor) = queue_with_pinned_client();
     fixture.ok(&["up"]);
-    fixture.ok(&["compile", "--reassign-ports"]);
-    let compiled = fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.ok(&["compile", "--json"]))["data"].take());
+    let compiled = fixture.reassign_ports()["data"].take();
     let moved = compiled["secondary_ports"]["queue.monitor"].as_u64().unwrap() as u16;
     assert_eq!(compiled["ports"]["queue"], client);
     assert_ne!(moved, monitor);
@@ -5667,7 +5677,7 @@ fn a_port_reassigned_after_a_failed_start_reaches_what_was_left_running() {
     let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
     assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
     occupy(monitor(&before));
-    let moved = json_result(&fixture.ok(&["compile", "--reassign-ports", "--json"]));
+    let moved = fixture.reassign_ports();
     let selected = json_result(&fixture.ok(&["--json", "run", "--up", "read"]));
 
     let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
@@ -8869,7 +8879,7 @@ fn a_reassigned_preset_port_reaches_a_service_that_only_reads_it() {
     drop(foreign);
     let second = json_result(&fixture.ok(&["--json", "run", "read"]));
     let between = nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))).1;
-    let data = json_result(&fixture.ok(&["compile", "--reassign-ports", "--json"]));
+    let data = fixture.reassign_ports();
     let (same, moved) = nats_ports(&data);
     fixture.ok(&["up"]);
     let read = json_result(&fixture.ok(&["--json", "run", "read"]));
