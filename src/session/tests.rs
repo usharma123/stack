@@ -147,7 +147,7 @@ fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
 #[test]
 fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_start_a_helper() {
     use crate::process;
-    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe\nexec sleep 30", "touch helper");
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe.new; mv probe.new probe\nexec sleep 30", "touch helper");
     for cancel in [false, true] {
         let call = process::Cancel::new();
         let _cancel = process::cancellation_scope(Some(call.clone()));
