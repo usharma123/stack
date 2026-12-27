@@ -342,26 +342,29 @@ stayed the same while the command ran. When the run timed out, it is in
 |---|---|---|
 | `passed` | Exit code 0, and nothing below changed | Use the result |
 | `failed` | Any other end, and nothing below changed | Look for the cause in the code or the task |
-| `environment_changed` | A service stopped, crashed or restarted, or the configuration changed | Check `status`, then run the task again |
+| `environment_changed` | A service stopped, crashed, restarted or no longer verifies, or the configuration changed | Check `status`, then run the task again |
 | `code_changed` | A file was edited, added or removed, and the environment stayed the same | Run the task again once the edits are done |
+| `null` | Nothing changed that Stack saw, but Git did not list the code in time or failed | Treat the result as unconfirmed; check that `git status` works |
 
-The last two do not say whether the command succeeded: `data.exit_code` and `passed` do, and
+The last three do not say whether the command succeeded: `data.exit_code` and `passed` do, and
 they mean what they always have. When both changed, `outcome` is `environment_changed` and
 `changed` lists everything.
 
 - **`tree`** is the Git tree the checkout would have if everything in it were committed,
   uncommitted and new files included. A clean checkout has the tree of its commit
-  (`git rev-parse 'HEAD^{tree}'`). It is `null` when the code changed, outside Git, or when Git
-  cannot say.
+  (`git rev-parse 'HEAD^{tree}'`). It is `null` when the code changed, outside Git, when Git did
+  not answer, and in a repository with `core.filemode` or `core.symlinks` turned off.
 - **`environment`** is a key of the locked configuration, with its tools and services.
   **`data`** also covers what the init tasks loaded into the services; it is `null` unless every
   one of them has finished. Rows written since then are not covered.
 - **`changed.services`** covers the services that were verified when the command started,
-  whether or not the task lists them.
+  whether or not the task lists them. They are verified again when it ends, so one that failed
+  and recovered in between without a restart is not seen. `changed.configuration` covers what
+  the `environment` key does and the declaration of the task that ran.
 - **`changed.code`** covers every file Git tracks or would add, in the whole repository and its
   submodules, and names at most 20 of them. An edit that was undone counts. Ignored files do
   not count, nor do other repositories inside this one. It is `null` outside Git, where code is
-  not watched.
+  not watched, and when `outcome` is `null`.
 
 A task that writes files Git does not ignore, such as a formatter or a snapshot update, reports
 `code_changed` whenever it writes one. If a generated file is not source, add it to `.gitignore`.
@@ -370,8 +373,13 @@ A receipt is a record of what Stack saw, not proof. Whoever can run the command 
 imitate its result, and Stack does not watch everything a command can depend on: a secret, a
 remote service or a file outside the repository can change unnoticed.
 
+Making a receipt never fails a run. It can delay the start by up to 5 seconds, and by no more
+than a quarter of the time left before `--timeout`. It can delay the result by up to 5 seconds
+for the code, or for as long as the services take to verify.
+
 To answer quickly in large repositories, Stack keeps what Git listed in a file named
-`stack-receipt` in the worktree's own Git directory. Deleting it only makes the next run slower.
+`stack-receipt` in the worktree's own Git directory. Deleting it only makes the next run
+slower, as does a change of an ignore file, of attributes or of Git's configuration.
 
 ## Timeouts
 

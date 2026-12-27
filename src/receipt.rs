@@ -6,9 +6,8 @@
 
 mod code;
 
-use crate::error::Result;
 use crate::project::{Ctx, Report};
-use crate::session::Check;
+use crate::session::{self, Check};
 use crate::snapshot::prepared;
 use crate::supervisor::{self, Proc};
 use crate::{init_tasks, process, procinfo};
@@ -19,11 +18,13 @@ use std::time::{Duration, SystemTime};
 pub(crate) use code::Code;
 
 /// Longest wait for Git, and for the checks after the command.
-const PATIENCE: Duration = Duration::from_secs(10);
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What a planned task runs with, kept until its receipt is written.
 pub struct Receipt {
     task: String,
+    /// The task as it was declared.
+    declared: Value,
     run: String,
     args: Vec<String>,
     environment: String,
@@ -46,6 +47,7 @@ impl Receipt {
         let built = init_tasks::built_with(&ctx.state, &ctx.root, &report.stack, |service| state.services.get(service)?.data_dir.as_deref());
         Self {
             task: task.into(),
+            declared: declared(report, task),
             run: report.stack.tasks[task].value.run.clone(),
             args: args.to_vec(),
             environment: prepared::key(report, &Default::default()),
@@ -56,9 +58,11 @@ impl Receipt {
         }
     }
 
-    /// Wait until the code is stamped, right before the command starts.
+    /// Wait until the code is stamped, right before the command starts, but leave the command most
+    /// of the time it has.
     pub(crate) fn begin(self) -> Started {
-        let files = self.code.as_ref().and_then(|code| code.files.recv_timeout(process::bounded(PATIENCE)).ok().flatten());
+        let wait = process::remaining().map_or(PATIENCE, |left| PATIENCE.min(left / 4));
+        let files = self.code.as_ref().and_then(|code| code.files.recv_timeout(wait).ok().flatten());
         Started { receipt: self, files }
     }
 }
@@ -76,23 +80,32 @@ impl Started {
         let _grace = process::grace_scope(PATIENCE);
         let Self { receipt, files } = self;
         let (services, configuration, code) = std::thread::scope(|scope| {
-            let code = scope.spawn(|| files.as_deref().map(code::changes));
+            let code = scope.spawn(|| files.and_then(code::changes));
+            let now = ctx.compile_locked(false).ok().map(|mut now| {
+                now.clean_env |= receipt.clean_env;
+                now
+            });
+            let now = now.filter(|now| prepared::key(now, &Default::default()) == receipt.environment && declared(now, &receipt.task) == receipt.declared);
+            let checks = now.as_ref().map(|now| session::checks_now(ctx, now).unwrap_or_default());
             let state = supervisor::state_lossy(&supervisor::dir(&ctx.state, &ctx.root));
-            let changed = |(name, before): &(&String, &Option<Serving>)| before.is_none() || **before != Serving::of(&state, name);
+            let verified = |name: &str| checks.as_ref().is_none_or(|checks| checks.iter().any(|c| c.service == name && c.ready));
+            let changed = |(name, before): &(&String, &Option<Serving>)| before.is_none() || **before != Serving::of(&state, name) || !verified(name);
             let services: Vec<&String> = receipt.services.iter().filter(changed).map(|(name, _)| name).collect();
-            let configuration = !environment(ctx, receipt.clean_env).is_ok_and(|now| now == receipt.environment);
-            (services, configuration, code.join().unwrap_or_default())
+            (services, now.is_none(), code.join().unwrap_or_default())
         });
         let edited = code.as_ref().is_some_and(|c| !c.is_empty());
         let outcome = if configuration || !services.is_empty() {
-            "environment_changed"
+            Some("environment_changed")
         } else if edited {
-            "code_changed"
+            Some("code_changed")
+        } else if receipt.code.is_some() && code.is_none() {
+            None
         } else if result["exit_code"] == 0 && result["timed_out"] != true {
-            "passed"
+            Some("passed")
         } else {
-            "failed"
+            Some("failed")
         };
+        let code: Option<Vec<String>> = code.map(|names| names.iter().map(|name| redactor.redact(name)).collect());
         let tree = receipt.code.filter(|_| code.is_some() && !edited).and_then(|code| code.tree.recv_timeout(PATIENCE).ok().flatten());
         json!({
             "outcome": outcome,
@@ -107,11 +120,9 @@ impl Started {
     }
 }
 
-/// The environment key of the checkout as it is now.
-fn environment(ctx: &Ctx, clean_env: bool) -> Result<String> {
-    let mut report = ctx.compile_locked(false)?;
-    report.clean_env |= clean_env;
-    Ok(prepared::key(&report, &Default::default()))
+/// The declaration of `task`.
+fn declared(report: &Report, task: &str) -> Value {
+    json!(report.stack.tasks.get(task))
 }
 
 /// One run of a service: its process, and when a Postgres server last came up, which it writes to

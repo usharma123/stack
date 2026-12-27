@@ -461,6 +461,11 @@ pub enum ReasonCode {
 /// Services verified at once.
 const VERIFY_CONCURRENCY: usize = 8;
 
+/// Check every service of the checkout as commands do before they start.
+pub(crate) fn checks_now(ctx: &Ctx, report: &Report) -> Result<Vec<Check>> {
+    Ok(native::Releases::lookup(ctx, report, native::Trust::Lookup)?.check(load(ctx)?.as_ref(), &mut Timings::new("receipt"))?.1)
+}
+
 /// Check `only` those services now (all when `None`). They are checked concurrently; the result
 /// keeps manifest order.
 fn verify_some(

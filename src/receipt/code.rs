@@ -3,8 +3,10 @@
 //! Each file's stamp (times, size, inode, mode) is taken before a command starts and compared
 //! after it ends, so an edit that was undone still counts. What Git listed is kept in the
 //! worktree's own Git directory with each file's object id, and Git is asked again only when a
-//! directory, the index or an ignore rule has changed since. The tree's id is computed from the
-//! object ids while the command runs.
+//! directory, the index or a file with Git's settings has changed since. The tree's id is computed
+//! from the object ids while the command runs.
+//!
+//! What Git does not answer within [`super::PATIENCE`] is not known, never unchanged.
 
 use crate::gitdir::{self, GitDirs};
 use crate::hash::hex;
@@ -14,19 +16,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{Seek, Write};
+use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// File times can lag the clock by one tick of the kernel's timer.
 const TICK: Duration = Duration::from_millis(10);
 /// Changed files a receipt names.
 const NAMED: usize = 20;
-/// The most names given to Git; past that it is asked about everything.
+/// The most names given to one Git command.
 const MANY: usize = 500;
 /// The fewest files worth a thread of their own.
 const BATCH: usize = 500;
@@ -54,7 +56,7 @@ impl Code {
         let dirs = gitdir::locate(root)?;
         let ((stamped, files), (written, tree)) = (channel(), channel());
         std::thread::spawn(move || {
-            let all = Files::with_submodules(dirs);
+            let all = Files::with_submodules(dirs, Instant::now() + super::PATIENCE);
             let _ = stamped.send(all.clone());
             let _ = written.send(all.and_then(|mut all| all[0].tree()));
         });
@@ -63,16 +65,17 @@ impl Code {
 }
 
 /// The files added, edited, replaced or removed since `before`, by their path in the first
-/// repository, at most [`NAMED`] of them; `.` when Git can no longer list them.
-pub(super) fn changes(before: &[Files]) -> Vec<String> {
+/// repository, at most [`NAMED`] of them; `None` when Git cannot list them.
+pub(super) fn changes(mut before: Vec<Files>) -> Option<Vec<String>> {
+    let (top, until) = (before[0].dirs.toplevel.clone(), Instant::now() + super::PATIENCE);
     let mut changed = Vec::new();
-    for files in before {
-        let Some(edited) = files.changes() else { return vec![".".into()] };
-        let edited = edited.iter().map(|name| files.dirs.toplevel.join(path(name)));
-        changed.extend(edited.map(|path| path.strip_prefix(&before[0].dirs.toplevel).unwrap_or(&path).to_string_lossy().into_owned()));
+    for files in &mut before {
+        files.until = until;
+        let edited = files.changes()?.into_iter().map(|name| files.dirs.toplevel.join(path(&name)));
+        changed.extend(edited.map(|path| path.strip_prefix(&top).unwrap_or(&path).to_string_lossy().into_owned()));
     }
     changed.truncate(NAMED);
-    changed
+    Some(changed)
 }
 
 /// One repository's files.
@@ -80,6 +83,8 @@ pub(super) fn changes(before: &[Files]) -> Vec<String> {
 pub(super) struct Files {
     dirs: GitDirs,
     known: Known,
+    /// When to stop waiting for Git.
+    until: Instant,
 }
 
 /// A path in a repository, or an absolute one.
@@ -92,15 +97,18 @@ struct Known {
     around: BTreeMap<Name, Stamp>,
     /// Each file with its mode and object id as a tree holds them, empty while they are not known.
     files: BTreeMap<Name, (Stamp, String)>,
-    /// Each submodule with its mode and commit.
+    /// Each submodule with its mode and the commit it has checked out.
     submodules: BTreeMap<Name, String>,
+    /// The repository is set to keep modes or links otherwise than the file system has them, so
+    /// the tree cannot be told from the files.
+    unlike: bool,
 }
 
 impl Known {
     /// Read what [`Known::write`] wrote; `None` for anything else.
     fn read(text: &[u8]) -> Option<Self> {
         let mut known = Self::default();
-        for record in names(text) {
+        for record in names(text.strip_suffix(b"end\0")?) {
             let at = record.iter().position(|b| *b == b'\t')?;
             let mut fields = std::str::from_utf8(&record[..at]).ok()?.splitn(5, ' ');
             let kind = fields.next()?;
@@ -109,6 +117,7 @@ impl Known {
             match kind {
                 "around" => drop(known.around.insert(name, stamp)),
                 "file" => drop(known.files.insert(name, (stamp, object))),
+                "unlike" => known.unlike = true,
                 _ => drop(known.submodules.insert(name, object)),
             }
         }
@@ -120,33 +129,35 @@ impl Known {
         let around = self.around.iter().map(|(name, stamp)| ("around", stamp, "", name));
         let files = self.files.iter().map(|(name, (stamp, object))| ("file", stamp, object.as_str(), name));
         let submodules = self.submodules.iter().map(|(name, commit)| ("submodule", &ABSENT, commit.as_str(), name));
-        for (kind, (changed, rest, mode), object, name) in around.chain(files).chain(submodules) {
+        let nameless = Name::new();
+        let unlike = self.unlike.then_some(("unlike", &ABSENT, "", &nameless));
+        for (kind, (changed, rest, mode), object, name) in around.chain(files).chain(submodules).chain(unlike) {
             text.extend(format!("{kind} {changed} {rest} {mode} {object}\t").as_bytes());
             text.extend(name);
             text.push(0);
         }
+        text.extend(b"end\0");
         text
     }
 }
 
 impl Files {
     /// `None` when Git cannot list the repository or a submodule.
-    fn with_submodules(dirs: GitDirs) -> Option<Vec<Self>> {
-        let mut files = Self { known: Known::default(), dirs };
-        files.known = fs::read(files.store()).ok().and_then(|text| Known::read(&text)).unwrap_or_default();
+    fn with_submodules(dirs: GitDirs, until: Instant) -> Option<Vec<Self>> {
+        let mut files = Self { known: Known::default(), dirs, until };
+        files.known = contents(&files.store()).and_then(|text| Known::read(&text)).unwrap_or_default();
         files.known = files.now()?;
-        let submodules: Vec<_> = files.submodules().map(|(_, dirs)| dirs).collect();
+        let submodules: Vec<_> = files.known.submodules.keys().filter_map(|name| files.submodule(name)).collect();
         let mut all = vec![files];
         for dirs in submodules {
-            all.extend(Self::with_submodules(dirs)?);
+            all.extend(Self::with_submodules(dirs, until)?);
         }
         Some(all)
     }
 
-    /// The submodules that are checked out.
-    fn submodules(&self) -> impl Iterator<Item = (&Name, GitDirs)> {
-        let own = |name: &Name| gitdir::locate(&self.dirs.toplevel.join(path(name))).filter(|dirs| dirs.toplevel != self.dirs.toplevel);
-        self.known.submodules.keys().filter_map(move |name| Some((name, own(name)?)))
+    /// The submodule at `name`, if it is checked out.
+    fn submodule(&self, name: &Name) -> Option<GitDirs> {
+        gitdir::locate(&self.dirs.toplevel.join(path(name))).filter(|dirs| dirs.toplevel != self.dirs.toplevel)
     }
 
     /// Where what is known is kept between runs.
@@ -164,23 +175,32 @@ impl Files {
         })
     }
 
-    /// The names whose stamps differ now.
+    /// The names that differ now: by their stamps, by the object Git has for a file it keeps out of
+    /// a sparse checkout, or by a submodule's commit.
     fn changes(&self) -> Option<Vec<Name>> {
-        let (before, now) = (&self.known.files, self.now()?.files);
-        let stamp = |files: &BTreeMap<Name, (Stamp, String)>, name: &Name| files.get(name).map_or(ABSENT, |file| file.0);
-        let edited = now.iter().filter(|(name, file)| file.0 != stamp(before, name)).map(|(name, _)| name);
-        let dropped = before.keys().filter(|name| !now.contains_key(*name) && stamp(before, name) != ABSENT);
-        Some(edited.chain(dropped).cloned().collect::<BTreeSet<_>>().into_iter().collect())
+        let (before, now) = (&self.known, self.now()?);
+        fn seen<'a>(known: &'a Known, name: &Name) -> (Stamp, &'a str) {
+            match known.files.get(name) {
+                Some((ABSENT, object)) => (ABSENT, object),
+                Some((stamp, _)) => (*stamp, ""),
+                None => (ABSENT, known.submodules.get(name).map_or("", String::as_str)),
+            }
+        }
+        if before.files == now.files && before.submodules == now.submodules {
+            return Some(Vec::new());
+        }
+        let names = [before, &now].into_iter().flat_map(|known| known.files.keys().chain(known.submodules.keys()));
+        Some(names.filter(|name| seen(before, name) != seen(&now, name)).cloned().collect::<BTreeSet<_>>().into_iter().collect())
     }
 
-    /// What is known, brought up to date. A file beyond a symbolic link is not there, as for Git. Git is asked only about what may have changed: the
-    /// index, new entries of a directory, or everything once an ignore rule changed or a file and a
-    /// directory took each other's place.
+    /// What is known, brought up to date. A file beyond a symbolic link is not there, as for Git.
+    /// Git is asked only about what may have changed: the index, new entries of a directory, or
+    /// everything once its settings changed or a file and a directory took each other's place.
     fn now(&self) -> Option<Known> {
         let (began, around) = (moments_ago(), &self.known.around);
         let moved: Vec<&Name> = around.iter().zip(self.stamps(around.keys())).filter(|((_, before), now)| *before != now).map(|((name, _), _)| name).collect();
-        let [index, ..] = self.rules();
-        let (rules, directories): (Vec<&Name>, Vec<&Name>) = moved.into_iter().partition(|name| name.starts_with(b"/") || name.ends_with(b".gitignore"));
+        let index = self.rules().next()?;
+        let (rules, directories): (Vec<&Name>, Vec<&Name>) = moved.into_iter().partition(|name| decides(name));
         let mut afresh = around.is_empty() || rules.iter().any(|name| **name != index);
         let mut unknown: Vec<Name> = Vec::new();
         for dir in if afresh { Vec::new() } else { directories } {
@@ -191,7 +211,8 @@ impl Files {
                 unknown.extend((!directory && !file && name != b".git").then_some(name));
             }
         }
-        let mut next = if afresh { Known::default() } else { self.known.clone() };
+        let (mut next, settings) = if afresh { self.settings()? } else { (self.known.clone(), Vec::new()) };
+        let read = if afresh { &BTreeMap::new() } else { &self.known.files };
         let (tracked, mut untracked) = std::thread::scope(|scope| {
             let everything = afresh.then(|| scope.spawn(|| self.untracked(&[])));
             let tracked = if afresh || !rules.is_empty() { Some(self.tracked(afresh)?) } else { None };
@@ -212,25 +233,34 @@ impl Files {
             untracked.0.extend(self.within(replaced.iter().map(|name| path(name)), &mut untracked.1)?);
             next.files.retain(|name, _| files.contains_key(name));
             for (name, object) in files {
-                next.files.entry(name).or_insert((UNSETTLED, object));
+                let file = next.files.entry(name).or_insert((UNSETTLED, String::new()));
+                if !object.is_empty() {
+                    *file = (UNSETTLED, object);
+                }
             }
             next.submodules = submodules;
         }
+        for (name, commit) in &mut next.submodules {
+            if let Some(head) = self.submodule(name).and_then(|dirs| gitdir::commit(&dirs)) {
+                *commit = format!("160000 {head}");
+            }
+        }
         next.files.extend(untracked.0.into_iter().map(|name| (name, (UNSETTLED, String::new()))));
-        let mut around: BTreeSet<Name> = next.around.into_keys().chain(untracked.1).chain(self.rules()).chain([Name::new()]).collect();
+        let mut around: BTreeSet<Name> = next.around.into_keys().chain(untracked.1).chain(self.rules()).chain(settings).chain([Name::new()]).collect();
         for file in next.files.keys() {
             let parents = file.iter().enumerate().rev().filter(|(_, b)| **b == b'/').map(|(at, _)| file[..at].to_vec());
             parents.map(|dir| around.insert(dir)).take_while(|new| *new).for_each(drop);
         }
-        let ignores: Vec<Name> = around.iter().filter(|name| !name.starts_with(b"/") && !name.ends_with(b".gitignore")).map(|dir| path(dir).join(".gitignore").into_os_string().into_vec()).collect();
-        around.extend(ignores);
+        let beside = |dir: &Name| [".gitignore", ".gitattributes"].map(|file| path(dir).join(file).into_os_string().into_vec());
+        let rules: Vec<Name> = around.iter().filter(|name| !decides(name)).flat_map(beside).collect();
+        around.extend(rules);
         let stamps = self.stamps(&around).into_iter().map(|stamp| if stamp.0 >= began { UNSETTLED } else { stamp });
         next.around = around.iter().cloned().zip(stamps).collect();
         let link = |mode: u32| mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFLNK);
         let links: Vec<Name> = next.around.iter().filter(|(_, stamp)| link(stamp.2)).map(|(name, _)| [name, &b"/"[..]].concat()).collect();
         let stamps = self.stamps(next.files.keys());
         for ((name, file), stamp) in next.files.iter_mut().zip(stamps) {
-            let read = self.known.files.get(name).filter(|read| read.0 == stamp && !read.1.is_empty());
+            let read = read.get(name).filter(|read| read.0 == stamp && !read.1.is_empty() && (file.0 != UNSETTLED || file.1.is_empty()));
             match read {
                 _ if links.iter().any(|link| name.starts_with(link)) => *file = (ABSENT, String::new()),
                 Some(read) => *file = read.clone(),
@@ -242,17 +272,40 @@ impl Files {
         Some(next)
     }
 
+    /// Nothing known but how the repository is set up, and every file those settings come from or
+    /// name.
+    fn settings(&self) -> Option<(Known, Vec<Name>)> {
+        let listed = self.answer(self.git().args(["config", "--list", "--show-origin", "-z"]))?;
+        let (mut known, mut from, home) = (Known::default(), Vec::new(), std::env::var_os("HOME").map(PathBuf::from));
+        let mut fields = names(&listed);
+        while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
+            from.extend(origin.strip_prefix(b"file:").map(Name::from));
+            let (key, value) = setting.split_at(setting.iter().position(|b| *b == b'\n').unwrap_or(setting.len()));
+            let value = value.get(1..).unwrap_or(b"true");
+            match key {
+                b"core.filemode" | b"core.symlinks" => known.unlike |= ![&b"true"[..], b"yes", b"on", b"1"].contains(&value.to_ascii_lowercase().as_slice()),
+                b"core.excludesfile" | b"core.attributesfile" => from.push(match (value.strip_prefix(b"~/"), &home) {
+                    (Some(inside), Some(home)) => home.join(path(inside)).into_os_string().into_vec(),
+                    _ => value.to_vec(),
+                }),
+                _ => {}
+            }
+        }
+        Some((known, from.into_iter().map(|name| self.dirs.toplevel.join(path(&name)).into_os_string().into_vec()).collect()))
+    }
+
     /// The files in the index and the submodules, with their modes and object ids. With `all`, a
-    /// file that differs from its entry has none; otherwise no file has.
+    /// file that differs from its entry has none; otherwise only one that a sparse checkout leaves
+    /// out has.
     fn tracked(&self, all: bool) -> Option<(BTreeMap<Name, String>, BTreeMap<Name, String>)> {
-        let listed = answer(self.git().args(["ls-files", "-z", "--cached", "--stage", "-t"]).args(all.then_some("--modified")))?;
+        let listed = self.answer(self.git().args(["ls-files", "-z", "--cached", "--stage", "-t"]).args(all.then_some("--modified")))?;
         let (mut files, mut submodules) = (BTreeMap::new(), BTreeMap::new());
         for entry in names(&listed) {
             let at = entry.iter().position(|b| *b == b'\t')?;
             let (object, name) = (std::str::from_utf8(entry.get(2..at)?).ok()?, entry[at + 1..].to_vec());
             match object.strip_suffix(" 0") {
                 Some(commit) if commit.starts_with("160000 ") => drop(submodules.insert(name, commit.into())),
-                Some(object) if all && matches!(entry[0], b'H' | b'S') => drop(files.entry(name).or_insert_with(|| object.into())),
+                Some(object) if entry[0] == b'S' || all && entry[0] == b'H' => drop(files.entry(name).or_insert_with(|| object.into())),
                 _ => drop(files.insert(name, String::new())),
             }
         }
@@ -263,7 +316,7 @@ impl Files {
     /// watch for more. Another repository is left out.
     fn untracked(&self, among: &[Name]) -> Option<(Vec<Name>, BTreeSet<Name>)> {
         let among = if among.len() > MANY { &[] } else { among };
-        let listed = answer(self.others().args(["--directory", "--"]).args(among.iter().map(|name| path(name))))?;
+        let listed = self.answer(self.others().args(["--directory", "--"]).args(among.iter().map(|name| path(name))))?;
         let (files, directories): (Vec<&[u8]>, Vec<&[u8]>) = names(&listed).partition(|name| !name.ends_with(b"/"));
         let mut around = BTreeSet::new();
         let inside = self.within(directories.into_iter().map(|name| path(&name[..name.len() - 1])), &mut around)?;
@@ -277,7 +330,7 @@ impl Files {
         if inside.is_empty() {
             return Some(Vec::new());
         }
-        let listed = answer(self.others().arg("--").args(inside))?;
+        let listed = self.answer(self.others().arg("--").args(inside))?;
         Some(names(&listed).filter(|name| !name.ends_with(b"/")).map(Name::from).collect())
     }
 
@@ -288,18 +341,35 @@ impl Files {
         command
     }
 
-    /// The files beside `.gitignore`s that decide what Git lists, the index first.
-    fn rules(&self) -> [Name; 7] {
+    /// The files outside the checkout that Git reads settings from by default, the index first.
+    fn rules(&self) -> impl Iterator<Item = Name> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let user = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join("git");
         let (own, shared) = (&self.dirs.git_dir, &self.dirs.common_dir);
-        [own.join("index"), own.join("config.worktree"), shared.join("config"), shared.join("info/exclude"), home.join(".gitconfig"), user.join("config"), user.join("ignore")].map(|path| path.into_os_string().into_vec())
+        let git = [own.join("index"), own.join("config.worktree"), shared.join("config"), shared.join("info/exclude"), shared.join("info/attributes")];
+        let user = [home.join(".gitconfig"), user.join("config"), user.join("ignore"), user.join("attributes")];
+        git.into_iter().chain(user).map(|path| path.into_os_string().into_vec())
+    }
+
+    /// The standard output of a command that succeeds in time.
+    fn answer(&self, command: &mut Command) -> Option<Vec<u8>> {
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let (mut output, (sender, receiver)) = (child.stdout.take()?, channel());
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = sender.send(output.read_to_end(&mut text).ok().map(|_| text));
+        });
+        let text = receiver.recv_timeout(self.until.saturating_duration_since(Instant::now())).ok().flatten();
+        if text.is_none() {
+            let _ = child.kill();
+        }
+        text.filter(|_| child.wait().is_ok_and(|status| status.success()))
     }
 
     /// `git` in the repository, set to run no hook or monitor.
     fn git(&self) -> Command {
         let mut command = crate::git::command();
-        command.args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"]).arg(&self.dirs.toplevel).stdin(Stdio::null());
+        command.args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C"]).arg(&self.dirs.toplevel);
         command
     }
 
@@ -307,15 +377,13 @@ impl Files {
     fn tree(&mut self) -> Option<String> {
         let began = moments_ago();
         let regular = |mode: u32| mode & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG);
-        let unread: Vec<&[u8]> = self.known.files.iter().filter(|(_, (stamp, object))| object.is_empty() && regular(stamp.2)).map(|(name, _)| name.as_slice()).collect();
+        if self.known.unlike {
+            return None;
+        }
+        let unread: Vec<&Path> = self.known.files.iter().filter(|(_, (stamp, object))| object.is_empty() && regular(stamp.2)).map(|(name, _)| path(name)).collect();
         let mut hashed = String::new();
-        if !unread.is_empty() {
-            if unread.iter().any(|name| name.contains(&b'\n')) {
-                return None;
-            }
-            let mut input = tempfile::tempfile().ok()?;
-            input.write_all(&unread.join(&b'\n')).and_then(|()| input.rewind()).ok()?;
-            hashed = String::from_utf8(answer(self.git().args(["hash-object", "--stdin-paths"]).stdin(input))?).ok()?;
+        for names in unread.chunks(MANY) {
+            hashed += &String::from_utf8(self.answer(self.git().args(["hash-object", "--"]).args(names))?).ok()?;
         }
         let known = self.known.files.values().map(|file| &file.1).chain(self.known.submodules.values()).find(|object| !object.is_empty());
         let long = known.map(|object| object.len() - 7).or(hashed.lines().next().map(str::len)) == Some(64);
@@ -327,8 +395,6 @@ impl Files {
                 *object = format!("120000 {}", hex(&object_id("blob", target.as_os_str().as_bytes(), long)));
             }
         }
-        let commits: Vec<_> = self.submodules().filter_map(|(name, dirs)| Some((name.clone(), format!("160000 {}", gitdir::commit(&dirs)?)))).collect();
-        self.known.submodules.extend(commits);
         let files = self.known.files.iter().map(|(name, file)| (name, &file.1)).filter(|(_, object)| !object.is_empty());
         let mut entries: Vec<(&[u8], &str)> = files.chain(&self.known.submodules).map(|(name, object)| (name.as_slice(), object.as_str())).collect();
         entries.sort_unstable();
@@ -344,7 +410,7 @@ impl Files {
             *file = (UNSETTLED, String::new());
         }
         let text = self.known.write();
-        if fs::read(self.store()).is_ok_and(|kept| kept == text) {
+        if contents(&self.store()).is_some_and(|kept| kept == text) {
             return;
         }
         let _ = tempfile::NamedTempFile::new_in(&self.dirs.git_dir).and_then(|mut file| {
@@ -366,9 +432,14 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
     (modified.max(changed), rest.finish(), meta.mode())
 }
 
-/// The standard output of a command that succeeded.
-fn answer(command: &mut Command) -> Option<Vec<u8>> {
-    command.output().ok().filter(|out| out.status.success()).map(|out| out.stdout)
+/// The contents of a regular file: opening anything else could block.
+fn contents(path: &Path) -> Option<Vec<u8>> {
+    fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).and_then(|_| fs::read(path).ok())
+}
+
+/// Whether a file of this name decides what Git lists or how it reads what it lists.
+fn decides(name: &[u8]) -> bool {
+    [&b".gitignore"[..], b".gitattributes"].iter().any(|file| name.ends_with(file)) || name.starts_with(b"/")
 }
 
 /// The names in NUL-terminated output.
@@ -384,8 +455,10 @@ fn path(name: &[u8]) -> &Path {
 /// file. Another repository is left out, and so is a directory that ignores everything in it.
 fn descend(top: &Path, dir: &Path, found: &mut BTreeSet<Name>) -> bool {
     let full = top.join(dir);
-    found.insert(dir.join(".gitignore").into_os_string().into_vec());
-    if full.join(".git").exists() || fs::read_to_string(full.join(".gitignore")).is_ok_and(|text| text.trim() == "*") {
+    found.extend([".gitignore", ".gitattributes"].map(|file| dir.join(file).into_os_string().into_vec()));
+    let rules = contents(&full.join(".gitignore")).unwrap_or_default();
+    let mut rules = rules.split(|b| *b == b'\n');
+    if full.join(".git").exists() || rules.clone().any(|rule| rule == b"*") && !rules.any(|rule| rule.starts_with(b"!")) {
         return false;
     }
     found.insert(dir.as_os_str().as_bytes().to_vec());
@@ -436,9 +509,11 @@ mod tests {
         known.files.insert(b"tab\there \xff\n".to_vec(), (UNSETTLED, String::new()));
         known.files.insert(b"x y".to_vec(), ((i64::MAX, u64::MAX, u32::MAX), "100644 ab".into()));
         known.submodules.insert(b"lib".to_vec(), "160000 cd".into());
-        let read = Known::read(&known.write()).unwrap();
-        assert_eq!((read.around, read.files, read.submodules), (known.around, known.files, known.submodules));
-        assert!(Known::read(b"file 1 2\0").is_none());
-        assert!(Known::read(b"\xff").is_none());
+        known.unlike = true;
+        let text = known.write();
+        let read = Known::read(&text).unwrap();
+        assert_eq!((read.around, read.files, read.submodules, read.unlike), (known.around, known.files, known.submodules, true));
+        assert!((0..text.len()).all(|end| Known::read(&text[..end]).is_none()), "a part is not the whole");
+        assert!(Known::read(b"file 1 2\0end\0").is_none());
     }
 }
