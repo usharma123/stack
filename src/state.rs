@@ -59,23 +59,12 @@ pub struct FileLock {
     _gate: Option<Box<FileLock>>,
 }
 
-/// The waits between attempts at a lock another command holds, for a caller that cannot block on it
-/// (it has a deadline, or may be cancelled). The first waits are short and double up to
-/// [`Backoff::LONGEST`], which is how often a long holder (`up`, `down`) is asked.
-struct Backoff(std::time::Duration);
-
-impl Backoff {
-    const LONGEST: std::time::Duration = std::time::Duration::from_millis(50);
-
-    fn new() -> Self {
-        Self(std::time::Duration::from_millis(1))
-    }
-
-    /// Sleep for the next wait, no longer than `limit`.
-    fn wait(&mut self, limit: std::time::Duration) {
-        std::thread::sleep(self.0.min(limit));
-        self.0 = (self.0 * 2).min(Self::LONGEST);
-    }
+/// The wait before asking again for a lock another command holds, for a caller that cannot block on
+/// it (it has a deadline, or may be cancelled) and has been asking since `since`: a fiftieth of that
+/// time, at least 0.35 ms and at most 50 ms.
+fn lock_pause(since: std::time::Instant) -> std::time::Duration {
+    use std::time::Duration;
+    (since.elapsed() / 50).clamp(Duration::from_micros(350), Duration::from_millis(50))
 }
 
 pub(crate) enum LockMode {
@@ -93,7 +82,6 @@ impl LockMode {
                 Self::Exclusive => file.lock_exclusive(),
             }.map_err(|e| io_error(path.display(), e));
         }
-        let mut backoff = Backoff::new();
         let since = std::time::Instant::now();
         loop {
             let attempt = match self {
@@ -105,10 +93,7 @@ impl LockMode {
                 Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
                     return Err(io_error(path.display(), e))
                 }
-                Err(_) if since.elapsed() < std::time::Duration::from_millis(20) => {
-                    std::thread::sleep(crate::process::bounded(std::time::Duration::from_micros(350)));
-                }
-                Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
+                Err(_) => std::thread::sleep(crate::process::bounded(lock_pause(since))),
             }
             if crate::process::expired() {
                 return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
@@ -200,8 +185,8 @@ impl SharedLock {
     /// Take the lock alone within `wait`; `None` while anyone else holds it.
     pub fn exclusive_within(path: &Path, wait: std::time::Duration) -> Result<Option<Self>> {
         let mut file = open_lock(path)?;
-        let until = std::time::Instant::now() + crate::process::bounded(wait);
-        let mut backoff = Backoff::new();
+        let since = std::time::Instant::now();
+        let until = since + crate::process::bounded(wait);
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) if still_at(&file, path) => return Ok(Some(Self { file, path: path.to_path_buf() })),
@@ -210,7 +195,7 @@ impl SharedLock {
                     return Err(io_error(path.display(), e))
                 }
                 Err(_) if std::time::Instant::now() >= until => return Ok(None),
-                Err(_) => backoff.wait(Backoff::LONGEST),
+                Err(_) => std::thread::sleep(lock_pause(since)),
             }
         }
     }
