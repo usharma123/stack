@@ -30,12 +30,8 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let (read, write) = macos_pipe::make()?;
     #[cfg(not(target_os = "macos"))]
     let (read, write) = {
-        use std::os::fd::FromRawFd;
-        let mut fds = [-1; 2];
-        unsafe {
-            os_check(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
-            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
-        }
+        let (read, write) = io::pipe()?;
+        (OwnedFd::from(read), OwnedFd::from(write))
     };
     nonblocking(&read)?;
     nonblocking(&write)?;
