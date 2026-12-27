@@ -246,6 +246,15 @@ def _(box):
     wait_until(go.exists, message="the holder never started")
     result = client.call("stack_exec", command=[box.binary, "run", "--json", "--timeout", "1s", "mark"], dir=str(other))
     check(json.loads(result["data"]["stdout"])["error"]["code"] == "timed_out", f"{result}")
+    lines = [json.dumps(m) for m in (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "evals", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "stack_exec", "arguments": {
+            "dir": str(other), "command": [box.binary, "run", "--json", "--timeout", "1s", "mark"]}}})]
+    (other / "calls").write_text("\n".join(lines) + "\n")
+    second = client.call("stack_exec", command=["sh", "-c", f"{json.dumps(box.binary)} mcp <calls"], dir=str(other))["data"]["stdout"]
+    check("no run slot was free" in second, second)
+    check(not (box.root / "count").exists(), "a run under a second server took the slot of the first one's task")
     done.touch()
     client.answer(holding)
     client.finish()
