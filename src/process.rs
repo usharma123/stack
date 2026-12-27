@@ -2995,8 +2995,7 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// signal ended) and whether the deadline passed.
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     let at = Instant::now().checked_add(timeout).into_iter().chain(deadline()).min();
-    command.stdin(Stdio::null());
-    let (child, timed_out) = run_watched(at, true, |caller_mask| spawn_named_session(command, caller_mask, false, at))?;
+    let (child, timed_out) = run_watched(at, true, |caller_mask| spawn_named_session(command.stdin(Stdio::null()), caller_mask, false, at))?;
     let exit_code = if timed_out {
         None
     } else {
@@ -3027,10 +3026,12 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::CommandExt;
     let terminal = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().any(|fd| unsafe { libc::isatty(fd) } == 1);
-    if !terminal {
-        command.process_group(0);
-    }
-    let (child, _) = run_watched(None, false, |caller_mask| spawn_owned(command, caller_mask, true, terminal, Command::spawn))?;
+    let (child, _) = run_watched(None, false, |caller_mask| {
+        if !terminal {
+            command.process_group(0);
+        }
+        spawn_owned(command, caller_mask, true, terminal, Command::spawn)
+    })?;
     exit_status(&child)
 }
 
