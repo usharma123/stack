@@ -1,7 +1,7 @@
 //! Startup options and the lifecycle steps a command may request while planning.
 
 use super::{
-    install_for, native, startup_deadline, startup_timed_out, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Target, Timings, UpReport,
+    install_for, native, startup_deadline, startup_timed_out, up_within, Check, Ctx, ExecPlan, Grant, LeaseOptions, Report, Require, Session, Steps, Target, Timings, UpReport,
     DEFAULT_PREPARED_TTL, DEFAULT_STARTUP_TIMEOUT,
 };
 #[cfg(test)]
@@ -63,18 +63,20 @@ pub fn up_with(ctx: &Ctx, lease: LeaseOptions, timeout: Duration, opts: UpOption
 /// `up`, and with `reassign_ports`, after a `port_conflict` at the `ports` step that names no
 /// pinned port, move only the conflicting reservations and try `up` once more.
 fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpReport> {
-    let first = up_within(ctx, lease.clone(), &opts);
+    let mut stopped = false;
+    let first = up_within(ctx, lease.clone(), &opts, &mut stopped);
     let error = match first {
         Err(e) if opts.reassign_ports && e.code == "port_conflict" && failed_step(&e) == Some("ports") => e,
         other => return other,
     };
     let Some(services) = error.movable_ports() else { return Err(error) };
-    let moved = {
+    let moved = Steps::run(|steps| {
+        (steps.at, steps.stopped) = (stopped.then_some("ports"), stopped);
         let _guard = crate::state::project_lock(&ctx.state, &ctx.root)?;
         crate::snapshot::prepared::require_idle(ctx)?;
-        ports::reassign(&ctx.state, &ctx.root, &services)?
-    };
-    let mut report = up_within(ctx, lease, &opts)?;
+        ports::reassign(&ctx.state, &ctx.root, &services)
+    })?;
+    let mut report = up_within(ctx, lease, &opts, &mut stopped)?;
     report.reassigned_ports = moved.into_iter().map(|(service, old, new)| ReassignedPort { service, old, new }).collect();
     Ok(report)
 }

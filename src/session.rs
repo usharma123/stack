@@ -1487,13 +1487,14 @@ pub fn up(ctx: &Ctx, lease: LeaseOptions, timeout: Duration) -> Result<UpReport>
     up_with(ctx, lease, timeout, UpOptions::default())
 }
 
-fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpReport> {
-    let mut stopped = false;
+/// `stopped`: whether the command stopped a service, before or during this call.
+fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions, stopped: &mut bool) -> Result<UpReport> {
     loop {
         let up = Steps::run(|steps| {
-            (steps.at, steps.stopped) = (stopped.then_some("prepared"), stopped);
-            let up = up_attempt(ctx, &lease, opts, steps)?;
-            stopped = steps.stopped;
+            (steps.at, steps.stopped) = (stopped.then_some("prepared"), *stopped);
+            let up = up_attempt(ctx, &lease, opts, steps);
+            *stopped = steps.stopped;
+            let up = up?;
             if up.is_none() && crate::process::expired() {
                 steps.at = stopped.then_some("prepared");
                 return Err(StackError::new("timed_out", "the project changed while waiting for prepared data"));

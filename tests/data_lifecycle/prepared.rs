@@ -2223,3 +2223,20 @@ fn a_hit_never_mixes_the_snapshot_with_local_data_that_came_back() {
     assert!(!restored && cache.join("local").exists());
     assert_eq!(prepared(&retry["data"])["outcome"], "existing", "{retry}");
 }
+
+#[test]
+fn a_start_repeated_with_other_ports_says_a_service_was_stopped() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let at = &dirs[0];
+    let pid = f.ok(at, &["up"])["checks"][0]["pid"].as_u64().unwrap() as u32;
+    f.rewrite_stack(at, &(PROJECT.to_owned() + "\n[services.app]\nrun = 'sleep 99'\n"));
+    edit(at);
+    let port = f.ok(at, &["compile"])["ports"]["app"].as_u64().unwrap() as u16;
+    let _occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let failed = f.json(at, &["up", "--prepared", "--reassign-ports"]);
+    let stopped = !stack::state::pid_alive(pid);
+    f.ok(at, &["down"]);
+    assert_eq!(failed["error"]["code"], "init_stale", "{failed}");
+    assert!(stopped);
+    assert_eq!(failed["error"]["details"].as_array().unwrap().last().unwrap()["changed"], true, "{failed}");
+}
