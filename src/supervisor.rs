@@ -1058,37 +1058,37 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     ours(dir, &again, expected).map_err(|why| not_evidence(dir, why))?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
     // The pid signalled is the one the checked state names.
-    if !signal_supervisor(&state, libc::SIGHUP) {
-        settle_dead(dir, expected, &state, spec.revision)?;
-    } else {
-        let deadline = Instant::now() + crate::process::bounded(APPLY_TIMEOUT);
-        let mut pause = Duration::from_millis(1);
-        loop {
-            seam("ack_poll");
-            let now = identified_state(dir, expected)?;
-            if now.applied >= spec.revision {
-                break;
-            }
-            if !alive(&now) {
+    signal_supervisor(&state, libc::SIGHUP);
+    let deadline = Instant::now() + crate::process::bounded(APPLY_TIMEOUT);
+    let mut pause = Duration::from_millis(1);
+    loop {
+        seam("ack_poll");
+        let now = identified_state(dir, expected)?;
+        if now.applied >= spec.revision {
+            break;
+        }
+        if !alive(&now) {
+            if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
                 settle_dead(dir, expected, &now, spec.revision)?;
                 break;
             }
-            if crate::process::expired() {
-                return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
-            }
-            if Instant::now() >= deadline {
-                return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(10));
         }
+        if crate::process::expired() {
+            return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
+        }
+        if Instant::now() >= deadline {
+            return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
     }
     wait_gone_with(dir, None, Some(expected))
 }
 
-/// For a recovering shutdown whose supervisor is dead (`state`, read and identified): stop what
-/// it left by the expected token, then record its services gone at `revision`, after reading
-/// the state about to be replaced again and finding it still this checkout's.
+/// For a recovering shutdown whose supervisor is dead (`state`, read and identified, and its
+/// lifetime lock held by the caller): stop what it left by the expected token, then record its
+/// services gone at `revision`, after reading the state about to be replaced again and finding it
+/// still this checkout's.
 fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) -> Result<()> {
     let left = recover(dir, state, Some(expected.token));
     if !left.is_empty() {
