@@ -4637,6 +4637,8 @@ pub struct ExecPlan {
     /// ends so `stack gc` leaves them in place.
     #[allow(dead_code, reason = "held, never read: dropping the plan releases the leases")]
     pub(crate) store_leases: Vec<crate::runtime::store::Lease>,
+    /// What the result's receipt will say; a captured task has one.
+    pub(crate) receipt: Option<crate::receipt::Receipt>,
 }
 
 /// Which services a command needs. Unverified services are always withheld; required ones
@@ -4958,6 +4960,10 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     for binding in checks.iter().filter_map(|c| c.binding.as_ref()) {
         binding.creds.redact(&mut redactor);
     }
+    let receipt = match target {
+        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, &report, &checks, name, args)),
+        _ => None,
+    };
     Ok(ControlFlow::Continue(ExecPlan {
         prepared: Vec::new(),
         program,
@@ -4975,6 +4981,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         dir: None,
         command,
         store_leases,
+        receipt,
     }))
 }
 

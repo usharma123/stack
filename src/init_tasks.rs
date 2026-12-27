@@ -445,6 +445,18 @@ impl Digests {
     }
 }
 
+/// The digests of the init each service's data in `data_dir` was built with; `None` unless every
+/// service that declares init has finished it there.
+pub(crate) fn built_with<'a>(state: &Path, root: &Path, stack: &Composed, data_dir: impl Fn(&str) -> Option<&'a Path>) -> Option<Digests> {
+    let markers = read_markers(state, root).ok()?;
+    let mut lists = IndexMap::new();
+    for service in stack.services.keys().filter(|service| declared(stack, service).is_some()) {
+        let marker = applicable(markers.get(service), data_dir(service).and_then(Path::to_str)).filter(|m| m.status == "done")?;
+        lists.insert(service.clone(), marker.digest.clone());
+    }
+    (!lists.is_empty()).then(|| Digests { lists, ..Digests::default() })
+}
+
 /// Per-service init state, given the data directory the supervisor reports for each service.
 /// Empty when no service declares init tasks.
 pub fn statuses(state: &Path, root: &Path, stack: &Composed, data_dirs: &IndexMap<String, Option<String>>) -> Result<IndexMap<String, InitState>> {

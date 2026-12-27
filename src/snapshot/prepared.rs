@@ -61,7 +61,7 @@ pub(crate) fn check(report: &Report) -> Result<()> {
 /// selects the build. Include runtime and policy changes, but never allocated ports,
 /// paths substituted for {{project_root}} or {{bundle_dir}}, credentials or session IDs.
 /// Like a migration itself, init must be deterministic given these declarations.
-fn key(report: &Report, digests: &Digests) -> String {
+pub(crate) fn key(report: &Report, digests: &Digests) -> String {
     let stack = &report.stack;
     let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.templates.env.get(k).unwrap_or(&e.value))).collect();
     let services: IndexMap<_, _> = stack.services.iter().map(|(k, e)| (k, stack.templates.services.get(k).unwrap_or(e))).collect();

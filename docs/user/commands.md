@@ -701,6 +701,10 @@ argument after the name is the task's: `stack run test --timeout 3` gives the ta
 while `stack run --timeout 5m test` bounds the run. A `--` right after the name only separates
 (`stack run test -- -x` gives the task `-x`); any later `--` is passed on.
 
+With `--json`, `data.receipt` says which code, configuration and data the task ran with, and
+whether services, configuration or code changed meanwhile; see
+[run receipts](agents.md#run-receipts).
+
 ### Tasks written for Stack 0.1
 
 Stack 0.1 ran tasks through the tool it then installed with. Stack runs them itself, with these
