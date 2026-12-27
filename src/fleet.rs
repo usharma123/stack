@@ -936,8 +936,9 @@ struct DataMove {
 /// The checkout token is derived from the path (see [`checkout`]), so it changes with the move:
 /// each data directory moved gets the new token in its marker and its record, as `up` would write
 /// them, and data recorded for another directory once at `old` stays where it is, for `gc` to
-/// report. Only with nothing running. Everything is checked before anything changes; a failure part
-/// way is undone where it can be.
+/// report. Only with nothing running. Everything is checked before anything changes, and nothing is
+/// refused once a port reservation moved. A failure to write after that puts the data directories
+/// back and keeps what moved in the registries at `new`, where running it again goes on from.
 pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport> {
     let new = normalize(&base.join(new)).canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
         StackError::new("mv_target_missing", format!("{} is not an existing directory", new.display())).hint(format!(
@@ -990,20 +991,24 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         .partition(|e| moved_token.as_deref() == Some(e.checkout.as_str()));
 
     let old_supervisor = crate::supervisor::dir(state, &old);
-    let supervised = || !matches!(crate::supervisor::try_lock(&old_supervisor), crate::supervisor::Lock::Free(_));
-    let mut running = still_running(session.as_ref(), &own, moved_token.as_deref());
-    if supervised() {
-        running.push(format!("the lock of its supervisor in {} is held, or cannot be shown free", old_supervisor.display()));
-    }
-    if !running.is_empty() {
-        return Err(StackError::new("mv_services_running", format!("services recorded for {} may still be running", old.display()))
+    let supervised = || {
+        let free = matches!(crate::supervisor::try_lock(&old_supervisor), crate::supervisor::Lock::Free(_));
+        (!free).then(|| format!("the lock of its supervisor in {} is held, or cannot be shown free", old_supervisor.display()))
+    };
+    let refused = |running: Vec<String>| {
+        StackError::new("mv_services_running", format!("services recorded for {} may still be running", old.display()))
             .hint(format!(
                 "they were started with the old path in their configuration and can only be stopped from there: move the \
                  directory back to {old}, run `stack -C {old} down`, move it to {new} again, then run `stack mv {old} {new}`",
                 old = old.display(),
                 new = new.display()
             ))
-            .details(running.into_iter().map(serde_json::Value::String).collect()));
+            .details(running.into_iter().map(serde_json::Value::String).collect())
+    };
+    let mut running = still_running(session.as_ref(), &own, moved_token.as_deref());
+    running.extend(supervised());
+    if !running.is_empty() {
+        return Err(refused(running));
     }
 
     let mut notes = Vec::new();
@@ -1022,19 +1027,15 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     }
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
-    let (ports_moved, ports_replaced) = ports::rekey(state, &old, &new)?;
-    if !crate::supervisor::forget(&old_supervisor) && (supervised() || old_supervisor.join("auth").symlink_metadata().is_ok()) {
-        let _ = ports::rekey(state, &new, &old);
-        return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's directory")
-            .hint("move the checkout back, confirm its private endpoints are intact and run `stack down` before retrying"));
+    if !crate::supervisor::forget(&old_supervisor) {
+        if let Some(held) = supervised() {
+            return Err(refused(vec![held]));
+        }
+        if old_supervisor.join("auth").symlink_metadata().is_ok() {
+            return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
+                .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
+        }
     }
-    let (tokens_moved, tokens_replaced) = identity::rekey(state, &old, &new).inspect_err(|_| {
-        let _ = ports::rekey(state, &new, &old);
-    })?;
-    let undo_registries = || {
-        let _ = ports::rekey(state, &new, &old);
-        let _ = identity::rekey(state, &new, &old);
-    };
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
     for m in moves {
         let moved = move_data(m, new_token.as_deref().unwrap_or_default());
@@ -1042,12 +1043,13 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             Ok(pair) => done.push(pair),
             Err(e) => {
                 undo_moves(&done);
-                undo_registries();
                 return Err(e);
             }
         }
     }
     let recorded = (|| {
+        let ports = ports::rekey(state, &old, &new)?;
+        let tokens = identity::rekey(state, &old, &new)?;
         let moved: Vec<&datadirs::Entry> = done.iter().map(|(e, _)| e).collect();
         datadirs::forget(state, |e| moved.contains(&e) || settled.contains(e))?;
         for (entry, to) in &done {
@@ -1066,13 +1068,9 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
                 },
             )?;
         }
-        Ok::<(), StackError>(())
+        Ok::<_, StackError>((ports, tokens))
     })();
-    if let Err(e) = recorded {
-        undo_moves(&done);
-        undo_registries();
-        return Err(e);
-    }
+    let ((ports_moved, ports_replaced), (tokens_moved, tokens_replaced)) = recorded.inspect_err(|_| undo_moves(&done))?;
     if ports_replaced + tokens_replaced > 0 {
         notes.push(format!(
             "replaced {ports_replaced} port reservation(s) and {tokens_replaced} identity token(s) a compile at {} had assigned",
@@ -1386,6 +1384,68 @@ mod tests {
             mv(&state, &top, &old, &new).unwrap();
             assert!(!supervisor.exists());
         }
+    }
+
+    /// A state directory with a port reserved for `old` and one for `new`, both canonical paths in
+    /// `top`, of which only `new` exists.
+    fn reserved(top: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let top = top.canonicalize().unwrap();
+        let (state, old, new) = (top.join("state"), top.join("old"), top.join("new"));
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&new).unwrap();
+        let reservations = json!({ "reservations": [{ "port": 20001, "project": old, "service": "web" }, { "port": 20002, "project": new, "service": "web" }] });
+        write_json(&state.join("ports.json"), &reservations).unwrap();
+        (state, old, new)
+    }
+
+    #[test]
+    fn a_move_that_is_refused_keeps_the_reservations_of_both_paths() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        for cause in ["endpoints", "data"] {
+            if cause == "data" && unsafe { libc::geteuid() } == 0 {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (state, old, new) = reserved(dir.path());
+            let place = crate::supervisor::new_data_dir(&state, &new, "web").parent().unwrap().to_path_buf();
+            if cause == "endpoints" {
+                let auth = crate::supervisor::dir(&state, &old).join("auth");
+                fs::create_dir_all(auth.parent().unwrap()).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&auth).unwrap();
+                fs::write(auth.join("unexpected"), "").unwrap();
+            } else {
+                let data = state.join("data/old/web");
+                fs::create_dir_all(&data).unwrap();
+                let token = checkout::token_as(&old, &new).unwrap();
+                write_json(&session::data_marker(&data), &json!({ "checkout": token })).unwrap();
+                let (location, identity) = datadirs::locate(&data);
+                let entry = datadirs::Entry { project: old.clone(), service: "web".into(), dir: data, checkout: token, supervisor: None, location, identity, project_at: Default::default() };
+                datadirs::record(&state, entry).unwrap();
+                fs::create_dir_all(&place).unwrap();
+                fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+            let before = fs::read_to_string(state.join("ports.json")).unwrap();
+            let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
+            assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "mv_data_unmovable" }, "{refused:?}");
+            assert_eq!(fs::read_to_string(state.join("ports.json")).unwrap(), before, "{cause}");
+            if cause == "data" {
+                fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).unwrap();
+                assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1, "retried");
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_that_failed_after_the_ports_moved_is_finished_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        write_json(&state.join("identities.json"), &json!({ "tokens": [{ "project": old, "service": "web", "token": "t" }] })).unwrap();
+        fs::create_dir(state.join("identities.lock")).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "io");
+        fs::remove_dir(state.join("identities.lock")).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().identity_tokens, 1);
+        let ports: Vec<_> = ports::all(&state).unwrap().into_iter().map(|r| (r.project, r.port)).collect();
+        assert_eq!(ports, [(new, 20001)]);
     }
 
     #[test]
