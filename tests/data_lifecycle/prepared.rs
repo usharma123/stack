@@ -1563,3 +1563,19 @@ fn a_waiter_rechecks_a_changed_lock_before_restoring_a_hit() {
     assert_eq!(prepared(&up)["outcome"], "hit");
     assert_eq!(prepared(&up)["snapshot"], prepared(&built)["snapshot"]);
 }
+
+#[test]
+fn stopped_copy_failure_does_not_expose_an_unverified_session_to_older_stack() {
+    let project = PROJECT.replace("cat \"$MIGRATIONS\"", "ln -s applied \"$D/link\"\ncat \"$MIGRATIONS\"");
+    let (f, dirs) = worktrees(&project, 1);
+    let at = &dirs[0];
+    let failed = f.json(at, &["up", "--prepared"]);
+    assert_eq!(failed["error"]["code"], "snapshot_unsupported", "{failed}");
+    let status = f.json(at, &["status"]);
+    let restart = f.json(at, &["restart", "db", "--timeout", "6s"]);
+    f.ok(at, &["down"]);
+    let session = &status["data"]["session"];
+    assert_eq!(session["services"]["db"]["verified_at"], 0);
+    assert_eq!(restart["error"]["code"], "session_stale");
+    assert!(session["config_digest"].as_str().unwrap().starts_with("partial:"), "{session}");
+}

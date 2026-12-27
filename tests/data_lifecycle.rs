@@ -1146,6 +1146,9 @@ fn up_finishes_or_refuses_a_restore_that_was_interrupted() {
     assert_eq!(left, ["cache", "db"], "{restore}");
     let status = f.json(&a, &["status"]);
     assert_ne!(status["data"]["healthy"], true, "nothing was started on that data: {status}");
+    let stopped = &status["data"]["session"];
+    assert_eq!(stopped["services"]["db"]["verified_at"], 0);
+    assert!(stopped["config_digest"].as_str().unwrap().starts_with("partial:"), "{stopped}");
     assert_eq!(f.json(&a, &["snapshot", "save", "later"])["error"]["code"], "restore_incomplete");
     let up = f.json(&a, &["up"]);
     assert_eq!(up["error"]["code"], "restore_incomplete", "{up}");

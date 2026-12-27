@@ -3152,6 +3152,7 @@ pub(crate) fn with_stopped_for(
     if left_stopped {
         if let Some(mut session) = session.take().filter(|_| !stopping.is_empty()) {
             session.forget_processes(&stopping);
+            session.config_digest = recorded_digest(&report, &session.services);
             let _ = save(ctx, &session);
         }
     }
