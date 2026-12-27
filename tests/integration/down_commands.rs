@@ -1294,6 +1294,48 @@ fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
     reaper.wait(exec);
 }
 
+/// A setup outlives the `up` that ran it, which is killed: `down` names it, as it does a task.
+#[test]
+fn a_setup_whose_up_was_killed_keeps_down_unconfirmed_until_it_ends() {
+    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='sleep 600'\nsetup='echo $$ > setup-pid; exec sleep 20'\n");
+    let reaper = Reaper::default();
+    let up = reaper.child(fixture.command(&["up"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let setup = pid_in(&fixture.path("app/setup-pid"));
+    recorded(&fixture, &fixture.path("app"), setup);
+    unsafe { libc::kill(up as i32, libc::SIGKILL) };
+    reaper.wait(up);
+    let (_, status) = fixture.json(&["status"]);
+    let (code, down) = fixture.json(&["down"]);
+    let kept = alive(setup);
+    end(setup);
+    assert!(kept, "down signalled the setup: {down}");
+    assert_eq!(naming(&status["data"]["commands"], setup)["started_by"], "setup web", "{status}");
+    assert_unconfirmed(code, &down);
+    let found = naming(&down["error"]["details"], setup);
+    assert_eq!((&found["started_by"], &found["found_by"]), (&json!("setup web"), &json!("registry")), "{down}");
+    let (code, down) = fixture.json(&["down"]);
+    assert_confirmed(code, &down);
+}
+
+#[test]
+fn a_setup_that_ended_leaves_no_entry_however_it_ended() {
+    for (setup, code) in [("true", None), ("exit 4", Some("setup_failed")), ("echo $$ > setup-pid; sleep 60", Some("cancelled")), ("exec sleep 60", Some("timed_out"))] {
+        let web = format!("exec {} -m http.server $PORT --bind 127.0.0.1", crate::python::python().display());
+        let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='{web}'\nsetup='{setup}'\n"));
+        let timeout = if code == Some("timed_out") { "2s" } else { "30s" };
+        let up = fixture.command(&["--json", "up", "--timeout", timeout]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        if code == Some("cancelled") {
+            pid_in(&fixture.path("app/setup-pid"));
+            unsafe { libc::kill(up.id() as i32, libc::SIGTERM) };
+        }
+        let up: Value = serde_json::from_slice(&up.wait_with_output().unwrap().stdout).unwrap();
+        assert_eq!(up["error"]["code"].as_str(), code, "{setup}: {up}");
+        assert!(!registry(&fixture, &fixture.path("app")).exists(), "{setup}: an entry was left");
+        let (code, down) = fixture.json(&["down"]);
+        assert_confirmed(code, &down);
+    }
+}
+
 /// An entry whose process was never recorded (its Stack process gone) keeps `down`
 /// unconfirmed; `status` still lists the other, live commands beside the error; `down
 /// --forget-unrecorded` removes that entry alone, and the live command still counts.

@@ -2221,8 +2221,9 @@ fn setup_outcome(
 /// Run the `setup` of each of `names` that is about to start (the supervisor does not report it
 /// running): through `sh -c` in the project, with the stack's tools and environment and the
 /// service's `$PORT`, as `stack exec` would, bounded by the startup deadline. The services
-/// it depends on were started and verified before it. A failing setup is `setup_failed`
-/// with its exit status and last lines. Returns whether any setup ran.
+/// it depends on were started and verified before it. Each is registered as a command while it
+/// runs (see [`commands`]). A failing setup is `setup_failed` with its exit status and last lines.
+/// Returns whether any setup ran.
 fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String]) -> Result<bool> {
     let wanted: Vec<(&String, &String)> = names
         .iter()
@@ -2240,6 +2241,11 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
         cancelled(names)?;
         let (mut sh, access) =
             service_shell(ctx, report, env, name, setup, false).map_err(|why| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
+        if let Some(mark) = crate::checkout::command_mark(&ctx.root) {
+            sh.env(crate::checkout::COMMAND_VAR, mark);
+        }
+        let registration = commands::register(&ctx.state, &ctx.root, commands::StartedBy::Setup(name), Path::new("sh"))?;
+        let _recorded = registration.record_next_spawn();
         let timeout = crate::process::bounded(SETUP_TIMEOUT);
         if timeout.is_zero() {
             return Err(StackError::new("timed_out", format!("the deadline passed before {name}'s setup")));

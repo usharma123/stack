@@ -876,16 +876,16 @@ usual.
 ### Commands still running
 
 A command Stack started for this checkout (`exec`, `run`, an MCP `stack_exec` or `stack_run`
-call) holds its environment: `DATABASE_URL`, the ports, and so on. `down` stops the services
-whatever runs, but it does not report the checkout confirmed gone while such a command still
-runs, and it never signals one. It fails `stop_unconfirmed` (exit 70, as when a service did not
+call, or a service's `setup` that `up` or `restart` was running) holds its environment:
+`DATABASE_URL`, the ports, and so on. `down` stops the services whatever runs, but it
+does not report the checkout confirmed gone while such a command still runs, and it never signals one. It fails `stop_unconfirmed` (exit 70, as when a service did not
 stop), with the services stopped and the session removed. Each command is a detail with
 `"kind": "command"`, so you can tell "wait for your command" from a service process that would
 not stop (those details have no `kind`): its `pid`, `program` (the executable's name, never its
-arguments), `started_by` (`exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`, or
-what Stack could tell of a process found by its environment), `running_secs` (that process's
-own age) and `found_by` (`registry`, `mark`, `token` or `session`, below). A process of another
-checkout holding this checkout's service token has `"another_checkout": true`. The hint names
+arguments), `started_by` (`exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`,
+`setup <service>`, or what Stack could tell of a process found by its environment),
+`running_secs` (that process's own age) and `found_by` (`registry`, `mark`, `token` or `session`, below).
+A process of another checkout holding this checkout's service token has `"another_checkout": true`. The hint names
 the PIDs to wait for or stop, never an MCP server's or another checkout's (for those it says to
 look at that checkout); then run `down` again. Every later `down` says the same
 until they have exited, and `--purge` removes nothing meanwhile.

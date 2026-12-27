@@ -252,8 +252,9 @@ the lease is kept and `owner_unknown` says
   outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their TCP listeners closed, and no command Stack started for it
-  (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such
-  command, and no process the registry shows to be another checkout's command, whatever its
+  (`exec`, `run`, an MCP call, a service's `setup`) still runs, or could be
+  shown to. `down` itself signals no such command, and no process the registry shows to be
+  another checkout's command, whatever its
   environment holds: it stops the services and reports `stop_unconfirmed`, and so does every
   later `down` while one runs, and `--purge` removes nothing. Every command is registered, by
   its own PID, start time and boot, before it starts, under the checkout directory's identity

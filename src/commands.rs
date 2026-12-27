@@ -1,5 +1,6 @@
-//! The commands Stack starts for a checkout (`exec`, `run`, and the MCP server's `stack_exec`
-//! and `stack_run`), as `status` and `down` report them. Nothing here signals anything.
+//! The commands Stack starts for a checkout (`exec`, `run`, the MCP server's `stack_exec`
+//! and `stack_run`, and each service's `setup`), as `status` and `down` report them. Nothing here
+//! signals anything.
 //!
 //! **The registry.** Every such command is registered before it is spawned and removed once it
 //! ended, in `<state>/commands/<identity>.json`, keyed by the checkout's identity (its directory's
@@ -7,8 +8,8 @@
 //! directory recreated at the path has another; it exists without a session and outlives `down`. An
 //! entry names the Stack process that runs the command (its coordinator) and, once spawned, the
 //! command itself, each by PID and start time, with how it was started (`exec`, `run <task>`,
-//! through MCP) and the program's name, never its arguments. An entry is live while its command is
-//! that very process (or, before the spawn, while its coordinator is), so a PID handed to another
+//! `setup <service>`, through MCP) and the program's name, never its arguments. An entry is live
+//! while its command is that very process (or, before the spawn, while its coordinator is), so a PID handed to another
 //! process later never counts. Entries are read and written under `<identity>.lock`; commands
 //! register while they plan, under the project lock `down` holds throughout, so none can register
 //! before `down` looks and start after it.
@@ -72,7 +73,7 @@ impl Observed {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     id: String,
-    /// `exec`, `run <task>`, `mcp stack_exec` or `mcp stack_run <task>`.
+    /// `exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>` or `setup <service>`.
     started_by: String,
     /// The program's file name.
     program: String,
@@ -197,6 +198,8 @@ pub fn serving_mcp() {
 pub enum StartedBy<'a> {
     Exec,
     Run(&'a str),
+    /// The `setup` of the service named, which `up` or `restart` runs.
+    Setup(&'a str),
 }
 
 impl StartedBy<'_> {
@@ -207,6 +210,7 @@ impl StartedBy<'_> {
             (StartedBy::Exec, true) => "mcp stack_exec".into(),
             (StartedBy::Run(task), false) => format!("run {task}"),
             (StartedBy::Run(task), true) => format!("mcp stack_run {task}"),
+            (StartedBy::Setup(service), _) => format!("setup {service}"),
         }
     }
 }
@@ -379,7 +383,8 @@ pub struct RunningCommand {
     /// The program's name (never its arguments).
     pub program: String,
     /// How it was started: `exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`,
-    /// `older stack`; for a process found by its environment alone, what that shows.
+    /// `setup <service>`, `older stack`; for a process found by its environment alone, what that
+    /// shows.
     pub started_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running_secs: Option<u64>,
