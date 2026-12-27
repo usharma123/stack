@@ -380,6 +380,28 @@ pub struct Check {
 }
 
 impl Check {
+    /// The check of `service` before anything is known of it but its port: not ready.
+    fn unverified(report: &Report, service: &str) -> Self {
+        Self {
+            binding: None,
+            uds: report.security.uds(&report.stack.services[service].value),
+            service: service.to_string(),
+            ready: false,
+            port: report.ports.get(service).copied(),
+            pid: None,
+            identity: None,
+            reason: None,
+            reason_code: None,
+            withheld: Vec::new(),
+            endpoints: BTreeMap::new(),
+            changed_since_start: Vec::new(),
+            watch_incomplete: false,
+            checked_at: now(),
+            data_dir: None,
+            server_encoding: None,
+        }
+    }
+
     /// The port for people: `-` when the service has none assigned (never a made-up `0`).
     pub fn port_label(&self) -> String {
         if self.uds { "unix".to_string() } else { self.port.map_or_else(|| "-".to_string(), |p| p.to_string()) }
@@ -456,22 +478,9 @@ fn verify_some(
         let port = report.ports.get(name).copied();
         let status = statuses.iter().find(|d| d.name == *name);
         let mut check = Check {
-            binding: None,
-            uds: report.security.uds(service),
-            service: name.clone(),
-            ready: false,
-            port,
             pid: status.and_then(|s| s.pid),
-            identity: None,
-            reason: None,
-            reason_code: None,
-            withheld: Vec::new(),
-            endpoints: BTreeMap::new(),
-            changed_since_start: Vec::new(),
-            watch_incomplete: false,
-            checked_at: now(),
             data_dir: status.and_then(|s| s.data_dir.clone()),
-            server_encoding: None,
+            ..Check::unverified(report, name)
         };
         let started = Instant::now();
         let verified = verify_service(ctx, report, name, status, env, &declared);
@@ -2807,22 +2816,9 @@ impl Pause {
 /// reported it starting.
 fn not_verified_in_time(report: &Report, name: &str) -> Check {
     Check {
-        binding: None,
-        uds: report.security.uds(&report.stack.services[name].value),
-        service: name.to_string(),
-        ready: false,
-        port: report.ports.get(name).copied(),
-        pid: None,
-        identity: None,
         reason: Some("not verified before the deadline: the supervisor still reported it starting".into()),
         reason_code: Some(ReasonCode::NotRunning),
-        withheld: Vec::new(),
-        endpoints: BTreeMap::new(),
-        changed_since_start: Vec::new(),
-        watch_incomplete: false,
-        checked_at: now(),
-        data_dir: None,
-        server_encoding: None,
+        ..Check::unverified(report, name)
     }
 }
 
@@ -4601,22 +4597,9 @@ fn not_launched(report: &Report) -> Vec<Check> {
         .services
         .keys()
         .map(|service| Check {
-            binding: None,
-            uds: report.security.uds(&report.stack.services[service].value),
-            service: service.clone(),
-            ready: false,
-            port: report.ports.get(service).copied(),
-            pid: None,
-            identity: None,
             reason: Some(NO_LAUNCH_RECORD_HERE.into()),
             reason_code: Some(ReasonCode::NotLaunched),
-            withheld: Vec::new(),
-            endpoints: BTreeMap::new(),
-            changed_since_start: Vec::new(),
-            watch_incomplete: false,
-            checked_at: now(),
-            data_dir: None,
-            server_encoding: None,
+            ..Check::unverified(report, service)
         })
         .collect()
 }
