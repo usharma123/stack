@@ -1132,7 +1132,6 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: 
                     Some(stage) => stage.directory(name),
                     None => data_dir_for(ctx, name),
                 };
-                writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
                 let pinned = service_pin(report, name);
                 let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
                 service_env.insert("PATH".into(), path);
@@ -1663,7 +1662,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                     }
                     steps.ok("restore_snapshot", detail);
                 }
-                Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
+                Err(e) => return Err(steps.fail("restore_snapshot", e, replace)),
             }
         }
         if mine.is_empty() {
@@ -2099,6 +2098,9 @@ fn start_in_order(
             tools.refresh_local().map_err(unpublished)?;
         }
         let mut specs = service_specs(ctx, report, tools, stage).map_err(unpublished)?;
+        for (name, dir) in names.iter().filter_map(|name| Some((name, specs[name].data_dir.as_ref()?))) {
+            writable_natively(ctx, "start_failed", name, dir, &format!("{name} was not started")).map_err(unpublished)?;
+        }
         for name in wave {
             let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
                 .map_err(|(_, why)| unpublished(StackError::new("dependency_not_ready", format!("{name}: {why}"))))?;
@@ -2426,6 +2428,11 @@ fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, s
         return Ok(());
     }
     stop_and_wait(ctx, &stopping, session)?;
+    if let Some(mut session) = session.cloned() {
+        session.forget_processes(&stopping);
+        session.config_digest = recorded_digest(report, &session.services);
+        save(ctx, &session)?;
+    }
     *statuses = listing(ctx, report);
     confirm_preparation_stopped(ctx, statuses, &stopping)
 }

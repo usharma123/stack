@@ -492,8 +492,8 @@ lists each Stack process running a command (`details[].pid` and `command`). `dow
 refused while commands run: it is how you stop everything, and those commands lose their
 services.
 
-`restart` also restarts every service that `depends_on` one it restarts, and starts nothing
-else. A service it would restart that depends on one outside that set needs that service
+`restart` also restarts every launched service that `depends_on` one it restarts, and starts
+nothing else. A service it would restart that depends on one outside that set needs that service
 running, verified and passing its readiness first: otherwise `restart` fails with
 `dependency_not_ready`, naming it and why, before anything is stopped, set up or started. A
 `ready_cmd` that cannot be run (no `sh` on the stack's `PATH`, say) has not passed: the error

@@ -1577,7 +1577,14 @@ fn restore_checked(
         let made = fs::create_dir_all(parent).and_then(|()| fs::DirBuilder::new().mode(0o700).create(&fresh));
         let new = match made.and_then(|()| dir_at(&fresh).ok_or_else(|| std::io::ErrorKind::NotFound.into())) {
             Ok(new) => new,
-            Err(e) => return Err(roll_back(&journal, &path, io_error(fresh.display(), e), service)),
+            Err(e) => {
+                let e = io_error(fresh.display(), e);
+                return Err(match undo_journal(&journal, &path, format!("{}; restoring snapshot '{name}' failed", e.message)) {
+                    Ok(_) => refused_unchanged(e, untouched()),
+                    Err(stuck) => stuck.with_detail(json!({ "cause": e.code })),
+                }
+                .with_detail(json!({ "failed": service })));
+            }
         };
         let old = data.held.as_ref().map(datadirs::Held::identity);
         journal.swaps.push(Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh, aside, old, new });

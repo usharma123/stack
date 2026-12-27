@@ -1579,3 +1579,263 @@ fn stopped_copy_failure_does_not_expose_an_unverified_session_to_older_stack() {
     assert_eq!(restart["error"]["code"], "session_stale");
     assert!(session["config_digest"].as_str().unwrap().starts_with("partial:"), "{session}");
 }
+
+#[test]
+fn a_waiter_whose_inputs_went_back_ignores_a_damaged_snapshot_it_no_longer_needs() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    let old = f.ok(a, &["up", "--prepared"]);
+    let name = prepared(&old)["snapshot"].as_str().unwrap();
+    f.ok(b, &["up"]);
+    write_local(&f, b);
+    edit(b);
+    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
+    fs::write(f.snapshot_dir(name).join("manifest.json"), b"not an index").unwrap();
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
+    let mut waiting = f.command(b, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(waiting.try_wait().unwrap().is_none());
+    fs::write(b.join("migrations/001.sql"), "schema v1\n").unwrap();
+    drop(lock);
+    let v = result(&waiting.wait_with_output().unwrap());
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    let retry = f.ok(b, REPLACE);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(prepared(&retry)["outcome"], "existing");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(prepared(&v["data"])["outcome"], "existing");
+}
+
+#[test]
+fn run_up_ignores_the_unusable_data_path_of_a_service_the_task_does_not_need() {
+    let manifest = PROJECT.to_owned() + "\n[services.cache]\npreset='redis'\nversion='8'\n";
+    let (f, dirs) = worktrees(&manifest, 1);
+    let b = &dirs[0];
+    let cache = f.data_of(b, "cache");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let old = f.root.join("home/.local/state/mise/oldcache");
+    fs::create_dir_all(&old).unwrap();
+    std::os::unix::fs::symlink(&old, &cache).unwrap();
+    let v = result(&f.command(b, &["--json", "run", "--up", "read"]).output().unwrap());
+    f.ok(b, &["down"]);
+    assert_eq!(v["data"]["stdout"], "schema v1\n", "{v}");
+}
+
+#[test]
+fn a_prepared_run_covers_every_service_after_a_partial_start() {
+    let manifest = PROJECT.to_owned() + CACHE + "\n[tasks.none]\nservices=[]\nrun='echo ran'\n";
+    let (f, dirs) = worktrees(&manifest, 1);
+    let b = &dirs[0];
+    let run = |args: &[&str]| result(&f.command(b, &["--json", "run", "--up"]).args(args).output().unwrap());
+    assert_eq!(run(&["read"])["data"]["stdout"], "schema v1\n");
+    let prepared = run(&["--prepared", "none"]);
+    assert_eq!(prepared["data"]["stdout"], "ran\n", "{prepared}");
+    assert_eq!(f.ok(b, &["status"])["healthy"], true);
+    assert_eq!(fs::read_to_string(b.join("cache-inits")).unwrap(), "v1\n");
+    f.rewrite_stack(b, &manifest.replace("echo v1", "echo v2"));
+    let stale = run(&["--prepared", "read"]);
+    let replaced = run(&["--prepared", "--replace-stale", "read"]);
+    f.ok(b, &["down"]);
+    assert_eq!(stale["error"]["code"], "init_stale", "{stale}");
+    assert_eq!(replaced["data"]["stdout"], "schema v1\n", "{replaced}");
+}
+
+#[test]
+fn a_restore_that_cannot_make_its_first_copy_reports_every_service_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 1);
+    let b = &dirs[0];
+    f.ok(b, &["up"]);
+    f.ok(b, &["snapshot", "save", "before"]);
+    f.ok(b, &["down"]);
+    write_local(&f, b);
+    let parent = f.data_dir(b).parent().unwrap().to_owned();
+    let initial = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = f.json(b, &["snapshot", "restore", "before"]);
+    fs::set_permissions(&parent, initial).unwrap();
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(failed["error"]["code"], "snapshot_failed", "{failed}");
+    let details = failed["error"]["details"].as_array().unwrap();
+    let services = details.iter().find_map(|d| d["services"].as_array()).unwrap();
+    assert_eq!(services.len(), 2, "{failed}");
+    assert!(services.iter().all(|s| s["outcome"] == "unchanged"), "{failed}");
+}
+
+#[test]
+fn a_prepared_run_initializes_a_stopped_service_whose_directory_was_emptied() {
+    let project = PROJECT.to_owned() + CACHE;
+    let (f, dirs) = worktrees(&project, 1);
+    let b = &dirs[0];
+    f.ok(b, &["up"]);
+    f.ok(b, &["down"]);
+    write_local(&f, b);
+    f.rewrite_stack(b, &project.replace("echo v1", "echo v2"));
+    let cache = f.data_of(b, "cache");
+    let before = ino(&cache);
+    for entry in fs::read_dir(&cache).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(ino(&cache), before);
+    let run = |args: &[&str]| result(&f.command(b, &["--json", "run", "--up"]).args(args).output().unwrap());
+    assert_eq!(run(&["read"])["data"]["stdout"], "schema v1\nLOCAL_ROW\n");
+    let prepared = run(&["--prepared", "read"]);
+    let plain = f.ok(b, &["up", "--prepared"]);
+    f.ok(b, &["down"]);
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    assert_eq!(prepared["data"]["stdout"], "schema v1\nLOCAL_ROW\n", "{prepared} direct up={}", plain["init"]);
+}
+
+#[test]
+fn a_prepared_start_that_starts_over_keeps_the_lease_and_labels() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let b = &dirs[0];
+    let pid = std::process::id().to_string();
+    f.ok(b, &["up", "--ttl", "66m", "--owner-pid", &pid, "--label", "lane=review"]);
+    write_local(&f, b);
+    let initial = f.ok(b, &["status"])["session"].clone();
+    f.rewrite_stack(b, &PROJECT.replace("[env]", "[env]\nRESTART='yes'"));
+    edit(b);
+    let id = f.ok(b, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
+    let mut waiting = f
+        .command(b, &["--json", "run", "--up", "--prepared", "--replace-stale", "--timeout", "10s", "read"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(6);
+    let session_path = b.join(".stack/session.json");
+    while session_path.exists() && Instant::now() < until {
+        if waiting.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let stopped = !session_path.exists();
+    std::thread::sleep(Duration::from_millis(100));
+    fs::write(b.join("migrations/001.sql"), "schema v1\n").unwrap();
+    drop(lock);
+    let run = result(&waiting.wait_with_output().unwrap());
+    let after = f.json(b, &["status"])["data"]["session"].clone();
+    f.ok(b, &["down"]);
+    assert!(stopped, "did not reach restart {run}");
+    assert_eq!(run["data"]["stdout"], "schema v1\nLOCAL_ROW\n", "{run}");
+    let keep = |v: &Value| json!([v["labels"], v["lease"]["owner_pid"], v["lease"]["ttl_secs"]]);
+    assert_eq!(keep(&after), keep(&initial), "{run}");
+}
+
+#[test]
+fn a_prepared_start_that_starts_over_keeps_its_deadline() {
+    let (f, dirs) = worktrees(PROJECT, 3);
+    let [a, b, c] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up", "--prepared"]);
+    edit(c);
+    let second = f.ok(c, &["up", "--prepared"]);
+    let name = prepared(&second)["snapshot"].as_str().unwrap();
+    let meta: Value = serde_json::from_slice(&fs::read(f.snapshot_dir(name).join("meta.json")).unwrap()).unwrap();
+    let key = meta["prepared_key"].as_str().unwrap();
+    let id = meta["project"].as_str().unwrap();
+    f.ok(c, &["snapshot", "rm", name]);
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}-{}.lock", &key[..2]))).unwrap();
+    let claim = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let start = Instant::now();
+    let mut child =
+        f.command(b, &["--json", "up", "--prepared", "--timeout", "2s"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for_file(&mut child, &f.data_of(b, "db.stack-checkout"));
+    edit(b);
+    std::thread::sleep(Duration::from_millis(1100));
+    drop(claim);
+    let reply = result(&child.wait_with_output().unwrap());
+    let elapsed = start.elapsed();
+    drop(lock);
+    f.ok(a, &["down"]);
+    f.ok(c, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(reply["error"]["code"], "timed_out", "{reply}");
+    assert!(elapsed < Duration::from_millis(2850), "{elapsed:?} {reply}");
+    assert!(!f.data_dir(b).exists() && !f.journal(b).exists());
+}
+
+#[test]
+fn an_edit_is_noticed_when_every_target_is_already_there() {
+    let project = PROJECT.replace("init = [\"migrate\"]", "setup = 'echo old > used'");
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let built = f.ok(a, &["up", "--prepared"]);
+    assert_eq!(prepared(&built)["outcome"], "built");
+    f.ok(b, &["install"]);
+    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
+    let mut waiting = spawn_up(&f, b);
+    let until = Instant::now() + Duration::from_secs(5);
+    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(waiting.try_wait().unwrap().is_none());
+    fs::create_dir_all(f.data_dir(b)).unwrap();
+    f.rewrite_stack(b, &project.replace("echo old", "echo new"));
+    drop(lock);
+    let up = wait_up(waiting);
+    let used = fs::read_to_string(b.join("used")).unwrap();
+    let status = f.json(b, &["status"]);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(
+        used,
+        "new\n",
+        "stale={} prepared={} restore={}",
+        status["data"]["stale"],
+        prepared(&up),
+        up["steps"].as_array().unwrap().iter().find(|s| s["step"] == "restore_snapshot").unwrap_or(&Value::Null)
+    );
+    assert_eq!(status["data"]["healthy"], true);
+    assert_eq!(prepared(&up)["outcome"], "existing");
+}
+
+#[test]
+fn a_failed_replacement_marks_the_services_it_stopped_as_unverified() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    let up = f.ok(b, &["up"]);
+    let pid = up["checks"][0]["pid"].as_u64().unwrap() as u32;
+    write_local(&f, b);
+    edit(b);
+    let parent = f.data_dir(b).parent().unwrap().to_owned();
+    let initial = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = f.json(b, REPLACE);
+    fs::set_permissions(&parent, initial).unwrap();
+    let stopped = !stack::state::pid_alive(pid);
+    let session = f.json(b, &["status"])["data"]["session"].clone();
+    let restarted = f.json(b, &["restart", "db", "--timeout", "6s"]);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(failed["error"]["code"], "snapshot_failed", "{failed}");
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    assert!(stopped, "{failed}");
+    assert_eq!(
+        session["services"]["db"]["verified_at"], 0,
+        "restart ok={} digest={} failed={}",
+        restarted["ok"], session["config_digest"], failed
+    );
+    assert_eq!(restarted["error"]["code"], "session_stale", "{restarted}");
+    assert!(session["config_digest"].as_str().unwrap().starts_with("partial:"));
+}

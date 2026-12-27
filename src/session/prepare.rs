@@ -210,8 +210,9 @@ impl Prepare {
             let needed = checks.iter().filter(|c| !internal && (starts.contains(&c.service) || required.contains(&&c.service)));
             let mut init_warnings = Vec::new();
             for (service, state) in super::init_states(ctx, report, needed)? {
+                let stopped = checks.iter().any(|c| c.service == service && !c.ready);
                 match state {
-                    InitState::Stale if self.prepared && self.replace_stale => {
+                    InitState::Stale if self.prepared && (self.replace_stale || self.up && stopped) => {
                         return Ok(ControlFlow::Break(Step::Up(format!("initialization is stale for {service}"))));
                     }
                     InitState::Stale if self.prepared => return Err(init_tasks::stale_error(&service)),
