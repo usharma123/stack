@@ -938,7 +938,8 @@ struct DataMove {
 /// them, and data recorded for another directory once at `old` stays where it is, for `gc` to
 /// report. Only with nothing running. Everything is checked before anything changes, and nothing is
 /// refused once a port reservation moved. A failure to write after that puts the data directories
-/// back and keeps what moved in the registries at `new`, where running it again goes on from.
+/// back, keeps the session and the data record of `old`, and leaves the reservations and tokens that
+/// moved at `new`: running it again finishes the move.
 pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport> {
     let new = normalize(&base.join(new)).canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
         StackError::new("mv_target_missing", format!("{} is not an existing directory", new.display())).hint(format!(
@@ -970,7 +971,8 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         crate::snapshot::prepared::require_idle_at(state, root)?;
     }
 
-    if session::index_path(state, &new).exists() {
+    let new_index = session::index_path(state, &new);
+    if new_index.exists() {
         return Err(StackError::new("mv_target_has_state", format!("{} already has a session of its own", new.display())).hint(format!(
             "run `stack -C {} down` to end it, or move the checkout to another path",
             new.display()
@@ -978,7 +980,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     }
     let old_index = session::index_path(state, &old);
     let mirror = new.join(".stack").join("session.json");
-    let mut session: Option<Session> = match session::session_record(&old_index)? {
+    let session: Option<Session> = match session::session_record(&old_index)? {
         Some(indexed) => Some(indexed),
         None => session::session_record(&mirror)?.filter(|s| s.project == old),
     };
@@ -1037,19 +1039,24 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         }
     }
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
-    for m in moves {
-        let moved = move_data(m, new_token.as_deref().unwrap_or_default());
-        match moved {
-            Ok(pair) => done.push(pair),
-            Err(e) => {
-                undo_moves(&done);
-                return Err(e);
-            }
-        }
-    }
     let recorded = (|| {
+        for m in moves {
+            done.push(move_data(m, new_token.as_deref().unwrap_or_default())?);
+        }
         let ports = ports::rekey(state, &old, &new)?;
         let tokens = identity::rekey(state, &old, &new)?;
+        if let Some(mut session) = session.clone() {
+            session.project = new.clone();
+            session.project_dir_id = session::dir_id(&new);
+            session.project_dir_created = session::dir_created(&new);
+            session.project_location = crate::checkout::location(&new);
+            for (entry, to) in &done {
+                if let Some(record) = session.services.get_mut(&entry.service) {
+                    record.data_dir = Some(to.to_string_lossy().into_owned());
+                }
+            }
+            session::save_at(state, &new, &session)?;
+        }
         let moved = |(entry, to): &(datadirs::Entry, PathBuf)| {
             let (location, identity) = datadirs::locate(to);
             let (dir, checkout) = (to.clone(), new_token.clone().unwrap_or_default());
@@ -1058,7 +1065,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         datadirs::replace(state, |e| settled.contains(e) || done.iter().any(|(was, _)| was == e), done.iter().map(moved).collect())?;
         Ok::<_, StackError>((ports, tokens))
     })();
-    let ((ports_moved, ports_replaced), (tokens_moved, tokens_replaced)) = recorded.inspect_err(|_| undo_moves(&done))?;
+    let ((ports_moved, ports_replaced), (tokens_moved, tokens_replaced)) = recorded.inspect_err(|_| {
+        undo_moves(&done);
+        let _ = session::remove_if_exists(&new_index);
+        let _ = session.as_ref().filter(|_| mirror.exists()).map(|session| write_json(&mirror, session));
+    })?;
+    session::remove_if_exists(&old_index)?;
     if ports_replaced + tokens_replaced > 0 {
         notes.push(format!(
             "replaced {ports_replaced} port reservation(s) and {tokens_replaced} identity token(s) a compile at {} had assigned",
@@ -1070,19 +1082,6 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             "no port reservation was left for {} (a compile elsewhere released it once the path was gone); the next `stack up` assigns ports",
             old.display()
         ));
-    }
-    if let Some(session) = session.as_mut() {
-        session.project = new.clone();
-        session.project_dir_id = session::dir_id(&new);
-        session.project_dir_created = session::dir_created(&new);
-        session.project_location = crate::checkout::location(&new);
-        for (entry, to) in &done {
-            if let Some(record) = session.services.get_mut(&entry.service) {
-                record.data_dir = Some(to.to_string_lossy().into_owned());
-            }
-        }
-        session::save_at(state, &new, session)?;
-        session::remove_if_exists(&old_index)?;
     }
     let (old_completed, new_completed) = (session::completions_dir(state, &old), session::completions_dir(state, &new));
     if old_completed.exists() && !new_completed.exists() {
@@ -1386,6 +1385,18 @@ mod tests {
         (state, old, new)
     }
 
+    /// `web`'s data directory of the checkout moved from `old` to `new`, marked and in the ledger.
+    fn recorded_data(state: &Path, old: &Path, new: &Path) -> PathBuf {
+        let data = state.join("data/old/web");
+        fs::create_dir_all(&data).unwrap();
+        let token = checkout::token_as(old, new).unwrap();
+        write_json(&session::data_marker(&data), &json!({ "checkout": token })).unwrap();
+        let (location, identity) = datadirs::locate(&data);
+        let entry = datadirs::Entry { project: old.into(), service: "web".into(), dir: data.clone(), checkout: token, supervisor: None, location, identity, project_at: Default::default() };
+        datadirs::record_all(state, vec![entry]).unwrap();
+        data
+    }
+
     #[test]
     fn a_move_that_is_refused_keeps_the_reservations_of_both_paths() {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -1402,18 +1413,14 @@ mod tests {
                 fs::DirBuilder::new().mode(0o700).create(&auth).unwrap();
                 fs::write(auth.join("unexpected"), "").unwrap();
             } else {
-                let data = state.join("data/old/web");
-                fs::create_dir_all(&data).unwrap();
-                let token = checkout::token_as(&old, &new).unwrap();
-                write_json(&session::data_marker(&data), &json!({ "checkout": token })).unwrap();
-                let (location, identity) = datadirs::locate(&data);
-                let entry = datadirs::Entry { project: old.clone(), service: "web".into(), dir: data, checkout: token, supervisor: None, location, identity, project_at: Default::default() };
-                datadirs::record_all(&state, vec![entry]).unwrap();
+                recorded_data(&state, &old, &new);
                 fs::create_dir_all(&place).unwrap();
                 fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).unwrap();
             }
+            write_json(&session::index_path(&state, &old), &Session { id: "s".into(), project: old.clone(), ..Session::default() }).unwrap();
             let before = fs::read_to_string(state.join("ports.json")).unwrap();
             let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
+            assert!(fs::read_dir(&new).unwrap().next().is_none(), "{cause}: something was put in the checkout");
             assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "mv_data_unmovable" }, "{refused:?}");
             assert_eq!(fs::read_to_string(state.join("ports.json")).unwrap(), before, "{cause}");
             if cause == "data" {
@@ -1434,6 +1441,44 @@ mod tests {
         assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().identity_tokens, 1);
         let ports: Vec<_> = ports::all(&state).unwrap().into_iter().map(|r| (r.project, r.port)).collect();
         assert_eq!(ports, [(new, 20001)]);
+    }
+
+    #[test]
+    fn a_move_whose_session_or_ledger_cannot_be_written_is_finished_by_the_next() {
+        use std::os::unix::fs::PermissionsExt;
+        for (blocked, indexed) in [("state/sessions", true), ("new/.stack", true), ("state/data.lock", true), ("state/data.lock", false)] {
+            let ledger = blocked == "state/data.lock";
+            if !ledger && unsafe { libc::geteuid() } == 0 {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (state, old, new) = reserved(dir.path());
+            let data = recorded_data(&state, &old, &new);
+            let service = session::ServiceRecord { uds: false, port: 0, pid: None, data_dir: Some(data.to_string_lossy().into_owned()), identity: session::Identity::Liveness, verified_at: 1, started_at_ms: None, provider_id: None };
+            let session = Session { id: "s".into(), project: old.clone(), services: [("web".to_string(), service)].into_iter().collect(), ..Session::default() };
+            let copy = new.join(".stack/session.json");
+            write_json(&if indexed { session::index_path(&state, &old) } else { copy.clone() }, &session).unwrap();
+            let path = new.parent().unwrap().join(blocked);
+            if ledger {
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir_all(&path).unwrap();
+            let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o555);
+            let failed = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(blocked);
+            mode(0o755);
+            if ledger {
+                fs::remove_dir(&path).unwrap();
+            }
+            assert_eq!(failed.code, "io", "{blocked}: {failed:?}");
+            assert!(data.is_dir() && !session::index_path(&state, &new).exists(), "{blocked}: left at the new path");
+            assert!(session::session_record(&copy).unwrap().is_none_or(|s| s.project == old), "{blocked}: the copy in the checkout names the new path");
+            let moved = mv(&state, dir.path(), &old, &new).unwrap_or_else(|e| panic!("{blocked}: {e:?}"));
+            let saved = session::session_record(&session::index_path(&state, &new)).unwrap().unwrap();
+            assert_eq!(moved.data.len(), 1, "{blocked}");
+            assert_eq!((saved.project.as_path(), saved.services["web"].data_dir.as_deref().map(Path::new)), (new.as_path(), Some(moved.data[0].to.as_path())), "{blocked}");
+            assert!(moved.data[0].to.is_dir() && !session::index_path(&state, &old).exists(), "{blocked}");
+        }
     }
 
     #[test]
