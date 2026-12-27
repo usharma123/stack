@@ -1329,7 +1329,8 @@ thread_local! {
 /// Record a committed restore, once [`check_committed`] passes: the init markers in one write,
 /// each record bound to the directory that replaced it, the old data removed (kept where a
 /// mount is inside it), the journal removed. Each step can run again after an interruption.
-/// The error is `restore_incomplete`, with the journal and the old data kept.
+/// The error is `restore_incomplete`, with the journal kept; the old data is kept too, unless all
+/// was recorded and only removing the journal failed.
 fn commit(state: &Path, root: &Path, journal: &Journal, how: &[&str]) -> Result<Vec<Value>> {
     let path = journal_path(state, root);
     if let Err((why, services)) = check_committed(state, root, journal) {
