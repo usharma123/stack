@@ -772,10 +772,10 @@ fn check_tree(dir: &Path) -> Result<()> {
         for entry in fs::read_dir(&d).map_err(|e| io_error(d.display(), e))? {
             let entry = entry.map_err(|e| io_error(d.display(), e))?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| io_error(path.display(), e))?;
-            if meta.is_dir() {
+            let kind = entry.file_type().map_err(|e| io_error(path.display(), e))?;
+            if kind.is_dir() {
                 stack.push(path);
-            } else if !meta.is_file() {
+            } else if !kind.is_file() {
                 return Err(StackError::new(
                     "snapshot_unsupported",
                     format!("{} is not a regular file or directory (a symbolic link, socket or device); Stack copies only self-contained data directories", path.display()),
