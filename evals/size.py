@@ -13,7 +13,7 @@ TOKEN = re.compile(r'''
 
 
 def rust(text):
-    """Return (code lines, plain comment count, doc lines) of Rust source."""
+    """Return (code lines, code tokens, plain comment count, doc lines) of Rust source."""
     comments = docs = 0
 
     def replace(match):
@@ -27,8 +27,9 @@ def rust(text):
             return "\n" * body.count("\n")
         return "\n".join("x" for _ in body.split("\n"))
 
-    code = sum(bool(line.strip()) for line in TOKEN.sub(replace, text).split("\n"))
-    return code, comments, docs
+    code = TOKEN.sub(replace, text)
+    lines = sum(bool(line.strip()) for line in code.split("\n"))
+    return lines, len(re.findall(r"\w+|[^\w\s]", code)), comments, docs
 
 
 def split_tests(text):
@@ -46,7 +47,7 @@ def measure(root, binary=None):
     """Measure a checkout and, when given, its release binary."""
     root = Path(root)
     files = subprocess.run(["git", "ls-files", "src", "tests"], cwd=root, check=True, capture_output=True, text=True).stdout.split()
-    total = dict(product_code=0, test_code=0, comments=0, doc_lines=0)
+    total = dict(product_code=0, product_tokens=0, test_code=0, test_tokens=0, comments=0, doc_lines=0)
     for name in files:
         path = root / name
         if path.suffix != ".rs" or not path.exists():
@@ -54,9 +55,10 @@ def measure(root, binary=None):
         text = path.read_text()
         is_test = name.startswith("tests/") or re.search(r"(^|[/_])tests?(\.rs|/)", name[4:]) is not None
         product, tests = ("", text) if is_test else split_tests(text)
-        for key, part in (("product_code", product), ("test_code", tests)):
-            code, comments, docs = rust(part)
-            total[key] += code
+        for kind, part in (("product", product), ("test", tests)):
+            code, tokens, comments, docs = rust(part)
+            total[f"{kind}_code"] += code
+            total[f"{kind}_tokens"] += tokens
             total["comments"] += comments
             total["doc_lines"] += docs
     lock = (root / "Cargo.lock").read_text()
