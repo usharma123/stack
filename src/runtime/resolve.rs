@@ -97,8 +97,24 @@ pub(crate) struct Session<'a> {
     texts: HashMap<String, Option<Rc<str>>>,
     sizes: HashMap<String, Option<u64>>,
     digests: HashMap<String, Option<(String, u64)>>,
-    locations: HashMap<String, String>,
+    locations: HashMap<String, Option<String>>,
     requests: usize,
+}
+
+/// What `known` says of `url`, asking `fetch` and counting a request the first time. `None` is a
+/// `url` that does not exist, and is remembered like any other answer.
+fn once<T: Clone>(known: &mut HashMap<String, Option<T>>, requests: &mut usize, url: &str, fetch: impl FnOnce() -> Result<T, FetchError>) -> Result<Option<T>, Error> {
+    if let Some(found) = known.get(url) {
+        return Ok(found.clone());
+    }
+    *requests += 1;
+    let found = match fetch() {
+        Ok(found) => Some(found),
+        Err(FetchError::NotFound) => None,
+        Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
+    };
+    known.insert(url.to_string(), found.clone());
+    Ok(found)
 }
 
 impl<'a> Session<'a> {
@@ -114,17 +130,10 @@ impl<'a> Session<'a> {
 
     /// `url`'s body as text (bytes that are not UTF-8 replaced), `None` if it does not exist.
     pub(crate) fn text_opt(&mut self, url: &str) -> Result<Option<Rc<str>>, Error> {
-        if let Some(found) = self.texts.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.get(url, MAX_INDEX) {
-            Ok(bytes) => Some(Rc::from(String::from_utf8_lossy(&bytes).as_ref())),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.texts.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.texts, &mut self.requests, url, || {
+            let bytes = self.fetch.get(url, MAX_INDEX)?;
+            Ok(Rc::from(String::from_utf8_lossy(&bytes).as_ref()))
+        })
     }
 
     pub(crate) fn text(&mut self, url: &str) -> Result<Rc<str>, Error> {
@@ -138,46 +147,16 @@ impl<'a> Session<'a> {
 
     /// `None` if it does not exist.
     pub(crate) fn size(&mut self, url: &str) -> Result<Option<u64>, Error> {
-        if let Some(found) = self.sizes.get(url) {
-            return Ok(*found);
-        }
-        self.requests += 1;
-        let found = match self.fetch.size(url) {
-            Ok(n) => Some(n),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.sizes.insert(url.to_string(), found);
-        Ok(found)
+        once(&mut self.sizes, &mut self.requests, url, || self.fetch.size(url))
     }
 
     /// `None` if it does not exist.
     pub(crate) fn digest(&mut self, url: &str) -> Result<Option<(String, u64)>, Error> {
-        if let Some(found) = self.digests.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.digest(url) {
-            Ok(d) => Some(d),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.digests.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.digests, &mut self.requests, url, || self.fetch.digest(url))
     }
 
     pub(crate) fn location(&mut self, url: &str) -> Result<String, Error> {
-        if let Some(found) = self.locations.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.location(url) {
-            Ok(l) => l,
-            Err(FetchError::NotFound) => return Err(Error::NotFound { url: url.to_string() }),
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.locations.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.locations, &mut self.requests, url, || self.fetch.location(url))?.ok_or_else(|| Error::NotFound { url: url.to_string() })
     }
 }
 
