@@ -2603,35 +2603,31 @@ fn terminate_for_signal(signal: libc::c_int) -> ! {
     }
 }
 
-/// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
+/// Whether the one best-effort stderr writer thread for explicit MCP cancellation warnings runs.
 /// Additional warnings while that writer is occupied are dropped and counted.
-const MAX_BEST_EFFORT_STDERR_WRITERS: usize = 1;
-
-static BEST_EFFORT_STDERR_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BEST_EFFORT_STDERR_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static BEST_EFFORT_STDERR_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-struct BestEffortWriterSlot;
+/// The hold on that writer. Dropped before `written`, it counts its warning as dropped.
+struct BestEffortWriterSlot {
+    written: bool,
+}
 
 impl BestEffortWriterSlot {
     fn try_acquire() -> Option<Self> {
-        use std::sync::atomic::Ordering::SeqCst;
-        let mut current = BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst);
-        loop {
-            if current >= MAX_BEST_EFFORT_STDERR_WRITERS {
-                return None;
-            }
-            match BEST_EFFORT_STDERR_IN_FLIGHT.compare_exchange_weak(current, current + 1, SeqCst, SeqCst) {
-                Ok(_) => return Some(Self),
-                Err(next) => current = next,
-            }
-        }
+        let occupied = BEST_EFFORT_STDERR_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst);
+        (!occupied).then(|| Self { written: false })
     }
 }
 
 impl Drop for BestEffortWriterSlot {
     fn drop(&mut self) {
-        BEST_EFFORT_STDERR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.written {
+            BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
+        }
+        BEST_EFFORT_STDERR_IN_FLIGHT.store(false, SeqCst);
     }
 }
 
@@ -2646,13 +2642,8 @@ const SHUTDOWN_SLICE: Duration = Duration::from_millis(10);
 
 /// Best-effort diagnostic, strictly outside the registry. A writer that cannot
 /// start in time must never fall back to a blocking write on the calling thread.
-fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWriterSlot>) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let counted = slot.is_some();
+fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, mut slot: Option<BestEffortWriterSlot>) {
     if bytes.is_empty() || Instant::now() >= cutoff {
-        if counted {
-            BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
-        }
         return;
     }
     #[cfg(test)]
@@ -2669,9 +2660,6 @@ fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWr
         #[cfg(not(test))]
         let force_fail = false;
         if Instant::now() >= cutoff {
-            if counted {
-                BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
-            }
             return;
         }
         if force_fail {
@@ -2681,12 +2669,11 @@ fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWr
             std::thread::Builder::new()
                 .name(writer_name)
                 .spawn(move || {
-                    let _slot = slot;
                     if Instant::now() >= cutoff {
-                        if counted {
-                            BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
-                        }
                         return;
+                    }
+                    if let Some(slot) = &mut slot {
+                        slot.written = true;
                     }
                     #[cfg(test)]
                     if let Some(sink) = test_sink {
@@ -2707,8 +2694,6 @@ fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWr
                 break;
             }
         }
-    } else if counted {
-        BEST_EFFORT_STDERR_DROPPED.fetch_add(1, SeqCst);
     }
 }
 
@@ -2790,7 +2775,7 @@ pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
 }
 
 /// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's global
-/// `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be outstanding at
+/// `StderrLock`. At most one writer thread may be outstanding at
 /// a time; additional warnings while that slot is occupied (or if the writer thread cannot spawn)
 /// are dropped and counted in [`best_effort_stderr_dropped`].
 pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {

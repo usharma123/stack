@@ -2819,7 +2819,7 @@ fn best_effort_stderr_caps_writers_child() {
     );
 
     release_first_tx.send(()).expect("first writer exited early");
-    wait_for("first writer slot to be released", || BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst) == 0);
+    wait_for("first writer slot to be released", || !BEST_EFFORT_STDERR_IN_FLIGHT.load(SeqCst));
     write_best_effort_stderr(b"after-release\n", Duration::from_secs(5));
     assert_eq!(
         after_release_rx
