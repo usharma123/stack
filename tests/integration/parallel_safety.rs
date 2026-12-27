@@ -30,6 +30,7 @@ fn jq() -> Tool {
 struct Fixture {
     sandbox: Sandbox,
     root: PathBuf,
+    ports: native::FixturePorts,
 }
 
 impl Fixture {
@@ -55,8 +56,8 @@ impl Fixture {
             sandbox.write_lock(&root.join("app"));
         }
         write_exe(&root.join("retired/supervisor"), RETIRED_SUPERVISOR);
-        let fixture = Self { sandbox, root };
-        fixture.ok(&["compile"]);
+        let fixture = Self { sandbox, root, ports: Default::default() };
+        fixture.compile(&fixture.path("app"));
         fixture
     }
 
@@ -80,8 +81,12 @@ impl Fixture {
         let dir = self.path(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        self.ok_at(&dir, &["compile"]);
+        self.compile(&dir);
         dir
+    }
+
+    fn compile(&self, dir: &Path) {
+        self.ports.compile(&self.sandbox.state(), || json_result(&self.ok_at(dir, &["compile", "--json"]))["data"].take());
     }
 
     fn command(&self, args: &[&str]) -> Command {

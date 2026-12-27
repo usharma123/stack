@@ -28,6 +28,7 @@ const HOLDER: &str = "down_commands::holder";
 struct Fixture {
     sandbox: Sandbox,
     root: PathBuf,
+    ports: native::FixturePorts,
 }
 
 /// The Stack under test: `STACK_TEST_BIN` runs another build (to show a test fails without its fix).
@@ -53,8 +54,8 @@ impl Fixture {
         }
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
         fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        let fixture = Self { sandbox, root };
-        fixture.ok(&["compile"]);
+        let fixture = Self { sandbox, root, ports: Default::default() };
+        fixture.compile(&fixture.path("app"));
         fixture
     }
 
@@ -74,8 +75,12 @@ impl Fixture {
         let dir = self.path(name);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
-        self.ok_at(&dir, &["compile"]);
+        self.compile(&dir);
         dir
+    }
+
+    fn compile(&self, dir: &Path) {
+        self.ports.compile(&self.sandbox.state(), || self.json_at(dir, &["compile"]).1["data"].take());
     }
 
     fn command(&self, args: &[&str]) -> Command {

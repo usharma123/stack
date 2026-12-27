@@ -19,6 +19,7 @@ const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socke
 struct Fixture {
     sandbox: Sandbox,
     root: PathBuf,
+    ports: native::FixturePorts,
 }
 
 impl Fixture {
@@ -32,7 +33,7 @@ impl Fixture {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         fs::write(root.join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n")).unwrap();
-        let fixture = Self { sandbox, root };
+        let fixture = Self { sandbox, root, ports: Default::default() };
         let repo = fixture.path("repo");
         git(&repo, &["init", "-q"]);
         fs::write(repo.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
@@ -42,7 +43,7 @@ impl Fixture {
         git(&repo, &["worktree", "add", "-q", "-b", "feature", fixture.root.join("wt").to_str().unwrap()]);
         git(&repo, &["worktree", "add", "-q", "-b", "extra", fixture.root.join("extra").to_str().unwrap()]);
         for checkout in ["repo", "wt"] {
-            fixture.ok(&["-C", fixture.path(checkout).to_str().unwrap(), "compile"]);
+            fixture.ports.compile(&fixture.sandbox.state(), || fixture.data(&["-C", fixture.path(checkout).to_str().unwrap(), "compile"]));
         }
         fixture
     }
