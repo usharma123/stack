@@ -39,6 +39,7 @@ def crowd(box, path, runs, slots, workers):
     for line in log.read_text().split():
         now += 1 if line == "+" else -1
         peak = max(peak, now)
+    check(now == 0 and log.read_text().count("+") == runs, "a task is missing from the log")
     return ended, peak
 
 
@@ -53,7 +54,7 @@ def main():
     options = parser.parse_args()
     box = Sandbox(options.binary)
     try:
-        files = {"burn.py": BURN, "burn.sh": 'echo + >>"$LOG"\npython3 burn.py "$1"\necho - >>"$LOG"\n'}
+        files = {"burn.py": BURN, "burn.sh": 'echo + >>"$LOG"\npython3 burn.py "$1"\ncode=$?\necho - >>"$LOG"\nexit $code\n'}
         path = box.project(files=files, toml='[tasks.burn]\nservices = []\nrun = "sh burn.sh"\n')
         box.stack("compile", cwd=path).ok()
         found = {0: [], options.slots: []}

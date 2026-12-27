@@ -1,7 +1,10 @@
 """Run slots: with `STACK_RUN_SLOTS=N` at most N tasks run at once, and the wait for a turn is reported."""
+import fcntl
 import json
+import os
 import signal
 import subprocess
+import sys
 import time
 
 from cases.common import compiled, kill
@@ -58,6 +61,13 @@ class Holding:
         return json.loads(self.child.communicate(timeout=30)[0])["data"]
 
 
+def threads(pid):
+    """How many threads a process has."""
+    if sys.platform == "linux":
+        return len(os.listdir(f"/proc/{pid}/task"))
+    return len(subprocess.run(["ps", "-M", str(pid)], capture_output=True, text=True).stdout.splitlines()) - 1
+
+
 HOLD = task("hold", 'touch "$GO"; while [ ! -e "$DONE" ]; do sleep 0.02; done')
 MARK = task("mark", 'echo ran >>"$COUNT"')
 
@@ -71,7 +81,7 @@ def _(box):
     check(most(box) > 1, "the runs did not overlap")
     for off in ("0", ""):
         check("waited_ms" not in box.stack("run", "--json", "count", cwd=path, env={"STACK_RUN_SLOTS": off}).data, f"{off!r} is off")
-    check(not list(box.home.rglob("slots")), "a slot was written")
+    check(not (box.root / "s" / "slots").exists(), "a slot was written")
 
 
 @case("slots.cap_and_wait")
@@ -116,6 +126,15 @@ def _(box):
     client = box.mcp(roots=[path])
     check(client.call("stack_run", task="mark", timeout_secs=1)["error"]["code"] == "timed_out", "over MCP")
     client.finish()
+    late = start(box, path, "--json", "--timeout", "1s", "mark")
+    time.sleep(0.5)
+    late.send_signal(signal.SIGSTOP)
+    time.sleep(1)
+    holder.release()
+    late.send_signal(signal.SIGCONT)
+    late = json.loads(late.communicate(timeout=10)[0])
+    check(late["error"]["code"] == "timed_out" and not (box.root / "count").exists(), f"a slot after the deadline: {late}")
+    holder = Holding(box, path)
     waiter = start(box, path, "--json", "--timeout", "2s", "slow")
     time.sleep(1.2)
     holder.release()
@@ -134,26 +153,38 @@ def _(box):
         waiter.send_signal(number)
         waiter.communicate(timeout=3)
         check(waiter.returncode != 0, f"{number}: exit {waiter.returncode}")
+    first = start(box, path, "--json", "last")
+    time.sleep(0.3)
     client = box.mcp(roots=[path])
     waiting = client.begin("tools/call", {"name": "stack_run", "arguments": {"task": "mark"}})
     time.sleep(0.4)
     client.cancel(waiting)
     began = time.monotonic()
     client.call("stack_errors")
+    before = threads(client.child.pid)
+    for _ in range(3):
+        waiting = client.begin("tools/call", {"name": "stack_run", "arguments": {"task": "mark"}})
+        time.sleep(0.2)
+        client.cancel(waiting)
+    client.call("stack_errors")
+    wait_until(lambda: threads(client.child.pid) <= before, message="cancelled calls left threads behind")
     check(client.finish() == 0 and time.monotonic() - began < 5, "the cancelled call held the server")
     holder.release()
+    first.communicate(timeout=10)
     check(box.stack("run", "--json", "last", cwd=path).data["waited_ms"] < 200, "the slot is free again")
     check(not (box.root / "count").exists(), "a cancelled run ran")
 
 
 @case("slots.nested_runs")
 def _(box):
-    """A task that calls `stack run` does not wait for its own slot: directly, with a clean environment, from init, or under MCP."""
+    """A task that calls `stack run` does not wait for its own slot: directly, with a clean environment, 70 processes down, from init, or under MCP."""
     stack = json.dumps(box.binary)
     inner = task("inner", "echo inner")
-    call = f"{stack} run --timeout 20s inner"
-    path = project(box, inner, task("outer", call), task("twice", f"{stack} run --timeout 20s outer & wait $!"))
-    for arguments in (("outer",), ("twice",), ("--clean-env", "outer")):
+    call = f"STACK_RUN_SLOTS=1 {stack} run --timeout 20s inner"
+    deep = f'n=${{1:-70}}; if [ $n = 0 ]; then {call}; else sh deep.sh $((n - 1)); exit $?; fi'
+    path = project(box, inner, task("outer", call), task("twice", f"{stack} run --timeout 20s outer & wait $!"), task("deep", "sh deep.sh"))
+    box.write(path, {"deep.sh": deep})
+    for arguments in (("outer",), ("twice",), ("--clean-env", "outer"), ("deep",)):
         result = box.stack("run", "--json", *arguments, cwd=path, env={"STACK_RUN_SLOTS": "1"}, timeout=30)
         check(result.ok().data["stdout"] == "inner\n", f"{arguments}: {result.brief}")
     client = box.mcp(roots=[path])
@@ -195,7 +226,73 @@ def _(box):
     holder = Holding(box, path)
     waiter = start(box, path, "--json", "show")
     time.sleep(0.4)
+    check(waiter.poll() is None, "the run did not wait")
     (path / "app.txt").write_text("new\n")
     holder.release()
     data = json.loads(waiter.communicate(timeout=20)[0])["data"]
-    check(data["stdout"] == "new\n" and data["receipt"]["outcome"] == "passed", f"{data}")
+    check(data["stdout"] == "new\n" and data["receipt"]["outcome"] == "passed" and data["waited_ms"] > 0, f"{data}")
+
+
+@case("slots.only_the_task_is_nested")
+def _(box):
+    """A run that `stack_exec` starts waits for the task that `stack_run` runs on the same connection."""
+    path, other = project(box, HOLD), project(box, MARK, name="q")
+    client = box.mcp(roots=[path, other])
+    go, done = box.root / "go", box.root / "done"
+    script = f'touch "{go}"; while [ ! -e "{done}" ]; do sleep 0.02; done'
+    (path / "stack.toml").write_text((path / "stack.toml").read_text() + task("wait", script))
+    box.stack("compile", cwd=path).ok()
+    holding = client.begin("tools/call", {"name": "stack_run", "arguments": {"task": "wait", "dir": str(path)}})
+    wait_until(go.exists, message="the holder never started")
+    result = client.call("stack_exec", command=[box.binary, "run", "--json", "--timeout", "1s", "mark"], dir=str(other))
+    check(json.loads(result["data"]["stdout"])["error"]["code"] == "timed_out", f"{result}")
+    done.touch()
+    client.answer(holding)
+    client.finish()
+
+
+@case("slots.free_before_the_result_is_read")
+def _(box):
+    """A task that has ended gives its slot back, also while nobody reads its result."""
+    path = project(box, MARK, task("talk", 'head -c 65536 /dev/zero | tr "\\0" x; touch "$GO"'))
+    go = box.root / "go"
+    child = start(box, path, "--json", "talk", GO=str(go))
+    wait_until(go.exists, message="the task never ended")
+    data = box.stack("run", "--json", "--timeout", "3s", "mark", cwd=path).ok().data
+    check(data["waited_ms"] < 2500, f"{data}")
+    child.communicate(timeout=10)
+
+
+@case("slots.wait_told_when_planning_times_out")
+def _(box):
+    """A run that got its slot and then waited too long for its checkout still says how long the slot took."""
+    path = project(box, HOLD)
+    locks = lambda: set((box.root / "s" / "projects").glob("*.lock"))
+    before = locks()
+    other = project(box, MARK, name="q")
+    box.stack("run", "--json", "mark", cwd=other).ok()
+    holder = Holding(box, path)
+    waiter = start(box, other, "--json", "--timeout", "1s", "mark")
+    time.sleep(0.5)
+    held = [open(lock) for lock in locks() - before]
+    for lock in held:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    holder.release()
+    error = json.loads(waiter.communicate(timeout=20)[0])["error"]
+    for lock in held:
+        lock.close()
+    check(held and error["code"] == "timed_out" and "run slot" not in error["message"], f"{error}")
+    check(error["details"][0].get("waited_ms", 0) >= 300, f"{error}")
+
+
+@case("slots.smaller_cap_first")
+def _(box):
+    """A run that waits under a smaller cap does not keep one with a larger cap from a free slot."""
+    path = project(box, HOLD, MARK)
+    holder = Holding(box, path)
+    waiter = start(box, path, "--json", "mark")
+    time.sleep(0.4)
+    data = box.stack("run", "--json", "--timeout", "2s", "mark", cwd=path, env={"STACK_RUN_SLOTS": "2"}).ok().data
+    check(data["waited_ms"] < 1000 and waiter.poll() is None, f"{data}")
+    holder.release()
+    waiter.communicate(timeout=10)
