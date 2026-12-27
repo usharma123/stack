@@ -55,7 +55,16 @@ def ten(box):
     box.fleet.seed_stack()
 
 
-FIXTURES = dict(nothing=nothing, installed=installed, live=live, ten=ten)
+def large(box):
+    """A repository of 20,000 files in 440 directories with uncommitted work and one task."""
+    box.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="maintenance.auto", GIT_CONFIG_VALUE_0="false")
+    files = {f"d{n % 40}/s{n // 40 % 10}/f{n}.py": f"x = {n}\n" for n in range(20000)}
+    box.path = box.project(toml='[tasks.hi]\nservices = []\nrun = "echo ran"\n', files=files)
+    box.stack("compile", cwd=box.path).ok()
+    box.write(box.path, {"d1/s1/f1.py": "x = 0\n", "new.py": "y = 0\n"})
+
+
+FIXTURES = dict(nothing=nothing, installed=installed, live=live, ten=ten, large=large)
 simple("version", "--version", shows="stack ", on="installed", repeat=20)
 simple("inspect", "inspect", "--json", shows='"postgres"', on="installed")
 simple("compile", "compile", "--json", shows='"ok":true', on="installed")
@@ -65,6 +74,8 @@ simple("status", "status", "--json", shows='"healthy":true')
 simple("env", "env", "--shell", "bash", shows="DATABASE_URL")
 simple("exec", "exec", "--", "echo", "ran", shows="ran")
 simple("run", "run", "hi", shows="ran")
+simple("run_json", "run", "--json", "hi", shows="ran")
+simple("run_json_large", "run", "--json", "hi", shows="ran", on="large")
 simple("run_up", "run", "--up", "hi", shows="ran")
 simple("up_again", "up", "--json", shows='"passed":true')
 simple("logs", "logs", "--json", shows='"postgres"')
