@@ -2495,3 +2495,38 @@ fn a_named_stop_leaves_what_a_dead_supervisor_left_to_the_one_that_took_over() {
     assert!(stop(web), "the service was stopped behind the new supervisor");
     assert_eq!(result.unwrap_err().code, "stop_unconfirmed");
 }
+
+/// The last state, naming a probe group with a live process, is published after the wait read one
+/// with no service left; the supervisor then exits and its lock is free.
+#[test]
+fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one() {
+    use std::process::{Command, Stdio};
+    for accounted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = child(true);
+        let mut leader = Command::new("sh").args(["-c", "read line"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let group = leader.id();
+        let member = Command::new("sleep").arg("30").process_group(group as i32).spawn().unwrap();
+        release_probe_child(&mut leader);
+        leader.wait().unwrap();
+        let running = record("/checkouts/mine", "mine-token", None, Proc::observe(supervisor.id()), 1);
+        write(dir.path(), &running);
+        let last = State { supervisor: None, unconfirmed_probe_groups: vec![group], probe_groups_boot: procinfo::boot_id(), ..running.1 };
+        let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+        let (target, supervisor_pid) = (dir.path().to_path_buf(), supervisor.id());
+        let exits = move || {
+            write_state(&target, &last).unwrap();
+            kill_and_wait(supervisor_pid);
+            drop(held);
+        };
+        let (asked, project) = mine();
+        let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+        let result = at_seam("wait_read", 1, exits, || wait_gone_with(dir.path(), None, accounted.then_some(&expected)));
+        let left = unresolved(dir.path());
+        stop(supervisor);
+        assert!(stop(member), "the probe group was signalled");
+        assert_eq!(left[0]["probe_group"], group, "accounted {accounted}: {left:?}");
+        let e = result.expect_err("confirmed while a probe group runs");
+        assert_eq!((e.code, &e.details[0]["probe_group"]), ("stop_unconfirmed", &serde_json::json!(group)), "accounted {accounted}");
+    }
+}

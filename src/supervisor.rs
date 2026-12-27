@@ -1161,10 +1161,11 @@ fn lock_held(dir: &Path) -> Lock {
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
 /// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
 /// is held, so never behind another that took over. With `None`, the
-/// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
-/// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
-/// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
-/// last supervisor pid a look saw during this wait, or `null` when none did.
+/// supervisor is gone once its record says so, a probe of its lifetime lock shows it free
+/// ([`lock_held`]) and the record, read again after that, is unchanged: it writes its last one
+/// before it exits, and a lock held, or one whose state is unknown, never confirms. Past the
+/// deadline that is `stop_unconfirmed`, naming the last supervisor pid a look saw during this
+/// wait, or `null` when none did.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1191,7 +1192,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
-        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
+        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes && (names.is_some() || state_of(dir, accounted)? == state) {
             return cleanup_stopped(dir, names);
         }
         if gone && !exiting {
