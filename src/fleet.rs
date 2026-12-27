@@ -369,7 +369,7 @@ pub fn ps_with(state: &Path, sizes: bool, opts: &PsOptions) -> Result<PsReport> 
                 if scope.as_ref().is_some_and(|s| *s != project_id) {
                     continue;
                 }
-                checkouts.push(Checkout::unstarted(state, path, git.as_ref(), project_id));
+                checkouts.push(Checkout { state: "unstarted", ..records.checkout(state, path, git.as_ref(), Some(project_id)) });
             }
         }
     }
@@ -412,31 +412,6 @@ fn unstarted_worktrees(base: &Path, recorded: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-impl Checkout {
-    fn unstarted(state: &Path, path: PathBuf, git: Option<&GitDirs>, project_id: String) -> Self {
-        let head = git.map(gitdir::head).unwrap_or_default();
-        Checkout {
-            dir_exists: true,
-            dir: "present",
-            state: "unstarted",
-            session: None,
-            lease: None,
-            services: Vec::new(),
-            identity_tokens: 0,
-            reclaimable: false,
-            unreadable: None,
-            project_id: Some(project_id),
-            branch: head.branch,
-            head: head.commit,
-            labels: BTreeMap::new(),
-            commands: crate::commands::listed(state, &path).map_or(0, |(c, _)| c.len()),
-            watch_changed: Vec::new(),
-            ports_reserved: 0,
-            path,
-        }
-    }
 }
 
 impl ServiceRow {
