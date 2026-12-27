@@ -502,6 +502,36 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
 }
 
 #[test]
+fn an_empty_cursor_begins_with_the_oldest_line_kept_and_pages_to_the_last() {
+    let fixture = Fixture::new(TWO);
+    let app = fixture.app();
+    fixture.logs("web", "1\n2\n");
+    fs::rename(fixture.log_file("web"), fixture.log_file("web").with_extension("log.1")).unwrap();
+    fixture.logs("web", "3\n3\n5\n");
+    fixture.logs("worker", "k1\nk2\n");
+    let cli = |cursor: &str| fixture.logs_json(&["web", "--tail", "2", "--cursor", cursor]);
+    let mcp = |cursor: &str| fixture.mcp(&app, &[("stack_logs", json!({ "dir": app, "service": "web", "tail": 2, "cursor": cursor }))])[0]["data"].clone();
+    for read in [&cli as &dyn Fn(&str) -> Value, &mcp] {
+        let (mut lines, mut cursor, mut more) = (Vec::new(), String::new(), true);
+        while more {
+            let page = read(&cursor);
+            assert!(page.get("gap").is_none() && page["timestamps"].as_array().unwrap().len() == page["lines"].as_array().unwrap().len(), "{page}");
+            lines.extend(page["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()));
+            cursor = page["cursor"].as_str().unwrap().to_string();
+            more = page["more"] == true;
+        }
+        assert_eq!(lines, ["1", "2", "3", "3", "5"]);
+    }
+    let both = fixture.logs_json(&["--tail", "1", "--cursor", ""]);
+    for (service, line) in [("web", "1"), ("worker", "k1")] {
+        assert_eq!((&both["services"][service]["lines"], &both["services"][service]["more"]), (&json!([line]), &json!(true)), "{both}");
+    }
+    let found = fixture.logs_json(&["web", "--grep", "3", "--tail", "1", "--cursor", ""]);
+    assert_eq!((&found["lines"], &found["more"]), (&json!(["3"]), &json!(true)), "{found}");
+    assert_eq!(fixture.logs_json(&["web", "--tail", "2"])["lines"], json!(["3", "5"]), "without a cursor, the last lines");
+}
+
+#[test]
 fn a_service_with_no_log_yet_stays_in_a_cursor_of_several() {
     let fixture = Fixture::new(TWO);
     fixture.logs("web", "w1\n");

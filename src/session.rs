@@ -3504,9 +3504,7 @@ pub struct LogsReport {
     /// A read from a cursor stopped at its limit: read again from `cursor` for the rest.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
-    /// Each line's stamp, and the position in the log after the last line, for the caller.
-    #[serde(skip)]
-    pub stamps: Vec<u64>,
+    /// The position in the log after the last line, for the caller.
     #[serde(skip)]
     pub pos: Option<supervisor::LogPos>,
 }
@@ -3552,11 +3550,9 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         _ => since.map(|s| s * 1000),
     };
     let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
-    let (stamps, lines): (Vec<u64>, Vec<String>) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
-    let skip = lines.len().saturating_sub(tail);
     let logs = LogsReport {
         service: service.to_string(),
-        lines: lines[skip..].to_vec(),
+        lines: records.into_iter().map(|r| r.line).collect(),
         truncated,
         started_at,
         since_start,
@@ -3564,7 +3560,6 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         timestamps: None,
         gap: None,
         more: false,
-        stamps: stamps[skip..].to_vec(),
         pos,
     };
     Ok((logs, report))

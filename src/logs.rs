@@ -19,8 +19,8 @@ use std::time::Duration;
 /// [`LogPos`]). Callers keep it as an opaque string: `v2`, then
 /// `;<service, hex>:<device>:<inode>:<offset>:<generation>:<check>` per service (the generation
 /// 32 hex digits, the check 16, either `-` when there is none), or `;<service, hex>` for one with
-/// no log yet (its tail is read next time). An empty string is a cursor with no services: every
-/// service's tail is read, as a cursor read reports it. A name no service can have (see
+/// no log yet. An empty string is a cursor with no services. A service without a position is read
+/// from the start of the oldest file kept. A name no service can have (see
 /// [`crate::manifest::valid_service_name`]) makes the cursor invalid.
 ///
 /// A `v1` cursor (`<device>:<inode>:<offset>`, from Stack before generations) is still read: its
@@ -172,22 +172,19 @@ impl Serialize for Logs {
 }
 
 fn one(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
-    let mut r = match q.cursor.as_ref().and_then(|c| c.entry(service)) {
-        Some(Some(pos)) => return after(ctx, service, pos, q),
-        Some(None) => fresh(ctx, service, q)?,
-        None => session::logs_since(ctx, service, q.window(), q.since_start, q.since())?,
-    };
+    if let Some(cursor) = &q.cursor {
+        let entry = cursor.entry(service);
+        if entry.is_none() {
+            session::logs_since(ctx, service, 0, false, None)?;
+        }
+        return after(ctx, service, entry.flatten(), q);
+    }
+    let mut r = session::logs_since(ctx, service, q.window(), q.since_start, q.since())?;
     if q.grep.is_some() {
-        let kept: Vec<(String, u64)> = r.lines.drain(..).zip(std::mem::take(&mut r.stamps)).filter(|(l, _)| q.matches(l)).collect();
-        let skip = kept.len().saturating_sub(q.tail);
-        (r.lines, r.stamps) = kept.into_iter().skip(skip).unzip();
+        r.lines.retain(|l| q.matches(l));
+        r.lines.drain(..r.lines.len().saturating_sub(q.tail));
     }
-    if r.pos.is_some() || q.cursor.is_some() {
-        r.cursor = Some(Cursor::one(service, r.pos).encode());
-    }
-    if q.cursor.is_some() {
-        r.timestamps = Some(r.stamps.clone());
-    }
+    r.cursor = r.pos.map(|pos| Cursor::one(service, Some(pos)).encode());
     Ok(r)
 }
 
@@ -201,32 +198,27 @@ fn started(ctx: &Ctx, service: &str, q: &Query) -> Result<Option<u64>> {
     })
 }
 
-/// The tail of `service`'s log for a cursor that names it with no log read yet: read from the
-/// file, compiling nothing; nothing (and no position) while there is no log.
-fn fresh(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
-    let started = started(ctx, service, q)?;
-    let from = q.since().map(|s| s * 1000).max(started);
-    let dir = supervisor::dir(&ctx.state, &ctx.root);
-    let (records, truncated, pos) = supervisor::tail(&dir, service, q.window(), from).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
-    let (stamps, lines) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
-    Ok(LogsReport { service: service.to_string(), lines, truncated, started_at: started.map(|ms| ms / 1000), since_start: q.since_start, cursor: None, timestamps: None, gap: None, more: false, stamps, pos })
-}
-
-/// What `service` wrote after `pos`: at most `q.tail` lines that pass `q`'s filters, from at most
-/// [`supervisor::LOGS_LIMIT`] bytes. Nothing is compiled and only the new bytes are read (no
-/// more than `q.tail` lines of them when nothing filters).
-fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport> {
+/// What `service` wrote after `pos`, or without one from the start of the oldest file kept: at
+/// most `q.tail` lines that pass `q`'s filters, from at most [`supervisor::LOGS_LIMIT`] bytes.
+/// While there is no log, no lines and no position. Nothing is compiled and only the new bytes
+/// are read (no more than `q.tail` lines of them when nothing filters).
+fn after(ctx: &Ctx, service: &str, pos: Option<LogPos>, q: &Query) -> Result<LogsReport> {
     let started = started(ctx, service, q)?;
     let from = q.since().map(|s| s * 1000).max(started);
     let dir = supervisor::dir(&ctx.state, &ctx.root);
     let filtered = q.grep.is_some() || from.is_some();
-    let read = supervisor::read_after(&dir, service, pos, if filtered { MAX_LINES } else { q.tail }, supervisor::LOGS_LIMIT)
-        .map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
+    let failed = |e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}"));
+    let pos = pos.map_or_else(|| supervisor::log_start(&dir, service), |p| Ok(Some(p))).map_err(failed)?;
+    let read = pos
+        .map(|p| supervisor::read_after(&dir, service, p, if filtered { MAX_LINES } else { q.tail }, supervisor::LOGS_LIMIT))
+        .transpose()
+        .map_err(failed)?
+        .unwrap_or_default();
     let (mut lines, mut stamps) = (Vec::new(), Vec::new());
     let (mut at, mut more) = (read.pos, read.more);
     for (i, record) in read.records.into_iter().enumerate() {
         if lines.len() == q.tail {
-            (at, more) = (Some(i.checked_sub(1).map_or(pos, |last| read.ends[last])), true);
+            (at, more) = (i.checked_sub(1).map(|last| read.ends[last]).or(pos), true);
             break;
         }
         if from.is_none_or(|f| record.at_ms >= f) && q.matches(&record.line) {
@@ -244,7 +236,6 @@ fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport>
         timestamps: Some(stamps),
         gap: read.gap,
         more,
-        stamps: Vec::new(),
         pos: at,
     })
 }
@@ -512,7 +503,7 @@ mod tests {
     }
 
     /// Cursors as clients keep them: one naming several services, one of which has no log yet
-    /// (its tail next time, then a position), and positions in files that are gone or cut.
+    /// (its first lines next time, then a position), and positions in files that are gone or cut.
     #[test]
     fn cursors_naming_several_services_read_each_on_and_positions_in_lost_files_say_so() {
         let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

@@ -752,7 +752,8 @@ values](secrets.md#redaction-in-captured-output) before writing its output to di
   use `--cursor` there.
 - `--cursor CURSOR` (with `--json`; MCP `stack_logs` takes `cursor`) reads only what was written
   after the position a previous result gave. Every result carries `cursor` (one per service, and
-  one for all of them in a several-service result); pass it back, or `""` to begin. A cursor read
+  one for all of them in a several-service result); pass it back, or `""` to begin with the
+  oldest output kept (the last lines are what a read without a cursor returns). A cursor read
   returns each line once, repeated lines included, adds `timestamps` (when the supervisor read
   each line, Unix milliseconds, 0 for a line it did not stamp), caps the lines per read at
   `--tail` (`more: true` says to read again), and reports `gap: "rotated"` or `gap: "truncated"`
