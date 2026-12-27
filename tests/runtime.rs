@@ -7601,6 +7601,50 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     assert!(new_data.join("rows").exists());
 }
 
+/// The ledger of three services is past the file-size limit of the first `mv`: it is kept whole.
+#[test]
+fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::with_bundle(WEB);
+    let dir = fixture.dir.path().canonicalize().unwrap();
+    let (app, moved, state) = (dir.join("app"), dir.join("moved"), dir.join("state"));
+    fs::rename(&app, &moved).unwrap();
+    let token = stack::checkout::token_as(&app, &moved).unwrap();
+    let services = ["one", "two", "three"];
+    let entries = services.map(|service| {
+        let data = state.join("data/old").join(service);
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.with_file_name(format!("{service}.stack-checkout")), json!({ "checkout": token }).to_string()).unwrap();
+        let (location, identity) = stack::datadirs::locate(&data);
+        json!({ "project": app, "service": service, "dir": data, "checkout": token, "location": location, "identity": identity })
+    });
+    let ledger = state.join("data.json");
+    fs::write(&ledger, json!({ "entries": entries }).to_string()).unwrap();
+    let before = fs::read_to_string(&ledger).unwrap();
+    let mv = || fixture.command_at(&dir, &["mv", "app", "moved", "--json"]);
+    let mut limited = mv();
+    unsafe {
+        limited.pre_exec(|| {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = 1024;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let r = json_result(&limited.current_dir(&dir).output().unwrap());
+    assert_eq!(r["error"]["code"], "io", "{r}");
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), before);
+    assert!(services.iter().all(|s| state.join("data/old").join(s).is_dir()), "put back");
+    let r = json_result(&mv().current_dir(&dir).output().unwrap());
+    assert_eq!(r["data"]["data"].as_array().map(Vec::len), Some(3), "{r}");
+}
+
 #[test]
 fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     let fixture = Fixture::with_bundle(WEB);

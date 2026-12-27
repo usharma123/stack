@@ -1050,24 +1050,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let recorded = (|| {
         let ports = ports::rekey(state, &old, &new)?;
         let tokens = identity::rekey(state, &old, &new)?;
-        let moved: Vec<&datadirs::Entry> = done.iter().map(|(e, _)| e).collect();
-        datadirs::forget(state, |e| moved.contains(&e) || settled.contains(e))?;
-        for (entry, to) in &done {
+        let moved = |(entry, to): &(datadirs::Entry, PathBuf)| {
             let (location, identity) = datadirs::locate(to);
-            datadirs::record(
-                state,
-                datadirs::Entry {
-                    project: new.clone(),
-                    service: entry.service.clone(),
-                    dir: to.clone(),
-                    checkout: new_token.clone().unwrap_or_default(),
-                    supervisor: entry.supervisor.clone(),
-                    location,
-                    identity,
-                    project_at: crate::checkout::Recorded::of(&new),
-                },
-            )?;
-        }
+            let (dir, checkout) = (to.clone(), new_token.clone().unwrap_or_default());
+            datadirs::Entry { project: new.clone(), dir, checkout, location, identity, project_at: crate::checkout::Recorded::of(&new), ..entry.clone() }
+        };
+        datadirs::replace(state, |e| settled.contains(e) || done.iter().any(|(was, _)| was == e), done.iter().map(moved).collect())?;
         Ok::<_, StackError>((ports, tokens))
     })();
     let ((ports_moved, ports_replaced), (tokens_moved, tokens_replaced)) = recorded.inspect_err(|_| undo_moves(&done))?;
@@ -1420,7 +1408,7 @@ mod tests {
                 write_json(&session::data_marker(&data), &json!({ "checkout": token })).unwrap();
                 let (location, identity) = datadirs::locate(&data);
                 let entry = datadirs::Entry { project: old.clone(), service: "web".into(), dir: data, checkout: token, supervisor: None, location, identity, project_at: Default::default() };
-                datadirs::record(&state, entry).unwrap();
+                datadirs::record_all(&state, vec![entry]).unwrap();
                 fs::create_dir_all(&place).unwrap();
                 fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).unwrap();
             }

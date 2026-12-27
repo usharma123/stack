@@ -85,18 +85,20 @@ fn edit(state: &Path, change: impl FnOnce(&mut Ledger) -> Result<bool>) -> Resul
     Ok(())
 }
 
-/// Record (or replace) where `entry`'s service keeps its data.
-pub fn record(state: &Path, entry: Entry) -> Result<()> {
-    record_all(state, vec![entry])
-}
-
-/// [`record`] for several entries, with one write of the ledger.
+/// Record (or replace) where each of `entries`' services keeps its data, with one write of the ledger.
 pub fn record_all(state: &Path, entries: Vec<Entry>) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
+    replace(state, |_| false, entries)
+}
+
+/// Drop the entries `gone` selects and record `entries`, with one write of the ledger.
+pub fn replace(state: &Path, gone: impl Fn(&Entry) -> bool, entries: Vec<Entry>) -> Result<()> {
     edit(state, |ledger| {
-        let mut changed = false;
+        let before = ledger.entries.len();
+        ledger.entries.retain(|e| !gone(e));
+        let mut changed = ledger.entries.len() != before;
         for mut entry in entries {
             if let Some(previous) = ledger.entries.iter().find(|e| e.project == entry.project && e.service == entry.service) {
                 entry.project_at = entry.project_at.or_kept(&previous.project_at);
@@ -138,11 +140,7 @@ pub fn refresh_checkouts(state: &Path) -> Result<()> {
 
 /// Drop the entries `gone` selects, under the ledger's lock.
 pub fn forget(state: &Path, gone: impl Fn(&Entry) -> bool) -> Result<()> {
-    edit(state, |ledger| {
-        let before = ledger.entries.len();
-        ledger.entries.retain(|e| !gone(e));
-        Ok(ledger.entries.len() != before)
-    })
+    replace(state, gone, Vec::new())
 }
 
 /// Where `dir` is with every link resolved, and which directory it is (device, inode) when it
@@ -970,6 +968,10 @@ pub(crate) mod tests {
 
     fn entry(project: &str, service: &str, dir: &str, checkout: &str) -> Entry {
         Entry { project: project.into(), service: service.into(), dir: dir.into(), checkout: checkout.into(), supervisor: None, location: None, identity: None, project_at: Default::default() }
+    }
+
+    fn record(state: &Path, entry: Entry) -> Result<()> {
+        record_all(state, vec![entry])
     }
 
     #[test]

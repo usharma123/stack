@@ -158,7 +158,7 @@ impl Restore {
             let target = r.target(name);
             let (location, identity) = datadirs::locate(&target);
             let entry = datadirs::Entry { project: r.ctx.root.clone(), service: name.clone(), dir: target, checkout: token.clone(), supervisor: None, location, identity, project_at: Default::default() };
-            datadirs::record(&r.ctx.state, entry).unwrap();
+            datadirs::record_all(&r.ctx.state, vec![entry]).unwrap();
         }
         r
     }

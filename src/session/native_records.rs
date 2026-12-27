@@ -114,9 +114,9 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
         }
         write_json(&state.join("identities.json"), &tokens).unwrap();
         crate::datadirs::forget(&state, |_| true).unwrap();
-        crate::datadirs::record(
+        crate::datadirs::record_all(
             &state,
-            crate::datadirs::Entry {
+            vec![crate::datadirs::Entry {
                 project: root.clone(),
                 service: "web".into(),
                 dir: tmp.path().join("data"),
@@ -125,7 +125,7 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
                 location: None,
                 identity: None,
                 project_at: at.clone(),
-            },
+            }],
         )
         .unwrap();
     };
@@ -207,7 +207,7 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
         crate::datadirs::forget(&state, |_| true).unwrap();
         let checkout = crate::checkout::token(&root).unwrap_or_else(|| "t1".into());
         let entry = crate::datadirs::Entry { project: root.clone(), service: "web".into(), dir: tmp.path().join("data"), checkout, supervisor: None, location: None, identity: None, project_at: at.clone() };
-        crate::datadirs::record(&state, entry).unwrap();
+        crate::datadirs::record_all(&state, vec![entry]).unwrap();
     };
     record(&mounted);
     let files = || ["ports.json", "data.json", "identities.json"].map(|f| fs::read(state.join(f)).unwrap());
