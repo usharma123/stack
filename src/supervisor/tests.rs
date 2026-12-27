@@ -2543,3 +2543,28 @@ fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     drop(held);
     assert!(forget(&supervisor) && !supervisor.exists());
 }
+
+/// Between the two looks a clean state is replaced by another clean one, or goes with its directory:
+/// there is nothing to recover, so no lock is taken for it.
+#[test]
+fn a_clean_state_that_changed_is_only_looked_at_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for case in ["no lock file", "read-only lock file", "directory removed"] {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("supervisors/mine");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir, &record("/checkouts/mine", "mine-token", None, None, 1));
+        if case == "read-only lock file" {
+            fs::write(dir.join("lock"), "").unwrap();
+            fs::set_permissions(dir.join("lock"), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let (target, next) = (dir.clone(), record("/checkouts/mine", "mine-token", None, None, 2).1);
+        let changes = move || match case {
+            "directory removed" => fs::remove_dir_all(&target).unwrap(),
+            _ => replace(&state_path(&target), &record_bytes(&next)),
+        };
+        at_seam("wait_read", 1, changes, || wait_gone(&dir, None)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(dir.exists(), case != "directory removed", "{case}: made again");
+        assert_eq!(dir.join("lock").exists(), case == "read-only lock file", "{case}: a lock file was made");
+    }
+}

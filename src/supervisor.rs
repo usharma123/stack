@@ -1193,10 +1193,11 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
-        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes && (names.is_some() || state_of(dir, accounted)? == state) {
-            return cleanup_stopped(dir, names);
-        }
-        if gone && !exiting {
+        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
+            if names.is_some() || state_of(dir, accounted)? == state {
+                return cleanup_stopped(dir, names);
+            }
+        } else if gone && !exiting {
             if let Some(_guard) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
                 if state_of(dir, accounted)? == state {
                     let token = match accounted {
