@@ -325,18 +325,7 @@ pub(crate) fn forget_reset(state: &Path, root: &Path, service: &str, location: &
 
 /// Replace (or with `None` remove) one service's marker.
 pub fn set_marker(state: &Path, root: &Path, service: &str, marker: Option<Marker>) -> Result<()> {
-    let _guard = markers_lock(state, root)?;
-    let path = markers_file(state, root);
-    let mut all: Markers = read_json(&path)?;
-    match marker {
-        Some(m) => {
-            all.services.insert(service.to_string(), m);
-        }
-        None => {
-            all.services.shift_remove(service);
-        }
-    }
-    write_json(&path, &all)
+    set_markers(state, root, &IndexMap::from([(service.to_string(), marker)]))
 }
 
 /// Replace (or remove, for `None`) several services' markers in one write: a restore records
