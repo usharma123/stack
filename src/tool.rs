@@ -14,7 +14,7 @@ pub struct ToolSpec {
     /// The version request (`3.13`, `latest`, `system`), or an exact release once pinned.
     pub version: String,
     /// The keys besides `version`, such as the options of Stack 0.1.x. None is supported:
-    /// [`check_native`] refuses the first.
+    /// [`check_options`] refuses the first.
     pub options: toml::Table,
 }
 
@@ -130,18 +130,36 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
     Ok(Some(spec))
 }
 
+/// `text` from the layer `origin`, escaped and bounded when that is a bundle.
+fn shown(text: &str, origin: &str) -> String {
+    if origin.starts_with("bundle:") {
+        crate::error::shown_archive_text(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A composed request with a key besides `version` is `invalid_tool` naming the key, unless
+/// [`check_native`] refuses its name for the backend.
+pub(crate) fn check_options(name: &str, spec: &ToolSpec, origin: &str) -> Result<()> {
+    let Some(key) = spec.options.keys().next().filter(|_| !name.contains(':')) else { return Ok(()) };
+    let key = shown(key, origin);
+    Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
+        .hint(format!("remove `{key}` from tools.{name}"))
+        .with_detail(serde_json::json!({ "tool": name, "origin": origin, "option": key })))
+}
+
 /// Version selectors 0.1.x understood and Stack's own runtime does not.
 const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
 
 /// Whether the native runtime can honour the composed request `tools.<name>` (defined by
 /// `origin`), `artifact` saying whether it declares a verified artifact:
 /// - a backend-qualified name (`npm:`, `aqua:`, `core:`, ...) is `tool_unsupported`;
-/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`), or a key other than `version` such as a
-///   0.1.x option, is `invalid_tool`;
+/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) is `invalid_tool`;
 /// - `system` and `path:<dir>` are accepted for any name;
 /// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
 pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
-    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": spec.version });
+    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": shown(&spec.version, origin) });
     let catalog_hint = || {
         format!(
             "{}use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
@@ -162,12 +180,6 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
     if let Some(selector) = retired {
         return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = {version:?} uses the `{selector}` selector, which Stack's own runtime does not support"))
             .hint("pin a release (`1.2`, `1.2.3` or `latest`) and run `stack compile`")
-            .with_detail(detail()));
-    }
-    if let Some(key) = spec.options.keys().next() {
-        let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
-        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
-            .hint(format!("remove `{key}` from tools.{name}"))
             .with_detail(detail()));
     }
     if artifact || version == "system" {
@@ -210,7 +222,7 @@ mod tests {
     /// Why `tools.<name>` = `text` is refused, as a compile finds out: by its form, then by what
     /// it asks for.
     fn refusal(name: &str, text: &str, origin: &str) -> StackError {
-        ToolSpec::parse(name, &value(text), origin).and_then(|spec| check_native(name, &spec, origin, false)).unwrap_err()
+        ToolSpec::parse(name, &value(text), origin).and_then(|spec| check_options(name, &spec, origin).and_then(|()| check_native(name, &spec, origin, false))).unwrap_err()
     }
 
     #[test]
@@ -286,6 +298,7 @@ mod tests {
             assert_eq!(e.code, "invalid_tool", "{name} {text}");
             assert!(e.message.starts_with(&format!("tools.{name} (project) sets option `{key}`")), "{}", e.message);
             assert_eq!(e.hint, Some(format!("remove `{key}` from tools.{name}")));
+            assert_eq!(e.details, [serde_json::json!({ "tool": name, "origin": "project", "option": key })]);
         }
         for name in ["rust", "fnox", "custom"] {
             let hint = parse(name, "1").unwrap_err().hint.unwrap();
@@ -348,9 +361,7 @@ mod tests {
         for version in ["ref:main", "prefix:3.13", "sub-1:latest"] {
             assert_eq!(ok("python", version, false).unwrap_err().code, "invalid_tool", "{version}");
         }
-        let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
-        let e = check_native("fnox", &fnox, "project", false).unwrap_err();
-        assert_eq!(e.code, "invalid_tool");
-        assert!(e.message.contains("sets option `identity`"), "{}", e.message);
+        let e = refusal("unlisted", "\"1\\n\\u001b[31mMARK\"", "bundle:b");
+        assert_eq!(e.details[0]["requested"], "1\\n\\u{1b}[31mMARK");
     }
 }

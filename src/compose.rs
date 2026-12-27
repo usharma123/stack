@@ -5,7 +5,7 @@
 
 use crate::error::{shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::manifest::{BundleManifest, Overrides, ProjectManifest, Service, Task};
-use crate::tool::ToolSpec;
+use crate::tool::{self, ToolSpec};
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::json;
@@ -257,6 +257,9 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
             format!("resolve explicitly in stack.toml, e.g. [override.{}] {} = ...", first.kind, first.key)
         })
         .details(details));
+    }
+    for (name, e) in &out.tools {
+        tool::check_options(name, &e.value, &e.origin)?;
     }
 
     for b in bundles {

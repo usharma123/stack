@@ -1077,12 +1077,14 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
         ("jq = { version = \"1.7\", identity = \"x\" }", "project", "sets option `identity`"),
         ("unlisted = { version = \"1\", issuer = \"x\" }", "project", "sets option `issuer`"),
         ("rust = { version = \"1.93\", mr_boxington = true }", "project", "sets option `mr_boxington`"),
+        ("node = \"nightly\"\nrust = { version = \"1\", mr_boxington = true }", "project", "sets option `mr_boxington`"),
+        ("rust = { version = \"1\", mr_boxington = \"yes\" }\n[services.api]\nrun = \"true\"\ndepends_on = [\"missing\"]", "project", "sets option `mr_boxington`"),
     ] {
         let root = sb.project(&format!("[tools]\n{tools}\n"));
         let e = sb.compile(&root, Mode::UseLock).unwrap_err();
         assert_eq!(e.code, "invalid_tool", "{tools}: {e:?}");
         assert!(e.message.contains(why) && e.message.contains(origin), "{tools}: {}", e.message);
-        assert!(e.hint.is_some(), "{tools}");
+        assert!(e.hint.is_some() && !e.retryable() && e.details.len() <= 1, "{tools}: {e:?}");
         assert!(!root.join("stack.lock").exists(), "{tools}");
     }
     let uses = sb.path_bundle("bad", "[bundle]\nname = \"bad\"\n[tools]\nrust = { version = \"1.93\", mr_boxington = \"yes\" }\n");
