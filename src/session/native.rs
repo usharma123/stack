@@ -391,10 +391,8 @@ pub struct StoreGc {
 fn known_checkouts(state: &Path) -> (BTreeMap<PathBuf, crate::checkout::Recorded>, Vec<String>) {
     let mut out: BTreeMap<PathBuf, crate::checkout::Recorded> = BTreeMap::new();
     let mut unavailable = Vec::new();
-    let indexes = session_indexes(state).unwrap_or_else(|why| {
-        unavailable.push(format!("session records: {why}"));
-        Vec::new()
-    });
+    let (indexes, unread) = super::session_indexes(state);
+    unavailable.extend(unread.map(|why| format!("session records: {why}")));
     for index in indexes {
         match super::gc_pass::readable_session(state, &index) {
             Ok(Ok(Some(session))) => match super::checkout_state(&session) {
@@ -452,26 +450,6 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
         }
     }
     Ok(())
-}
-
-/// The session index files under `state`: none when there is no `sessions` directory, an error
-/// when it (or an entry of it) cannot be read.
-fn session_indexes(state: &Path) -> std::result::Result<Vec<PathBuf>, String> {
-    let dir = state.join("sessions");
-    let listed = match std::fs::read_dir(&dir) {
-        Ok(listed) => listed,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_error(dir.display(), e).message),
-    };
-    let mut paths = Vec::new();
-    for entry in listed {
-        let path = entry.map_err(|e| io_error(dir.display(), e).message)?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 /// `stack gc` of Stack's store: the entries no known checkout's lock references, unused for

@@ -341,7 +341,7 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
                 if let Some(gap) = step.gap {
                     crate::diagnostic!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
                 }
-                let fresh: Vec<String> = step.lines.into_iter().filter(|l| q.matches(l)).collect();
+                let fresh: Vec<String> = step.records.into_iter().map(|r| r.line).filter(|l| q.matches(l)).collect();
                 if print_lines(name, width, &fresh).is_err() {
                     return Ok(());
                 }
@@ -357,30 +357,15 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     }
 }
 
-/// One read of `--follow`'s poll of a service.
-struct Polled {
-    lines: Vec<String>,
-    /// Where the next read starts; `None` while the service has no log.
-    pos: Option<LogPos>,
-    /// A limit left whole records for another read.
-    more: bool,
-    gap: Option<supervisor::Gap>,
-}
-
 /// What `name` wrote after `pos` (with what a rotation or truncation took first), or, while its
 /// log did not exist when following began (`pos` is `None`), what it has written at or after
 /// `from_ms` once it has one.
-fn poll(dir: &std::path::Path, name: &str, pos: Option<LogPos>, from_ms: u64) -> std::io::Result<Polled> {
-    Ok(match pos {
-        Some(p) => {
-            let read = supervisor::read_after(dir, name, p, MAX_LINES, supervisor::LOGS_LIMIT)?;
-            Polled { lines: read.records.into_iter().map(|r| r.line).collect(), pos: read.pos, more: read.more, gap: read.gap }
-        }
-        None => {
-            let (records, _, pos) = supervisor::tail(dir, name, MAX_LINES, Some(from_ms))?;
-            Polled { lines: records.into_iter().map(|r| r.line).collect(), pos, more: false, gap: None }
-        }
-    })
+fn poll(dir: &std::path::Path, name: &str, pos: Option<LogPos>, from_ms: u64) -> std::io::Result<supervisor::LogRead> {
+    if let Some(p) = pos {
+        return supervisor::read_after(dir, name, p, MAX_LINES, supervisor::LOGS_LIMIT);
+    }
+    let (records, _, pos) = supervisor::tail(dir, name, MAX_LINES, Some(from_ms))?;
+    Ok(supervisor::LogRead { records, pos, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -782,7 +767,7 @@ mod tests {
                 let mut gaps = Vec::new();
                 loop {
                     let step = poll(&dir, "web", Some(follow_pos), 0).unwrap();
-                    got.extend(step.lines);
+                    got.extend(step.records.into_iter().map(|r| r.line));
                     gaps.extend(step.gap);
                     follow_pos = step.pos.unwrap();
                     if !step.more {

@@ -688,20 +688,26 @@ fn signal_supervisor(state: &State, signal: i32) -> bool {
 const SUPERVISOR_LOG_MAX: u64 = 1024 * 1024;
 const SUPERVISOR_LOG_KEEP: u64 = 256 * 1024;
 
-/// Cut `path` to its last [`SUPERVISOR_LOG_KEEP`] bytes, from a line boundary, once it is past
-/// [`SUPERVISOR_LOG_MAX`].
+/// The last [`SUPERVISOR_LOG_KEEP`] bytes of `path`, `len` bytes long, from a line boundary.
+/// `None` when it cannot be read.
+fn log_tail(path: &Path, len: u64) -> Option<Vec<u8>> {
+    let mut f = fs::File::open(path).ok()?;
+    f.seek(std::io::SeekFrom::Start(len.saturating_sub(SUPERVISOR_LOG_KEEP))).ok()?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail).ok()?;
+    let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+    Some(tail.split_off(start))
+}
+
+/// Cut `path` to its [`log_tail`] once it is past [`SUPERVISOR_LOG_MAX`].
 fn cap_log(path: &Path) {
     let Ok(meta) = fs::metadata(path) else { return };
     if meta.len() <= SUPERVISOR_LOG_MAX {
         return;
     }
-    let Ok(mut f) = fs::File::open(path) else { return };
-    let mut tail = Vec::new();
-    if f.seek(std::io::SeekFrom::Start(meta.len() - SUPERVISOR_LOG_KEEP)).is_err() || f.read_to_end(&mut tail).is_err() {
-        return;
+    if let Some(tail) = log_tail(path, meta.len()) {
+        let _ = write_atomic(path, &tail);
     }
-    let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let _ = write_atomic(path, &tail[start..]);
 }
 
 /// [`cap_log`] for the running supervisor's own `supervisor.log`, which is its stderr (opened for
@@ -719,13 +725,7 @@ fn cap_own_log(dir: &Path) {
     if meta.ino() != st.st_ino as u64 || meta.dev() != st.st_dev as u64 {
         return;
     }
-    let Ok(mut f) = fs::File::open(&path) else { return };
-    let mut tail = Vec::new();
-    if f.seek(std::io::SeekFrom::Start((st.st_size as u64).saturating_sub(SUPERVISOR_LOG_KEEP))).is_err() || f.read_to_end(&mut tail).is_err() {
-        return;
-    }
-    let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
-    let tail = &tail[start..];
+    let Some(tail) = log_tail(&path, st.st_size as u64) else { return };
     unsafe {
         if libc::ftruncate(2, 0) == 0 {
             let _ = libc::write(2, tail.as_ptr().cast(), tail.len());

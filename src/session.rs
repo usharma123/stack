@@ -75,6 +75,29 @@ pub(crate) fn index_path(state: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.json", project_key(root)))
 }
 
+/// The session index files under `state`, in a stable order (none when there is no `sessions`
+/// directory), and why some could not be listed.
+pub(crate) fn session_indexes(state: &Path) -> (Vec<PathBuf>, Option<String>) {
+    let dir = state.join("sessions");
+    let mut paths = Vec::new();
+    let mut unread = None;
+    match fs::read_dir(&dir) {
+        Ok(listed) => {
+            for entry in listed {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => unread = Some(io_error(dir.display(), e).message),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => unread = Some(io_error(dir.display(), e).message),
+    }
+    paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("json"));
+    paths.sort();
+    (paths, unread)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,

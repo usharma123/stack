@@ -496,16 +496,9 @@ fn preset_endpoint(preset: &str, port: u16) -> Option<String> {
 /// And each checkout (or, when no other record names it, the record) whose session record, the
 /// index's or the project copy, cannot be read, with the record's error.
 fn indexed_sessions(state: &Path) -> Result<(Vec<Session>, IndexMap<PathBuf, String>)> {
-    let Ok(entries) = fs::read_dir(state.join("sessions")) else {
-        return Ok((Vec::new(), IndexMap::new()));
-    };
     let mut out = Vec::new();
     let mut unreadable = IndexMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+    for path in session::session_indexes(state).0 {
         let session = match session::readable_session(state, &path)? {
             Ok(Some(session)) => session,
             Ok(None) => continue,
