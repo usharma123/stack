@@ -858,19 +858,21 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
         // A supervisor exiting as the change was written never sees it: start another once.
         if !alive(&now) && (spawns == 0 || spawns == 1 && started_wait.elapsed() > Duration::from_millis(500)) {
             if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-                let left = recover(dir, &now, spec.token.as_deref());
-                if !left.is_empty() {
-                    return Err(unconfirmed(left));
+                if read_state(dir)?.unwrap_or_default() == now {
+                    let left = recover(dir, &now, spec.token.as_deref());
+                    if !left.is_empty() {
+                        return Err(unconfirmed(left));
+                    }
+                    if spec.shutdown {
+                        let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
+                        replace_state(dir, &done)?;
+                        return Ok(done);
+                    }
+                    drop(lock);
+                    spawn(dir)?;
+                    started_wait = Instant::now();
+                    spawns += 1;
                 }
-                if spec.shutdown {
-                    let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-                    replace_state(dir, &done)?;
-                    return Ok(done);
-                }
-                drop(lock);
-                spawn(dir)?;
-                started_wait = Instant::now();
-                spawns += 1;
             }
         }
         if crate::process::expired() {
@@ -1063,14 +1065,16 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     let mut pause = Duration::from_millis(1);
     loop {
         seam("ack_poll");
-        let now = identified_state(dir, expected)?;
+        let now = evidence(dir, expected)?;
         if now.applied >= spec.revision {
             break;
         }
         if !alive(&now) {
             if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-                settle_dead(dir, expected, &now, spec.revision)?;
-                break;
+                if evidence(dir, expected)? == now {
+                    settle_dead(dir, expected, &now, spec.revision)?;
+                    break;
+                }
             }
         }
         if crate::process::expired() {
@@ -1099,13 +1103,13 @@ fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) ->
 }
 
 /// Write `state` in a recovering shutdown: staged completely (mode included), then the state
-/// about to be replaced read again and required to name this checkout, then only the rename.
+/// about to be replaced read again and required to be [`evidence`] still, then only the rename.
 fn publish_state_checked(dir: &Path, expected: &Expected, state: &State) -> Result<()> {
     let path = state_path(dir);
     let bytes = record_bytes(state);
     let staged = stage(&path, &bytes).map_err(|e| io_error(path.display(), e))?;
     seam("state_staged");
-    identified_state(dir, expected)?;
+    evidence(dir, expected)?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
     Ok(())
 }
@@ -1215,7 +1219,8 @@ fn lock_held(dir: &Path) -> Lock {
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
+/// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
+/// is held, so never behind another that took over. With `None`, the
 /// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
 /// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
 /// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
@@ -1232,13 +1237,14 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     // The last supervisor pid a look of this wait found (none from before it), named if the
     // supervisor outlives the deadline.
     let mut last_supervisor = None;
+    let look = || match accounted {
+        Some(expected) => evidence(dir, expected),
+        None => read_state(dir).map(Option::unwrap_or_default),
+    };
     loop {
         seam("wait_poll");
         // One that cannot be read is no evidence that anything stopped.
-        let state = match accounted {
-            Some(expected) => evidence(dir, expected)?,
-            None => read_state(dir)?.unwrap_or_default(),
-        };
+        let state = look()?;
         let left: Vec<serde_json::Value> = state
             .services
             .iter()
@@ -1261,23 +1267,26 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             return cleanup_stopped(dir, names);
         }
         if gone && !exiting {
-            // Recovering: the expected token, never what the spec says now.
-            let token = match accounted {
-                Some(expected) => Some(expected.token.to_string()),
-                None => read_spec(dir)?.and_then(|s| s.token),
-            };
-            let survivors = recover(dir, &state, token.as_deref());
-            if !survivors.is_empty() {
-                return Err(unconfirmed(survivors));
-            }
-            if names.is_none() {
-                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
-                match accounted {
-                    Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
-                    None => replace_state(dir, &settled_state)?,
+            if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                if look()? == state {
+                    let token = match accounted {
+                        Some(expected) => Some(expected.token.to_string()),
+                        None => read_spec(dir)?.and_then(|s| s.token),
+                    };
+                    let survivors = recover(dir, &state, token.as_deref());
+                    if !survivors.is_empty() {
+                        return Err(unconfirmed(survivors));
+                    }
+                    if names.is_none() {
+                        let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
+                        match accounted {
+                            Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
+                            None => replace_state(dir, &settled_state)?,
+                        }
+                    }
+                    return cleanup_stopped(dir, names);
                 }
             }
-            return cleanup_stopped(dir, names);
         }
         if Instant::now() >= deadline {
             let mut details = left;

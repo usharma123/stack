@@ -962,6 +962,61 @@ fn a_shutdown_leaves_what_a_supervisor_has_started_but_not_recorded_to_that_supe
 }
 
 #[test]
+fn a_recovering_shutdown_stops_nothing_on_a_record_that_lost_its_evidence_after_the_first_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = child(false);
+    write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(web.id()), None, 1));
+    let path = state_path(dir.path());
+    let lost = record("/checkouts/mine", "mine-token", None, None, 0).1;
+    let (asked, project) = mine();
+    let result = at_seam("spec_staged", 1, move || replace(&path, &record_bytes(&lost)), || {
+        shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked })
+    });
+    assert!(stop(web), "the service was stopped");
+    assert_eq!(result.unwrap_err().code, "state_invalid");
+    assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 0, "the record was replaced");
+}
+
+/// A supervisor that answered a stop and then died, leaving `web` running.
+fn died_after_its_answer(dir: &Path, shutdown: bool) -> std::process::Child {
+    let (first, web) = (child(true), child(false));
+    let (mut spec, mut state) = record("/checkouts/mine", "mine-token", Proc::observe(web.id()), Proc::observe(first.id()), 2);
+    spec.shutdown = shutdown;
+    spec.services["web"].want = false;
+    state.services["web"].status = "stopping".into();
+    write(dir, &(spec, state));
+    stop(first);
+    web
+}
+
+#[test]
+fn no_supervisor_takes_over_while_what_a_dead_one_left_is_stopped_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = died_after_its_answer(dir.path(), true);
+    let (path, taken) = (dir.path().join("lock"), std::rc::Rc::new(RefCell::new(None)));
+    let takeover = taken.clone();
+    let (asked, project) = mine();
+    let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+    let result = at_seam("state_staged", 1, move || *takeover.borrow_mut() = Some(crate::state::FileLock::try_acquire(&path).unwrap().is_some()), || {
+        wait_gone_with(dir.path(), None, Some(&expected))
+    });
+    assert!(!stop(web), "the service left behind still runs");
+    result.unwrap();
+    assert_eq!(*taken.borrow(), Some(false), "the lock was free while the record was replaced");
+}
+
+#[test]
+fn a_named_stop_leaves_what_a_dead_supervisor_left_to_the_one_that_took_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = died_after_its_answer(dir.path(), false);
+    let _held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(150)));
+    let result = wait_gone(dir.path(), Some(&["web".into()]));
+    assert!(stop(web), "the service was stopped behind the new supervisor");
+    assert_eq!(result.unwrap_err().code, "stop_unconfirmed");
+}
+
+#[test]
 fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
     for names in [Some(vec!["web".to_string()]), None] {
         for (kind, bad, code) in unreadable() {
