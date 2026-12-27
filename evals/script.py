@@ -1,5 +1,6 @@
 """Ten worktrees sharing migrated databases, run by Stack or by the best hand-written script."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -103,8 +104,8 @@ class Fleet:
 
     def fresh_stack(self):
         """Discard every checkout's own database and edits, keeping shared snapshots."""
-        for tree in self.trees:
-            self.box.stack("down", "--purge", cwd=tree).ok()
+        with ThreadPoolExecutor(WORKTREES) as pool:
+            list(pool.map(lambda tree: self.box.stack("down", "--purge", cwd=tree).ok(), self.trees))
         self.clean()
 
     def fresh_script(self):
