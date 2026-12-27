@@ -903,12 +903,13 @@ fn mounted_in(root: &Path, n: &datadirs::Nested) -> StackError {
 /// fails is checked too: a mount found then is the refusal, else the copy's own error stands.
 /// A held data directory must also still be at its location once copied.
 fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
-    fill_one_mount(tree, dst).inspect_err(|_| remove_tree(dst))
+    one_mount(tree)?;
+    copy_checked(tree, dst).inspect_err(|_| remove_tree(dst))
 }
 
-/// [`copy_one_mount`] into `dst`, an empty directory or none, left as it is when the copy fails.
-fn fill_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
-    one_mount(tree)?;
+/// [`copy_one_mount`] of a tree this command has already checked with [`one_mount`] into `dst`,
+/// an empty directory or none, left as it is when the copy fails.
+fn copy_checked(tree: Tree, dst: &Path) -> Result<Copied> {
     let copied = match copy_tree(&tree.path(), dst) {
         Ok(copied) => copied,
         Err(e) => {
@@ -1530,11 +1531,14 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
 /// A plain copy adds a warning to `warnings`. The snapshot's `meta.json` is dated to this use.
 fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
-    restore_checked(ctx, name, snapshot, image, plan, warnings, || Ok(()))
+    restore_checked(ctx, name, snapshot, image, plan, warnings, false, || Ok(()))
 }
 
+/// [`restore_services`], calling `before_swap` once every copy is made. `walked`: this command
+/// already found the whole snapshot on one mount.
+#[allow(clippy::too_many_arguments)]
 fn restore_checked(
-    ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>,
+    ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>, walked: bool,
     before_swap: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
@@ -1543,6 +1547,7 @@ fn restore_checked(
     let untouched = || plan.iter().map(|(s, _, d)| json!({ "service": s, "outcome": "unchanged", "data_dir": d.dir })).collect::<Vec<_>>();
     if let Err(e) = all_replaceable(plan).and_then(|()| match image {
         Some(image) => image.check(),
+        None if walked => Ok(()),
         None => plan.iter().try_for_each(|(service, _, _)| one_mount(Tree::Stored(snapshot, service))),
     }) {
         return Err(refused_unchanged(e, untouched()));
@@ -1563,7 +1568,7 @@ fn restore_checked(
     }
     let copy = |swap: &Swap| match image {
         Some(image) => image.restore(&swap.service, &swap.fresh, swap.new),
-        None => check_copy(swap).and_then(|()| fill_one_mount(Tree::Stored(snapshot, &swap.service), &swap.fresh)),
+        None => check_copy(swap).and_then(|()| copy_checked(Tree::Stored(snapshot, &swap.service), &swap.fresh)),
     };
     let copied = write_json(&path, &journal).and_then(|()| {
         let copies = journal.swaps.iter().map(copy).collect::<Result<Vec<_>>>()?;
@@ -1941,6 +1946,7 @@ pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mod
     })
 }
 
+/// Restores from `generation`, which this command has verified (see [`Generation::verify`]).
 fn restore_verified(
     ctx: &Ctx, statuses: &[DaemonStatus], generation: &Generation, image: Option<&packed::Image>, replace: bool,
     before_swap: impl FnOnce() -> Result<()>,
@@ -1967,7 +1973,7 @@ fn restore_verified(
         plan.push((service.clone(), snap.clone(), data));
     }
     let mut warnings = Vec::new();
-    let restored = restore_checked(ctx, name, &generation.dir, image, &plan, &mut warnings, before_swap)?;
+    let restored = restore_checked(ctx, name, &generation.dir, image, &plan, &mut warnings, meta.manifest_digest.is_some(), before_swap)?;
     Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 

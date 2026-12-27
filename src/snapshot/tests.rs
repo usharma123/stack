@@ -387,6 +387,35 @@ fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
 }
 
 #[test]
+fn a_verified_snapshot_is_checked_for_mounts_after_its_copy() {
+    let r = Restore::new(&["db"], false);
+    write(&r.snapshot.join("data/db/sub/more"), "45");
+    let (digest, _) = manifest::save(&r.snapshot, &r.names).unwrap();
+    let meta = Meta {
+        format: 1, name: "base".into(), project: "p".into(), created_at: 1, source: r.ctx.root.clone(),
+        services: IndexMap::from([("db".into(), plain())]), manifest_digest: Some(digest), prepared_key: None,
+    };
+    let generation = Generation::new((r.snapshot.clone(), meta, open_generation(&r.snapshot).unwrap())).unwrap();
+    let status = DaemonStatus {
+        name: "db".into(), id: None, status: "stopped".into(), pid: None, port: None, data_dir: Some(r.target("db").to_str().unwrap().into()),
+    };
+    write_json(&session::data_marker(&r.target("db")), &json!({ "checkout": r.token() })).unwrap();
+    let restore = || {
+        generation.verify().unwrap();
+        restore_verified(&r.ctx, std::slice::from_ref(&status), &generation, None, false, || Ok(()))
+    };
+    {
+        let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/db/sub"), false, 3)]));
+        let e = restore().unwrap_err();
+        assert_eq!(e.code, "snapshot_unsupported", "{e}");
+        assert!(e.message.contains("sub is a mount point"), "{e}");
+        assert!(!r.target("db").exists() && r.leftovers() == ["db.stack-checkout"] && r.journal().is_none(), "{:?}", r.leftovers());
+    }
+    restore().unwrap();
+    assert_eq!(r.contents(), ["new-db"]);
+}
+
+#[test]
 fn an_interrupted_restore_is_undone_before_it_commits_and_finished_after() {
     both_ways(|_| {
         let r = Restore::new(&["db", "cache", "queue"], true);
@@ -1932,7 +1961,7 @@ fn a_journal_from_before_the_swaps_puts_the_old_data_back() {
         let path = journal_path(&r.ctx.state, &r.ctx.root);
         let mut backup = Vec::new();
         inject(None, None, Some(1), false);
-        let interrupted = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || {
+        let interrupted = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
             backup = fs::read(&path).unwrap();
             Ok(())
         });
@@ -1964,7 +1993,7 @@ fn a_copy_or_journal_that_cannot_be_removed_is_named_and_retried_with_no_data_to
         if killed {
             killed_copying(&r);
         } else {
-            let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
+            let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
             only_removal_failed(&e, &r.journal().unwrap().swaps[0].fresh);
         }
         mode(&source, 0o755);
@@ -1998,7 +2027,7 @@ fn a_copy_or_journal_that_cannot_be_removed_is_named_and_retried_with_no_data_to
 
     let r = Restore::new(&["db", "cache"], true);
     let path = journal_path(&r.ctx.state, &r.ctx.root);
-    let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || {
+    let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
         mode(path.parent().unwrap(), 0o555);
         Err(StackError::new("snapshot_failed", "inputs changed"))
     });
