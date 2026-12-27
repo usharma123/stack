@@ -83,6 +83,28 @@ fn fixture_ports_cannot_overlap_before_the_services_bind() {
     }
 }
 
+/// The other target directory is a copy of this test binary elsewhere, asking for the same port.
+#[test]
+fn a_fixture_port_is_not_given_out_again_by_another_target_directory() {
+    if let Ok(port) = std::env::var("STACK_TEST_HELD_PORT") {
+        let port = port.parse().unwrap();
+        assert_eq!(sandbox::FixturePorts::default().hold([port]), Err(port));
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let ports = sandbox::FixturePorts::default();
+    ports.hold([port]).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = elsewhere.path().join("runtime");
+    fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+    let out = Command::new(copy)
+        .args(["--exact", "a_fixture_port_is_not_given_out_again_by_another_target_directory"])
+        .env("STACK_TEST_HELD_PORT", port.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
 struct Fixture {
     dir: TempDir,
     server: std::sync::OnceLock<sandbox::ArtifactServer>,

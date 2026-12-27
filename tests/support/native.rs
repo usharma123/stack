@@ -420,9 +420,8 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
     }
 }
 
-/// Separate state directories share one host. Test binaries in the same Cargo
-/// output directory share lock files, even when nextest starts a process per
-/// test. Keep the guards through the last restart, including secondary ports.
+/// Separate state directories share one host. All test binaries of a user share
+/// lock files, whatever worktree or Cargo output directory they come from. Keep the guards through the last restart, including secondary ports.
 #[derive(Default)]
 pub struct FixturePorts(std::sync::Mutex<BTreeMap<u16, stack::state::FileLock>>);
 
@@ -435,7 +434,7 @@ impl FixturePorts {
             if held.contains_key(&port) {
                 continue;
             }
-            let path = std::env::current_exe().unwrap().with_file_name("stack-fixture-ports").join(port.to_string());
+            let path = PathBuf::from(format!("/tmp/stack-fixture-ports-{}/{port}", unsafe { libc::getuid() }));
             let Some(lock) = stack::state::FileLock::try_acquire(&path).unwrap() else { return Err(port) };
             pending.insert(port, lock);
         }
