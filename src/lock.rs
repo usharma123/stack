@@ -82,9 +82,21 @@ impl Lockfile {
 
 /// `lock_invalid` for a lock of a version only a newer Stack reads.
 pub(crate) fn newer(version: i64) -> StackError {
-    StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {version}"))
-        .hint("this stack.lock was written by a newer stack; upgrade stack")
-        .with_detail(serde_json::json!({ "lock_version": version }))
+    keep(StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {version}")))
+}
+
+/// `e` about a lock a newer Stack wrote: upgrade, and never a step that replaces the lock.
+pub(crate) fn keep(e: StackError) -> StackError {
+    StackError { no_next: true, ..e.hint("this stack.lock was written by a newer stack; upgrade stack") }
+}
+
+/// Whether the text of a lock, valid or not, names a writer that is not this release or an older one.
+pub(crate) fn by_newer_stack(text: &str) -> bool {
+    let version = |release: &str| js_semver::Version::parse(release).ok();
+    text.lines().find_map(|line| line.trim_start().strip_prefix("written_by")).is_some_and(|by| {
+        let release = by.trim_matches([' ', '\t', '=', '"', '\'']).trim_start_matches("stack ");
+        version(release).is_none_or(|by| Some(by) > version(env!("CARGO_PKG_VERSION")))
+    })
 }
 
 /// Parse legacy pins from the same bytes used to select the lock version.

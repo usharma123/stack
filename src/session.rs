@@ -25,6 +25,7 @@ mod native;
 mod prepare;
 use crate::commands;
 pub use crate::commands::RunningCommand;
+pub(crate) use endpoints::is_sensitive_key;
 use endpoints::{poison, Bindings};
 pub use endpoints::UNVERIFIED_HOST;
 pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};

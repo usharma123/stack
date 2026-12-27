@@ -26,7 +26,6 @@ use crate::runtime::policy::Policy;
 use crate::compose::{compose, Composed, LoadedBundle};
 use crate::error::{io_error, Result, StackError};
 use crate::lock::{LockedBundle, Lockfile, LOCK_FILE};
-use crate::manifest::read_project;
 use crate::ports::{self, Request};
 use crate::project::{self, BundleReport, Options, Report, VersionReport};
 use crate::runtime::catalog;
@@ -75,17 +74,24 @@ enum Previous {
 /// The caller holds the project lock when the compile writes. An error about an entry of
 /// stack.toml says where the entry is.
 pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Preflight) -> Result<Report> {
-    compile_unlocated(opts, native, preflight).map_err(|e| crate::manifest::locate_entries(e, &opts.root))
+    let manifest = crate::manifest::read_text(&opts.root)?;
+    let lock = std::fs::read(opts.root.join(LOCK_FILE));
+    let newer = lock.as_ref().is_ok_and(|bytes| crate::lock::by_newer_stack(&String::from_utf8_lossy(bytes)));
+    compile_texts(opts, native, preflight, &manifest, lock).map_err(|e| match e.code {
+        "lock_invalid" | "locked_commit_missing" if newer => crate::lock::keep(e),
+        _ => crate::manifest::locate_entries(e, &opts.root, &manifest),
+    })
 }
 
-fn compile_unlocated(opts: &Options, native: &Native, preflight: Preflight) -> Result<Report> {
-    let mut project = read_project(&opts.root)?;
+/// [`compile_checked`] of the `manifest` and `lock` it read.
+fn compile_texts(opts: &Options, native: &Native, preflight: Preflight, manifest: &str, lock: std::io::Result<Vec<u8>>) -> Result<Report> {
+    let mut project = crate::manifest::parse_project(manifest, &opts.root)?;
     if let Some(skills) = &project.skills {
         crate::skills::validate_dir(&skills.dir)?;
     }
     let host = &native.host;
     let policy = Policy::from_settings_on(&project.lock, host)?;
-    let (previous, mut lock_digest) = read(&opts.root, opts.mode)?;
+    let (previous, mut lock_digest) = read(&opts.root, lock, opts.mode)?;
     if opts.mode == Mode::Frozen {
         match &previous {
             Previous::None => return Err(StackError::new("lock_outdated", "stack.lock does not exist").hint("run `stack compile` and commit stack.lock")),
@@ -359,12 +365,11 @@ pub(crate) fn remove_generated_provider_files(root: &Path, skills_dir: Option<&s
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-fn read(root: &Path, mode: Mode) -> Result<(Previous, String)> {
-    let path = root.join(LOCK_FILE);
-    let bytes = match std::fs::read(&path) {
+fn read(root: &Path, lock: std::io::Result<Vec<u8>>, mode: Mode) -> Result<(Previous, String)> {
+    let bytes = match lock {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Previous::None, String::new())),
-        Err(e) => return Err(io_error(path.display(), e)),
+        Err(e) => return Err(io_error(root.join(LOCK_FILE).display(), e)),
     };
     let parsed = std::str::from_utf8(&bytes)
         .map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE} is not UTF-8 text: {e}")))

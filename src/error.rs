@@ -12,6 +12,8 @@ pub struct StackError {
     pub message: String,
     pub hint: Option<String>,
     pub details: Vec<serde_json::Value>,
+    /// Whether the registry's next steps for the code would do harm here.
+    pub(crate) no_next: bool,
 }
 
 impl StackError {
@@ -21,6 +23,7 @@ impl StackError {
             message: message.into(),
             hint: None,
             details: Vec::new(),
+            no_next: false,
         }
     }
 
@@ -94,10 +97,9 @@ impl StackError {
     }
 
     /// The registry's next steps for this code, as commands and MCP tool calls naming `dir`.
-    /// None for a pinned port, or for a lock a newer Stack wrote.
+    /// None for a pinned port, or with `no_next`.
     pub fn next(&self, dir: Option<&Path>) -> Vec<serde_json::Value> {
-        let newer_lock = self.code == "lock_invalid" && self.details.iter().any(|d| d.get("lock_version").is_some());
-        if newer_lock || self.code == "port_conflict" && self.movable_ports().is_none() {
+        if self.no_next || self.code == "port_conflict" && self.movable_ports().is_none() {
             return Vec::new();
         }
         self.info().map(|i| i.next.iter().map(|n| n.render(dir)).collect()).unwrap_or_default()
@@ -246,12 +248,12 @@ pub(crate) fn did_you_mean(given: &str, known: &[&str]) -> String {
     closest(given, known).map(|near| format!("did you mean `{near}`? ")).unwrap_or_default()
 }
 
-/// The one of `known` that `given` most likely meant: one it starts or ends, or one within one
-/// edit (a swap of neighbours counts as one), or two edits in a name of six characters or more.
+/// The one of `known` that `given` most likely meant: one it starts, or one within one edit
+/// (a swap of neighbours counts as one), or two edits in a name of six characters or more.
 pub(crate) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
     let given = given.to_ascii_lowercase();
     let limit = if given.chars().count() < 6 { 1 } else { 2 };
-    let distance = |k: &str| if k.starts_with(&given) || given.starts_with(k) { 0 } else { strsim::osa_distance(&given, k) };
+    let distance = |k: &str| if given.len() > 2 && k.starts_with(&given) { 0 } else { strsim::osa_distance(&given, k) };
     known.iter().map(|k| (distance(k), *k)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, k)| k)
 }
 
@@ -733,9 +735,11 @@ mod tests {
     #[test]
     fn suggestions_are_near_misses_only() {
         let tools = crate::runtime::catalog::NAMES;
-        for (given, near) in [("pyhton", Some("python")), ("nodejs", Some("node")), ("postgress", Some("postgres")), ("ruby", None), ("zig", None), ("java", None)] {
+        for (given, near) in [("pyhton", Some("python")), ("nodejs", Some("node")), ("postgress", Some("postgres")), ("ruby", None), ("zig", None), ("java", None), ("goose", None), ("uvicorn", None), ("postgres_exporter", None), ("", None)] {
             assert_eq!(closest(given, &tools), near, "{given}");
         }
+        assert_eq!(closest("purge_dry_run", &["dir", "purge"]), None);
+        assert_eq!(closest("update_if_missing", &["dir", "update"]), None);
     }
 
     #[test]

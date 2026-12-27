@@ -256,6 +256,7 @@ pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
             "invalid_env",
             format!("env.{} ({}) is reserved; stack sets it to mark the commands it starts for this checkout", crate::checkout::COMMAND_VAR, e.origin),
         )
+        .about("env", crate::checkout::COMMAND_VAR, &e.origin)
         .hint(format!("remove {} from [env]", crate::checkout::COMMAND_VAR)));
     }
     match stack.env.get("STACK_SESSION") {
@@ -263,6 +264,7 @@ pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
             "invalid_env",
             format!("env.STACK_SESSION ({}) is reserved; stack sets it to the running session's id", e.origin),
         )
+        .about("env", "STACK_SESSION", &e.origin)
         .hint("remove STACK_SESSION from [env]; tasks and `stack exec` receive it while a session is up")),
         None => Ok(()),
     }

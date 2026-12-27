@@ -356,9 +356,24 @@ impl Service {
 }
 
 pub fn read_project(root: &Path) -> Result<ProjectManifest> {
+    parse_project(&read_text(root)?, root)
+}
+
+/// The text of stack.toml in `root`.
+pub(crate) fn read_text(root: &Path) -> Result<String> {
     let path = root.join(PROJECT_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display())))?;
-    let project: ProjectManifest = parse(&text).map_err(|e| e.into_error("manifest_invalid", &path, None))?;
+    fs::read_to_string(&path).map_err(|e| {
+        let error = StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display()));
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return error;
+        }
+        StackError { no_next: true, ..error.hint("make stack.toml a readable file of UTF-8 text") }
+    })
+}
+
+/// `text` as the stack.toml of `root`.
+pub(crate) fn parse_project(text: &str, root: &Path) -> Result<ProjectManifest> {
+    let project: ProjectManifest = parse(text).map_err(|e| e.into_error("manifest_invalid", &root.join(PROJECT_FILE), None))?;
     project.default_ttl_secs()?;
     Ok(project)
 }
@@ -451,11 +466,9 @@ fn forbidden_name_char(c: char) -> bool {
 }
 
 /// `e` with the file, line and column of every service, tool, task or variable its details name,
-/// where stack.toml defines it.
-pub(crate) fn locate_entries(mut e: StackError, root: &Path) -> StackError {
-    let path = root.join(PROJECT_FILE);
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let Ok(doc) = DeTable::parse(&text) else { return e };
+/// where `text`, the stack.toml of `root`, defines it.
+pub(crate) fn locate_entries(mut e: StackError, root: &Path, text: &str) -> StackError {
+    let Ok(doc) = DeTable::parse(text) else { return e };
     for detail in &mut e.details {
         let key = [("service", "services"), ("tool", "tools"), ("task", "tasks"), ("env", "env")].into_iter().find_map(|(kind, table)| {
             let name = detail.get(kind)?.as_str()?;
@@ -467,8 +480,8 @@ pub(crate) fn locate_entries(mut e: StackError, root: &Path) -> StackError {
             Some(layer.get(table)?.get_ref().as_table()?.get_key_value(name)?.0.span().start)
         });
         if let Some(offset) = key {
-            let (line, column) = line_column(&text, offset);
-            detail["file"] = path.to_string_lossy().into();
+            let (line, column) = line_column(text, offset);
+            detail["file"] = root.join(PROJECT_FILE).to_string_lossy().into();
             detail["line"] = line.into();
             detail["column"] = column.into();
         }
@@ -492,7 +505,7 @@ struct Location {
     line: usize,
     /// 1-based, in characters rather than bytes, as editors count.
     column: usize,
-    /// The line, then a caret under the column.
+    /// The line, then a caret under the column; empty for a line that is not [`quotable`].
     excerpt: String,
 }
 
@@ -523,12 +536,12 @@ fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::R
 
 fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let more = further_unknown_keys::<T>(text, &e).iter().map(|e| parse_failure(text, untrusted, e)).collect();
+        let mut more: Vec<_> = further_unknown_keys::<T>(text, &e).iter().map(|e| parse_failure(text, untrusted, e)).collect();
+        more.iter_mut().filter_map(|f| f.at.as_mut()).for_each(|at| at.excerpt.clear());
         ParseFailure { more, ..parse_failure(text, untrusted, &e) }
     })
 }
 
-/// Most mistakes one error lists.
 const MAX_MISTAKES: usize = 8;
 
 /// The unknown keys `text` has besides the one `first` reports, found by reading it again
@@ -550,14 +563,7 @@ fn remove_key(table: &mut DeTable, e: &toml::de::Error) -> bool {
     if let Some(key) = table.keys().find(|k| Some(k.span()) == e.span()).cloned() {
         return table.remove(&key).is_some();
     }
-    table.iter_mut().any(|(_, value)| match value.get_mut() {
-        DeValue::Table(inner) => remove_key(inner, e),
-        DeValue::Array(items) => items.iter_mut().any(|item| match item.get_mut() {
-            DeValue::Table(inner) => remove_key(inner, e),
-            _ => false,
-        }),
-        _ => false,
-    })
+    table.iter_mut().any(|(_, value)| if let DeValue::Table(inner) = value.get_mut() { remove_key(inner, e) } else { false })
 }
 
 /// The name serde refused and those it accepts there, from an ``unknown field `...` `` or
@@ -627,11 +633,14 @@ impl ParseFailure {
         if let Some(source) = source {
             detail["source"] = source.into();
         }
+        if self.at.as_ref().is_some_and(|at| at.excerpt.is_empty()) && self.message.starts_with("invalid ") {
+            self.message = self.message.rsplit_once(", ").map_or("invalid value", |(_, expected)| expected).to_string();
+        }
         let message = match &self.at {
             Some(at) => {
                 detail["line"] = at.line.into();
                 detail["column"] = at.column.into();
-                format!("{origin}{}:{}:{}: {}\n{}", file.display(), at.line, at.column, self.message, at.excerpt)
+                format!("{origin}{}:{}:{}: {}\n{}", file.display(), at.line, at.column, self.message, at.excerpt).trim_end().to_string()
             }
             None => format!("{origin}{}: {}", file.display(), self.message),
         };
@@ -684,6 +693,12 @@ fn shown_window(row: &[char], at: usize) -> (usize, usize) {
     (from, to)
 }
 
+/// Whether an error may show `line`: no inline table, no element of an array begun earlier, and
+/// nothing named like a credential.
+fn quotable(line: &str) -> bool {
+    !line.contains('{') && !line.trim_start().starts_with(['"', '\'']) && !crate::session::is_sensitive_key(line)
+}
+
 fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let offset = char_start(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -711,11 +726,8 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
         .collect();
     let number = line.to_string();
     let gutter = " ".repeat(number.len());
-    Location {
-        line,
-        column: before + 1,
-        excerpt: format!("{gutter} |\n{number} | {cut_before}{shown}{cut_after}\n{gutter} | {pad}^"),
-    }
+    let excerpt = format!("{gutter} |\n{number} | {cut_before}{shown}{cut_after}\n{gutter} | {pad}^");
+    Location { line, column: before + 1, excerpt: if quotable(&text[start..end]) { excerpt } else { String::new() } }
 }
 
 #[cfg(test)]
@@ -959,6 +971,33 @@ mod tests {
         let many: String = (0..50).map(|n| format!("zz{n} = 1\n")).collect();
         assert_eq!(refused(&many).details.len(), MAX_MISTAKES);
         assert_eq!(refused("[tasks.t]\nzz = 1\n").details.len(), 1, "the missing `run` may be what `zz` meant");
+    }
+
+    #[test]
+    fn errors_never_quote_a_line_that_may_hold_a_secret() {
+        let web = "web = { run = 'true', secrets = ['TOKEN=FIXTURE_VALUE'], ready_cm = 'true' }\n";
+        for (text, line, names) in [
+            (format!("[tols]\n[services]\n{web}"), 3, "ready_cm"),
+            (format!("[services]\n{web}"), 2, "ready_cm"),
+            ("[services.w]\nsecret = ['TOKEN=FIXTURE_VALUE']\n".into(), 2, "secret"),
+            ("[services.w]\nsecrets = 'FIXTURE_VALUE'\n".into(), 2, "expected a sequence"),
+            ("[services.w]\nenv = { A = 'FIXTURE_VALUE' }\n".into(), 2, "env"),
+            ("[env]\nAPI_KEY = 'FIXTURE_VALUE' x\n".into(), 2, "unexpected"),
+            ("[services.w]\nsecrets = [\n'FIXTURE_VALUE' x\n]\n".into(), 3, "3:"),
+        ] {
+            let e = parse::<ProjectManifest>(&text).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
+            assert!(!format!("{e:?}").contains("FIXTURE") && e.message.contains(names), "{text}: {e:?}");
+            assert_eq!(e.details.last().unwrap()["line"], line, "{text}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_exists_but_cannot_be_read_does_not_offer_init() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_project(dir.path()).unwrap_err().next(None).len(), 1);
+        fs::write(dir.path().join(PROJECT_FILE), b"\xff").unwrap();
+        let e = read_project(dir.path()).unwrap_err();
+        assert!(e.code == "manifest_missing" && e.next(None).is_empty() && !e.effective_hint().unwrap().contains("init"), "{e}");
     }
 
     #[test]

@@ -54,6 +54,7 @@ use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::manifest::{LocalEndpoints, Security, Service};
 use crate::project::VersionReport;
+use crate::runtime::preset::Preset;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -138,9 +139,10 @@ impl Kind {
     }
 }
 
-/// Reject incompatible definitions before resolving pins or changing a session.
+/// Except for an unknown preset, which the requests refuse, reject incompatible definitions before resolving pins or changing a session.
 pub(crate) fn validate(policy: Security, stack: &Composed) -> Result<()> {
-    if policy.local_endpoints == LocalEndpoints::Legacy {
+    let mut presets = stack.services.values().filter_map(|e| e.value.preset.as_deref());
+    if policy.local_endpoints == LocalEndpoints::Legacy || presets.any(|preset| Preset::find(preset).is_none()) {
         return Ok(());
     }
     let mut managed = false;
@@ -163,7 +165,8 @@ pub(crate) fn validate(policy: Security, stack: &Composed) -> Result<()> {
             return Err(StackError::new(
                 "invalid_service",
                 format!("services.{name}.ready_port requires TCP, disabled by security.local_endpoints = \"uds\""),
-            ));
+            )
+            .about("service", name, &e.origin));
         }
         for (other, _) in stack.services.iter().filter(|(_, e)| e.value.run.is_some()) {
             let vars = crate::runtime::env::service_urls(other, None, 0, &Default::default());

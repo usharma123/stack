@@ -1280,11 +1280,11 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 
 ## doctor and setup
 
-`doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
-project, that it compiles against `stack.lock` without writing anything (a lock that needs
+`doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside
+a project, that it compiles against `stack.lock` without writing anything (a lock that needs
 `stack compile` is said in the `project` check, and an older lock version fails it with
-`lock_outdated`). Each failing check has a `hint`, and without `--json`
-the failing ones are listed first.
+`lock_outdated`). Each failing check has a `hint`, and without `--json` the failing ones are
+listed first.
 
 For tools and presets pinned for this machine, `doctor` compares each installed entry with
 its manifest, including each file's SHA-256. An available release that hasn't been installed
@@ -1361,15 +1361,17 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
 codes](errors.md). `stack errors` prints the same list. For syntax errors in `stack.toml` or
-`bundle.toml`, Stack names the file, line and column and shows the line with a caret. It reports up to eight unknown
-keys at once, and suggests the key, preset or catalog tool a misspelled one resembles. An error
-about a service, tool, task or variable of `stack.toml` has its `file`, `line` and `column` in
-`details`. For a
+`bundle.toml`, Stack names the file, line and column and shows the line with a caret, unless
+the line could hold a secret (an inline table, or a name such as `secrets` or `API_KEY`). It
+reports up to eight unknown keys at once, and suggests the key, preset or catalog tool a
+misspelled one resembles. An error about a service, tool, task or variable of `stack.toml`
+has its `file`, `line` and `column` in `details`. For a
 [name that breaks the bundle rules](bundles.md#names-in-a-bundle), Stack identifies the
 source, file and field.
 
-Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`, without a `next` step). If Stack 0.1 wrote
-the lock (version 1 to 3), run `stack compile` to update it (`lock_outdated`).
+Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`, without a `next` step).
+If Stack 0.1 wrote the lock (version 1 to 3), run `stack compile` to update it
+(`lock_outdated`).
 
 ## Artifact checksums
 

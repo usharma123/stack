@@ -1675,10 +1675,7 @@ fn print_error(e: &StackError) {
     }
     let mut details = e.details.clone();
     details.sort_by_key(|d| d["ok"] == true);
-    for mut d in details {
-        if d.get("code").is_some() && d["error"].as_str().is_some_and(|error| e.message.contains(error)) {
-            d.as_object_mut().map(|d| d.shift_remove("error"));
-        }
+    for d in details {
         note(format_args!("  {}", human_detail(&d)));
     }
 }

@@ -62,7 +62,7 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
                 let stale = if r.lock_changed { "; stack.lock needs `stack compile`" } else { "" };
                 Check::new("project", true, format!("{} bundle(s), {} service(s){stale}", r.bundles.len(), r.stack.services.len()), None)
             }
-            Err(e) => Check { hint: e.effective_hint().map(|hint| hint.to_string().into()), ..Check::new("project", false, e.to_string(), None) },
+            Err(e) => Check { hint: e.effective_hint().map(|hint| hint.to_string().into()), ..Check::new("project", false, format!("{}: {}", e.code, e.message), None) },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
