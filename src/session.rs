@@ -129,7 +129,7 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRecord {
     /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
-    /// own supervisor, and still written empty because 0.1.24 to 0.1.28 require the field.
+    /// own supervisor. Always written, as Stack 0.1.24 to 0.1.28 require the field.
     #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
     pub retired_binary: Option<PathBuf>,
     /// Stack's supervisor directory, or the retired supervisor's state directory.

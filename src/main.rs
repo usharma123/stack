@@ -1594,7 +1594,7 @@ fn usage_error(e: clap::Error) -> ExitCode {
 }
 
 /// Whether `--json` was asked for, by arguments clap may not have accepted. `--json` after `--`
-/// belongs to the command being run, not to stack. Compared as OS strings.
+/// belongs to the command being run, not to stack. Never panics on an argument that is not Unicode.
 fn json_requested() -> bool {
     std::env::args_os().skip(1).take_while(|a| a != "--").any(|a| a == "--json")
 }

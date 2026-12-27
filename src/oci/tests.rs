@@ -1884,7 +1884,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(elapsed, Duration::from_millis(15));
 }
 
-/// Protect later fallbacks when a socket returns after its share (#76).
+/// Protect later fallbacks when a socket returns after its share.
 #[test]
 fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     use std::collections::VecDeque;

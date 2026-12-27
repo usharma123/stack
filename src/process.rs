@@ -1247,6 +1247,9 @@ struct PendingSessionHelper {
 
 #[cfg(target_os = "macos")]
 impl PendingSessionHelper {
+    /// Make `command` lead a session with a helper in it. Its `pre_exec` closure makes only
+    /// async-signal-safe calls and allocates nothing. The closure stays in `command` but does
+    /// nothing once the returned value is dropped, so a later spawn never uses closed descriptors.
     fn prepare(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;

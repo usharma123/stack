@@ -47,17 +47,17 @@ def finish(code, sweep):
 if requests():
     finish(128 + getattr(signal, "SIG" + requests()[0]), False)
 for s in (signal.SIGINT, signal.SIGQUIT):
-    signal.signal(s, signal.SIG_DFL)  # bash starts background jobs with these ignored
+    signal.signal(s, signal.SIG_DFL)
 try:
     step = subprocess.Popen(argv, cwd=cwd, close_fds=False)
 except OSError as e:
     print("%s: %s" % (argv[0], e.strerror), file=sys.stderr)
     finish(127 if isinstance(e, FileNotFoundError) else 126, False)
 for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-    signal.signal(s, signal.SIG_IGN)  # the owner acts on requests, not signals
+    signal.signal(s, signal.SIG_IGN)
 sent, kill_at = 0, None
 while step.poll() is None:
-    asked = requests() or (["TERM"] if os.getppid() != script else [])  # the script died
+    asked = requests() or (["TERM"] if os.getppid() != script else [])
     if asked and not sent:
         os.killpg(group, getattr(signal, "SIG" + asked[0]))
         kill_at = time.monotonic() + grace

@@ -466,6 +466,9 @@ struct Registry {
     /// Link name to the target a relink is about to point it at, recorded before the new link is
     /// renamed into place: a link pointing at either its recorded or its pending target is still
     /// stack's, so a relink interrupted after the rename never disowns it.
+    ///
+    /// Two limits: a link whose relink an older Stack left interrupted, with no pending record, is
+    /// disowned; and an older Stack refuses a registry holding this field as malformed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, PathBuf>,
 }
