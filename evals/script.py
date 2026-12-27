@@ -12,7 +12,7 @@ import statistics
 import subprocess
 import time
 
-from harness import PG, STORE, Result, Sandbox, check
+from harness import PG, STORE, Result, Sandbox, check, cpu
 
 HERE = Path(__file__).resolve().parent
 WORKTREES = 10
@@ -32,7 +32,7 @@ run() { psql -qAtX -v ON_ERROR_STOP=1 "$DATABASE_URL" "$@"; }
 run -c 'create table if not exists ledger (name text primary key)' 2>/dev/null
 applied=$(run -c 'select name from ledger')
 for file in migrations/*.sql; do
-    name=$(basename "$file")
+    name=${file##*/}
     [[ $'\\n'$applied$'\\n' == *$'\\n'$name$'\\n'* ]] || run -1 -f "$file" -c "insert into ledger values ('$name')"
 done
 '''
@@ -90,6 +90,7 @@ class Fleet:
                     "BASE_PORT": str(20000 + port % 20000 // 20 * 20)}
         subprocess.run(["initdb", "-U", "postgres", "--auth=trust", "-D", str(fleet / "empty")], check=True,
                        capture_output=True, env={**self.box.env, **self.env})
+        subprocess.run(["/usr/bin/clang", "-O2", "-o", str(fleet / "clone"), str(HERE / "clone.c")], check=True)
         self.run_script(self.base, WORKTREES)
         self.stop_script()
 
@@ -102,7 +103,8 @@ class Fleet:
         fleet = self.box.root / "fleet"
         for data in sorted((fleet / "data").glob("*")):
             if (data / "postmaster.pid").exists():
-                subprocess.run(["pg_ctl", "stop", "-s", "-m", "fast", "-D", str(data)], env={**self.box.env, **self.env}, capture_output=True)
+                subprocess.run(["pg_ctl", "stop", "-s", "-m", "fast", "-D", str(data)], check=True,
+                               env={**self.box.env, **self.env}, capture_output=True)
             shutil.rmtree(data) if data.is_dir() else data.unlink()
 
     def clean(self):
@@ -158,23 +160,25 @@ class Fleet:
     def race(self, command, interrupt=False):
         """Run `command` in all checkouts at once and return the total as one Result."""
         report = [self.box.root / f"time{n}" for n in range(WORKTREES)]
-        before, began = self.starts(), time.monotonic()
+        wanted = [self.expected(tree) for tree in self.trees]
+        before, spent, began = self.starts(), cpu(), time.monotonic()
         children = [subprocess.Popen(["/usr/bin/time", "-l", "-o", str(report[n]), *command(tree)], cwd=tree, text=True,
                                      env={**self.box.env, **self.env, "SLOT": str(n)}, start_new_session=True,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                     for n, tree in enumerate(self.trees)]
         outputs = [child.communicate(timeout=180) for child in children]
         result = Result(("fleet",), max(child.returncode for child in children), "", "", time.monotonic() - began,
-                        sum(int(re.search(r"(\d+)\s+instructions retired", path.read_text())[1]) for path in report))
+                        sum(int(re.search(r"(\d+)\s+instructions retired", path.read_text())[1]) for path in report), cpu() - spent)
+        result.wanted = wanted
         result.outputs = [(child.returncode, out.strip(), err) for child, (out, err) in zip(children, outputs)]
         result.starts = self.starts() - before
         return result
 
     def verify(self, result):
         """Require every checkout to have seen exactly its own schema."""
-        for tree, (code, out, err) in zip(self.trees, result.outputs):
+        for tree, wanted, (code, out, err) in zip(self.trees, result.wanted, result.outputs):
             check(code == 0, f"{tree.name} exit {code}: {err[-600:]}")
-            check(out == self.expected(tree), f"{tree.name} saw a schema that is not its own: {out[-80:]} instead of {self.expected(tree)[-80:]}")
+            check(out == wanted, f"{tree.name} saw a schema that is not its own: {out[-80:]} instead of {wanted[-80:]}")
 
 
 SCENARIOS = {
@@ -220,10 +224,15 @@ def versus(binary, rounds=5, migrations=60):
     return report
 
 
+def show(report):
+    """Print a comparison with the script: ratios above 1 mean Stack is slower."""
+    for name, entry in report.items():
+        print(f"{name:<16} stack {entry['stack'] * 1000:7.1f} ms  script {entry['script'] * 1000:7.1f} ms  ratio {entry['ratio']:.3f}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--rounds", type=int, default=5)
     options = parser.parse_args()
-    for name, entry in versus(options.binary, options.rounds).items():
-        print(f"{name:<16} stack {entry['stack'] * 1000:7.1f} ms  script {entry['script'] * 1000:7.1f} ms  ratio {entry['ratio']:.3f}")
+    show(versus(options.binary, options.rounds))

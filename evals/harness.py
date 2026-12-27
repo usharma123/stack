@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import select
 import shutil
 import signal
@@ -38,6 +39,12 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def cpu():
+    """CPU seconds used so far by finished children and every descendant they waited for."""
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
 @dataclasses.dataclass
 class Result:
     """One finished command: exit code, captured text, wall seconds and instructions retired."""
@@ -47,6 +54,7 @@ class Result:
     err: str
     wall: float
     instructions: int | None = None
+    cpu: float | None = None
 
     @property
     def json(self):
@@ -153,7 +161,7 @@ class Sandbox:
         report = self.root / "time"
         if measure:
             command = ["/usr/bin/time", "-l", "-o", str(report), *command]
-        began = time.monotonic()
+        spent, began = cpu(), time.monotonic()
         child = subprocess.Popen(command, cwd=cwd or self.root, env={**self.env, **(env or {})}, text=True,
                                  stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -165,7 +173,7 @@ class Sandbox:
             raise AssertionError(f"`stack {' '.join(map(str, args))}` still ran after {timeout}s; out={out[-500:]!r} err={err[-500:]!r}")
         wall = time.monotonic() - began
         found = re.search(r"(\d+)\s+instructions retired", report.read_text()) if measure else None
-        return Result(tuple(map(str, args)), child.returncode, out, err, wall, int(found[1]) if found else None)
+        return Result(tuple(map(str, args)), child.returncode, out, err, wall, int(found[1]) if found else None, cpu() - spent)
 
     def mcp(self, *args, roots=None):
         """Open an MCP session with this binary."""

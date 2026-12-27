@@ -14,6 +14,7 @@ sys.path.insert(0, str(HERE))
 
 import harness
 import perf
+import script
 import size
 
 
@@ -57,6 +58,7 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--baseline", help="reference binary; enables the performance suite")
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--script", action="store_true", help="also race the best hand-written script")
     parser.add_argument("--only", default="", help="run cases whose name contains this text")
     parser.add_argument("--metric", default="", help="run performance metrics whose name contains this text")
     parser.add_argument("--no-cases", action="store_true")
@@ -77,6 +79,9 @@ def main():
     if options.baseline:
         record["perf"] = perf.compare(options.binary, options.baseline, options.rounds, options.metric)
         perf.show(record["perf"])
+    if options.script:
+        record["script"] = script.versus(options.binary, options.rounds)
+        script.show(record["script"])
     if options.source:
         record["size"] = size.measure(options.source, options.binary)
         record["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=options.source, check=True, capture_output=True, text=True).stdout.strip()
