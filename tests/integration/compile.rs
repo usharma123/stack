@@ -688,16 +688,16 @@ fn a_project_may_use_no_bundles() {
 }
 
 #[test]
-fn undocumented_service_presets_are_reported() {
+fn unknown_service_presets_are_refused_before_the_lock_is_written() {
     let sb = Sandbox::new();
-    let root = sb.project("[services.db]\npreset = \"mysql\"\n[services.q]\npreset = \"nats\"\n");
+    let root = sb.project("[services.db]\npreset = \"postgress\"\n[services.q]\npreset = \"nats\"\n");
     sb.pin(&root, &[service("q", "nats-server", "latest")]);
-    let report = sb.compile(&root, Mode::UseLock).unwrap();
-    assert!(report.warnings[0].starts_with("services.db (project) uses preset 'mysql'"), "{:?}", report.warnings);
-    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-    assert!(report.warnings[0].contains("which Stack does not know"), "{:?}", report.warnings);
-    assert!(report.versions.iter().all(|v| v.name != "db"), "{:?}", report.versions);
-    assert_eq!(resolved(&report, "q"), "2.11.0");
+    let lock = fs::read(root.join("stack.lock")).unwrap();
+    let e = sb.compile(&root, Mode::UseLock).unwrap_err();
+    assert_eq!(e.code, "unlocked_service");
+    assert!(e.message.starts_with("services.db (project) uses preset \"postgress\"") && e.message.contains("which Stack does not know"), "{e}");
+    assert!(e.hint.unwrap().starts_with("did you mean `postgres`? "));
+    assert_eq!(fs::read(root.join("stack.lock")).unwrap(), lock);
     assert_eq!(sb.compile(&root, Mode::Frozen).unwrap_err().code, "unlocked_service");
 }
 

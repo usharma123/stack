@@ -225,7 +225,7 @@ watch = ["index.html"]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `preset` | none | Run that server with Stack's preset settings (`initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock) |
+| `preset` | none | Run that server with Stack's preset settings (`initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock). `compile` refuses an unknown preset (`unlocked_service`) |
 | `version` | `latest` | Preset services only |
 | `run` | the preset's | Shell command (`/bin/sh -c`) the supervisor starts, in a process group of its own. It gets `$PORT`, the port stack assigned; the app gets it as `$<NAME>_PORT`, and a service without a preset also as `$<NAME>_URL` (`http://127.0.0.1:<port>`) |
 | `ready_cmd` | none | Command the supervisor runs (`sh -c`, `sh` from the stack's PATH) until it succeeds before it reports the service running. Stack runs it the same way where it checks readiness itself; one it cannot run does not pass, and the error says why |
@@ -287,7 +287,7 @@ not exist is recorded as having no build, with a warning.
 
 **`system` and `path:`.** `system` uses whatever the machine has on `PATH`. `path:<dir>` puts
 a directory of your own on `PATH` (its `bin` when it has one; relative to the checkout unless
-absolute; `missing_path` when it is not a directory). Neither names a release, so nothing is
+absolute; until it is a directory, `compile` warns and commands fail with `missing_path`). Neither names a release, so nothing is
 downloaded or verified and the result differs from machine to machine.
 
 Anything else fails `stack compile`:

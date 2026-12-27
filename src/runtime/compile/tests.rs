@@ -395,6 +395,24 @@ fn drift_between_the_manifest_and_the_lock_is_lock_outdated() {
 }
 
 #[test]
+fn errors_about_an_entry_name_its_line_in_stack_toml() {
+    for (code, line, manifest) in [
+        ("invalid_service", 2, "[env]\n[services.a]\nrun = 'x'\nport = 'none'\n"),
+        ("unknown_service", 1, "[services.a]\nrun = 'x'\ndepends_on = ['b']\n"),
+        ("dependency_cycle", 1, "[services.a]\nrun = 'x'\ndepends_on = ['b']\n[services.b]\nrun = 'x'\ndepends_on = ['a']\n"),
+        ("unknown_service", 2, "\n[tasks.t]\nrun = 'x'\nservices = ['b']\n"),
+        ("tool_unsupported", 3, "[tools]\ngit = 'system'\nnope = '1'\n"),
+        ("tool_unsupported", 4, "[tools]\nnope = 'system'\n[override.tools]\nnope = '1'\n"),
+        ("invalid_service", 1, "[services.a]\npreset = 'redis'\n[services.b]\npreset = 'redis'\n"),
+    ] {
+        let c = Checkout::new(manifest);
+        let e = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
+        assert_eq!((e.code, e.details[0]["line"].as_u64()), (code, Some(line)), "{manifest}: {e:?}");
+        assert_eq!(e.details[0]["file"], json!(c.root.join("stack.toml")));
+    }
+}
+
+#[test]
 fn local_tools_are_pinned_without_a_request() {
     let c = Checkout::new("[tools]\ngit = \"system\"\njava = \"path:../jdk\"\n");
     let offline = Recorded::offline();
@@ -403,6 +421,9 @@ fn local_tools_are_pinned_without_a_request() {
     let lock = v4::parse(&c.lock()).unwrap();
     assert!(lock.tools.iter().all(Pin::is_local));
     assert_eq!(r.versions.iter().map(|v| v.resolved.as_deref()).collect::<Vec<_>>(), [Some("system"), Some("path:../jdk")]);
+    assert!(r.warnings.len() == 1 && r.warnings[0].contains("tools.java") && r.warnings[0].contains("is not a directory"), "{:?}", r.warnings);
+    fs::create_dir(c.base.join("jdk")).unwrap();
+    assert!(c.run(Mode::UseLock, true, &offline, &linux()).unwrap().warnings.is_empty());
     c.run(Mode::Frozen, true, &offline, &host("macos", "x64")).unwrap();
 }
 

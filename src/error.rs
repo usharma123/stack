@@ -39,6 +39,32 @@ impl StackError {
         self
     }
 
+    /// Name the `kind` (`service`, `task`) entry `name` that `origin` defines, unless details already say more.
+    pub(crate) fn about(self, kind: &str, name: &str, origin: &str) -> Self {
+        if !self.details.is_empty() {
+            return self;
+        }
+        self.with_detail(serde_json::json!({ (kind): name, "origin": origin }))
+    }
+
+    /// One error for `errors` (at least one): a single one unchanged, several under the first one's
+    /// code with `hint`, each listed in `details` with its own code, hint and message.
+    pub(crate) fn combined(mut errors: Vec<StackError>, hint: &str) -> Self {
+        if errors.len() == 1 {
+            return errors.remove(0);
+        }
+        let code = errors[0].code;
+        let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
+        let details = errors.into_iter().map(|mut e| {
+            let mut detail = e.details.pop().unwrap_or_else(|| serde_json::json!({}));
+            detail["code"] = e.code.into();
+            detail["hint"] = e.effective_hint().into();
+            detail["error"] = e.message.into();
+            detail
+        }).collect();
+        Self::new(code, message).hint(hint).details(details)
+    }
+
     /// The registry entry for this error's code, if it has one.
     pub fn info(&self) -> Option<&'static ErrorInfo> {
         lookup(self.code)
@@ -213,6 +239,20 @@ pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
         return e.hint(help.to_string());
     }
     e
+}
+
+/// "did you mean `<name>`? " for the one of `known` that `given` most likely meant, or nothing.
+pub(crate) fn did_you_mean(given: &str, known: &[&str]) -> String {
+    closest(given, known).map(|near| format!("did you mean `{near}`? ")).unwrap_or_default()
+}
+
+/// The one of `known` that `given` most likely meant: one it starts or ends, or one within one
+/// edit (a swap of neighbours counts as one), or two edits in a name of six characters or more.
+pub(crate) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
+    let given = given.to_ascii_lowercase();
+    let limit = if given.chars().count() < 6 { 1 } else { 2 };
+    let distance = |k: &str| if k.starts_with(&given) || given.starts_with(k) { 0 } else { strsim::osa_distance(&given, k) };
+    known.iter().map(|k| (distance(k), *k)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, k)| k)
 }
 
 /// One error code: what it means, what to do about it, and whether retrying can help.
@@ -688,6 +728,14 @@ mod tests {
         assert_eq!(StackError::new("lock_invalid", "bad").next(None)[0]["args"], serde_json::json!({ "update": true }));
         assert!(crate::lock::newer(99).next(None).is_empty(), "--update would discard a newer Stack's lock");
         assert_eq!(StackError::new("manifest_missing", "none").next(None)[0]["command"], serde_json::json!(["stack", "init"]));
+    }
+
+    #[test]
+    fn suggestions_are_near_misses_only() {
+        let tools = crate::runtime::catalog::NAMES;
+        for (given, near) in [("pyhton", Some("python")), ("nodejs", Some("node")), ("postgress", Some("postgres")), ("ruby", None), ("zig", None), ("java", None)] {
+            assert_eq!(closest(given, &tools), near, "{given}");
+        }
     }
 
     #[test]

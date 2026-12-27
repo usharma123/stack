@@ -1,6 +1,6 @@
 //! The schemas sent by tools/list and used to validate tools/call.
 use super::{Policy, Profile};
-use crate::error::{Result, StackError};
+use crate::error::{did_you_mean, Result, StackError};
 use crate::session;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -106,15 +106,12 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
     for (key, value) in args {
         let Some(property) = properties.get(key) else {
             let known: Vec<&str> = properties.keys().map(String::as_str).collect();
-            let hint = match closest(key, &known) {
-                _ if name == "stack_run" && key.starts_with("secret") => {
-                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
-                }
-                _ if name == "stack_run" && (key.starts_with("require") || key == "services") => {
-                    "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
-                }
-                Some(near) => format!("did you mean `{near}`? {name} accepts: {}", known.join(", ")),
-                None => format!("{name} accepts: {}", known.join(", ")),
+            let hint = if name == "stack_run" && key.starts_with("secret") {
+                "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
+            } else if name == "stack_run" && (key.starts_with("require") || key == "services") {
+                "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
+            } else {
+                format!("{}{name} accepts: {}", did_you_mean(key, &known), known.join(", "))
             };
             return Err(usage(format!("unknown argument `{key}`")).hint(hint));
         };
@@ -215,31 +212,6 @@ fn check_value(value: &Value, property: &Value) -> std::result::Result<(), Strin
         }
         other => unreachable!("tool schemas use no {other:?} properties"),
     }
-}
-
-/// The accepted name `given` most likely meant: one it starts or ends, or one within two edits.
-pub(super) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
-    let given = given.to_ascii_lowercase();
-    let distance = |a: &str, b: &str| {
-        let b: Vec<char> = b.chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, ca) in a.chars().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, cb) in b.iter().enumerate() {
-                let next = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = row[j + 1];
-                row[j + 1] = next;
-            }
-        }
-        row[b.len()]
-    };
-    known
-        .iter()
-        .map(|k| (if k.starts_with(given.as_str()) || given.starts_with(k) { 0 } else { distance(&given, k) }, *k))
-        .filter(|(d, _)| *d <= 2)
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, k)| k)
 }
 
 /// What every tool's `structuredContent` is: the `--json` envelope. `data` is the operation's

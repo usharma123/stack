@@ -1,5 +1,6 @@
 use super::*;
-use super::schema::{closest, output_schema, SECRET_NAME_PATTERN};
+use super::schema::{output_schema, SECRET_NAME_PATTERN};
+use crate::error::closest;
 
 /// Run one `tools/call` with every tool offered. `roots` are the client's MCP roots: `None`
 /// when it offers none.

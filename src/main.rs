@@ -1666,14 +1666,20 @@ fn report_failure(as_json: bool, e: &StackError) {
     }
 }
 
-/// An error for people, on stderr: the message, then the hint and details that say what to do.
+/// An error for people, on stderr: the message, then the hint and details that say what to do,
+/// passed checks last.
 fn print_error(e: &StackError) {
     note(format_args!("error[{}]: {}", e.code, e.message));
     if let Some(hint) = e.effective_hint() {
         note(format_args!("  hint: {hint}"));
     }
-    for d in &e.details {
-        note(format_args!("  {}", human_detail(d)));
+    let mut details = e.details.clone();
+    details.sort_by_key(|d| d["ok"] == true);
+    for mut d in details {
+        if d.get("code").is_some() && d["error"].as_str().is_some_and(|error| e.message.contains(error)) {
+            d.as_object_mut().map(|d| d.shift_remove("error"));
+        }
+        note(format_args!("  {}", human_detail(&d)));
     }
 }
 

@@ -72,8 +72,13 @@ enum Previous {
     Older(Lockfile),
 }
 
-/// The caller holds the project lock when the compile writes.
+/// The caller holds the project lock when the compile writes. An error about an entry of
+/// stack.toml says where the entry is.
 pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Preflight) -> Result<Report> {
+    compile_unlocated(opts, native, preflight).map_err(|e| crate::manifest::locate_entries(e, &opts.root))
+}
+
+fn compile_unlocated(opts: &Options, native: &Native, preflight: Preflight) -> Result<Report> {
     let mut project = read_project(&opts.root)?;
     if let Some(skills) = &project.skills {
         crate::skills::validate_dir(&skills.dir)?;
@@ -136,13 +141,13 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     project::check_single_instance_presets(&stack)?;
     crate::security::validate(project.security, &stack)?;
     let artifacts = artifact_specs(&mut stack, &layers, &override_artifacts)?;
-    let wanted = requests(&stack, artifacts, opts.mode)?;
+    let wanted = requests(&stack, artifacts)?;
 
     let current = match &previous {
         Previous::Current(l) => Some(l),
         _ => None,
     };
-    let mut warnings = preset_warnings(&stack);
+    let mut warnings = missing_directories(&stack, &opts.root);
     let mut new_lock = if opts.mode == Mode::Frozen {
         check_locked(current.expect("a frozen compile has a version 4 lock"), &locked, &wanted, &stack, &policy, host)?;
         None
@@ -481,27 +486,7 @@ fn check_preset_version(name: &str, preset: Preset, version: &str, origin: &str)
     preset.recipe().check_service_version(version, None).map_err(refused)
 }
 
-/// Keep single errors intact. For several invalid entries, report each fix with
-/// its source while preserving the first error code for existing clients.
-fn check_requests(mut errors: Vec<StackError>) -> Result<()> {
-    match errors.len() {
-        0 => return Ok(()),
-        1 => return Err(errors.pop().unwrap()),
-        _ => {}
-    }
-    let code = errors[0].code;
-    let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
-    let details = errors.into_iter().map(|mut e| {
-        let mut detail = e.details.pop().unwrap_or_else(|| json!({}));
-        detail["code"] = json!(e.code);
-        detail["hint"] = json!(e.effective_hint());
-        detail["error"] = json!(e.message);
-        detail
-    }).collect();
-    Err(StackError::new(code, message).hint("fix the listed requests and run `stack compile` again").details(details))
-}
-
-fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mode: Mode) -> Result<Vec<Wanted>> {
+fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>) -> Result<Vec<Wanted>> {
     let mut out = Vec::with_capacity(stack.tools.len() + stack.services.len());
     let mut errors = Vec::new();
     for (name, e) in &stack.tools {
@@ -524,10 +509,10 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
             continue;
         }
         let Some(preset) = Preset::find(preset) else {
-            if mode == Mode::Frozen {
-                errors.push(StackError::new("unlocked_service", format!("services.{name} uses unsupported preset {preset:?}; locked mode cannot establish its tool or version"))
-                    .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
-            }
+            let known = Preset::ALL.map(Preset::name);
+            errors.push(StackError::new("unlocked_service", format!("services.{name} ({}) uses preset {preset:?}, which Stack does not know", e.origin))
+                .hint(format!("{}use {}, or give the service a `run` command", crate::error::did_you_mean(preset, &known), known.join(", ")))
+                .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
             continue;
         };
         let version = e.value.version.as_deref().unwrap_or("latest");
@@ -537,20 +522,19 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>, mod
         }
         out.push(Wanted::service(name, preset.recipe().name(), version));
     }
-    check_requests(errors)?;
+    if !errors.is_empty() {
+        return Err(StackError::combined(errors, "fix the listed requests and run `stack compile` again"));
+    }
     Ok(out)
 }
 
-fn preset_warnings(stack: &Composed) -> Vec<String> {
-    stack
-        .services
-        .iter()
-        .filter_map(|(name, e)| Some((name, e, e.value.preset.as_deref()?)))
-        .filter(|(_, _, preset)| Preset::find(preset).is_none())
-        .map(|(name, e, preset)| {
-            format!("services.{name} ({}) uses preset '{preset}', which Stack does not know (known: {}); `stack up` will fail to start it", e.origin, Preset::names())
-        })
-        .collect()
+/// One warning for each `path:` tool whose directory does not exist yet.
+fn missing_directories(stack: &Composed, root: &Path) -> Vec<String> {
+    let missing = |(name, e): (&String, &crate::compose::Entry<crate::tool::ToolSpec>)| {
+        let why = crate::runtime::env::local_dir(root, name, e.value.version.strip_prefix("path:")?).err()?;
+        Some(format!("{}; commands fail until it is; {}", why.message, why.hint?))
+    };
+    stack.tools.iter().filter_map(missing).collect()
 }
 
 fn resolve_failed(e: resolve::Error, stack: &Composed) -> StackError {

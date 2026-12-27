@@ -374,6 +374,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
         for dependency in &service.value.depends_on {
             if dependency == name {
                 return Err(StackError::new("dependency_cycle", format!("service '{name}' ({}) depends on itself", service.origin))
+                    .about("service", name, &service.origin)
                     .hint("remove it from its own depends_on"));
             }
             if !out.services.contains_key(dependency) {
@@ -382,6 +383,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
                     "unknown_service",
                     format!("service '{name}' ({}) depends on '{dependency}', which no layer defines", service.origin),
                 )
+                .about("service", name, &service.origin)
                 .hint(format!("services: {}", known.join(", "))));
             }
         }
@@ -393,6 +395,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
         if let Some(start) = path.iter().position(|n| *n == name) {
             let cycle: Vec<&str> = path[start..].iter().copied().chain([name]).collect();
             return Err(StackError::new("dependency_cycle", format!("services depend on each other in a cycle: {}", cycle.join(" -> ")))
+                .about("service", name, &out.services[name].origin)
                 .hint("remove one of these depends_on entries"));
         }
         path.push(name);
@@ -447,6 +450,7 @@ fn validate_tasks(out: &Composed) -> Result<()> {
                     "unknown_service",
                     format!("task '{name}' ({}) requires service '{service}', which no layer defines", task.origin),
                 )
+                .about("task", name, &task.origin)
                 .hint(if known.is_empty() {
                     "this stack defines no services; use services = [] if this task needs none".to_string()
                 } else {

@@ -278,7 +278,8 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
     let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": spec.version });
     let catalog_hint = || {
         format!(
-            "use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
+            "{}use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
+            crate::error::did_you_mean(name, &crate::runtime::catalog::NAMES),
             crate::runtime::catalog::NAMES.join(", ")
         )
     };

@@ -160,7 +160,7 @@ fn not_installed(tool: &str, version: &str) -> StackError {
 }
 
 /// A `path:` tool's directory, relative to the checkout unless absolute; it must be one.
-fn local_dir(root: &Path, name: &str, declared: &str) -> Result<PathBuf> {
+pub(crate) fn local_dir(root: &Path, name: &str, declared: &str) -> Result<PathBuf> {
     let dir = root.join(declared);
     if dir.is_dir() {
         return Ok(dir);

@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use toml::de::{DeTable, DeValue};
 
 pub const BUNDLE_FILE: &str = "bundle.toml";
 pub const PROJECT_FILE: &str = "stack.toml";
@@ -279,6 +280,10 @@ impl Service {
     }
 
     pub fn validate(&self, name: &str, origin: &str) -> Result<()> {
+        self.check(name, origin).map_err(|e| e.about("service", name, origin))
+    }
+
+    fn check(&self, name: &str, origin: &str) -> Result<()> {
         if !valid_service_name(name) {
             return Err(StackError::new("invalid_service", format!("service {name:?} in {origin}: a service name is one path component"))
                 .hint("name it without `/` or NUL, and not `.` or `..`: its log file and data directory are named after it"));
@@ -445,11 +450,40 @@ fn forbidden_name_char(c: char) -> bool {
     c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// `e` with the file, line and column of every service, tool, task or variable its details name,
+/// where stack.toml defines it.
+pub(crate) fn locate_entries(mut e: StackError, root: &Path) -> StackError {
+    let path = root.join(PROJECT_FILE);
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let Ok(doc) = DeTable::parse(&text) else { return e };
+    for detail in &mut e.details {
+        let key = [("service", "services"), ("tool", "tools"), ("task", "tasks"), ("env", "env")].into_iter().find_map(|(kind, table)| {
+            let name = detail.get(kind)?.as_str()?;
+            let layer = match detail.get("origin")?.as_str()? {
+                "project" => doc.get_ref(),
+                origin if origin.starts_with("bundle:") => return None,
+                _ => doc.get_ref().get("override")?.get_ref().as_table()?,
+            };
+            Some(layer.get(table)?.get_ref().as_table()?.get_key_value(name)?.0.span().start)
+        });
+        if let Some(offset) = key {
+            let (line, column) = line_column(&text, offset);
+            detail["file"] = path.to_string_lossy().into();
+            detail["line"] = line.into();
+            detail["column"] = column.into();
+        }
+    }
+    e
+}
+
 /// A TOML document that failed to parse or to match its schema, located in its text.
 #[derive(Debug)]
 struct ParseFailure {
     message: String,
     at: Option<Location>,
+    hint: Option<String>,
+    /// The document's further unknown keys, each with none of its own.
+    more: Vec<ParseFailure>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -489,14 +523,60 @@ fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::R
 
 fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let raw = e.message().trim_end();
-        let message = if untrusted { shown_parser_message(raw) } else { raw.to_string() };
-        let at = error_offset(&e).map(|offset| match untrusted {
-            true => locate_shown(text, offset, true),
-            false => locate(text, offset),
-        });
-        ParseFailure { at, message }
+        let more = further_unknown_keys::<T>(text, &e).iter().map(|e| parse_failure(text, untrusted, e)).collect();
+        ParseFailure { more, ..parse_failure(text, untrusted, &e) }
     })
+}
+
+/// Most mistakes one error lists.
+const MAX_MISTAKES: usize = 8;
+
+/// The unknown keys `text` has besides the one `first` reports, found by reading it again
+/// without each key already reported.
+fn further_unknown_keys<T: serde::de::DeserializeOwned>(text: &str, first: &toml::de::Error) -> Vec<toml::de::Error> {
+    let mut found = Vec::new();
+    let Ok(mut doc) = DeTable::parse(text) else { return found };
+    while found.len() + 1 < MAX_MISTAKES && remove_key(doc.get_mut(), found.last().unwrap_or(first)) {
+        match T::deserialize(toml::Deserializer::from(doc.clone())) {
+            Err(e) if unknown_name(e.message()).is_some() => found.push(e),
+            _ => break,
+        }
+    }
+    found
+}
+
+/// Removes the key `e` points at from `table` or a table in it, and returns whether there is one.
+fn remove_key(table: &mut DeTable, e: &toml::de::Error) -> bool {
+    if let Some(key) = table.keys().find(|k| Some(k.span()) == e.span()).cloned() {
+        return table.remove(&key).is_some();
+    }
+    table.iter_mut().any(|(_, value)| match value.get_mut() {
+        DeValue::Table(inner) => remove_key(inner, e),
+        DeValue::Array(items) => items.iter_mut().any(|item| match item.get_mut() {
+            DeValue::Table(inner) => remove_key(inner, e),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+/// The name serde refused and those it accepts there, from an ``unknown field `...` `` or
+/// ``unknown variant `...` `` message.
+fn unknown_name(message: &str) -> Option<(&str, Vec<&str>)> {
+    let (found, expected) = message.strip_prefix("unknown ")?.rsplit_once(", expected ")?;
+    let given = found.split_once('`')?.1.strip_suffix('`')?;
+    Some((given, expected.split('`').skip(1).step_by(2).collect()))
+}
+
+fn parse_failure(text: &str, untrusted: bool, e: &toml::de::Error) -> ParseFailure {
+    let raw = e.message().trim_end();
+    let message = if untrusted { shown_parser_message(raw) } else { raw.to_string() };
+    let at = error_offset(e).map(|offset| match untrusted {
+        true => locate_shown(text, offset, true),
+        false => locate(text, offset),
+    });
+    let hint = unknown_name(raw).and_then(|(given, known)| Some(format!("did you mean `{}`?", crate::error::closest(given, &known)?)));
+    ParseFailure { at, message, hint, more: Vec::new() }
 }
 
 /// A bundle's parser message, escaped and bounded like other bundle text. A message too long to
@@ -535,8 +615,13 @@ pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usiz
 
 impl ParseFailure {
     /// `<file>:<line>:<column>: <message>` and the excerpt. A bundle names its `use` source
-    /// first. The details repeat the location for programs.
-    fn into_error(self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
+    /// first. The details repeat the location for programs. Further unknown keys are listed after it.
+    fn into_error(mut self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
+        let more = std::mem::take(&mut self.more);
+        if !more.is_empty() {
+            let errors = std::iter::once(self).chain(more).map(|f| f.into_error(code, file, source)).collect();
+            return StackError::combined(errors, "fix each mistake at the line and column the message names, then retry");
+        }
         let origin = source.map(|s| format!("{s}: ")).unwrap_or_default();
         let mut detail = serde_json::json!({ "file": file.to_string_lossy() });
         if let Some(source) = source {
@@ -550,7 +635,7 @@ impl ParseFailure {
             }
             None => format!("{origin}{}: {}", file.display(), self.message),
         };
-        StackError::new(code, message).with_detail(detail)
+        StackError { hint: self.hint, ..StackError::new(code, message) }.with_detail(detail)
     }
 }
 
@@ -858,6 +943,22 @@ mod tests {
         let at = f.at.unwrap();
         assert_eq!((at.line, at.column), (3, 1), "{}", at.excerpt);
         assert!(f.message.contains("unknown field `rnu`"), "{}", f.message);
+    }
+
+    #[test]
+    fn every_unknown_key_is_reported_with_its_place_and_the_key_it_resembles() {
+        let refused = |text: &str| parse::<ProjectManifest>(text).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
+        let e = refused("[tols]\na = 1\n[services.w]\nzzone = 'x'\nprest = 'redis'\n[[use]]\nbundel = 'b'\n");
+        let found: Vec<_> = e.details.iter().map(|d| (d["line"].as_u64().unwrap(), d["hint"].as_str().unwrap().split('?').next().unwrap())).collect();
+        assert_eq!((found[0], found[2], found[3]), ((1, "did you mean `tools`"), (5, "did you mean `preset`"), (7, "did you mean `bundle`")), "{e}");
+        assert!(found.len() == 4 && found[1].0 == 4 && !found[1].1.contains("did you mean"), "{e}");
+        assert!(["tols", "zzone", "prest", "bundel"].iter().all(|key| e.message.contains(key)), "{e}");
+
+        let one = refused("[tasks.t]\nrun = 'x'\nservces = []\n");
+        assert_eq!((one.details.len(), one.hint.as_deref()), (1, Some("did you mean `services`?")));
+        let many: String = (0..50).map(|n| format!("zz{n} = 1\n")).collect();
+        assert_eq!(refused(&many).details.len(), MAX_MISTAKES);
+        assert_eq!(refused("[tasks.t]\nzz = 1\n").details.len(), 1, "the missing `run` may be what `zz` meant");
     }
 
     #[test]

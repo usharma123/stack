@@ -1359,7 +1359,10 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
 codes](errors.md). `stack errors` prints the same list. For syntax errors in `stack.toml` or
-`bundle.toml`, Stack names the file, line and column and shows the line with a caret. For a
+`bundle.toml`, Stack names the file, line and column and shows the line with a caret. It reports up to eight unknown
+keys at once, and suggests the key, preset or catalog tool a misspelled one resembles. An error
+about a service, tool, task or variable of `stack.toml` has its `file`, `line` and `column` in
+`details`. For a
 [name that breaks the bundle rules](bundles.md#names-in-a-bundle), Stack identifies the
 source, file and field.
 
