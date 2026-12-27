@@ -1200,7 +1200,7 @@ struct Steps {
     /// `None` between steps: an error is then returned as it is.
     at: Option<&'static str>,
     changed: bool,
-    /// Whether the command stopped a service: every later error then says `changed`.
+    /// Whether the command stopped a service, or may have: every later error then says `changed`.
     stopped: bool,
 }
 
@@ -1522,10 +1522,11 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     };
     timings.mark("gc");
 
+    steps.at = steps.stopped.then_some("lock");
     let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     steps.at("lock", false);
     let _guard = project_lock(&ctx.state, &ctx.root)?;
-    steps.at = steps.stopped.then_some("prepared");
+    steps.at = steps.stopped.then_some("session");
     crate::snapshot::prepared::require_idle(ctx)?;
     timings.mark("lock");
     let mut previous = load(ctx)?;

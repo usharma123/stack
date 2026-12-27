@@ -2240,3 +2240,21 @@ fn a_start_repeated_with_other_ports_says_a_service_was_stopped() {
     assert!(stopped);
     assert_eq!(failed["error"]["details"].as_array().unwrap().last().unwrap()["changed"], true, "{failed}");
 }
+
+#[test]
+fn a_start_that_ended_an_expired_session_says_a_service_was_stopped() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let pid = f.ok(b, &["up", "--ttl", "1s"])["checks"][0]["pid"].as_u64().unwrap() as u32;
+    f.rewrite_stack(a, &PROJECT.replace("inputs = [\"migrations/**\"]\n", ""));
+    std::thread::sleep(Duration::from_millis(2100));
+    let failed = f.json(a, &["up", "--prepared"]);
+    let stopped = !stack::state::pid_alive(pid);
+    f.ok(b, &["down"]);
+    let error = &failed["error"];
+    assert_eq!(error["code"], "init_invalid", "{failed}");
+    assert!(stopped, "{failed}");
+    let progress = error["details"].as_array().unwrap().last().unwrap();
+    assert_eq!(progress["steps"][0]["detail"]["reaped"], 1, "{failed}");
+    assert_eq!(progress["changed"], true, "{failed}");
+}

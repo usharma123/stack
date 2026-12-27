@@ -161,6 +161,7 @@ pub(super) fn before_up(state: &Path, steps: &mut Steps) -> (Vec<GcEntry>, Vec<S
     for entry in std::mem::take(&mut pass.unreadable) {
         pass.warnings.push(format!("{}: {}; left alone", entry.project.display(), entry.error.unwrap_or_default()));
     }
+    steps.stopped |= !pass.reclaimed.is_empty();
     let mut detail = serde_json::json!({ "reaped": pass.reclaimed.len() });
     if !pass.skipped.is_empty() {
         detail["skipped"] = serde_json::json!(pass.skipped);
