@@ -120,7 +120,7 @@ pub struct VersionReport {
     pub options: ToolOptions,
     /// `None` only when nothing is locked yet and the command may not resolve (`inspect`).
     pub resolved: Option<String>,
-    /// `bundle:<name>`, `project`, `override`, or `provider` for tools stack adds itself.
+    /// `bundle:<name>`, `project` or `override`.
     pub origin: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
@@ -155,7 +155,7 @@ pub struct Report {
     /// Agent skills of the pinned releases (`inspect`, `compile`); see `skills::discover`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<crate::skills::Skill>>,
-    /// Skills of tools stack adds for its provider, listed only when asked for.
+    /// Empty, and present only with the ignored `--all-skills` (`all_skills` in MCP).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_skills: Option<Vec<crate::skills::Skill>>,
     /// `[skills] dir`: where `up` and `install` link the stack's skills.
@@ -199,15 +199,13 @@ impl Report {
         crate::skills::discover_native(&store, self.native_lock.as_ref(), &self.host, &self.versions)
     }
 
-    /// Add the skills of the releases this report pins. `all` also lists `provider_skills`,
-    /// which is empty.
+    /// Add the skills of the releases this report pins. `all` also adds an empty
+    /// `provider_skills`.
     fn attach_skills(&mut self, all: bool) {
         let found = self.discover_skills();
         self.warnings.extend(found.warnings);
         self.skills = Some(found.skills);
-        if all {
-            self.provider_skills = Some(found.provider_skills);
-        }
+        self.provider_skills = all.then(Vec::new);
     }
 
 }

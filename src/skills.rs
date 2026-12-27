@@ -6,9 +6,6 @@
 //! project. An entry that cannot be read is `unavailable` and a `skills_unavailable` warning
 //! says why: discovery never fails the command that asked.
 //!
-//! Skills of a tool Stack adds for itself (origin `provider`) are never listed by default, never
-//! returned and never linked.
-//!
 //! Sync (`[skills] dir`, project only) links each available skill into a directory inside the
 //! project and records what it linked in `<dir>/.stack-skills.json`. Only a symbolic link whose
 //! current target is the one recorded is ever replaced or removed; anything else is kept. A link
@@ -50,7 +47,7 @@ pub struct Skill {
     pub tool: String,
     /// The exact release stack.lock pins; `None` when it pins none.
     pub version: Option<String>,
-    /// `project`, `bundle:<name>`, `override`, or `provider` for tools stack adds itself.
+    /// `project`, `bundle:<name>` or `override`.
     pub origin: String,
     /// Services whose preset installs this release.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -73,20 +70,13 @@ pub struct Skill {
     install_path: Option<PathBuf>,
 }
 
-impl Skill {
-    fn provider(&self) -> bool {
-        self.origin == "provider"
-    }
-}
-
-/// What discovery found. Provider skills are kept apart and only listed on request.
+/// What discovery found.
 #[derive(Debug, Clone, Default)]
 pub struct Discovery {
     pub skills: Vec<Skill>,
-    pub provider_skills: Vec<Skill>,
     /// `skills_unavailable: ...` when entries are unavailable.
     pub warnings: Vec<String>,
-    /// Pinned, non-provider releases whose skills discovery could not establish (`tool@version`,
+    /// Pinned releases whose skills discovery could not establish (`tool@version`,
     /// or the tool when stack.lock pins none yet). Sync removes none of its links while any are.
     pub unsettled: Vec<String>,
 }
@@ -97,7 +87,7 @@ pub struct Discovery {
 /// `SKILL.md`, in name order. A release whose skills cannot be established (no pin yet, no build
 /// or no known build for this machine, a store error, not installed) is unsettled, so sync
 /// removes no link on the strength of this answer; a local pin and an installed entry are
-/// settled. Never fails. `provider_skills` is always empty.
+/// settled. Never fails.
 pub(crate) fn discover_native(
     store: &crate::runtime::store::Store,
     lock: Option<&crate::runtime::lock::Lock>,
@@ -146,9 +136,6 @@ pub(crate) fn discover_native(
         if let Some((_, rows)) = seen.iter().find(|(k, _)| *k == key) {
             for row in &mut found.skills[rows.clone()] {
                 row.services.extend(service.clone());
-                if row.origin == "provider" && v.origin != "provider" {
-                    row.origin = v.origin.clone();
-                }
             }
             continue;
         }
@@ -302,7 +289,7 @@ pub fn pinned(ctx: &crate::project::Ctx, tool: &str, name: Option<&str>) -> Resu
     read(&ctx.preview()?.discover_skills(), tool, name)
 }
 
-/// The `SKILL.md` of an available, non-provider skill that discovery enumerated.
+/// The `SKILL.md` of an available skill that discovery enumerated.
 pub fn read(discovery: &Discovery, tool: &str, name: Option<&str>) -> Result<SkillText> {
     let name = match name {
         Some(name) => name,
@@ -313,9 +300,6 @@ pub fn read(discovery: &Discovery, tool: &str, name: Option<&str>) -> Result<Ski
             .hint("`stack inspect` (MCP `stack_inspect`) lists the stack's skills under `skills`; only `available` ones can be read")
             .with_detail(json!({ "tool": tool, "name": name }))
     };
-    if discovery.provider_skills.iter().any(|s| s.tool == tool) {
-        return Err(not_found("it belongs to a tool stack adds for its provider, whose skills stack never returns".into()));
-    }
     let named: Vec<&Skill> = discovery.skills.iter().filter(|s| s.tool == tool).collect();
     if named.is_empty() {
         return Err(not_found("the stack pins no such tool".into()));
@@ -481,7 +465,7 @@ thread_local! {
 
 const REGISTRY_VERSION: u32 = 1;
 
-/// Link every available, non-provider skill into `<root>/<dir>`. `root` must be canonical.
+/// Link every available skill into `<root>/<dir>`. `root` must be canonical.
 pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
     let mut report = SyncReport { dir: dir.to_path_buf(), ..Default::default() };
     for w in &discovery.warnings {
@@ -489,7 +473,7 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
         report.warn("skills_unavailable", message);
     }
     let mut wanted: BTreeMap<String, Vec<&Skill>> = BTreeMap::new();
-    for s in discovery.skills.iter().filter(|s| s.status == Status::Available && !s.provider()) {
+    for s in discovery.skills.iter().filter(|s| s.status == Status::Available) {
         if let Some(name) = s.name.as_deref().filter(|n| valid_name(n)) {
             wanted.entry(name.to_string()).or_default().push(s);
         }
@@ -915,7 +899,7 @@ mod tests {
         let root = dir.path().join("app");
         let store = dir.path().join("store");
         std::fs::create_dir_all(&root).unwrap();
-        for n in ["a", "b", "c", "supervisor"] {
+        for n in ["a", "b", "c"] {
             std::fs::create_dir_all(store.join(n)).unwrap();
         }
         let root = root.canonicalize().unwrap();
@@ -924,8 +908,7 @@ mod tests {
     }
 
     fn discovery(skills: Vec<Skill>) -> Discovery {
-        let (provider_skills, skills) = skills.into_iter().partition(Skill::provider);
-        Discovery { skills, provider_skills, warnings: vec![], unsettled: vec![] }
+        Discovery { skills, warnings: vec![], unsettled: vec![] }
     }
 
     fn names(values: &[Value]) -> Vec<String> {
@@ -937,12 +920,11 @@ mod tests {
     }
 
     #[test]
-    fn sync_links_available_skills_and_never_the_providers() {
+    fn sync_links_available_skills() {
         let p = project();
         let d = discovery(vec![
             available("fnox", "a", &p.store.join("a"), "project"),
             available("mbx", "b", &p.store.join("b"), "bundle:rust-mbx"),
-            available("supervisor", "supervisor", &p.store.join("supervisor"), "provider"),
         ]);
         let dir = Path::new(".claude/skills");
         let r = sync(&p.root, dir, &d);
@@ -950,7 +932,6 @@ mod tests {
         assert!(r.warnings.is_empty(), "{r:?}");
         let skills = p.root.join(dir);
         assert_eq!(std::fs::read_link(skills.join("a")).unwrap(), p.store.join("a"));
-        assert!(std::fs::symlink_metadata(skills.join("supervisor")).is_err(), "provider skill linked");
         assert_eq!(registry(&p, ".claude/skills").keys().collect::<Vec<_>>(), ["a", "b"]);
         let again = sync(&p.root, dir, &d);
         assert!(again.linked.is_empty() && again.pruned.is_empty());
@@ -1264,7 +1245,7 @@ skills_dir = "skills"
         let mac = crate::runtime::platform::Host { os: "macos".into(), arch: "arm64".into(), libc: None, avx2: false };
         let versions = [
             version("tool", "go", None, Some("1.25.1"), "project"),
-            version("tool", "jq", None, Some("1.8.1"), "provider"),
+            version("tool", "jq", None, Some("1.8.1"), "project"),
             version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base"),
             VersionReport { requested: "system".into(), ..version("tool", "sh", None, Some("system"), "project") },
             version("tool", "uv", None, None, "project"),
@@ -1276,14 +1257,13 @@ skills_dir = "skills"
             [("go", Some("1.25.1"), Status::Unavailable), ("jq", Some("1.8.1"), Status::NotInstalled), ("sh", None, Status::NoSkill), ("uv", None, Status::Unavailable)],
             "{d:?}"
         );
-        assert_eq!((d.skills[1].services.clone(), d.skills[1].origin.as_str()), (vec!["cache".to_string()], "bundle:base"));
+        assert_eq!((d.skills[1].services.clone(), d.skills[1].origin.as_str()), (vec!["cache".to_string()], "project"));
         assert_eq!(d.skills[0].reason.as_deref(), Some("stack.lock has no build of this release for this machine"));
         assert_eq!(d.skills[2].reason.as_deref(), Some("`system` names no release, so no skill can be matched to one"));
         assert_eq!(d.unsettled, ["go@1.25.1", "jq@1.8.1", "uv"]);
         assert_eq!(d.warnings.len(), 2, "{:?}", d.warnings);
         assert!(d.warnings[0].starts_with("skills_unavailable: stack.lock pins no release for 1 tool(s) yet"), "{:?}", d.warnings);
         assert!(d.warnings[1].starts_with("skills_unavailable: go@1.25.1: "), "{:?}", d.warnings);
-        assert!(d.provider_skills.is_empty());
         assert!(!dir.path().join("store").exists(), "discovery writes nothing");
 
         let d = discover_native(&store, None, &mac, &versions[1..2]);
@@ -1304,12 +1284,12 @@ skills_dir = "skills"
         assert_ne!(text, NATIVE_LOCK);
         let lock = crate::runtime::lock::parse(&text).unwrap();
         let mac = crate::runtime::platform::Host { os: "macos".into(), arch: "arm64".into(), libc: None, avx2: false };
-        let versions = [version("tool", "jq", None, Some("1.8.1"), "provider"), version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base")];
+        let versions = [version("tool", "jq", None, Some("1.8.1"), "project"), version("service", "cache", Some("jq"), Some("1.8.1"), "bundle:base")];
         let d = discover_native(&store, Some(&lock), &mac, &versions);
         let rows: Vec<(&str, Vec<String>, &str, Status)> = d.skills.iter().map(|s| (s.tool.as_str(), s.services.clone(), s.origin.as_str(), s.status)).collect();
         assert_eq!(
             rows,
-            [("jq", vec![], "provider", Status::NotInstalled), ("jq", vec!["cache".to_string()], "bundle:base", Status::NotInstalled)],
+            [("jq", vec![], "project", Status::NotInstalled), ("jq", vec!["cache".to_string()], "bundle:base", Status::NotInstalled)],
             "{d:?}"
         );
         assert_eq!(d.unsettled, ["jq@1.8.1", "jq@1.8.1"], "each entry's own status is kept");
