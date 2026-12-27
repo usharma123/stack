@@ -145,7 +145,7 @@ A plain `stack snapshot restore seeded` gives the same result on the next `stack
 `compile` (and every command that compiles) fails with `init_invalid` when an init list names a
 task no layer defines, lists a task twice, or names a task whose `services` list leaves the
 service out (`services = []` included; a task with no `services` list requires every service and
-is allowed), or when an init-only table names a service no layer defines.
+is allowed, and makes [`run --up`](commands.md#run) start them all), or when an init-only table names a service no layer defines.
 
 `init` is composed as its own key, apart from the rest of the service definition, so it never
 restarts a running service:

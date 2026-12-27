@@ -5418,29 +5418,39 @@ fn a_kept_primary_does_not_grant_ownership_of_a_recompiled_preset_port() {
     assert!(accepts(moved));
 }
 
+/// Every service is given every address, whether or not it verified before one moved.
 #[test]
-fn recovering_a_preset_port_keeps_a_running_prerequisite() {
+fn a_port_reassigned_after_a_failed_start_reaches_what_was_left_running() {
     let fixture = Fixture::with_pins(
-        &format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n[services.queue]\npreset='nats'\nversion='2.10.1'\ndepends_on=['web']\nsetup='test -f setup-ok'\n"),
+        &format!("[bundle]\nname='test'\n[services.web]\nrun='''echo \"$NATS_MONITOR_PORT\" > monitor; {LISTEN}'''\n[services.queue]\npreset='nats'\nversion='2.10.1'\ndepends_on=['web']\nsetup='test -f setup-ok'\n[tasks.read]\nrun='cat monitor'\nservices=['web']\n"),
         &[nats_pin("queue", "2.10.1")],
     );
     let before = json_result(&fixture.ok(&["compile", "--json"]));
-    let (_, monitor) = nats_ports(&before);
+    let monitor = |report: &Value| nats_ports(report).1;
+    let mut foreign = Vec::new();
+    let mut occupy = |port: u16| foreign.push(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
     let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
     assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
-    let web = service_pid(&fixture);
-    let _foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    occupy(monitor(&before));
+    let moved = json_result(&fixture.ok(&["compile", "--reassign-ports", "--json"]));
+    let selected = json_result(&fixture.ok(&["--json", "run", "--up", "read"]));
+
+    let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
     fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
+    occupy(monitor(&moved));
     let blocked = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
     let recovered = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
     let after = json_result(&fixture.ok(&["inspect", "--json"]));
+    let read = json_result(&fixture.ok(&["--json", "run", "read"]));
     fixture.ok(&["down"]);
+    assert!(monitor(&before) != monitor(&moved) && monitor(&moved) != monitor(&after));
+    assert_eq!(selected["data"]["stdout"], format!("{}\n", monitor(&moved)));
     assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
     assert_eq!(recovered["ok"], true, "{recovered}");
-    assert_eq!(recovered["data"]["checks"][0]["pid"], web, "{recovered}");
-    assert_eq!(after["data"]["ports"], before["data"]["ports"]);
-    assert_ne!(nats_ports(&after).1, monitor);
-    assert!(accepts(monitor));
+    assert_eq!(read["data"]["stdout"], format!("{}\n", monitor(&after)));
+    assert_eq!(after["data"]["ports"]["queue"], moved["data"]["ports"]["queue"]);
+    assert!(accepts(monitor(&before)) && accepts(monitor(&moved)));
 }
 
 #[test]

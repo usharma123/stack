@@ -98,7 +98,7 @@ pub struct Session {
     pub coordinators: IndexMap<String, commands::Observed>,
     pub started_at: u64,
     /// Written before services start, so a failed or interrupted `up` still records what it may
-    /// have launched. Cleared once every service verifies.
+    /// have launched. Cleared once every service it started or kept for its task verifies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launching: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,8 +240,8 @@ impl Session {
 
     /// `names`, and the services which verified and whose process still runs.
     fn with_running(&self, names: &[String]) -> Vec<String> {
-        let runs = |name: &String, r: &ServiceRecord| self.verified(name) && r.pid.is_some_and(pid_alive);
-        self.services.iter().filter(|(name, r)| names.contains(name) || runs(name, r)).map(|(name, _)| name.clone()).collect()
+        let runs = |r: &ServiceRecord| r.verified_at != 0 && r.pid.is_some_and(pid_alive);
+        self.services.iter().filter(|(name, r)| names.contains(name) || runs(r)).map(|(name, _)| name.clone()).collect()
     }
 }
 
@@ -1540,16 +1540,12 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
             .and_then(|p| p.project_location.clone())
     });
 
-    let digest = config_digest(&report).to_owned();
     if !report.stack.services.is_empty() {
         if let Err(e) = supervisor::readable(&supervisor_dir(ctx)) {
             return Err(steps.fail("stop_previous", e, false));
         }
     }
-    let changed_ports = previous.as_ref().filter(|s| s.secondary_ports != report.secondary_ports);
-    let restart = previous.as_ref().is_some_and(|s| !same_digest(s, &report))
-        || changed_ports.is_some_and(|s| s.services.keys().any(|n| s.verified(n)) || running_ports_changed(ctx, s, &report));
-    let changed = restart || changed_ports.is_some();
+    let restart = previous.as_ref().is_some_and(|s| !same_config(s, &report));
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     let mut builder = None;
     let mut seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
@@ -1559,7 +1555,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     let mut replacement = None;
     if restart || unrecorded {
         if let Some(tools) = &services {
-            names = with_affected(&report.stack.services, previous.as_ref().map_or_else(|| names.clone(), |p| [&names[..], &p.with_running(&[])].concat()), |_| false);
+            names = with_affected(&report.stack.services, previous.as_ref().map_or_else(|| names.clone(), |p| [&names[..], &p.with_running(&[])].concat()), |_| true);
             replacement = Some(service_grants(ctx, &report, &names, tools)
                 .map_err(|e| steps.clone().fail("start", e, false))?);
         }
@@ -1689,7 +1685,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     if let Some(builder) = &builder {
         names.clone_from(&builder.services);
     }
-    let unverified = changed || previous.as_ref().is_none_or(|p| p.launching || !names.iter().all(|n| p.verified(n)));
+    let unverified = restart || previous.as_ref().is_none_or(|p| p.launching || !names.iter().all(|n| p.verified(n)));
     let mut records = previous.as_ref().filter(|_| !restart && builder.is_none()).map(|p| p.services.clone()).unwrap_or_default();
     if let Some(mut tools) = services {
         let before = listed.take().unwrap_or_else(|| listing(ctx, &report));
@@ -1710,7 +1706,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 id: new_session_id(ctx),
                 project: ctx.root.clone(),
                 lock_digest: report.lock_digest.clone(),
-                config_digest: digest.clone(),
+                config_digest: recorded_digest(&report, &records),
                 secondary_ports: report.secondary_ports.clone(),
                 active_executions: IndexMap::new(),
                 coordinators: IndexMap::new(),
@@ -1727,7 +1723,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
             observe(&mut launch, &before);
             save(ctx, &launch).map_err(|e| steps.clone().fail("record_launch", e, false))?;
         } else if let Some(previous) = previous.as_ref().filter(|p| p.provider != provider || !starting.is_empty()) {
-            let moved = Session { provider: provider.clone(), services: records.clone(), ..previous.clone() };
+            let moved = Session { provider: provider.clone(), config_digest: recorded_digest(&report, &records), services: records.clone(), ..previous.clone() };
             save(ctx, &moved).map_err(|e| steps.clone().fail("record_launch", e, false))?;
         }
         record_launch_observations(ctx, &before).map_err(|e| steps.clone().fail("record_launch", e, false))?;
@@ -1792,7 +1788,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
         project: ctx.root.clone(),
         lock_digest: report.lock_digest.clone(),
-        config_digest: digest,
+        config_digest: recorded_digest(&report, &records),
         secondary_ports: report.secondary_ports.clone(),
         active_executions: IndexMap::new(),
         coordinators: IndexMap::new(),
@@ -2319,7 +2315,7 @@ fn prerequisites_of(services: &IndexMap<String, Entry<Service>>, names: &[String
 }
 
 /// Every service, or the ones `task` uses: those its `services` list names, what they depend on
-/// and what their init tasks require.
+/// and what their init tasks require. In the order the manifest declares them.
 fn needed(stack: &Composed, task: Option<&str>) -> Vec<String> {
     let Some(declared) = task.and_then(|task| stack.tasks.get(task)?.value.services.as_ref()) else {
         return stack.services.keys().cloned().collect();
@@ -2329,10 +2325,14 @@ fn needed(stack: &Composed, task: Option<&str>) -> Vec<String> {
     while let Some(name) = names.get_index(next).copied() {
         next += 1;
         names.extend(stack.services.get(name).into_iter().flat_map(|s| &s.value.depends_on));
-        let init = crate::init_tasks::declared(stack, name).into_iter().flatten();
-        names.extend(init.filter_map(|task| stack.tasks[task].value.services.as_ref()).flatten());
+        for task in crate::init_tasks::declared(stack, name).into_iter().flatten() {
+            match &stack.tasks[task].value.services {
+                Some(services) => names.extend(services),
+                None => names.extend(stack.services.keys()),
+            }
+        }
     }
-    names.into_iter().cloned().collect()
+    stack.services.keys().filter(|n| names.contains(n)).cloned().collect()
 }
 
 /// `names` with the services they depend on and the `running` ones that depend on any that is not.
@@ -2937,7 +2937,8 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         return Err(StackError::new("unknown_service", "this project defines no services"));
     }
     let mut dependents = dependents_of(&report.stack.services, &names);
-    dependents.retain(|n| session.verified(n) || session.services.get(n).is_some_and(|r| r.pid.is_some_and(pid_alive)));
+    let statuses = listing(ctx, &report);
+    dependents.retain(|n| session.verified(n) || runs(&statuses, n));
     if let Some(name) = names.iter().chain(&dependents).find(|n| !session.verified(n)) {
         return Err(StackError::new("session_stale", format!("this session has not started and verified {name}"))
             .hint("run `stack up`; it starts and verifies every service"));
@@ -3189,6 +3190,7 @@ pub(crate) fn with_stopped_for(
                     };
                     session.services.insert(check.service.clone(), record_of(check, started));
                 }
+                session.config_digest = recorded_digest(&report, &session.services);
                 session.launching = false;
                 save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
                 if let Some((up, _)) = startup {
@@ -4571,8 +4573,9 @@ fn has_compiled_output(ctx: &Ctx, report: &Report, launched: bool) -> Result<boo
     Ok(true)
 }
 
-/// The reason of a service no session launched, with the provider asked about it.
+/// The reason of a service that was launched and never passed its check.
 const LAUNCH_INCOMPLETE: &str = "`stack up` did not finish verifying this launch (its error says why); run `stack up` to keep waiting, or `stack down`";
+/// The reason of a service no session launched, with the provider asked about it.
 const NO_LAUNCH_RECORD: &str = "no launch record; run `stack up`";
 /// The same, for a checkout whose provider configuration was never generated.
 const NO_LAUNCH_RECORD_HERE: &str = "no launch record in this checkout; run `stack up`";
@@ -6382,18 +6385,6 @@ fn same_config(session: &Session, report: &Report) -> bool {
     session.secondary_ports == report.secondary_ports && same_digest(session, report)
 }
 
-/// When only preset ports changed, determine whether any live service owns one of them.
-fn running_ports_changed(ctx: &Ctx, session: &Session, report: &Report) -> bool {
-    listing(ctx, report).iter().filter(|d| supervised(d)).any(|d| {
-        let Some(service) = report.stack.services.get(&d.name) else { return true };
-        if d.port != report.ports.get(&d.name).copied() {
-            return true;
-        }
-        let Some(preset) = service.value.preset.as_deref().and_then(Preset::find) else { return false };
-        preset.ports(&d.name, &session.secondary_ports) != preset.ports(&d.name, &report.secondary_ports)
-    })
-}
-
 /// Whether the configuration and primary ports match. Tasks are no part
 /// of it: they change what `stack run` runs, never a service. A session recorded by an earlier
 /// release, whose digest included the tasks, still counts while nothing else changed.
@@ -6402,10 +6393,23 @@ fn running_ports_changed(ctx: &Ctx, session: &Session, report: &Report) -> bool 
 /// added for it) and without who last wrote it. Records whose digest was taken over the lock file
 /// as it was are accepted too.
 fn same_digest(session: &Session, report: &Report) -> bool {
-    session.config_digest == config_digest(report)
+    let recorded = session.config_digest.strip_prefix(PARTIAL).unwrap_or(&session.config_digest);
+    recorded == config_digest(report)
         || [(true, true), (false, false), (true, false)]
             .into_iter()
-            .any(|(with_tasks, normalized)| session.config_digest == digest_of(report, with_tasks, normalized))
+            .any(|(with_tasks, normalized)| recorded == digest_of(report, with_tasks, normalized))
+}
+
+/// Begins the recorded digest of a session in which not every service has verified. Stack 0.2.0 and
+/// earlier, which take every service of a current session as started, find such a session stale.
+const PARTIAL: &str = "partial:";
+
+/// The digest a session with `services` records: [`config_digest`], after [`PARTIAL`] until each
+/// service of the configuration has verified.
+fn recorded_digest(report: &Report, services: &IndexMap<String, ServiceRecord>) -> String {
+    let verified = |name: &String| services.get(name).is_some_and(|r| r.verified_at != 0);
+    let tag = if report.stack.services.keys().all(verified) { "" } else { PARTIAL };
+    format!("{tag}{}", config_digest(report))
 }
 
 /// A launch and every verification use the lock snapshot that selected their binaries,

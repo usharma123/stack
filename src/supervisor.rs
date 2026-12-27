@@ -776,8 +776,9 @@ fn spawn(dir: &Path) -> Result<()> {
 }
 
 /// Write `spec.json` with `change` applied, have the supervisor apply it (starting one when none
-/// runs, after stopping what a dead one left running), and return its state once it did. A new
-/// supervisor runs only what `change` asks for.
+/// runs, after stopping what a dead one left running), and return its state once it did. When none
+/// runs as `spec.json` is written, nothing asked for before is wanted: only what `change` asks for
+/// starts.
 ///
 /// The revision written is above both the spec's and the last one the state acknowledges. A spec or
 /// state that exists but cannot be read is an error, never a fresh start.

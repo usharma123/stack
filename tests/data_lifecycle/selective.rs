@@ -111,11 +111,96 @@ fn a_dependent_never_restarts_against_a_dependency_that_did_not_verify() {
     f.ok(&at, &["down"]);
 }
 
+/// An init task without a `services` list requires every service.
+#[test]
+fn run_up_starts_everything_for_an_init_task_that_lists_no_services() {
+    let manifest = two_services().replacen("services = [\"db\"]", "", 1).replacen("run = 'D=", "run = 'case \"$REDIS_URL\" in *unverified*) exit 66;; esac; D=", 1)
+        + "[tasks.one]\nrun='true'\nservices=['db']\n";
+    let (f, at) = checkout(&manifest);
+    let one = run(&f, &at, &["one"]);
+    assert_eq!(one["data"]["exit_code"], 0, "{one}");
+    assert_eq!(pids(&f, &at).keys().collect::<Vec<_>>(), ["cache", "db"]);
+    f.ok(&at, &["down"]);
+}
+
+/// The first task to need a service leaves the data plain `up` would have.
+#[test]
+fn run_up_runs_init_in_the_order_the_manifest_declares_services() {
+    let manifest = two_services().replace("version = \"8\"\n", "version = \"8\"\ninit = ['warm']\n") + r#"
+[tasks.warm]
+run='D=$(psql "$DATABASE_URL" -Atc "show data_directory"); C=$(redis-cli -u "$REDIS_URL" config get dir | tail -1); cat "$D/applied" > "$C/warmed"'
+services=['db','cache']
+[tasks.read]
+run='C=$(redis-cli -u "$REDIS_URL" config get dir | tail -1); cat "$C/warmed"'
+services=['cache']
+"#;
+    let (f, at) = checkout(&manifest);
+    let read = run(&f, &at, &["read"]);
+    assert_eq!(read["data"]["stdout"], "migrate\nseed\n", "{read}");
+    f.ok(&at, &["down"]);
+}
+
+/// Stack 0.2.0 and earlier take a session with their digest of the configuration, and not
+/// `launching`, as started and verified whole.
+#[test]
+fn an_older_stack_finds_a_session_current_only_once_every_service_verified() {
+    let manifest = services().replace("[services.broken]\nrun='exit 4'\n[tasks.broken]\nrun='true'\nservices=['broken']\n", "");
+    let (f, at) = checkout(&manifest);
+    let recorded = || {
+        let session = f.json(&at, &["status"])["data"]["session"].clone();
+        assert_ne!(session["launching"], true);
+        session["config_digest"].clone()
+    };
+    f.ok(&at, &["up"]);
+    let whole = recorded();
+    f.ok(&at, &["down"]);
+    assert_eq!(run(&f, &at, &["db"])["data"]["exit_code"], 0);
+    assert_ne!(recorded(), whole);
+    f.ok(&at, &["restart", "db"]);
+    assert_ne!(recorded(), whole);
+    f.ok(&at, &["up"]);
+    assert_eq!(recorded(), whole);
+    let before = pids(&f, &at);
+
+    fs::write(at.join("hold"), "").unwrap();
+    stop(before["other"]);
+    assert_eq!(run(&f, &at, &["--timeout", "1s", "other"])["error"]["code"], "timed_out");
+    assert_ne!(recorded(), whole);
+    assert_eq!(f.json(&at, &["restart", "other", "--timeout", "1s"])["error"]["code"], "session_stale");
+    assert_eq!(run(&f, &at, &["db"])["data"]["exit_code"], 0);
+    assert_ne!(recorded(), whole);
+    fs::remove_file(at.join("hold")).unwrap();
+    f.ok(&at, &["up"]);
+    assert_eq!(recorded(), whole);
+    let after = pids(&f, &at);
+    assert_eq!((after["db"], after["api"]), (before["db"], before["api"]));
+    f.ok(&at, &["down"]);
+}
+
+#[test]
+fn restart_never_leaves_a_live_dependent_that_did_not_verify_on_the_old_process() {
+    let (f, at) = checkout(&services().replace("depends_on=['db']\n", "depends_on=['db']\nready_cmd='test ! -f unready'\n"));
+    assert_eq!(run(&f, &at, &["api"])["data"]["exit_code"], 0);
+    let before = pids(&f, &at);
+    stop(before["api"]);
+    fs::write(at.join("unready"), "").unwrap();
+    assert_eq!(run(&f, &at, &["--timeout", "2s", "api"])["error"]["code"], "timed_out");
+    fs::remove_file(at.join("unready")).unwrap();
+    listening(&f, &at, "api");
+    let refused = f.json(&at, &["restart", "db"]);
+    assert_eq!(refused["error"]["code"], "session_stale", "{refused}");
+    assert_eq!(run(&f, &at, &["api"])["data"]["exit_code"], 0);
+    assert_eq!(f.ok(&at, &["restart", "db"])["restarted"], json!(["db", "api"]));
+    let after = pids(&f, &at);
+    assert!(after["db"] != before["db"] && after["api"] != before["api"], "{before:?} {after:?}");
+    f.ok(&at, &["down"]);
+}
+
 /// An init task can require a service nothing depends on, and other services' init waits.
 #[test]
 fn run_up_starts_what_init_requires_and_runs_only_the_init_of_what_the_task_needs() {
     let manifest = two_services().replacen("services = [\"db\"]", "services = [\"db\", \"cache\"]", 1).replace("version = \"8\"\n", "version = \"8\"\ninit = [\"warm\"]\n")
-        + "[tasks.warm]\nrun = 'echo warm >> warms'\n[tasks.cache]\nrun = 'true'\nservices = ['cache']\n[tasks.db]\nrun = 'true'\nservices = ['db']\n";
+        + "[tasks.warm]\nrun = 'echo warm >> warms'\nservices = ['cache']\n[tasks.cache]\nrun = 'true'\nservices = ['cache']\n[tasks.db]\nrun = 'true'\nservices = ['db']\n";
     let (f, at) = checkout(&manifest);
     assert_eq!(run(&f, &at, &["cache"])["data"]["exit_code"], 0);
     assert!(f.tasks_log().is_empty() && !f.data_dir(&at).exists());

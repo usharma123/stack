@@ -9,7 +9,7 @@
 | `stack install` | Install the locked tools and service binaries; start nothing |
 | `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME \| --prepared [--replace-stale]] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
-| `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
+| `stack restart [service... \| --changed] [--timeout D]` | Restart services (those the session launched when none named) and verify again |
 | `stack run [--clean-env] [--timeout D] [--up [--ttl D] [--prepared [--replace-stale]]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
@@ -112,7 +112,7 @@ outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as
 | `compile` | New or changed requests (`--update`: all; `--locked`: none). Writes `stack.lock` and ports | No | No | No | `stack.toml` |
 | `install` | No: uses `stack.lock` (`lock_outdated` if stale) | Pinned tools and service binaries | No | No | Current `stack.lock` |
 | `up` | No, like `install` | Whatever is missing | Every service (keeps unchanged ones running) | Every service, waiting until ready | Current `stack.lock` |
-| `restart` | No | No | Named services (all when none named) | Every service the session runs | A session from `up` with unchanged configuration |
+| `restart` | No | No | Named services (those the session launched when none named) | Those and the others still running | A session from `up` with unchanged configuration |
 | `run` | No | The task's missing pins | Only with `--up`: the services the task needs | Every service; those the task requires must pass | Current `stack.lock` |
 | `exec` | No | Only with `--install` (else `tools_not_installed`) | Only with `--up` | Every service; unverified ones withheld, required ones refused | `install` or `up`, or `--install`/`--up` |
 | `env` | No | No | No | Like `exec` | `install` or `up` |
@@ -645,7 +645,8 @@ its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIE
 listed or not.
 
 `--up` starts the services the task lists, those they depend on and those their init tasks list,
-and runs only their init tasks. It starts none for `services = []`, and all when the list is
+and runs only their init tasks. An init task with no `services` list requires every service, so
+list the ones it uses to let `run --up` start fewer. It starts none for `services = []`, and all when the list is
 omitted or with `--prepared`. A broken service or a taken port the task does not need does not
 stop it. A later `run --up` or `up` adds the services it needs. While the configuration is
 unchanged, services already running keep running, except those that depend on one it starts
