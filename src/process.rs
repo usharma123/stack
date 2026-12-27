@@ -741,24 +741,15 @@ impl OwnedChild {
     /// A child started by a command [`own_session`] prepared. Finishes the macOS helper
     /// handshake outside `REGISTRY`.
     fn leading_session(child: Child, pending: PendingSessionHelper) -> Self {
-        let pid = child.id();
+        let mut owned = Self::new(child);
+        owned.session = true;
         #[cfg(target_os = "macos")]
-        let helper = Some(pending.finish(pid));
+        {
+            owned.helper = Some(pending.finish(owned.pid));
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = pending;
-        Self {
-            pid,
-            child: Some(child),
-            teardown: Teardown::Active,
-            status: None,
-            session: true,
-            waitable: true,
-            cleanup: Cleanup::Confirmed,
-            cleanup_ran: false,
-            reap_error: None,
-            #[cfg(target_os = "macos")]
-            helper,
-        }
+        owned
     }
 
     fn pid(&self) -> u32 {
@@ -864,6 +855,7 @@ impl OwnedChild {
             &mut self.waitable,
             #[cfg(target_os = "macos")]
             self.helper.as_mut(),
+            |deadline| crate::procinfo::in_session_before(self.pid, Some(deadline)),
         );
     }
 
@@ -1895,35 +1887,14 @@ fn end_session_with_clock(
     settle_session_sweep(outcome, refused)
 }
 
-fn end_session_with(
-    helper: Option<&crate::procinfo::Process>,
-    budget: Duration,
-    waitable: impl FnMut() -> Waitability,
-    list: impl FnMut(Instant) -> Result<crate::procinfo::SessionScan, String>,
-    signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
-) -> Cleanup {
-    end_session_with_clock(helper, budget, Instant::now, waitable, list, signal)
-}
-
 /// Kill every process in the session `leader` leads, whatever group each moved to, until two
 /// consecutive complete scans observe none left. For an unreaped child started by [`own_session`].
 /// Each signal is bound to a process seen in the session (on Linux via pidfd; on macOS via the
 /// in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops immediately without
 /// signalling if the leader loses waitability, and bounds enumeration and signalling by
-/// [`SESSION_END_LIMIT`].
-fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] helper: Option<&mut SessionHelper>) -> Cleanup {
-    end_session_listed(
-        leader,
-        waitable,
-        #[cfg(target_os = "macos")]
-        helper,
-        |deadline| crate::procinfo::in_session_before(leader, Some(deadline)),
-    )
-}
-
-/// [`end_session`] with the session scan supplied by `list`, so a test can feed the real
-/// signalling path a scan that is stale by the time its kill is sent.
-fn end_session_listed(
+/// [`SESSION_END_LIMIT`]. `list` scans the session ([`crate::procinfo::in_session_before`] outside
+/// tests).
+fn end_session(
     leader: u32,
     waitable: &mut bool,
     #[cfg(target_os = "macos")] mut helper: Option<&mut SessionHelper>,
@@ -1937,9 +1908,10 @@ fn end_session_listed(
     #[cfg(target_os = "macos")]
     let pass_cache: std::cell::RefCell<Vec<(u32, crate::stopping::SessionSignal)>> = std::cell::RefCell::new(Vec::new());
 
-    end_session_with(
+    end_session_with_clock(
         helper_identity.as_ref(),
         SESSION_END_LIMIT,
+        Instant::now,
         || confirm_waitable_pid(leader, waitable),
         |deadline| {
             #[cfg(target_os = "macos")]

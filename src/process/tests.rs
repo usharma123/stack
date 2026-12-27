@@ -3876,7 +3876,7 @@ fn a_stale_scan_of_a_group_only_its_exited_leader_pins_is_confirmed_on_macos() {
     let raw = (rc, io::Error::last_os_error().raw_os_error());
 
     let mut scans = 0u32;
-    let outcome = end_session_listed(leader, &mut guard.waitable, None, |deadline| {
+    let outcome = end_session(leader, &mut guard.waitable, None, |deadline| {
         scans += 1;
         if scans == 1 {
             let stale = Process { pid: leader, parent: std::process::id(), group: leader, started: 0 };
@@ -3904,9 +3904,10 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
 
     let mut scans = 0u32;
     let mut signalled = Vec::new();
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| {
             scans += 1;
@@ -3925,9 +3926,10 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     assert_eq!(signalled, vec![201]);
     assert_eq!(scans, 4, "must confirm with two consecutive empty scans after catching the fork");
 
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| Err("/proc does not match this process's PID namespace".into()),
         |_, _| panic!("must not signal when enumeration failed"),
@@ -3935,9 +3937,10 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, ref pids } if reason.contains("PID namespace") && pids.is_empty()), "{outcome:?}");
 
     let start = Instant::now();
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(2),
+        Instant::now,
         || Waitability::Waitable,
         |_| clean(vec![member(301), member(302)]),
         |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
@@ -4011,18 +4014,20 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     );
     assert!(matches!(outcome, Cleanup::Unverifiable { .. }), "late second empty scan must not confirm: {outcome:?}");
 
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Lost,
         |_| panic!("must not enumerate once waitability is lost"),
         |_, _| panic!("must not signal once waitability is lost"),
     );
     assert!(matches!(outcome, Cleanup::Unverifiable { ref reason, .. } if reason.contains("waitable")), "{outcome:?}");
 
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::InspectionFailed("synthetic waitid EPERM".into()),
         |_| panic!("must not enumerate when waitability inspection fails"),
         |_, _| panic!("must not signal when waitability inspection fails"),
@@ -4098,9 +4103,10 @@ fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
     let reused_helper_pid = Process { pid: 500, parent: 100, group: 600, started: 2000 };
     let clean = |members: Vec<Process>| Ok(SessionScan { members, incomplete: None, unreadable_pids: Vec::new() });
 
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         Some(&helper),
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| clean(vec![helper.clone(), descendant_in_helper_group.clone()]),
         |p, _| {
@@ -4115,9 +4121,10 @@ fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
 
     let mut signalled = Vec::new();
     let mut pass = 0;
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         Some(&helper),
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| {
             pass += 1;
@@ -4131,9 +4138,10 @@ fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
     assert_eq!(outcome, Cleanup::Confirmed);
     assert_eq!(signalled, vec![500], "reused helper PID with different start time must be signalled");
 
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         Some(&helper),
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| clean(vec![helper.clone()]),
         |_, _| panic!("identified helper must not be signalled"),
@@ -4143,9 +4151,10 @@ fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
     let visible_worker = Process { pid: 701, parent: 100, group: 701, started: 7010 };
     let mut signalled = Vec::new();
     let mut pass = 0;
-    let outcome = end_session_with(
+    let outcome = end_session_with_clock(
         None,
         Duration::from_secs(1),
+        Instant::now,
         || Waitability::Waitable,
         |_| {
             pass += 1;
