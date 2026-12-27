@@ -1389,11 +1389,11 @@ impl Evidence {
 struct Staging(std::path::PathBuf);
 
 impl Staging {
-    /// A new directory in `parent`, named with `prefix`, once those a crashed command left there
-    /// under the same prefix are removed.
+    /// A new directory in `parent`, named with `prefix`, once the directories a crashed command left
+    /// there under the same prefix are removed.
     fn new(parent: &Path, prefix: &str) -> Result<Self> {
         for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(prefix) {
+            if entry.file_name().to_string_lossy().starts_with(prefix) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 let _ = remove_forcibly(&entry.path());
             }
         }

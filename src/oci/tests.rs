@@ -564,12 +564,15 @@ fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
         names
     };
 
+    let foreign = cache.path().join(".oci-x.staging-notes");
+    fs::write(&foreign, "kept").unwrap();
     let truncated = &blob[..blob.len() / 2];
     assert_eq!(
         install(truncated, &dest, EXTRACT_LIMITS).unwrap_err().code,
         "bundle_invalid"
     );
-    assert_eq!(leftovers(), [".oci-x.lock"], "failure left residue");
+    assert_eq!(leftovers(), [".oci-x.lock", ".oci-x.staging-notes"], "failure left residue");
+    fs::remove_file(foreign).unwrap();
 
     install(&blob, &dest, EXTRACT_LIMITS).unwrap();
     assert_eq!(leftovers(), [".oci-x.lock", "oci-x"]);
