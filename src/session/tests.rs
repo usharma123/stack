@@ -135,7 +135,7 @@ fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let _deadline = crate::process::deadline_scope(Some(deadline));
     let _hook = crate::process::on_next_spawn(Box::new(|_| sleep(Duration::from_millis(150))));
-    let (result, _) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+    let result = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut None);
     assert_eq!(result, Ok(crate::pgtemplate::Warmed::Skipped { reason: "miss".into() }));
     let budget = fs::read_to_string(dir.path().join("budget")).unwrap();
     let (ms, parent) = budget.trim().strip_prefix(supervisor::WARM_ARG).unwrap().split_once(',').unwrap();
@@ -165,7 +165,8 @@ fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_
             }))
         });
         let started = Instant::now();
-        let (result, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        let mut cleanup = None;
+        let result = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut cleanup);
         assert!(started.elapsed() < Duration::from_secs(8), "the stalled probe was not stopped promptly");
         let reason = if cancel { "cancellation" } else { "deadline" };
         assert!(matches!(result, Err(Unwarmed::Failed(ref why)) if why.contains(reason)), "{result:?}");
@@ -177,7 +178,8 @@ fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_
         let pid = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
         assert!(crate::procinfo::process(pid).is_none(), "version probe {pid} is still running");
         fs::remove_file(&probe).unwrap();
-        let (_, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        let mut cleanup = None;
+        let _ = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut cleanup);
         assert!(cleanup.is_none() && !probe.exists(), "nothing else starts after cancellation or expiry");
         assert!(!dir.path().join("helper").exists());
     }

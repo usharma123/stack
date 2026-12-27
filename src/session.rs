@@ -3315,13 +3315,14 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
         if crate::process::passed_on().is_some() {
             break;
         }
-        let (warmed, cleanup) = match &specs {
-            Err(why) => (Err(Unwarmed::Failed(why.clone())), None),
+        let mut cleanup = None;
+        let warmed = match &specs {
+            Err(why) => Err(Unwarmed::Failed(why.clone())),
             Ok((tools, specs)) => match specs.get(name) {
-                None => (Err(Unwarmed::Failed("it has no port".to_string())), None),
+                None => Err(Unwarmed::Failed("it has no port".to_string())),
                 Some(spec) => {
                     let probe_bin = tools.own_bin(name).filter(|bin| lookup && can_probe_directly(spec, bin));
-                    warm_template(spec, &templates, probe_bin.as_deref(), service_pin(report, name))
+                    warm_template(spec, &templates, probe_bin.as_deref(), service_pin(report, name), &mut cleanup)
                 }
             },
         };
@@ -3390,8 +3391,6 @@ enum Unwarmed {
     Unknown(String),
 }
 
-type WarmResult<T> = (std::result::Result<T, Unwarmed>, Option<WarmCleanup>);
-
 /// On Linux the kernel's parent-death signal stops the native server, whose
 /// --version runs in one process. It does not reach a script's workers. Keep
 /// the preset's group cleanup for wrappers and injected code. On macOS the
@@ -3415,95 +3414,94 @@ fn can_probe_directly(_spec: &supervisor::ServiceSpec, _bin: &Path) -> bool {
 /// Probe the service's own server before keying, just as the preset does. Only a
 /// complete hit can bypass the helper. A miss gives the helper the remaining budget
 /// to recheck in its own process, settle, take the lock and build if still needed.
+/// `cleanup` is set to how the last process started was stopped, whatever the outcome.
 fn warm_template(
-    spec: &supervisor::ServiceSpec, templates: &Path, probe_bin: Option<&Path>, pinned: Option<&str>,
-) -> WarmResult<crate::pgtemplate::Warmed> {
-    let Some((program, args)) = spec.argv.split_first() else { return (Err(Unwarmed::Failed("the service has no command".into())), None) };
+    spec: &supervisor::ServiceSpec, templates: &Path, probe_bin: Option<&Path>, pinned: Option<&str>, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
+    let Some((program, args)) = spec.argv.split_first() else { return Err(Unwarmed::Failed("the service has no command".into())) };
     let limit = Instant::now() + WARM_TIMEOUT;
     let deadline = crate::process::deadline().map_or(limit, |at| at.min(limit));
     if let Some(bin) = probe_bin {
         let _deadline = crate::process::deadline_scope(Some(deadline));
         let mut lookup = Timings::new("postgres_template.lookup");
-        let (marker, cleanup) = probe_postgres(spec, bin, pinned);
-        let marker = match marker {
-            Ok(marker) => marker,
-            Err(why) => return (Err(why), cleanup),
-        };
+        let marker = probe_postgres(spec, bin, pinned, cleanup)?;
         let env = spec.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
         let cached = crate::pgtemplate::cached(templates, &marker, &env);
         if let Some(why) = crate::pgtemplate::stopped() {
-            return (Err(Unwarmed::Failed(why)), cleanup);
+            return Err(Unwarmed::Failed(why));
         }
         if let Some(hit) = cached {
             lookup.mark("hit");
-            return (Ok(hit), cleanup);
+            return Ok(hit);
         }
         if cleanup.as_ref().is_some_and(|c| !c.cleanup.confirmed() || c.reap_error.is_some()) {
-            return (Err(Unwarmed::Failed("could not confirm cleanup of the Postgres version probe".into())), cleanup);
+            return Err(Unwarmed::Failed("could not confirm cleanup of the Postgres version probe".into()));
         }
     }
     let budget = crate::process::bounded(deadline.saturating_duration_since(Instant::now()));
     if budget.as_millis() == 0 || crate::process::cancelled() || crate::process::passed_on().is_some() {
-        return (Err(Unwarmed::Failed("stopped before the template helper could start".into())), None);
+        return Err(Unwarmed::Failed("stopped before the template helper could start".into()));
     }
     let mut helper = spec.command(Path::new(program));
     helper.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id()));
-    capture_warm(WarmJob::Helper, &mut helper, budget + WARM_GRACE, warm_outcome)
+    warm_outcome(&capture_warm(WarmJob::Helper, &mut helper, budget + WARM_GRACE, cleanup)?)
 }
 
 /// Check the same release directory and PATH as `__preset ... bin=<dir>`. A
 /// version printed before the probe failed or stalled cannot authorize a hit.
-fn probe_postgres(spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&str>) -> WarmResult<String> {
+fn probe_postgres(
+    spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&str>, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<String, Unwarmed> {
     let path = spec.env.get("PATH").map(std::ffi::OsStr::new);
-    let binary = match supervisor::from_entry(Preset::Postgres, bin, path) {
-        Ok(binary) => binary,
-        Err(why) => return (Err(Unwarmed::Failed(warm_stderr(&why))), None),
-    };
+    let binary = supervisor::from_entry(Preset::Postgres, bin, path).map_err(|why| Unwarmed::Failed(warm_stderr(&why)))?;
     if let Some(why) = crate::pgtemplate::stopped() {
-        return (Err(Unwarmed::Failed(why)), None);
+        return Err(Unwarmed::Failed(why));
     }
     let server = supervisor::Server { preset: Preset::Postgres, binary };
-    let mut probe = spec.command(&server.binary);
-    capture_warm(WarmJob::Probe, probe.args(server.version_args()), WARM_TIMEOUT, |ran| {
-        let failed = |why: String| {
-            let said = warm_stderr(&ran.stderr);
-            let how = format!("the Postgres version probe {why}");
-            Unwarmed::Failed(if said.is_empty() { how } else { format!("{how}: {said}") })
-        };
-        if ran.timed_out || crate::pgtemplate::stopped().is_some() || crate::process::passed_on().is_some() {
-            return Err(failed("was stopped by the deadline or a cancellation".into()));
-        }
-        match (ran.exit_code, ran.signal) {
-            (Some(0), _) if ran.stdout_truncated || ran.stderr_truncated => Err(failed(format!("wrote more than {WARM_OUTPUT} bytes"))),
-            (Some(0), _) => supervisor::marker_from_output(&server, pinned, &format!("{}{}", ran.stdout, ran.stderr)).map_err(|e| Unwarmed::Failed(warm_stderr(&e))),
-            (Some(code), _) => Err(failed(format!("exited with status {code}"))),
-            (None, Some(signal)) => Err(failed(format!("ended by signal {signal}"))),
-            (None, None) => Err(failed("returned no exit status".into())),
-        }
-    })
+    let ran = capture_warm(WarmJob::Probe, spec.command(&server.binary).args(server.version_args()), WARM_TIMEOUT, cleanup)?;
+    let failed = |why: String| Err(Unwarmed::Failed(with_stderr(format!("the Postgres version probe {why}"), &ran)));
+    if ran.timed_out || crate::pgtemplate::stopped().is_some() || crate::process::passed_on().is_some() {
+        return failed("was stopped by the deadline or a cancellation".into());
+    }
+    match (ran.exit_code, ran.signal) {
+        (Some(0), _) if ran.stdout_truncated || ran.stderr_truncated => failed(format!("wrote more than {WARM_OUTPUT} bytes")),
+        (Some(0), _) => supervisor::marker_from_output(&server, pinned, &format!("{}{}", ran.stdout, ran.stderr)).map_err(|e| Unwarmed::Failed(warm_stderr(&e))),
+        (Some(code), _) => failed(format!("exited with status {code}")),
+        (None, Some(signal)) => failed(format!("ended by signal {signal}")),
+        (None, None) => failed("returned no exit status".into()),
+    }
 }
 
-/// A signal is passed on to the command, as to a setup. Sweep its session however it
-/// ends, including a probe or initdb in a process group of its own.
-fn capture_warm<T>(
-    job: WarmJob, command: &mut Command, timeout: Duration, read: impl FnOnce(&crate::process::Captured) -> std::result::Result<T, Unwarmed>,
-) -> WarmResult<T> {
+/// Run one of the warm's commands, setting `cleanup` to how it was stopped. A signal is passed on
+/// to it, as to a setup. Sweep its session however it ends, including a probe or initdb in a
+/// process group of its own.
+fn capture_warm(
+    job: WarmJob, command: &mut Command, timeout: Duration, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<crate::process::Captured, Unwarmed> {
     let capture = match job {
         WarmJob::Probe => crate::process::capture_probe,
         WarmJob::Helper => crate::process::capture_swept,
     };
-    match capture(command, timeout, WARM_OUTPUT) {
-        Ok(ran) => (read(&ran), Some(WarmCleanup { job, cleanup: ran.cleanup, reap_error: ran.reap_error })),
-        Err(e) => {
-            let cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { job, cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
-            let outcome = match (job, &cleanup) {
-                (_, None) => Unwarmed::Failed(format!("cannot run {}: {e}", command.get_program().to_string_lossy())),
-                (WarmJob::Helper, _) => Unwarmed::Unknown(format!("waiting for it failed: {e}")),
-                (WarmJob::Probe, _) => Unwarmed::Failed(format!("waiting for the version probe failed: {e}")),
-            };
-            (Err(outcome), cleanup)
+    let e = match capture(command, timeout, WARM_OUTPUT) {
+        Ok(ran) => {
+            *cleanup = Some(WarmCleanup { job, cleanup: ran.cleanup.clone(), reap_error: ran.reap_error.clone() });
+            return Ok(ran);
         }
-    }
+        Err(e) => e,
+    };
+    *cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { job, cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
+    Err(match (job, &cleanup) {
+        (_, None) => Unwarmed::Failed(format!("cannot run {}: {e}", command.get_program().to_string_lossy())),
+        (WarmJob::Helper, _) => Unwarmed::Unknown(format!("waiting for it failed: {e}")),
+        (WarmJob::Probe, _) => Unwarmed::Failed(format!("waiting for the version probe failed: {e}")),
+    })
+}
+
+/// `how` a warm's command ended, with the end of its standard error (at most [`WARM_STDERR`]
+/// bytes, escaped).
+fn with_stderr(how: String, ran: &crate::process::Captured) -> String {
+    let said = warm_stderr(&ran.stderr);
+    if said.is_empty() { how } else { format!("{how}: {said}") }
 }
 
 fn warm_stderr(text: &str) -> String {
@@ -3514,23 +3512,21 @@ fn warm_stderr(text: &str) -> String {
     text.trim_end()[start..].trim_start().escape_debug().collect()
 }
 
-/// What the helper's run says: its report, or why there is none, with the end of its standard
-/// error (at most [`WARM_STDERR`] bytes, escaped).
+/// What the helper's run says: its report, or why there is none (see [`with_stderr`]).
 fn warm_outcome(ran: &crate::process::Captured) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
-    let said = warm_stderr(&ran.stderr);
-    let with = |how: String| if said.is_empty() { how } else { format!("{how}: {said}") };
+    let unknown = |how: String| Err(Unwarmed::Unknown(with_stderr(how, ran)));
     if ran.timed_out {
-        return Err(Unwarmed::Unknown(with("stopped by install's deadline or a cancellation before it reported".into())));
+        return unknown("stopped by install's deadline or a cancellation before it reported".into());
     }
     match (ran.exit_code, ran.signal) {
-        (Some(0), _) if ran.stdout_truncated => Err(Unwarmed::Unknown(with(format!("its report was longer than {WARM_OUTPUT} bytes")))),
+        (Some(0), _) if ran.stdout_truncated => unknown(format!("its report was longer than {WARM_OUTPUT} bytes")),
         (Some(0), _) => {
             let line = ran.stdout.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default();
-            serde_json::from_str(line).map_err(|e| Unwarmed::Unknown(with(format!("its report could not be read ({e})"))))
+            serde_json::from_str(line).or_else(|e| unknown(format!("its report could not be read ({e})")))
         }
-        (Some(code), _) => Err(Unwarmed::Failed(with(format!("exit status {code}")))),
-        (None, Some(signal)) => Err(Unwarmed::Unknown(with(format!("ended by signal {signal}")))),
-        (None, None) => Err(Unwarmed::Unknown(with("no exit status".into()))),
+        (Some(code), _) => Err(Unwarmed::Failed(with_stderr(format!("exit status {code}"), ran))),
+        (None, Some(signal)) => unknown(format!("ended by signal {signal}")),
+        (None, None) => unknown("no exit status".into()),
     }
 }
 
