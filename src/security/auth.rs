@@ -164,7 +164,7 @@ impl Credentials {
                 format!("postgresql://postgres{pwd}@{tail}")
             }
             Kind::Redis => {
-                let auth = if private { format!("{pwd}@") } else { String::new() };
+                let auth = if private { format!("default{pwd}@") } else { String::new() };
                 match &self.socket {
                     Some(dir) => {
                         let path = dir.socket().to_str().expect("checked ASCII socket path").to_owned();
@@ -413,6 +413,9 @@ mod tests {
         assert!(!format!("{loaded:?}").contains(PREFIX));
         assert!(contains_password(&loaded.bindings(true)["DATABASE_URL"]));
         assert!(!contains_password(&loaded.bindings(false)["DATABASE_URL"]));
+        let redis = create(&dir, "cache", Managed { kind: Kind::Redis, ..pg }, 21878).unwrap();
+        assert_eq!(redis.bindings(true)["REDIS_URL"], format!("redis://default:{}@127.0.0.1:21878", redis.password));
+        assert_eq!(redis.bindings(false)["REDIS_URL"], "redis://127.0.0.1:21878");
         assert!(for_process(&dir, "db", c.generation(), &Proc { started: me.started + 1, ..me.clone() }).is_err());
         assert!(for_process(&dir, "db", "../access.conf", &me).is_err());
         fs::write(c.access_path(), b"local all all trust\n").unwrap();
