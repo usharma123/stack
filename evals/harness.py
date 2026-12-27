@@ -209,12 +209,13 @@ class Sandbox:
                 with contextlib.suppress(AssertionError):
                     self.stack("down", "--purge", "--json", "-C", path, timeout=60)
         left = running = self.processes()
+        survivors = {line.split()[0] for line in left}
         for stop, patience in ((signal.SIGINT, 5), (signal.SIGKILL, 0)):
             for line in running:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(int(line.split()[0]), stop)
             deadline = time.monotonic() + patience
-            while (running := self.processes() if running else []) and time.monotonic() < deadline:
+            while (running := [line for line in self.processes() if line.split()[0] in survivors] if running else []) and time.monotonic() < deadline:
                 time.sleep(0.05)
         subprocess.run(["chmod", "-R", "u+w", str(self.root)], capture_output=True)
         shutil.rmtree(self.root, ignore_errors=True)
