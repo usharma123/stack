@@ -98,23 +98,26 @@ pub(crate) enum Decision {
     Build(Box<Build>),
 }
 
-/// Whether the checkout still declares what `report` and `digests` read from it. Installation, a
-/// wait on a lock and the copy can outlive an edit. Compares the entire compiled declaration,
-/// including tasks and init lists deliberately omitted from a running session's fingerprint, and
-/// the key of the input bytes as they are now.
-pub(crate) fn still_matches(ctx: &Ctx, report: &Report, digests: &Digests) -> Result<bool> {
-    let mut current = ctx.compile_locked(false)?;
-    current.clean_env |= report.clean_env;
+/// Installation and store/key locks can outlive an edit. Compare the entire
+/// compiled declaration, including tasks and init lists deliberately omitted
+/// from a running session's fingerprint, before using the new input bytes.
+fn still_current(ctx: &Ctx, report: &Report) -> Result<bool> {
+    let current = ctx.compile_locked(false)?;
     let declaration = |r: &Report| json!([
         r.lock_digest, r.stack, r.stack.templates, r.init, r.security,
         r.default_ttl_secs, r.skills_dir,
     ]);
-    Ok(declaration(report) == declaration(&current)
-        && key(report, digests) == key(&current, &Digests::read(&ctx.root, &report.stack, digests.lists.keys())?))
+    Ok(declaration(report) == declaration(&current))
 }
 
-/// The last check before publication must use the original environment policy
-/// and the current checkout.
+/// Check again after potentially slow verification or a wait on the data
+/// ledger. An edit can make a pending replacement unnecessary.
+pub(crate) fn still_matches(ctx: &Ctx, report: &Report, digests: &Digests) -> Result<bool> {
+    Ok(still_current(ctx, report)? && Digests::read(&ctx.root, &report.stack, digests.lists.keys())?.lists == digests.lists)
+}
+
+/// Both the last check before swapping and the last check before publication
+/// must use the original environment policy and the current checkout.
 pub(super) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
     let mut report = ctx.compile_locked(false)?;
     report.clean_env |= clean_env;
@@ -262,7 +265,7 @@ pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatu
 /// Called under this checkout's init and project locks. Never wait for a builder while holding the
 /// snapshot store lock. The kernel releases the key lock on exit, including SIGKILL. Waiting
 /// readers wake together and recheck the store, electing a new writer only on a miss.
-pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
+pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
     let services = chosen(report, &[])?;
     let mut existing = false;
     for service in &services {
@@ -291,9 +294,16 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &Digests, statuses: &[D
         }
     }
     let project = project_id(&ctx.root);
-    let key = key(report, digests);
     loop {
         let reader = seed_lock(&ctx.state, &project)?;
+        if !still_current(ctx, report)? {
+            return Ok(Decision::Restart);
+        }
+        *digests = Digests::read(&ctx.root, &report.stack, &services)?;
+        if existing && stale(ctx, digests, statuses)?.is_none() {
+            return Ok(Decision::Existing);
+        }
+        let key = key(report, digests);
         let (name, found) = locate(&ctx.state, &project, &key)?;
         if let Some(generation) = found {
             if !matches(&generation.meta, &project, &services, report, digests) {
@@ -316,7 +326,6 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &Digests, statuses: &[D
                         .hint("start only postgres and redis during prepared init, or omit --prepared"));
                 }
             }
-            if !still_matches(ctx, report, digests)? { return Ok(Decision::Restart); }
             let _checkout = FileLock::acquire(&checkout_lock(&ctx.state, &ctx.root))?;
             let stage = existing.then(|| Stage::new(ctx, &services)).transpose()?;
             let build = Build {
