@@ -23,13 +23,14 @@ pub struct GitDirs {
     pub common_dir: PathBuf,
 }
 
-/// Read at most `limit` bytes of UTF-8 from `path` without blocking on FIFOs or non-regular files.
-fn read_bounded_file(path: &Path, limit: u64) -> Option<String> {
+/// Read at most `limit` bytes of UTF-8 from `path`, opened with `flags`, without blocking on FIFOs
+/// or non-regular files.
+pub(crate) fn read_bounded_file(path: &Path, limit: u64, flags: libc::c_int) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    opts.custom_flags(libc::O_NONBLOCK);
+    opts.custom_flags(libc::O_NONBLOCK | flags);
     let file = opts.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -48,7 +49,7 @@ const PACKED_REFS_LIMIT: u64 = 4 * 1024 * 1024;
 /// One path as Git writes it. Preserve spaces in the path and reject a bad
 /// pointer instead of interpreting a usable-looking first line on its own.
 fn git_path(file: &Path, prefix: &str) -> Option<PathBuf> {
-    let text = read_bounded_file(file, SMALL_GIT_FILE)?;
+    let text = read_bounded_file(file, SMALL_GIT_FILE, 0)?;
     let path = text.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
     (!path.is_empty() && !path.contains(['\r', '\n', '\0'])).then(|| PathBuf::from(path))
 }
@@ -104,7 +105,7 @@ pub(crate) fn repository(start: &Path) -> Option<GitDirs> {
     if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
         return None;
     }
-    let head = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE)?;
+    let head = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE, 0)?;
     let head = head.trim_end_matches(['\r', '\n']);
     if object_name(head).is_none() {
         let name = head.strip_prefix("ref: refs/")?;
@@ -139,7 +140,7 @@ const MAX_DEPTH: usize = 5;
 
 /// [`Head`] of the worktree whose directories are `dirs`.
 pub fn head(dirs: &GitDirs) -> Head {
-    let Some(text) = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE) else { return Head::default() };
+    let Some(text) = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE, 0) else { return Head::default() };
     let text = text.trim();
     match text.strip_prefix("ref:") {
         Some(name) => {
@@ -156,7 +157,7 @@ fn resolve(dirs: &GitDirs, name: &str, depth: usize) -> Option<String> {
         return None;
     }
     for base in [&dirs.git_dir, &dirs.common_dir] {
-        if let Some(text) = read_bounded_file(&base.join(name), SMALL_GIT_FILE) {
+        if let Some(text) = read_bounded_file(&base.join(name), SMALL_GIT_FILE, 0) {
             let text = text.trim();
             return match text.strip_prefix("ref:") {
                 Some(next) => resolve(dirs, next.trim(), depth + 1),
@@ -170,7 +171,7 @@ fn resolve(dirs: &GitDirs, name: &str, depth: usize) -> Option<String> {
 /// `name`'s object in `packed-refs`: lines of `<object> <ref>`, with `#` comments and `^` peeled
 /// lines (which follow the tag they peel).
 fn packed(common: &Path, name: &str) -> Option<String> {
-    let text = read_bounded_file(&common.join("packed-refs"), PACKED_REFS_LIMIT)?;
+    let text = read_bounded_file(&common.join("packed-refs"), PACKED_REFS_LIMIT, 0)?;
     text.lines().filter(|l| !l.starts_with('#') && !l.starts_with('^')).find_map(|l| {
         let (object, rest) = l.split_once(' ')?;
         (rest.trim() == name).then(|| object_name(object).map(String::from)).flatten()

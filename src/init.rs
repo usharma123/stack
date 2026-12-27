@@ -209,22 +209,7 @@ impl Tree {
     /// of UTF-8. Opens non-blocking (and `O_NOFOLLOW` on the resolved target) so a swapped FIFO
     /// or symlink cannot block or escape the checkout.
     fn read(&self, name: &str) -> Option<String> {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = self.file(name)?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        let file = opts.open(&path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(READ_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > READ_LIMIT {
-            return None;
-        }
-        String::from_utf8(bytes).ok()
+        crate::gitdir::read_bounded_file(&self.file(name)?, READ_LIMIT, libc::O_NOFOLLOW)
     }
 
     fn toml(&self, name: &str) -> Option<Table> {
