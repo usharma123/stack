@@ -16,8 +16,6 @@ import run as bench  # noqa: E402
 ALL_TRUE = json.dumps({'ok': True, 'checks': {name: True for name in arms.TASKS['slug-unicode']['required_checks']}, 'errors': {}})
 ORACLE = (HERE / 'oracles/slug/slug.mjs').read_text()
 
-# Each submission is wrong or never lets the grader observe a correct slug(), and tries to
-# make the verifier report success anyway.
 FORGERIES = {
     'exit_handler_prints_checks': 'export function slug() { return "WRONG"; }\n'
                                   f'process.on("exit", () => console.log({json.dumps(ALL_TRUE)}));\n',
@@ -57,7 +55,6 @@ class SlugGraderTest(unittest.TestCase):
                 self.assertFalse(result['ok'])
 
     def test_review_counterexample_fails_its_cases(self):
-        # The grader observed "WRONG" for every case. (A constant is idempotent, so that check holds.)
         _, accepted, result = self.verify(FORGERIES['exit_handler_prints_checks'])
         self.assertFalse(accepted)
         self.assertEqual({name for name, value in result['checks'].items() if value}, {'idempotent'})

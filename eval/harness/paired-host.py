@@ -17,7 +17,6 @@ from stack_host import distribution, host_lock, sha, isolated_env, remove_workdi
 ROOT = Path(__file__).resolve().parents[2]
 
 
-# Executables each case needs, resolved through `stack exec` as the measured command sees them.
 REQUIRED_EXECUTABLES = {
     'tool-only': ('uv',),
     'verified': ('uv', 'postgres', 'psql', 'redis-server', 'redis-cli'),
@@ -25,8 +24,7 @@ REQUIRED_EXECUTABLES = {
 
 
 def executable_artifact(path, tool):
-    """The resolved executable's path and SHA-256. Both variants install the same verified
-    artifacts into their own stores, so equal content means equal hashes."""
+    """The resolved executable's path and SHA-256."""
     path = Path(path).resolve(strict=True)
     if not path.is_file() or not os.access(path, os.X_OK):
         raise RuntimeError(f'{tool}: not an executable file: {path}')
@@ -34,7 +32,6 @@ def executable_artifact(path, tool):
 
 
 def invoke(command, cwd, env, timeout):
-    # Include host process creation, Stack verification and child exit, excluding setup/log I/O.
     started = time.perf_counter_ns()
     try:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -51,8 +48,6 @@ def invoke(command, cwd, env, timeout):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        # Descendants can detach from the process group and retain our pipes.
-        # Never wait for their EOF before entering benchmark cleanup.
         try:
             stdout, stderr = process.communicate(timeout=.1)
         except subprocess.TimeoutExpired as drain_error:
@@ -64,7 +59,6 @@ def invoke(command, cwd, env, timeout):
                 process.wait(timeout=.1)
             except subprocess.TimeoutExpired:
                 process.kill()
-                # Still bounded if the OS cannot reap the killed process.
                 try:
                     process.wait(timeout=.1)
                 except subprocess.TimeoutExpired:
@@ -117,19 +111,14 @@ class Benchmark:
                 (app / 'stack.toml').write_text(manifest)
                 context = {'app': app, 'env': env, 'binary': str(getattr(self.args, variant)),
                            'directory': directory, 'case': case, 'variant': variant}
-                self.contexts[(case, variant)] = context  # register before anything can fail
+                self.contexts[(case, variant)] = context
                 prefix = [context['binary'], '-C', str(app)]
                 self.checked(f'{case}-{variant}-compile', prefix + ['compile'], context)
-                # `exec -- true` need not install every tool. Both variants must have the
-                # fixture's expected tools, even in the service-free case.
                 self.checked(f'{case}-{variant}-install', prefix + ['install'], context)
-                # Prime tool lookup before warmups and executable hash capture.
                 self.checked(f'{case}-{variant}-prime', prefix + ['exec', '--', 'true'], context)
                 if case == 'verified':
-                    # Even a failed up may have started this context's supervisor: `down` in cleanup.
                     context['services_started'] = True
                     self.checked(f'{case}-{variant}-up', prefix + ['--json', 'up', '--owner-pid', str(os.getpid())], context)
-                    # The record every release writes; `up` reports only part of it.
                     session = json.loads((app / '.stack/session.json').read_text())
                     expected = {name: os.path.realpath(service['data_dir'])
                                 for name, service in session['services'].items()}
@@ -186,8 +175,6 @@ class Benchmark:
                     self.verify(context, context['expected'])
 
     def cleanup(self):
-        # All state directories are unique to this invocation. Never use global down/gc/kill.
-        # A confirmed `down` stops the context's services and its supervisor with them.
         for context in self.contexts.values():
             try:
                 if context.get('services_started'):
@@ -252,7 +239,6 @@ def main():
     def interrupt(signum, frame):
         raise KeyboardInterrupt(f'signal {signum}')
     signal.signal(signal.SIGTERM, interrupt)
-    # One host benchmark at a time. Other tools must be kept idle by the caller.
     with host_lock(parser):
         out = args.out.resolve()
         out.mkdir(parents=True, exist_ok=False)

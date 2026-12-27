@@ -65,7 +65,6 @@ class PairedHostTest(unittest.TestCase):
         command = [sys.executable, str(HERE / 'paired-host.py'), '--baseline', str(binary),
                    '--candidate', str(binary), '--baseline-build-info', str(info),
                    '--pairs', '3', '--warmup', '1', '--out', str(out)]
-        # The fake binary never measures the host. Its lock belongs to this fixture.
         env = dict(os.environ, TMPDIR=str(directory), **env_overrides)
         process = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
         self.assertTrue((out / 'summary.json').exists(), process.stderr)
@@ -117,7 +116,7 @@ class PairedHostTest(unittest.TestCase):
             meta = json.loads((out / 'metadata.json').read_text())
             self.assertTrue(Path(meta['work']).exists())
             import shutil
-            shutil.rmtree(meta['work'])  # fake fixture has no services
+            shutil.rmtree(meta['work'])
 
     def test_setup_failure_runs_registered_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:

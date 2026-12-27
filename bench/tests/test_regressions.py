@@ -114,7 +114,6 @@ class RegressionExitTest(unittest.TestCase):
         self.assertEqual(status, 0)
 
     def test_every_registered_check_reports_a_described_control(self):
-        # Static: each real check names what its control shows; none is hard-coded to pass.
         source = (HERE / 'regressions.py').read_text()
         self.assertNotIn("'control_passed': True", source)
         self.assertEqual(source.count("'what':"), len(regressions.CHECKS))

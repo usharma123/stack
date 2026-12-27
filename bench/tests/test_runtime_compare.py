@@ -31,15 +31,6 @@ OK = '{"ok":true,"duration_ms":1,"data":{}}'
 INSTALLED = ('{"ok":true,"duration_ms":2,"data":{"steps":[{"step":"compile","status":"ok"},{"step":"install","status":"ok",'
              '"detail":{"installed":[],"cached":[],"postgres_template":{"db":{"status":"warmed"}}}}]}}')
 
-# Stands in for Stack, steered by FAKE_* variables (the harness's isolated environment keeps
-# them):
-# - FAKE_LOG: one line per call: `stack`, -C, the Git top level of -C, HTTPS_PROXY, arguments.
-# - install, up, run and exec --install fetch from STACK_TEST_ARTIFACT_ORIGIN once per store
-#   (FAKE_ALWAYS_FETCH: every time; FAKE_NO_FETCH: never, as a release build).
-# - FAKE_FAIL_ARGS: calls whose arguments contain it fail (only the FAKE_FAIL_NTH-th if set,
-#   after FAKE_FAIL_SLEEP seconds); FAKE_FAIL_COUNTING: exec fails in the counting pass.
-# - exec and run start `sh` through PATH from `/`.
-# - FAKE_UP_BLOCK: up starts a service (its PID in that file) and never returns; down stops it.
 FAKE_STACK = f"""#!/bin/sh
 [ "$1" = "--version" ] && {{ echo 'stack 0.0.0-fake'; exit 0; }}
 dir=$3; shift 3; cmd=$1
@@ -71,8 +62,6 @@ case "$cmd" in
 esac
 """
 
-# Stands in for the existing arm's program, on PATH under its name: logs like the fake Stack
-# (`existing`, its working directory, ...), runs `x -- ARGV` as ARGV and succeeds otherwise.
 FAKE_TOOL = """#!/bin/sh
 if [ -n "$FAKE_LOG" ] && [ "$1" != --version ]; then
   top=$(git rev-parse --show-toplevel 2>/dev/null || echo none)
@@ -199,8 +188,6 @@ class Artifacts(unittest.TestCase):
 
 class Ledger(unittest.TestCase):
     def test_starting_and_reference_apps_listen_without_reverse_dns(self):
-        # Each app has to stand alone in a trial checkout. Stop at the real listening socket
-        # without installing clients or opening any database connections.
         for tree in ('fixtures', 'oracles'):
             with (self.subTest(tree=tree), mock.patch.dict(os.environ, PORT='0', REDIS_URL='redis://127.0.0.1'),
                   mock.patch.dict(sys.modules, redis=mock.Mock(), psycopg=mock.Mock()),
@@ -231,7 +218,7 @@ class Shims(unittest.TestCase):
             self.assertEqual(rc.read_process_log(log.read_text())['count'], 2)
 
     def test_two_shims_joined_by_exec_are_one_process(self):
-        """Review finding 3: `outer` execs `inner`, both shimmed; the log has one PID twice."""
+        """`outer` execs `inner`, both shimmed; the log has one PID twice."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             real = tmp / 'real'
@@ -252,7 +239,7 @@ class Shims(unittest.TestCase):
 
 class Cleanup(unittest.TestCase):
     def test_removal_never_follows_a_directory_symlink(self):
-        """Review finding 5: a link inside the work root to a directory outside it."""
+        """A link inside the work root to a directory outside it."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             outside = tmp / 'outside'
@@ -307,7 +294,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertEqual(report['results']['services-only']['existing'], {'status': 'skipped', 'reason': 'not selected (--arm)'})
 
     def test_each_phase_is_its_own_git_repository_and_arm_order_alternates(self):
-        """Review finding 1: a compile must never reach an outer checkout, and no arm always goes first."""
+        """A compile must never reach an outer checkout, and no arm always goes first."""
         code, report = self.main('--network', '--scenario', 'bench-slug', '--repeat', '2', with_tool=True)
         self.assertEqual(code, 0)
         calls = self.calls()
@@ -315,8 +302,6 @@ class EndToEndWithAFake(FakeRun):
         for call in calls:
             self.assertEqual(os.path.realpath(call['top']), os.path.realpath(call['dir']), call)
         self.assertEqual(report['order']['bench-slug'], [['stack', 'existing'], ['existing', 'stack']])
-        # Iteration 1 runs stack then existing, iteration 2 existing then stack: the existing
-        # arm's two passes sit between two Stack passes of the same length.
         blocks = []
         for call in calls:
             if blocks and blocks[-1][0] == call['arm']:
@@ -347,7 +332,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertEqual(report['results']['bench-slug']['stack']['status'], 'ran')
 
     def test_warm_steps_follow_a_priming_run(self):
-        """Review finding 2: warm is established, not asserted."""
+        """Warm is established, not asserted."""
         code, report = self.main('--scenario', 'services-only', '--arm', 'stack')
         self.assertEqual(code, 0)
         iteration = report['results']['services-only']['stack']['iterations'][0]
@@ -360,7 +345,7 @@ class EndToEndWithAFake(FakeRun):
             self.assertEqual((prime['kind'], prime['args']), ('prime', step['args']), step['step'])
 
     def test_a_warm_sample_that_downloads_is_invalid(self):
-        """Review finding 2: every timed sample records the loopback requests it caused."""
+        """Every timed sample records the loopback requests it caused."""
         code, report = self.main('--scenario', 'artifact-small', '--large-files', '1', env={'FAKE_ALWAYS_FETCH': '1'})
         self.assertEqual(code, 1)
         steps = report['results']['artifact-small']['stack']['iterations'][0]['steps']
@@ -371,7 +356,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertEqual(rows[('install', 'cold')]['failures'], 0, 'a cold sample may download')
 
     def test_counting_runs_after_all_timing_and_a_relative_out_still_logs(self):
-        """Review finding 3: a relative --out made the shims relative, so a child in `/` logged nothing."""
+        """With a relative --out, a child in `/` still logs."""
         with contextlib.chdir(self.tmp), mock.patch.dict(os.environ, {'FAKE_LOG': str(self.log)}):
             code = quiet_main(['--stack', str(self.fake), '--out', 'relative-out', '--scenario', 'services-only',
                                '--scenario', 'artifact-small', '--count-processes'])
@@ -388,7 +373,6 @@ class EndToEndWithAFake(FakeRun):
             self.assertGreaterEqual(self.rows(report, scenario, 'stack')[('exec', 'warm')]['processes'], 1, scenario)
 
     def test_a_missing_service_pin_rejects_only_that_scenario(self):
-        # The fake accepts compile without writing a lock.
         code, report = self.main('--network', '--scenario', 'bench-ledger', '--scenario', 'services-only',
                                  '--arm', 'stack', '--repeat', '2', '--count-processes')
         self.assertEqual(code, 1)
@@ -401,7 +385,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertTrue(rows and all(r['ok'] and r['samples'] == 2 for r in rows))
 
     def test_failed_samples_feed_no_aggregate(self):
-        """Review finding 4: the second `env` call (iteration 1's timed sample) fails after 1 s."""
+        """The second `env` call (iteration 1's timed sample) fails after 1 s."""
         code, report = self.main('--scenario', 'services-only', '--arm', 'stack', '--repeat', '2',
                                  env={'FAKE_FAIL_ARGS': 'env', 'FAKE_FAIL_NTH': '2', 'FAKE_FAIL_SLEEP': '1',
                                       'FAKE_FAIL_COUNT': str(self.tmp / 'count')})
@@ -411,7 +395,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertLess(row['wall_ms'], 500)
 
     def test_a_failed_setup_command_fails_the_run(self):
-        """Review finding 4: the sixth compile is phase B's untimed setup compile."""
+        """The sixth compile is phase B's untimed setup compile."""
         code, report = self.main('--scenario', 'services-only', '--arm', 'stack',
                                  env={'FAKE_FAIL_ARGS': 'compile', 'FAKE_FAIL_NTH': '6', 'FAKE_FAIL_COUNT': str(self.tmp / 'count')})
         self.assertEqual(code, 1)
@@ -427,7 +411,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertIsNone(rows[('exec', 'warm')]['processes'])
 
     def test_a_binary_that_ignores_the_redirect_skips_the_artifact_scenarios(self):
-        """Review finding 6: a release build would try the fixture's own URL."""
+        """A release build would try the fixture's own URL."""
         code, report = self.main('--scenario', 'services-only', '--scenario', 'artifact-small', env={'FAKE_NO_FETCH': '1'})
         self.assertEqual(code, 0)
         self.assertFalse(report['redirect_probe']['honoured'])
@@ -440,7 +424,7 @@ class EndToEndWithAFake(FakeRun):
         self.assertTrue(proxies.pop().startswith('http://127.0.0.1:'), 'offline runs route every proxy variable to loopback')
 
     def test_postgres_template_is_read_from_the_install_detail(self):
-        """Review finding 7: Stack reports it at install.detail.postgres_template."""
+        """Stack reports it at install.detail.postgres_template."""
         code, report = self.main('--scenario', 'services-only', '--arm', 'stack')
         self.assertEqual(code, 0)
         seen = report['suspects']['postgres_template']['by scenario']['services-only']
@@ -448,7 +432,7 @@ class EndToEndWithAFake(FakeRun):
 
 
 class Signals(FakeRun):
-    """Review finding 5: an interrupt during `up` stops the service before removing its root."""
+    """An interrupt during `up` stops the service before removing its root."""
 
     def interrupt_during_up(self, sig):
         pidfile = self.tmp / 'service.pid'
@@ -467,7 +451,6 @@ class Signals(FakeRun):
             harness.send_signal(sig)
             harness.wait(timeout=60)
             time.sleep(0.2)
-            # A stopped service nothing has reaped yet is still in the process table, as `Z`.
             state = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
             self.assertTrue(not state or state.startswith('Z'), f'the service still runs (state {state})')
             self.assertFalse((self.tmp / 'out' / 'work').exists(), 'the roots are removed')

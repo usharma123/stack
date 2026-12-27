@@ -26,7 +26,6 @@ run = "true"
 run = "pwd"
 services = []
 """
-# Tool name, CLI argv and MCP arguments. No service has to start for any of them.
 CASES = {
     'compile': (['compile', '--locked'], {'locked': True}),
     'inspect': (['inspect'], {}),
@@ -119,7 +118,6 @@ def validate(lines, transport, tool, expected):
     for (root, ports), reply in zip(expected.items(), replies):
         if not reply['ok'] or not reply['passed'] or reply['command'] != tool:
             raise RuntimeError(f'{tool} failed in {root}: {reply}')
-        # Older CLI baselines omit project. MCP has always returned it.
         if (transport == 'mcp' or 'project' in reply) and reply.get('project') != str(root):
             raise RuntimeError(f'{transport} returned a different project for {root}')
         data = reply['data']

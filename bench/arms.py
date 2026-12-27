@@ -22,8 +22,6 @@ HERE = Path(__file__).resolve().parent
 TASKS = {task['id']: task for task in json.loads((HERE / 'tasks.json').read_text(encoding='utf-8'))['tasks']}
 ARMS = ('stack', 'existing')
 
-# Stack's pins. The postgres and redis presets run the releases Stack publishes in
-# usharma123/stack-binaries: PostgreSQL 17.12 and, for redis, Valkey 8.1.12.
 PINS = {'python': '3.13.16', 'uv': '0.12.23', 'node': '22.23.3', 'postgres': '17.12', 'redis': '8.1.12'}
 
 PROJECTS = {
@@ -35,11 +33,8 @@ PROJECTS = {
     'slug': {'tools': ['node'], 'services': [], 'app': None, 'smoke': ['node', 'smoke.mjs']},
 }
 
-# Files the grader always takes from the benchmark, never from a submission.
 PROTECTED = {'stack.toml', 'stack.lock', 'seed.py', 'smoke.py', 'smoke.mjs', 'products.json', 'README.md',
              '.gitignore'} | existing_arm.PROTECTED
-# Grader-only data copied into each grading workspace, by declared name. Nothing else under
-# `hidden/` is copied: an interpreter cache or editor file there is not benchmark data.
 HIDDEN_ROOT = HERE / 'hidden'
 HIDDEN = {'ledger': ['seed.py'], 'catalog': ['products.json'], 'slug': []}
 RUNTIME_DIRS = {'.git', '.stack', '.dev', '.venv', '.config', 'node_modules', '__pycache__'}
@@ -70,8 +65,7 @@ def isolated_env(root, cache=None, locale=None, bin_dir=None):
 
     `cache` shares only download and install stores between trials (a warm cache): Stack's
     machine-wide tool store (`$STACK_DATA_DIR`), uv's cache and the existing arm's stores.
-    Inherited locale, PostgreSQL client settings and service URLs are dropped so both
-    arms see exactly the locale the plan names.
+    Inherited locale, PostgreSQL client settings and service URLs are dropped.
     """
     dropped = ('STACK_', 'XDG_', 'UV_', 'FNOX_', 'npm_config_', 'NPM_CONFIG_',
                'PG', 'LC_', 'VIRTUAL_ENV', 'CONDA_', 'PYTHON', 'GIT_') + existing_arm.ENV_PREFIXES
@@ -94,7 +88,6 @@ def isolated_env(root, cache=None, locale=None, bin_dir=None):
 
 
 def preset_toml(name):
-    # The redis preset takes a protocol major. Check the actual Valkey release in the lock.
     version = '8' if name == 'redis' else PINS[name]
     return f'[services.{name}]\npreset = "{name}"\nversion = "{version}"\n'
 
@@ -192,8 +185,6 @@ def prepare(task_id, arm, root, binary, env):
         for attempt in range(3):
             compiled = run_quiet([str(binary), '--json', '-C', str(workspace), 'compile'], workspace, env)
             attempts.append({'exit_code': compiled.returncode, 'stdout': compiled.stdout[-2000:], 'stderr': compiled.stderr[-2000:]})
-            # Preparation is harness work: network blips while Stack resolves and locks the
-            # pins are retried, and every attempt is kept as evidence.
             if compiled.returncode == 0:
                 break
             time.sleep(5 * (attempt + 1))
@@ -288,8 +279,6 @@ def overlay(source, workspace, full_tree=False):
         target = workspace / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / relative, target)
-        # Retained submission snapshots are read-only. The fresh runtime owns a writable
-        # copy, including data files the app updates; executable bits are preserved.
         target.chmod(target.stat().st_mode | 0o200)
         copied[relative] = digest(target)
     if full_tree:
@@ -312,8 +301,6 @@ def copy_hidden(project, workspace):
     return copied
 
 
-# ---- harness-driven steps (validation and grading) ----
-
 def commands(arm, project, binary, verifier_argv=None):
     spec = PROJECTS[project]
     if arm == 'stack':
@@ -335,8 +322,6 @@ def verifier_argv(task_id, workspace):
         return ['uv', 'run', '--frozen', 'python', str(HERE / 'verify.py'), task_id, str(workspace)]
     return [sys.executable, str(HERE / 'verify.py'), task_id, str(workspace)]
 
-
-# ---- ownership and cleanup ----
 
 def alive(pid):
     out = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True).stdout.strip()
@@ -467,9 +452,8 @@ def owns(root, pid, command=None):
 def owned_processes(root):
     """Live processes whose command line, working directory or an open file is under `root`.
 
-    The runtime root is unique per trial, so this finds owned processes even when a start
-    failed before anything was recorded. A process that detached with none of these under
-    the root would be missed; the result is therefore 'none observed', not proof of none.
+    A process that detached with none of these under the root would be missed; the result is
+    therefore 'none observed', not proof of none.
     """
     roots = _roots(root)
     rows = process_table()
@@ -530,8 +514,7 @@ def residue(arm, workspace, root, seen):
 def left_services(residue):
     """Whether anything is still running: a recorded PID or port, or any owned process.
 
-    Stack's supervisor exits with the checkout's `stack down`, so a supervisor still running
-    counts like any other leftover.
+    A supervisor still running counts like any other leftover.
     """
     return bool(residue.get('pids') or residue.get('ports') or residue.get('owned_processes'))
 

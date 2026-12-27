@@ -6,8 +6,6 @@ import sys
 
 class HTTPServer(http.server.HTTPServer):
     def server_bind(self):
-        # HTTPServer looks up our own address before listen(), which can take 35 s on CI.
-        # TCPServer records the actual address, including the port chosen for port zero.
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address
 

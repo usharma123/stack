@@ -19,9 +19,7 @@ from existing import arm as existing_arm  # noqa: E402
 import regressions  # noqa: E402
 import run as bench  # noqa: E402
 
-# The shared harness: none of it may name the existing arm's program or its files.
 SHARED = ['arms.py', 'run.py', 'regressions.py', 'runtime_compare.py', 'verify.py', 'selftest_agent.py']
-# A labelling line of the shape `existing/dev.py` starts with.
 MARKER = existing_arm.MARKER + b' baseline comparison only'
 
 
@@ -214,7 +212,7 @@ class DiskUsageTest(unittest.TestCase):
 
             with mock.patch.object(regressions, 'invoke') as invoke:
                 result = regressions.removed_checkout_reclaim(Runtime())
-            invoke.assert_not_called()  # Stack's supervisor exits with `down`: nothing else to stop
+            invoke.assert_not_called()
             self.assertGreater(result['observed']['service_data_kb_kept'], 0)
 
 

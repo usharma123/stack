@@ -51,7 +51,6 @@ class FailureGateTests(unittest.TestCase):
             if script == 'compose-benchmark.py' and label and (label.startswith('get-') or label == 'B-survives'):
                 stdout = (command[4] + '\n').encode()
             if script == 'pixi-benchmark.py' and label == 'stop-A' and shell_failure:
-                # Execute the actual inner shutdown shell with offline service stubs.
                 inner = shlex.split(command[-1])[-1]
                 stubs = f'pg_ctl() {{ return {int(shell_failure == "postgres")}; }}; redis-cli() {{ return {int(shell_failure == "redis")}; }}; '
                 result = real_run(['bash', '-c', stubs + inner], capture_output=True)

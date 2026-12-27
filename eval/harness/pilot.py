@@ -43,8 +43,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bench"))
 from arms import alive, owned_processes, process_identity, signal_if_same  # noqa: E402
 
-# The measured task, run under `stack exec --require-all`. Its nested `stack run seed` verifies
-# every service again under its own grant. `{stack}` is the binary under test.
 TASK = "set -e; uv sync -q; uv run pytest -q; {stack} run seed; acme"
 
 
@@ -98,7 +96,6 @@ class Run:
         return code, out, ms
 
     def stack_json(self, ctx, step, args, cwd, timeout=900):
-        # Global flag first: anything after `--` belongs to the command being run.
         code, out, ms = self.sh(ctx, step, [self.stack, "--json", *args], cwd, timeout)
         try:
             return code, json.loads(out), ms
@@ -110,7 +107,7 @@ def metadata(run):
     def cmd(*a, cwd=None):
         try:
             return subprocess.run(a, capture_output=True, text=True, cwd=cwd, env=run.env, timeout=60).stdout.strip()
-        except Exception as e:  # recorded, never fatal
+        except Exception as e:
             return f"unavailable: {e}"
     return {
         "run_id": run.id,
@@ -173,12 +170,10 @@ def worker(run, ctx, app, failure, runner):
     if code or not up.get("ok"):
         result["notes"].append(f"up failed: {up.get('error', {}).get('code')}")
         return Trial(ctx, app, runner, result)
-    # The record every release writes; `up` reports only part of it.
     session = json.loads((pathlib.Path(app) / ".stack/session.json").read_text())
     pids = {s["pid"] for s in session["services"].values() if s.get("pid")}
     code, _, result["task_ms"] = run.sh(ctx, "task", [run.stack, "exec", "--require-all", "--", "bash", "-c", task_command(run.stack)], app)
     result["task_ok"] = code == 0
-    # Which instances did the app's own settings reach?
     expect = {name: s.get("data_dir") for name, s in session["services"].items()}
     probes = {
         "postgres": 'psql "$DATABASE_URL" -Atc "show data_directory"',
@@ -201,7 +196,6 @@ def worker(run, ctx, app, failure, runner):
             result["exec_failures"] += 1
 
     if failure == "service_kill":
-        # A service dies under the project: commands must refuse, never fall through.
         if kill_postgres(run.work, session["services"]["postgres"]):
             time.sleep(0.5)
             code, refused, _ = run.stack_json(ctx, "after-service-kill", ["exec", "--require-all", "--", "true"], app)
@@ -228,7 +222,7 @@ def stop_runner(runner):
 
 
 def reclaim_runners(run, phase, rnd, victims):
-    """One gc covers the whole shared state. No up can race it to a dead runner."""
+    """One gc covers the whole shared state."""
     for trial in victims:
         stop_runner(trial.runner)
     ctx = {"phase": phase, "round": rnd, "project": "all"}
@@ -259,8 +253,6 @@ def run_round(run, phase, rnd, apps, plan):
             owners.callback(stop_runner, runner)
             jobs.append(pool.submit(worker, run, ctx, app, plan.get((rnd, i)), runner))
 
-        # An up (including recovery) can collect expired sessions. Finish them
-        # all before killing any owner, keeping the other checkouts live for gc.
         trials = [job.result() for job in jobs]
         started = [t for t in trials if t.pids is not None]
         victims = [t for t in started if t.result["failure"] == "runner_death"]
@@ -361,8 +353,6 @@ def main():
                 started = time.monotonic()
                 round_results = run_round(run, phase, rnd, apps, plan)
                 wall = round((time.monotonic() - started) * 1000, 1)
-                # Scan the whole isolated run once all workers have stopped. This also
-                # catches processes from a failed start with no readable session record.
                 remaining = [p["pid"] for p in owned_processes(run.work)]
                 if remaining:
                     leftovers.append(dict(phase=phase, round=rnd, pids=remaining))

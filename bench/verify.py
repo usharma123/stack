@@ -43,7 +43,7 @@ def request(base, method='GET', data=None, path=''):
 def check(name, function):
     try:
         CHECKS[name] = function() is True
-    except Exception as error:  # A crash fails only this check; the rest still run.
+    except Exception as error:
         CHECKS[name] = False
         CHECKS.setdefault('_errors', {})[name] = f'{type(error).__name__}: {error}'
 
@@ -79,7 +79,6 @@ def ledger(workspace):
         return state['row'] == ('Acme', 1729, note)
 
     def idempotent():
-        # Output captured: submitted code must not write to the grader's own stdout.
         subprocess.run([sys.executable, str(workspace / 'migrate.py')], cwd=workspace, check=True, timeout=30,
                        stdin=subprocess.DEVNULL, capture_output=True)
         with psycopg.connect(database) as connection:
@@ -99,8 +98,6 @@ def ledger(workspace):
                 pass
         return values
 
-    # A second read must agree, and some cache entry must hold the updated invoice. The
-    # prompt names no key, so the starter's `invoice:1` is not required.
     check('cache_after_write', lambda: request(api, path='/invoices/1')[1] == updated and updated in cached())
     check('database_after_write', database_row)
     check('other_invoice_untouched', lambda: request(api, path='/invoices/7')[1] == other)
@@ -136,11 +133,6 @@ def catalog(workspace):
 SLUG_CASES = [('  Crème & BRÛLÉE! ', 'creme-brulee'), ('a---b', 'a-b'), ('A\t B\nC', 'a-b-c'), ('!!', ''), ('', ''),
               ('version 42', 'version-42'), ('Ünïcödé -- Test', 'unicode-test'), ('hello world', 'hello-world')]
 
-# Runs in a Node process that also loads the submission, so it only reports what slug()
-# returned; this file decides every check. The request is read from stdin before the
-# submission loads, and the one result line carries its random nonce. Results are built by
-# string concatenation of primitives with functions captured before the import, so prototype
-# or global tampering cannot reshape them.
 SLUG_HARNESS = r"""
 import fs from 'node:fs';
 const writeSync = fs.writeSync, readFileSync = fs.readFileSync, stringify = JSON.stringify, parse = JSON.parse;

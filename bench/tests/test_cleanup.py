@@ -59,7 +59,6 @@ class SignalTest(unittest.TestCase):
         return sent, result, owns
 
     def test_reused_pid_gets_no_escalation(self):
-        # Same process at SIGTERM; by the SIGKILL check the PID belongs to another program.
         sent, result, owns = self.run_reclaim([dict(ORIGINAL), dict(ORIGINAL, **REUSED)])
         self.assertEqual(sent, [(12345, signal.SIGTERM)])
         self.assertEqual(result, {'terminated': [12345], 'killed': [], 'not_signalled': []})
@@ -67,7 +66,7 @@ class SignalTest(unittest.TestCase):
     def test_identity_is_rechecked_before_every_signal(self):
         sent, result, owns = self.run_reclaim([dict(ORIGINAL)] * 3)
         self.assertEqual(sent, [(12345, signal.SIGTERM), (12345, signal.SIGKILL)])
-        self.assertEqual(owns.call_count, 2)  # ownership asked again right before each signal
+        self.assertEqual(owns.call_count, 2)
 
     def test_reused_before_first_signal_gets_nothing(self):
         sent, result, _ = self.run_reclaim([dict(ORIGINAL, **REUSED)])
@@ -122,12 +121,12 @@ class ReclaimProcessTest(unittest.TestCase):
             time.sleep(0.5)
             owned = arms.owned_processes(root)
             self.assertEqual([process['pid'] for process in owned], [stubborn.pid])
-            stale = dict(owned[0], pid=sentinel.pid)  # a record whose PID now names someone else
+            stale = dict(owned[0], pid=sentinel.pid)
             with mock.patch.object(arms, 'RECLAIM_GRACE_SECONDS', 1):
                 result = arms.reclaim(owned + [stale], root)
             stubborn.wait(timeout=5)
             self.assertEqual(result['terminated'], [stubborn.pid])
-            self.assertEqual(result['killed'], [stubborn.pid])  # it ignored SIGTERM
+            self.assertEqual(result['killed'], [stubborn.pid])
             self.assertEqual(result['not_signalled'], [sentinel.pid])
             self.assertIsNone(sentinel.poll())
         finally:
@@ -139,10 +138,6 @@ class ReclaimProcessTest(unittest.TestCase):
             shutil.rmtree(elsewhere)
 
 
-# The leader exits on SIGTERM; its child ignores SIGTERM and, optionally, leaves the group.
-# 'exec-on-term' replaces itself with /bin/sleep when sent SIGTERM (review round 2, B);
-# 'escape-on-term' also leaves the session first, after its leader has gone, so the tree
-# can no longer vouch for it.
 CHILD = """import os, pathlib, signal, sys, time
 def replace(*_):
     if sys.argv[1] == 'escape-on-term':
@@ -259,8 +254,6 @@ class StopTreeTest(unittest.TestCase):
         self.assertTrue(any(entry['pid'] == self.child() for entry in record['stopped']['exec_transitions']))
 
     def test_an_exec_the_tree_cannot_vouch_for_is_unresolved_not_signalled(self):
-        # The child leaves the session and execs after its leader exits: the PID keeps its start
-        # time but nothing ties it to the command any more. It is reported, never signalled.
         record = self.run_leader('escape-on-term', 1.5)
         child = self.child()
         self.assertTrue(arms.alive(child), 'an unverifiable process was signalled')
@@ -270,7 +263,6 @@ class StopTreeTest(unittest.TestCase):
         self.assertIsNone(self.sentinel.poll(), 'an unrelated process was signalled')
 
     def test_a_reaped_leaders_reused_group_is_left_alone(self):
-        # A finished command whose PID now leads someone else's group: nothing is signalled.
         finished = SimpleNamespace(pid=self.sentinel.pid, returncode=0, poll=lambda: 0, wait=lambda timeout=None: 0)
         self.assertEqual(bench.command_tree(finished, {}), {})
         log = bench.stop_tree(finished)

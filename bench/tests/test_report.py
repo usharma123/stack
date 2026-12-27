@@ -195,8 +195,6 @@ class ReportTest(unittest.TestCase):
     def row(self, index=0):
         return self.report()['rows'][index]
 
-    # ---- denominators and the basic path ----
-
     def test_missing_trials_stay_in_denominator(self):
         report = self.report()
         self.assertFalse(report['complete'])
@@ -228,17 +226,13 @@ class ReportTest(unittest.TestCase):
         self.assertFalse(row['autonomous'])
 
     def test_a_supervisor_left_at_agent_exit_is_left_running(self):
-        # Stack's supervisor exits with the checkout's `down`; one still running is a leftover.
         supervisor = {'pid': 9, 'command': '/x/stack __supervise /x/state', 'reason': 'open_file'}
         self.review(self.sealed(left={'pids': [], 'ports': [], 'owned_processes': [supervisor]}))
         self.assertTrue(self.row()['left_running'])
         self.assertFalse(self.row()['autonomous'])
         self.assertNotIn('supervisor_left', self.row())
 
-    # ---- finding 3: cleanup and global state come from their own records ----
-
     def test_review_counterexample_contradictory_summary_is_invalid(self):
-        # The review's probe edited only summary.json: failed cleanups, changed globals.
         records = self.sealed()
         self.review(records)
         records.edit_summary(agent_cleanup={'ok': False, 'left': {'pids': [888]}}, grade={'cleanup': {'ok': False}},
@@ -404,7 +398,6 @@ class ReportTest(unittest.TestCase):
                              ['exit_code', 'timed_out', 'elapsed_ns', 'launch_error', 'receipt']})
         self.review(records)
         self.assertEqual((self.row()['status'], self.row()['problems']), ('timed_out', []))
-        # An observation-only task-loop timeout or nonzero down is still a product observation.
         records = self.sealed(1)
         for stem in ['grade-smoke_task_loop', 'agent-cleanup-down']:
             command = json.loads((records.out / (stem + '.json')).read_text())
@@ -516,8 +509,6 @@ class ReportTest(unittest.TestCase):
         self.review(records)
         self.assertEqual(self.row()['status'], 'invalid')
 
-    # ---- finding 4: a submission that cannot start is a scored failure ----
-
     def test_failed_start_with_passing_control_is_a_scored_failure(self):
         self.catalog_plan()
         for index in range(2):
@@ -527,7 +518,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((row['status'], row['outcome'], row['problems']), ('failed', 'startup_failed', []))
         self.assertFalse(row['verified_task'])
         self.assertEqual(report['counts'][row['arm']]['startup_failed'], 1)
-        self.assertEqual(len(report['pairs']), 1)  # the pair stays in the paired results
+        self.assertEqual(len(report['pairs']), 1)
         self.assertTrue(report['complete'])
 
     def test_failed_start_whose_control_also_fails_is_infrastructure(self):
@@ -545,8 +536,6 @@ class ReportTest(unittest.TestCase):
         row = self.row()
         self.assertEqual(row['status'], 'invalid')
         self.assertTrue(any(problem.startswith('grading ended setup_failed') for problem in row['problems']))
-
-    # ---- finding 7 and the grader receipts ----
 
     def test_failing_smoke_test_fails_the_task(self):
         self.review(self.sealed(smoke_exit=1))
@@ -726,10 +715,7 @@ class ReportTest(unittest.TestCase):
         records.replace_record(name, dict(command, started_unix_ns=0, elapsed_ns=2**63-1))
         self.assertEqual(self.row()['status'], 'invalid')
 
-    # ---- finding 9: timing and usage provenance ----
-
     def test_malformed_or_inconsistent_agent_timing_is_invalid(self):
-        # The review's probe: agent_seconds -1. Also a run longer than the trial, and mistyped fields.
         for change in [{'elapsed_ns': -10**9}, {'elapsed_ns': 10**15}, {'elapsed_ns': 1.5e9}, {'timed_out': 'no'},
                        {'exit_code': True}]:
             with self.subTest(change):
@@ -841,7 +827,7 @@ class ReportTest(unittest.TestCase):
         grade = json.loads((records.out / 'grade.json').read_text())
         grade.update(failed_step='setup', failed_receipt='grade-setup-attempt-3', seconds={'setup': 6.0})
         records.replace_record('grade.json', grade, 'grade')
-        self.assertEqual(self.row()['status'], 'invalid')  # infrastructure still stays invalid
+        self.assertEqual(self.row()['status'], 'invalid')
         self.assertEqual(self.row()['startup_seconds'], {'setup': 6.0, 'up': None})
         self.assertFalse(any(' missing' in p for p in self.row()['problems']))
 
@@ -895,8 +881,6 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(self.row()['status'], 'review_invalid')
                 self.assertFalse(self.row()['autonomous'])
 
-    # ---- finding 5: the invocation is the planned one ----
-
     def test_an_invocation_other_than_the_planned_one_is_invalid(self):
         records = self.records()
         records.agent['argv'] = records.agent['argv'] + ['--reasoning-effort', 'low']
@@ -911,7 +895,7 @@ class ReportTest(unittest.TestCase):
                                               agent_command=json.dumps(command)))
         records = self.sealed()
         self.assertIn('high', records.agent['argv'])
-        self.review(records)  # observed_options left null, as the template leaves it
+        self.review(records)
         self.assertEqual(self.row()['status'], 'review_invalid')
         self.review(records, observed_options={'reasoningEffort': 'low'})
         self.assertEqual(self.row()['status'], 'review_invalid')
