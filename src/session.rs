@@ -1594,8 +1594,8 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
             let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
             for c in port_conflicts(&report, &statuses, &names) {
                 match token.as_deref().and_then(|t| stray(&c.service, c.port, t, &exempt)) {
-                    Some(s) => mine.push(s),
-                    None => conflicts.push(c),
+                    Some(s) if !recorded(&state, &s) => mine.push(s),
+                    _ => conflicts.push(c),
                 }
             }
             if mine.iter().all(|s| seen.iter().any(|t| t.chain[0].same(&s.chain[0]))) {
@@ -4293,6 +4293,15 @@ fn settled_state(dir: &Path, unsupervised: &mut Option<crate::state::FileLock>, 
         }
         sleep(crate::process::bounded(Duration::from_millis(20)));
     }
+}
+
+/// Whether `stray` listens in, or below, a process or process group of a running service that
+/// `state` records.
+fn recorded(state: &supervisor::State, stray: &Stray) -> bool {
+    let services: Vec<u32> = state.services.values().filter_map(|i| Some(i.live()?.pid)).collect();
+    std::iter::successors(Some(stray.chain[0].clone()), |p| crate::procinfo::process(p.parent))
+        .take_while(|p| p.pid > 1)
+        .any(|p| services.contains(&p.pid) || services.contains(&p.group))
 }
 
 /// Stop strays and `others` (more processes of this checkout, observed): see

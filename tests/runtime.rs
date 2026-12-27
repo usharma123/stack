@@ -5377,6 +5377,33 @@ fn up_starts_nothing_before_the_setups_when_the_supervisor_it_waits_for_dies() {
 }
 
 #[test]
+fn a_recorded_service_on_another_services_port_is_a_conflict_and_never_stopped() {
+    let both = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time
+open("db-pid","w").write(str(os.getpid()))
+def listen(port):
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen(); return s
+own=listen(int(os.environ["PORT"]))
+while not os.path.exists("take"): time.sleep(0.01)
+other=listen(int(open("take").read()))
+time.sleep(600)'"#;
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n[services.db]\nrun='''{both}'''\n"));
+    let app = fixture.dir.path().join("app");
+    let port = assigned_port(&fixture, "web");
+    fixture.ok(&["up"]);
+    let db: u32 = fs::read_to_string(app.join("db-pid")).unwrap().parse().unwrap();
+    unsafe { libc::kill(service_pid(&fixture) as i32, libc::SIGKILL) };
+    wait_until("web's port closes", || !accepts(port), String::new);
+    fs::write(app.join("take.new"), port.to_string()).unwrap();
+    fs::rename(app.join("take.new"), app.join("take")).unwrap();
+    wait_until("db listens on web's port", || accepts(port), String::new);
+    let up = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+    assert!(pid_alive(db), "a recorded service was stopped: {up}");
+    assert_eq!(up["error"]["code"], "port_conflict", "{up}");
+    assert_eq!(up["error"]["details"][0]["holder"]["pid"], db, "{up}");
+    fixture.ok(&["down"]);
+}
+
+#[test]
 fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_after_the_old_stops() {
     let fixture = Fixture::with_bundle(WEB);
     let old = assigned_port(&fixture, "web");
