@@ -154,7 +154,7 @@ pub struct Session {
 
 /// The supervisor that runs a session's services: Stack's own (`supervisor: "stack"`, its
 /// directory in `state_dir`). A session Stack 0.1.23 or earlier started names the binary of a
-/// supervisor Stack no longer runs; it is still read, and refused (see [`retired_supervisor`]).
+/// supervisor Stack no longer runs; it is still read, and refused (see [`require_current`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRecord {
     /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
@@ -179,30 +179,26 @@ impl ProviderRecord {
     }
 }
 
-/// The session's services run under the retired supervisor, started by Stack 0.1.23 or earlier.
-fn legacy_provider(session: Option<&Session>) -> Option<&ProviderRecord> {
-    session.and_then(|s| s.provider.as_ref()).filter(|p| p.legacy().is_some())
-}
-
-/// The refusal for a session Stack 0.1.23 or earlier started under a supervisor this Stack no
-/// longer runs. The details name each recorded process, and the hint the records to remove once
-/// they are stopped.
-pub(crate) fn retired_supervisor(ctx: &Ctx, session: &Session) -> StackError {
-    retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)
-}
-
-/// [`retired_supervisor`] when this checkout's session (one that can be read) is one an older
-/// Stack started under its retired supervisor: for a command that reads the lock before it
-/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
-pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
-    let _guard = project_lock(&ctx.state, &ctx.root)?;
-    match load(ctx) {
-        Ok(Some(session)) if legacy_provider(Some(&session)).is_some() => Err(retired_supervisor(ctx, &session)),
-        _ => Ok(()),
+/// Refuse a session Stack 0.1.23 or earlier started, whose services run under a supervisor this
+/// Stack no longer runs. The details name each recorded process, and the hint the records to
+/// remove once they are stopped.
+fn require_current(ctx: &Ctx, session: Option<&Session>) -> Result<()> {
+    let legacy = |s: &&Session| s.provider.as_ref().is_some_and(|p| p.legacy().is_some());
+    match session.filter(legacy) {
+        Some(session) => Err(retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)),
+        None => Ok(()),
     }
 }
 
-/// [`retired_supervisor`] for the records at `records`.
+/// [`require_current`] of this checkout's session (one that can be read), which an older
+/// Stack may have started under its retired supervisor: for a command that reads the lock before it
+/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
+pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    require_current(ctx, load(ctx).ok().flatten().as_ref())
+}
+
+/// The refusal of [`require_current`], naming the records at `records`.
 pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> StackError {
     let processes: Vec<Value> = session
         .services
@@ -1491,9 +1487,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     if let Some(session) = previous.as_ref().filter(|s| has_active_executions(s)) {
         return Err(steps.fail("session", busy(session, "up"), false));
     }
-    if let Some(session) = previous.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(steps.fail("session", retired_supervisor(ctx, session), false));
-    }
+    require_current(ctx, previous.as_ref()).map_err(|e| steps.clone().fail("session", e, false))?;
     recover_preparation(ctx, previous.as_ref()).map_err(|e| steps.clone().fail("recover_prepared", e, false))?;
     steps.begin("compile");
     let mut report = match ctx.compile_to_install() {
@@ -2884,9 +2878,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     if has_active_executions(&session) {
         return Err(busy(&session, "restart"));
     }
-    if legacy_provider(Some(&session)).is_some() {
-        return Err(retired_supervisor(ctx, &session));
-    }
+    require_current(ctx, Some(&session))?;
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
@@ -3051,9 +3043,7 @@ pub(crate) fn with_stopped_for(
             return Err(busy(s, "snapshot"));
         }
     }
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let mut report = ctx.compile_locked(true)?;
     if let Some((up, build)) = &startup {
         if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
@@ -3605,9 +3595,7 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         let started_ms = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms);
         (session, started_ms)
     };
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false)?;
     check_service(&report, service)?;
     let started_at = started_ms.map(|ms| ms / 1000);
@@ -3954,7 +3942,7 @@ fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
 
 /// Stop this checkout's services: everything Stack's supervisor runs for it (and the
 /// supervisor). A session an older Stack started under its retired supervisor is refused (see
-/// [`retired_supervisor`]).
+/// [`require_current`]).
 fn down_locked(ctx: &Ctx) -> Result<DownReport> {
     let session = load(ctx)?;
     down_stopping(ctx, session, None, &commands::Exempt::load(&ctx.state, Some(&ctx.root)))
@@ -3979,9 +3967,7 @@ struct RecordRecovery<'a> {
 fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRecovery>, exempt: &commands::Exempt) -> Result<DownReport> {
     let reservations: Vec<_> = ports::all(&ctx.state)?.into_iter().filter(|r| r.project == ctx.root).collect();
     let owns_services = !reservations.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let dir = supervisor_dir(ctx);
     let before = if owns_services { supervisor::daemons(&dir, &[]) } else { Vec::new() };
     let mut pids: Vec<(String, u32)> = before
@@ -4391,9 +4377,7 @@ fn init_states<'a>(ctx: &Ctx, report: &Report, checks: impl IntoIterator<Item = 
 fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
@@ -4720,8 +4704,8 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         scope = Some(parent);
         prepare.up = false;
     }
-    if let Some(legacy) = session.as_ref().filter(|s| prepare.up && legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, legacy));
+    if prepare.up {
+        require_current(ctx, session.as_ref())?;
     }
     let mut report = match target {
         Target::Command { .. } => ctx.compile_locked(true),
