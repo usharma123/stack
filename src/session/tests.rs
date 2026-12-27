@@ -530,6 +530,31 @@ fn a_setup_with_no_time_left_never_spawns() {
     assert!(!ctx.root.join("setup-ran").exists());
 }
 
+/// A supervisor that runs (this process) holds its lock. Only a record that is there, reads whole
+/// and answers the last request is returned; without a supervisor, the lock comes with it.
+#[test]
+fn what_runs_is_decided_on_a_record_that_was_read_never_on_a_failed_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let write = |applied: u64| fs::write(&path, json!({ "supervisor": supervisor::Proc::observe(std::process::id()), "applied": applied, "services": {} }).to_string()).unwrap();
+    fs::write(dir.path().join("spec.json"), json!({ "revision": 2, "services": {} }).to_string()).unwrap();
+    let running = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+    let mut free = None;
+    let mut settled = || settled_state(dir.path(), &mut free, Instant::now() + Duration::from_millis(100)).map(|state| state.applied).map_err(|e| e.code);
+    assert_eq!(settled(), Err("start_failed"), "no record");
+    write(1);
+    assert_eq!(settled(), Err("start_failed"), "a record of an earlier request");
+    write(2);
+    assert_eq!(settled(), Ok(2));
+    fs::write(&path, "{").unwrap();
+    assert_eq!(settled(), Err("state_invalid"), "a record that does not read");
+    drop(running);
+    assert_eq!(settled(), Err("state_invalid"), "a record that does not read, without a supervisor");
+    write(1);
+    assert_eq!(settled(), Ok(1));
+    assert!(free.is_some());
+}
+
 #[test]
 fn a_wave_first_seen_ready_after_the_deadline_cannot_release_its_dependents() {
     let dir = tempfile::tempdir().unwrap();

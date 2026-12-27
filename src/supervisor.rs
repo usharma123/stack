@@ -66,7 +66,7 @@ pub const HTTP_PROBE: &str = "__http-probe";
 /// How long a service may take to stop after its stop signal before its group is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a command waits for the supervisor to apply a change.
-const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a command waits for stopped services to be gone: past [`STOP_GRACE`], the kill.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 /// A `ready_cmd` (or a preset's readiness command) run longer than this has failed once.
@@ -638,8 +638,12 @@ fn stage_in(parent: &Path, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempF
 /// reported without its pid; one that runs while no supervisor does is `orphaned`. Only files
 /// are read, and each pid's start time.
 pub fn daemons(dir: &Path, configured: &[(String, u16)]) -> Vec<DaemonStatus> {
-    let state = state_lossy(dir);
-    let supervised = alive(&state);
+    daemons_in(&state_lossy(dir), configured)
+}
+
+/// [`daemons`], as `state` records them.
+pub(crate) fn daemons_in(state: &State, configured: &[(String, u16)]) -> Vec<DaemonStatus> {
+    let supervised = alive(state);
     let mut out: Vec<DaemonStatus> = state
         .services
         .iter()

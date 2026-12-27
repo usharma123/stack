@@ -1037,7 +1037,12 @@ fn legacy_data(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
 /// What Stack's supervisor runs for this checkout, and every other configured service as
 /// `available`. Files only: no process is started.
 fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
-    let mut services = supervisor::daemons(&supervisor_dir(ctx), &configured(report));
+    listing_in(ctx, report, &supervisor::state_lossy(&supervisor_dir(ctx)))
+}
+
+/// [`listing`], as `state` records them.
+fn listing_in(ctx: &Ctx, report: &Report, state: &supervisor::State) -> Vec<DaemonStatus> {
+    let mut services = supervisor::daemons_in(state, &configured(report));
     for d in &mut services {
         if d.data_dir.is_none() {
             d.data_dir = preset_data_dir(ctx, report, &d.name).map(|dir| dir.to_string_lossy().into_owned());
@@ -1579,10 +1584,12 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
         steps.at("ports", false);
         let token = crate::checkout::token(&ctx.root);
         let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
-        let mut seen: Vec<crate::procinfo::Process> = Vec::new();
-        let mut unsupervised = None;
+        let dir = supervisor_dir(ctx);
+        let until = Instant::now() + supervisor::APPLY_TIMEOUT;
+        let mut state = supervisor::read_state(&dir)?.unwrap_or_default();
+        let (mut seen, mut unsupervised) = (Vec::<Stray>::new(), None);
         let (mut statuses, mine, conflicts) = loop {
-            let statuses = listing(ctx, &report);
+            let statuses = listing_in(ctx, &report, &state);
             names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
             let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
             for c in port_conflicts(&report, &statuses, &names) {
@@ -1591,13 +1598,11 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
                     None => conflicts.push(c),
                 }
             }
-            if mine.iter().all(|s| seen.iter().any(|p| p.same(&s.chain[0]))) {
+            if mine.iter().all(|s| seen.iter().any(|t| t.chain[0].same(&s.chain[0]))) {
                 break (statuses, mine, conflicts);
             }
-            seen = mine.iter().map(|s| s.chain[0].clone()).collect();
-            if unsupervised.is_none() {
-                unsupervised = supervisor_settled(&supervisor_dir(ctx))?;
-            }
+            seen = mine;
+            state = settled_state(&dir, &mut unsupervised, until)?;
         };
         let survivors = stop_strays(&mine, &[], None);
         if !survivors.is_empty() {
@@ -4265,18 +4270,26 @@ fn strays(root: &Path, ports: &IndexMap<String, u16>, exempt: &commands::Exempt)
     ports.iter().filter(|(_, port)| accepting(**port)).filter_map(|(service, port)| stray(service, *port, &token, exempt)).collect()
 }
 
-/// Wait until every service a supervisor in `dir` started before this call is in its record, or no
-/// supervisor runs: then its lifetime lock is returned, and none can start a service while it is held.
-fn supervisor_settled(dir: &Path) -> Result<Option<crate::state::FileLock>> {
+/// The record in `dir`, read once it names every service started before: a live supervisor has acted
+/// on the last request, or none runs and its lifetime lock is in `unsupervised`, so that none starts
+/// while it is held. Nothing is written, started or stopped. A record that cannot be read is an
+/// error, and so is none by `until` or the command's deadline.
+fn settled_state(dir: &Path, unsupervised: &mut Option<crate::state::FileLock>, until: Instant) -> Result<supervisor::State> {
     loop {
-        if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-            return Ok(Some(lock));
+        if crate::process::expired() || Instant::now() >= until {
+            return Err(StackError::new("start_failed", format!("the service supervisor in {} did not record what it started in time", dir.display()))
+                .hint("run `stack down`, then `stack up`"));
         }
-        if supervisor::read_state(dir)?.is_some_and(|state| supervisor::alive(&state)) {
-            return supervisor::apply(dir, |_| {}).map(|_| None);
+        if unsupervised.is_none() {
+            *unsupervised = crate::state::FileLock::try_acquire(&dir.join("lock"))?;
         }
-        if crate::process::expired() {
-            return Err(StackError::new("timed_out", "the deadline passed before the service supervisor recorded what it started"));
+        let spec = supervisor::read_spec(dir)?;
+        let state = supervisor::read_state(dir)?;
+        if unsupervised.is_some() {
+            return Ok(state.unwrap_or_default());
+        }
+        if let Some(state) = state.filter(|state| supervisor::alive(state) && spec.is_some_and(|spec| state.applied >= spec.revision)) {
+            return Ok(state);
         }
         sleep(crate::process::bounded(Duration::from_millis(20)));
     }

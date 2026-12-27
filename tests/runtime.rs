@@ -5281,6 +5281,34 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(pid_alive(lost.wrapper) && pid_alive(lost.listener), "a foreign process was signalled");
 }
 
+/// A supervisor stopped by a signal; it goes on when this is dropped.
+struct Paused(i32);
+
+impl Paused {
+    fn new(fixture: &Fixture) -> Self {
+        let pid = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as i32;
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        Self(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// Wait until something read `path` ten times: nothing but a wait for the supervisor reads one of
+/// its files that often. An access time older than the file's change is updated by the next read.
+fn polled(path: &Path) {
+    use std::fs::FileTimes;
+    for read in 0..10 {
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        fs::File::open(path).unwrap().set_times(FileTimes::new().set_accessed(old)).unwrap();
+        wait_until("the supervisor's file is read again", || fs::metadata(path).unwrap().accessed().unwrap() != old, || format!(" (read {read} times)"));
+    }
+}
+
 /// A paused supervisor whose record is set aside is one that has not recorded the service it
 /// started yet.
 #[test]
@@ -5290,26 +5318,61 @@ fn up_waits_for_a_live_supervisor_to_record_a_listener_and_never_stops_it() {
     supervise_listener(&fixture, port);
     fixture.ok(&["up"]);
     let service = service_pid(&fixture);
-    let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as i32;
     let (record, aside) = (fixture.supervisor_dir().join("state.json"), fixture.dir.path().join("aside.json"));
-    unsafe { libc::kill(supervisor, libc::SIGSTOP) };
+    let paused = Paused::new(&fixture);
     fs::rename(&record, &aside).unwrap();
 
     let started = Instant::now();
     let cut_short = json_result(&fixture.command(&["up", "--json", "--timeout", "2s"]).output().unwrap());
     let waited = started.elapsed();
-    let kept = pid_alive(service);
-    let up = fixture.command(&["up", "--json", "--timeout", "1m"]).stdout(Stdio::piped()).spawn().unwrap();
-    thread::sleep(Duration::from_millis(500));
-    fs::rename(&aside, &record).unwrap();
-    unsafe { libc::kill(supervisor, libc::SIGCONT) };
-    let up = json_result(&up.wait_with_output().unwrap());
-
-    assert!(kept, "the service of a live supervisor was stopped: {cut_short}");
+    assert!(pid_alive(service), "the service of a live supervisor was stopped: {cut_short}");
     assert_eq!(cut_short["error"]["code"], "timed_out", "{cut_short}");
     assert!(waited < Duration::from_secs(5), "waited {waited:?} for a deadline of 2s");
+
+    let started = Instant::now();
+    let refused = json_result(&fixture.command(&["up", "--json", "--timeout", "25s"]).output().unwrap());
+    let waited = started.elapsed();
+    assert!(pid_alive(service), "the service of a live supervisor was stopped: {refused}");
+    assert_eq!(refused["error"]["code"], "start_failed", "{refused}");
+    assert!(waited < Duration::from_secs(20), "waited {waited:?} for a supervisor that has 10s to answer");
+
+    let up = fixture.command(&["up", "--json", "--timeout", "1m"]).stdout(Stdio::piped()).spawn().unwrap();
+    polled(&fixture.supervisor_dir().join("spec.json"));
+    fs::rename(&aside, &record).unwrap();
+    drop(paused);
+    let up = json_result(&up.wait_with_output().unwrap());
     assert_eq!(up["data"]["checks"][0]["pid"], service, "{up}");
     assert_eq!(service_pid(&fixture), service);
+    fixture.ok(&["down"]);
+}
+
+#[test]
+fn up_starts_nothing_before_the_setups_when_the_supervisor_it_waits_for_dies() {
+    let service = |name: &str| format!("[services.{name}]\nrun='''echo {name} >> \"$REVIEW_FIXTURE/runs\"; {LISTEN}'''\n");
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n{}setup='test ! -f fail || exit 4'\n{}", service("web"), service("api")));
+    let dir = fixture.dir.path();
+    fixture.ok(&["up"]);
+    let web = fixture.supervisor_state()["services"]["web"]["process"]["pid"].as_u64().unwrap();
+    unsafe { libc::kill(web as i32, libc::SIGKILL) };
+    wait_until("the supervisor records web's end", || supervised_status(&fixture, "web").as_deref() == Some("failed"), String::new);
+    let lost = lost_service(assigned_port(&fixture, "web"), &stack::checkout::token(&dir.join("app")).unwrap());
+    fs::write(dir.join("app/fail"), "").unwrap();
+    let paused = Paused::new(&fixture);
+    let record = fixture.supervisor_dir().join("state.json");
+    let mut behind = fixture.supervisor_state();
+    behind["applied"] = json!(0);
+    fs::write(&record, behind.to_string()).unwrap();
+
+    let up = fixture.command(&["up", "--json", "--timeout", "1m"]).stdout(Stdio::piped()).spawn().unwrap();
+    polled(&record);
+    assert!(pid_alive(lost.listener), "stopped before the supervisor answered");
+    unsafe { libc::kill(paused.0, libc::SIGKILL) };
+    let up = json_result(&up.wait_with_output().unwrap());
+    let mut runs: Vec<String> = fs::read_to_string(dir.join("runs")).unwrap().lines().map(String::from).collect();
+    runs.sort_unstable();
+    assert_eq!(up["error"]["code"], "setup_failed", "{runs:?} {up}");
+    assert_eq!(runs, ["api", "web"], "a service was started before the setup: {up}");
+    assert!(!pid_alive(lost.listener), "{up}");
     fixture.ok(&["down"]);
 }
 
