@@ -781,14 +781,9 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
     let at = realm.origin().ascii_serialization();
     match e {
         ureq::Error::StatusCode(code) => {
-            let mut err = StackError::new(
-                if code == 401 || code == 403 { "oci_unauthorized" } else { "oci_failed" },
-                format!("authenticate at the token service {at}: HTTP {code}"),
-            );
-            if code == 401 || code == 403 {
-                err = err.hint(format!(
-                    "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
-                ));
+            let mut err = status_err(&format!("authenticate at the token service {at}"), registry, code, "");
+            if code == 404 {
+                err.code = "oci_failed";
             }
             err
         }
