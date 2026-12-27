@@ -867,8 +867,9 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   place through the held directory, every service or none (a journal lets a failure or crash
   be undone, judged by which directory is where, before it commits), then write the init
   markers in one write and bind the record to the new directories. Copies clone where the
-  filesystem can and report how: `clonefile` (macOS: one `clonefile` of the tree, or, where
-  that is refused, `fclonefileat` of every file), `reflink` (Linux: `FICLONE` of every file),
+  filesystem can and report how: `clonefile` (macOS: one `clonefile` of the tree, or for a
+  restore, which fills a directory it journaled empty, of each directory in it; where that is
+  refused, `fclonefileat` of every file), `reflink` (Linux: `FICLONE` of every file),
   or `copy` when any file was written again, with a warning giving the logical size of the
   files that were (their length, not the blocks the copy takes nor a count of writes: Apple's
   own count leaves out a compressed file). A result is a clone only when the clone call

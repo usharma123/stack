@@ -1725,7 +1725,9 @@ fn packed_restores_multiple_services_with_sparse_files_modes_and_raw_names() {
     copied.read_exact_at(&mut data, (8 << 20) - 1).unwrap();
     assert_eq!(&data, b"\0after hole\0");
     fs::write(r.target("db").join("file"), "local").unwrap();
-    image.restore("db", &r.snapshot.join("again")).unwrap();
+    let again = r.snapshot.join("again");
+    fs::create_dir(&again).unwrap();
+    image.restore("db", &again, dir_at(&again).unwrap()).unwrap();
     assert_eq!(fs::read_to_string(r.snapshot.join("again/file")).unwrap(), "new-db");
 }
 
@@ -1844,7 +1846,7 @@ fn packed_restore_never_installs_or_deletes_a_substituted_copy() {
     }
 }
 
-/// The kernel's answers, until something is asked while a copy named `.db.stack-restore-` exists.
+/// The kernel's answers, until something is asked once a copy named `.db.stack-restore-` holds data.
 struct DiesCopying(PathBuf);
 
 impl datadirs::imp_boundary::Boundary for DiesCopying {
@@ -1852,10 +1854,20 @@ impl datadirs::imp_boundary::Boundary for DiesCopying {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
     fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
-        let copying = fs::read_dir(&self.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-"));
+        let copying = fs::read_dir(&self.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".db.stack-restore-") && fs::read_dir(e.path()).unwrap().next().is_some());
         assert!(!copying, "killed while copying (test)");
         datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)
     }
+}
+
+/// The journal `r`'s restore leaves when it is killed while it fills its first copy.
+fn killed_copying(r: &Restore) -> Journal {
+    let _boundary = Boundary::set(DiesCopying(r.ctx.data.clone()));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run())).unwrap_err();
+    let journal = r.journal().unwrap();
+    assert!(journal.swaps.iter().all(|s| dir_at(&s.fresh) == Some(s.new)), "every copy is journaled before it is filled");
+    assert!(journal.swaps[0].fresh.join("file").exists() && !journal.swaps[1].fresh.join("file").exists());
+    journal
 }
 
 #[test]
@@ -1864,27 +1876,93 @@ fn a_restore_killed_while_copying_is_journaled_and_its_copies_are_removed() {
         let r = Restore::new(&["db", "cache"], existing);
         fs::create_dir_all(&r.ctx.data).unwrap();
         let before = (r.contents(), r.identities());
-        {
-            let _boundary = Boundary::set(DiesCopying(r.ctx.data.clone()));
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.run())).unwrap_err();
-        }
-        assert!(!r.leftovers().is_empty());
-        assert_eq!(r.journal().unwrap().phase, "copying");
+        let journal = killed_copying(&r);
         assert_eq!(refuse_pending(&r.ctx.state, &r.ctx.root, "restart").unwrap_err().code, "restore_incomplete");
+        fs::remove_dir(&journal.swaps[1].fresh).unwrap();
         let recovered = recover_restore(&r.ctx.state, &r.ctx.root, &r.names).unwrap().unwrap();
         assert_eq!(recovered["interrupted_restore"], "rolled_back", "{recovered}");
         assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
         assert_eq!((r.contents(), r.identities()), before);
         r.run().unwrap();
         assert_eq!(r.contents(), ["new-db", "new-cache"]);
-        assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none());
     }
-    let r = Restore::new(&["db"], true);
-    inject(None, None, Some(0), false);
+    let r = Restore::new(&["db", "cache"], true);
+    inject(None, None, Some(1), false);
     r.run().unwrap_err();
     inject(None, None, None, false);
-    assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none(), "a restore that began to swap is not only copies");
-    assert!(r.journal().is_some() && !r.leftovers().is_empty());
+    assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none(), "a restore that began to swap has more than copies");
+    assert!(r.journal().is_some() && r.contents() == ["new-db", "old-cache"]);
+}
+
+#[test]
+fn recovery_never_removes_what_is_not_the_copy_it_journaled() {
+    let r = Restore::new(&["db", "cache"], true);
+    let fresh = killed_copying(&r).swaps[0].fresh.clone();
+    fs::rename(&fresh, r.ctx.data.join("partial")).unwrap();
+    write(&fresh.join("only-good-copy"), "irreplaceable");
+    let recovered = recover_before_start(&r.ctx, &[]).unwrap().unwrap();
+    assert_eq!(recovered["services"][0]["left_in_place"], json!(fresh), "{recovered}");
+    assert!(recovered["services"][1].get("left_in_place").is_none(), "{recovered}");
+    assert!(fresh.join("only-good-copy").exists() && r.journal().is_none());
+    assert_eq!(r.contents(), ["old-db", "old-cache"]);
+
+    let r = Restore::new(&["db", "cache"], true);
+    let fresh = killed_copying(&r).swaps[1].fresh.clone();
+    fs::remove_dir(&fresh).unwrap();
+    fs::rename(r.target("cache"), &fresh).unwrap();
+    assert!(discard_copies(&r.ctx.state, &r.ctx.root).unwrap().is_none());
+    let refused = recover_before_start(&r.ctx, &[]).unwrap_err();
+    assert_eq!(Restore::outcomes(&refused), pairs(&[("db", "unchanged"), ("cache", "manual_recovery")]));
+    assert_eq!(fs::read_to_string(fresh.join("file")).unwrap(), "old-cache");
+    assert!(r.journal().is_some());
+}
+
+#[test]
+fn a_journal_from_before_the_swaps_puts_the_old_data_back() {
+    both_ways(|_| {
+        let r = Restore::new(&["db", "cache"], true);
+        let before = r.identities();
+        let path = journal_path(&r.ctx.state, &r.ctx.root);
+        let mut backup = Vec::new();
+        inject(None, None, Some(1), false);
+        let interrupted = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || {
+            backup = fs::read(&path).unwrap();
+            Ok(())
+        });
+        inject(None, None, None, false);
+        interrupted.unwrap_err();
+        assert_eq!(r.contents(), ["new-db", "old-cache"]);
+        fs::write(&path, &backup).unwrap();
+        recover_before_start(&r.ctx, &[]).unwrap().unwrap();
+        assert_eq!((r.contents(), r.identities()), (vec!["old-db".to_string(), "old-cache".into()], before));
+        assert!(r.leftovers().is_empty(), "{:?}", r.leftovers());
+    });
+}
+
+#[test]
+fn a_copy_that_cannot_be_removed_keeps_its_journal_until_it_can() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    for killed in [true, false] {
+        let r = Restore::new(&["db", "cache"], true);
+        let source = r.snapshot.join("data/db/readonly");
+        write(&source.join("rows"), "rows");
+        mode(&source, 0o555);
+        if killed {
+            killed_copying(&r);
+        } else {
+            let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
+            assert_eq!(e.code, "restore_incomplete", "{e}");
+        }
+        mode(&source, 0o755);
+        let refused = recover_before_start(&r.ctx, &[]).unwrap_err();
+        assert_eq!(refused.code, "restore_incomplete", "{refused}");
+        assert_eq!(Restore::outcomes(&refused), pairs(&[("db", "manual_recovery"), ("cache", "unchanged")]));
+        assert_eq!(r.contents(), ["old-db", "old-cache"]);
+        mode(&r.journal().unwrap().swaps[0].fresh.join("readonly"), 0o755);
+        recover_before_start(&r.ctx, &[]).unwrap().unwrap();
+        assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
+    }
 }
 
 #[test]

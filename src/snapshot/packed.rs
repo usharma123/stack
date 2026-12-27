@@ -13,10 +13,10 @@ use rustix::fs::{self as sys, Mode, OFlags, SeekFrom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 pub(super) const FORMAT: u32 = 2;
@@ -361,32 +361,29 @@ impl Image {
         Ok(())
     }
 
-    pub(super) fn restore(&self, service: &str, to: &Path) -> Result<(Copied, [u64; 2])> {
+    /// Fill the empty directory `to`, which must be `id` before and after.
+    pub(super) fn restore(&self, service: &str, to: &Path, id: [u64; 2]) -> Result<Copied> {
         let tree = self
             .index
             .services
             .get(service)
             .ok_or_else(|| bad_image(invalid()))?;
         let failed = |e| io_error(to.display(), e);
-        DirBuilder::new().mode(0o700).create(to).map_err(failed)?;
+        let replaced = || {
+            StackError::new("snapshot_failed", format!("the copy at {} was replaced", to.display()))
+        };
         let root = open_generation(to).map_err(failed)?;
         let meta = root.metadata().map_err(failed)?;
-        let id = [meta.dev(), meta.ino()];
-        let result = (|| {
-            let extracted = root
-                .try_clone()
-                .and_then(|fd| self.extract(tree, fd.into()));
-            self.check()?;
-            let bytes = extracted.map_err(failed)?;
-            if super::dir_at(to) != Some(id) {
-                return Err(StackError::new(
-                    "snapshot_failed",
-                    format!("the copy at {} was replaced", to.display()),
-                ));
-            }
-            Ok((Copied { how: "copy", bytes }, id))
-        })();
-        result.inspect_err(|_| super::discard(to, id))
+        if [meta.dev(), meta.ino()] != id {
+            return Err(replaced());
+        }
+        let extracted = self.extract(tree, root.into());
+        self.check()?;
+        let bytes = extracted.map_err(failed)?;
+        if super::dir_at(to) != Some(id) {
+            return Err(replaced());
+        }
+        Ok(Copied { how: "copy", bytes })
     }
 
     fn extract(&self, tree: &Tree, root: OwnedFd) -> io::Result<u64> {

@@ -33,6 +33,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 mod manifest;
@@ -796,10 +797,11 @@ struct Copied {
     bytes: u64,
 }
 
-/// Copy `src` to `dst` (which must not exist), dropping `RUN_FILES` at its top. Modes are
+/// Copy `src` to `dst` (an empty directory, or none), dropping `RUN_FILES` at its top. Modes are
 /// kept (Postgres refuses a data directory others can read). Copy-on-write where available:
-/// one `clonefile` of the tree on macOS (APFS), and where that is refused, or on Linux, file
-/// by file ([`crate::cow::clone_file`]: `fclonefileat`, or `FICLONE` on Btrfs and XFS). A tree
+/// one `clonefile` of the tree on macOS (APFS), or of each directory in it where `dst` is there
+/// already, and where that is refused, or on Linux, file by file ([`crate::cow::clone_file`]:
+/// `fclonefileat`, or `FICLONE` on Btrfs and XFS). A tree
 /// whose every file was cloned is `clonefile` or `reflink` by platform, however it was walked;
 /// one with any file written again is a `copy` of that file's bytes.
 fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
@@ -901,11 +903,15 @@ fn mounted_in(root: &Path, n: &datadirs::Nested) -> StackError {
 /// fails is checked too: a mount found then is the refusal, else the copy's own error stands.
 /// A held data directory must also still be at its location once copied.
 fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
+    fill_one_mount(tree, dst).inspect_err(|_| remove_tree(dst))
+}
+
+/// [`copy_one_mount`] into `dst`, an empty directory or none, left as it is when the copy fails.
+fn fill_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
     one_mount(tree)?;
     let copied = match copy_tree(&tree.path(), dst) {
         Ok(copied) => copied,
         Err(e) => {
-            remove_tree(dst);
             return Err(match tree.nested_mount() {
                 Ok(Some(n)) => mounted_in(tree.root(), &n),
                 _ => e,
@@ -914,12 +920,11 @@ fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
     };
     if let Tree::Held(location, held) = tree {
         if !held.still_at(location) {
-            remove_tree(dst);
             return Err(StackError::new("snapshot_failed", format!("{} was replaced while it was copied; nothing was saved from it", location.display()))
                 .hint("make sure nothing else changes the data directory, then retry"));
         }
     }
-    one_mount(tree).inspect_err(|_| remove_tree(dst))?;
+    one_mount(tree)?;
     Ok(copied)
 }
 
@@ -1029,7 +1034,10 @@ fn copy_warning(service: &str, copied: Copied) -> Option<String> {
 
 fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<()> {
     let meta = fs::symlink_metadata(src).map_err(|e| io_error(src.display(), e))?;
-    fs::create_dir(dst).map_err(|e| io_error(dst.display(), e))?;
+    match fs::create_dir(dst) {
+        Err(e) if !top || e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_error(dst.display(), e)),
+        _ => {}
+    }
     for entry in fs::read_dir(src).map_err(|e| io_error(src.display(), e))? {
         let entry = entry.map_err(|e| io_error(src.display(), e))?;
         let name = entry.file_name();
@@ -1039,6 +1047,12 @@ fn copy_dir(src: &Path, dst: &Path, top: bool, tally: &mut CopyTally) -> Result<
         let (from, to) = (entry.path(), dst.join(&name));
         let m = fs::symlink_metadata(&from).map_err(|e| io_error(from.display(), e))?;
         if m.is_dir() {
+            #[cfg(target_os = "macos")]
+            if crate::cow::clonefile(&from, &to).is_ok() {
+                check_tree(&to)?;
+                tally.shared += 1;
+                continue;
+            }
             copy_dir(&from, &to, false, tally)?;
         } else if m.is_file() {
             match crate::cow::clone_file(&from, &to).map_err(|e| io_error(from.display(), e))? {
@@ -1071,7 +1085,7 @@ fn remove_tree(path: &Path) {
     let Ok(parent) = fs::canonicalize(parent) else { return };
     let path = parent.join(name);
     if let Some(identity) = dir_at(&path) {
-        discard(&path, identity);
+        let _ = discard(&path, identity);
     } else if path.is_symlink() {
         let _ = fs::remove_file(path);
     }
@@ -1103,8 +1117,8 @@ struct Swap {
 #[derive(Debug, Serialize, Deserialize)]
 struct Journal {
     snapshot: String,
-    /// `copying` until every copy is complete (`new` and `markers` are not known yet), `swapping`
-    /// until every copy is in place, then `committed`.
+    /// `swapping` from before the first copy is filled until every copy is in place, then
+    /// `committed`.
     phase: String,
     token: String,
     swaps: Vec<Swap>,
@@ -1125,9 +1139,12 @@ fn dir_at(path: &Path) -> Option<[u64; 2]> {
 
 /// Remove the directory at `path` if it is `identity`: a copy this restore made, never
 /// anything else (checked on the directory held open, reached with no link followed). Never
-/// across a mount inside it.
-fn discard(path: &Path, identity: [u64; 2]) {
-    let _ = datadirs::remove_tree(path, identity);
+/// across a mount inside it. Why not, when it is there and cannot be removed whole.
+fn discard(path: &Path, identity: [u64; 2]) -> std::result::Result<(), String> {
+    if dir_at(path) != Some(identity) {
+        return Ok(());
+    }
+    datadirs::remove_tree(path, identity).map(drop).map_err(|e| format!("removing the copy at {}: {e}", path.display()))
 }
 
 fn rename(from: &Path, to: &Path) -> std::result::Result<(), String> {
@@ -1153,26 +1170,26 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     let Some(old) = swap.old else {
         return match target {
             _ if fresh == Some(swap.new) => {
-                discard(&swap.fresh, swap.new);
+                discard(&swap.fresh, swap.new)?;
                 Ok("unchanged")
             }
             None => Ok("unchanged"),
             Some(t) if t == swap.new && fresh.is_none() => {
                 rename(&swap.target, &swap.fresh)?;
-                discard(&swap.fresh, swap.new);
+                discard(&swap.fresh, swap.new)?;
                 Ok("rolled_back")
             }
             Some(_) => Err(format!("{} is not the restored copy; it is left as it is", swap.target.display())),
         };
     };
     if target == Some(old) {
-        discard(&swap.fresh, swap.new);
+        discard(&swap.fresh, swap.new)?;
         return Ok("unchanged");
     }
     if target.is_none() && aside == Some(old) {
         rename(&swap.aside, &swap.target)?;
     } else if fresh == Some(swap.new) && aside != Some(old) {
-        discard(&swap.fresh, swap.new);
+        discard(&swap.fresh, swap.new)?;
         return Ok("unchanged");
     } else if target == Some(swap.new) && fresh == Some(old) {
         if !exchange(&swap.fresh, &swap.target).map_err(|e| format!("exchanging {} back: {e}", swap.target.display()))? {
@@ -1181,7 +1198,7 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
                 let _ = fs::rename(&swap.aside, &swap.target);
                 return Err(e);
             }
-            discard(&swap.aside, swap.new);
+            discard(&swap.aside, swap.new)?;
         }
     } else if target == Some(swap.new) && aside == Some(old) && fresh.is_none() {
         rename(&swap.target, &swap.fresh)?;
@@ -1195,7 +1212,7 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     if dir_at(&swap.target) != Some(old) {
         return Err(lost());
     }
-    discard(&swap.fresh, swap.new);
+    discard(&swap.fresh, swap.new)?;
     Ok("rolled_back")
 }
 
@@ -1250,7 +1267,8 @@ thread_local! {
     static FAIL_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Every service's swap undone: the outcome of each, and whether all are back as they were.
+/// Every service's swap undone: the outcome of each, with what else was found where its copy
+/// was made and is left there (`left_in_place`), and whether all are back as they were.
 fn undo_all(swaps: &[Swap]) -> (Vec<Value>, bool) {
     let mut whole = true;
     let mut out = Vec::new();
@@ -1261,6 +1279,7 @@ fn undo_all(swaps: &[Swap]) -> (Vec<Value>, bool) {
         let undone = undo(swap);
         let _ = i;
         out.push(match undone {
+            Ok(outcome) if fs::symlink_metadata(&swap.fresh).is_ok() => json!({ "service": swap.service, "outcome": outcome, "data_dir": swap.dir, "left_in_place": swap.fresh }),
             Ok(outcome) => json!({ "service": swap.service, "outcome": outcome, "data_dir": swap.dir }),
             Err(why) => {
                 whole = false;
@@ -1416,16 +1435,23 @@ fn read_journal(state: &Path, root: &Path) -> Result<Option<Journal>> {
     }
 }
 
-/// Remove the copies, whole or partial, and the journal of a restore of `root` that was
-/// interrupted before it replaced anything: what it reports, `None` when there is none. The caller
-/// holds the project lock, as a running restore does; no service ever ran on such a copy.
+/// [`recover_restore`] of a restore of `root` that has replaced nothing yet: only its own copies,
+/// which no service ever ran on, are removed, so none need be confirmed stopped. `None`, with
+/// nothing touched, for any other. The caller holds the project lock, as a running restore does.
 pub fn discard_copies(state: &Path, root: &Path) -> Result<Option<Value>> {
-    let Some(journal) = read_journal(state, root)?.filter(|j| j.phase == "copying") else { return Ok(None) };
-    journal.swaps.iter().for_each(|s| remove_tree(&s.fresh));
-    let path = journal_path(state, root);
-    fs::remove_file(&path).map_err(|e| io_error(path.display(), e))?;
-    let services: Vec<Value> = journal.swaps.iter().map(|s| json!({ "service": s.service, "outcome": "unchanged", "data_dir": s.dir })).collect();
-    Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "rolled_back", "services": services })))
+    let nothing_replaced = |j: &Journal| j.phase == "swapping" && j.swaps.iter().all(|s| dir_at(&s.target) == s.old);
+    read_journal(state, root)?.filter(nothing_replaced).map(|j| undo_journal(&j, &journal_path(state, root))).transpose()
+}
+
+/// Undo every swap of `journal`, kept at `path`, and remove it: what became of each service.
+/// `restore_incomplete`, with the journal kept, when one cannot be put back or a copy removed.
+fn undo_journal(journal: &Journal, path: &Path) -> Result<Value> {
+    let (services, whole) = undo_all(&journal.swaps);
+    if !whole {
+        return Err(incomplete(format!("an interrupted restore of snapshot '{}' cannot be undone", journal.snapshot), services, path));
+    }
+    fs::remove_file(path).map_err(|e| io_error(path.display(), e))?;
+    Ok(json!({ "snapshot": journal.snapshot, "interrupted_restore": "rolled_back", "services": services }))
 }
 
 /// Finish a restore of this checkout that was interrupted: undone when it had not committed,
@@ -1433,9 +1459,6 @@ pub fn discard_copies(state: &Path, root: &Path) -> Result<Option<Value>> {
 /// confirmed `stopped` stopped, which must cover every service the journal names ([`journaled`]
 /// names them); otherwise nothing is touched.
 pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<Option<Value>> {
-    if let Some(discarded) = discard_copies(state, root)? {
-        return Ok(Some(discarded));
-    }
     let path = journal_path(state, root);
     let Some(journal) = read_journal(state, root)? else { return Ok(None) };
     let unconfirmed: Vec<&str> = journal.swaps.iter().map(|s| s.service.as_str()).filter(|s| !stopped.iter().any(|n| n == s)).collect();
@@ -1456,12 +1479,7 @@ pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<
         let kept = commit(state, root, &journal, &[])?;
         return Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "completed", "kept": kept })));
     }
-    let (services, whole) = undo_all(&journal.swaps);
-    if !whole {
-        return Err(incomplete(format!("an interrupted restore of snapshot '{}' cannot be undone", journal.snapshot), services, &path));
-    }
-    let _ = fs::remove_file(&path);
-    Ok(Some(json!({ "snapshot": journal.snapshot, "interrupted_restore": "rolled_back", "services": services })))
+    undo_journal(&journal, &path).map(Some)
 }
 
 /// The services an interrupted restore of this checkout left, for the caller to confirm stopped
@@ -1519,48 +1537,31 @@ fn restore_checked(
     }) {
         return Err(refused_unchanged(e, untouched()));
     }
-    let swaps = plan
-        .iter()
-        .map(|(service, _, data)| {
-            let parent = data.location.parent().expect("checked absolute with a parent");
-            let label = data.location.file_name().unwrap_or_default().to_string_lossy();
-            let beside = |suffix: &str| unique(parent, &format!(".{label}.{suffix}"));
-            let old = data.held.as_ref().map(datadirs::Held::identity);
-            Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh: beside("stack-restore"), aside: beside("stack-old"), old, new: [0, 0] }
-        })
-        .collect();
-    let mut journal = Journal { snapshot: name.to_string(), phase: "copying".into(), token, swaps, markers: IndexMap::new() };
-    let abandon = |journal: &Journal, e: StackError| {
-        journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));
-        let _ = fs::remove_file(&path);
-        refused_unchanged(e, untouched())
+    let mut journal = Journal { snapshot: name.to_string(), phase: "swapping".into(), token, swaps: Vec::new(), markers: IndexMap::new() };
+    for (service, _, data) in plan {
+        let parent = data.location.parent().expect("checked absolute with a parent");
+        let label = data.location.file_name().unwrap_or_default().to_string_lossy();
+        let beside = |suffix: &str| unique(parent, &format!(".{label}.{suffix}"));
+        let (fresh, aside) = (beside("stack-restore"), beside("stack-old"));
+        let made = fs::create_dir_all(parent).and_then(|()| fs::DirBuilder::new().mode(0o700).create(&fresh));
+        let new = match made.and_then(|()| dir_at(&fresh).ok_or_else(|| std::io::ErrorKind::NotFound.into())) {
+            Ok(new) => new,
+            Err(e) => return Err(roll_back(&journal, &path, io_error(fresh.display(), e), service)),
+        };
+        let old = data.held.as_ref().map(datadirs::Held::identity);
+        journal.swaps.push(Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh, aside, old, new });
+    }
+    let copy = |swap: &Swap| match image {
+        Some(image) => image.restore(&swap.service, &swap.fresh, swap.new),
+        None => fill_one_mount(Tree::Stored(snapshot, &swap.service), &swap.fresh),
     };
-    write_json(&path, &journal).map_err(|e| abandon(&journal, e))?;
-    let mut copies = Vec::new();
-    for swap in &mut journal.swaps {
-        let (service, fresh) = (&swap.service, &swap.fresh);
-        let parent = fresh.parent().expect("beside the data directory");
-        let copied = fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e)).and_then(|()| match image {
-            Some(image) => image.restore(service, fresh),
-            None => {
-                let how = copy_one_mount(Tree::Stored(snapshot, service), fresh)?;
-                dir_at(fresh).map(|id| (how, id)).ok_or_else(|| StackError::new("snapshot_failed", format!("the copy at {} is gone", fresh.display())))
-            }
-        });
-        match copied {
-            Ok((how, new)) => {
-                swap.new = new;
-                copies.push(how);
-            }
-            Err(e) => {
-                if image.is_none() { remove_tree(fresh); }
-                return Err(abandon(&journal, e));
-            }
-        }
-    }
-    if let Err(e) = all_replaceable(plan).and_then(|()| journal.swaps.iter().try_for_each(check_copy)).and_then(|()| before_swap()) {
-        return Err(abandon(&journal, e));
-    }
+    let copied = write_json(&path, &journal).and_then(|()| {
+        let copies = journal.swaps.iter().map(copy).collect::<Result<Vec<_>>>()?;
+        all_replaceable(plan)?;
+        journal.swaps.iter().try_for_each(check_copy)?;
+        before_swap().map(|()| copies)
+    });
+    let copies = copied.map_err(|e| roll_back(&journal, &path, e, "the copy"))?;
     journal.markers = plan
         .iter()
         .zip(&journal.swaps)
@@ -1569,8 +1570,6 @@ fn restore_checked(
             (service.clone(), restored_marker(name, snap, dir))
         })
         .collect();
-    journal.phase = "swapping".into();
-    write_json(&path, &journal).map_err(|e| abandon(&journal, e))?;
     let mut how = Vec::new();
     for (i, (swap, (_, _, data))) in journal.swaps.iter().zip(plan).enumerate() {
         let _ = i;
@@ -1615,7 +1614,7 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
     let (services, whole) = undo_all(&journal.swaps);
     if whole {
         let _ = fs::remove_file(path);
-        return unchanged(cause, services).with_detail(json!({ "failed": failed }));
+        return refused_unchanged(cause, services).with_detail(json!({ "failed": failed }));
     }
     incomplete(format!("{}; restoring snapshot '{}' failed and not every service could be put back as it was", cause.message, journal.snapshot), services, path)
         .with_detail(json!({ "failed": failed, "cause": cause.code }))

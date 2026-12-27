@@ -309,7 +309,7 @@ layouts on your worker before switching.
   session is refused with `session_stale` (run `stack up` first), and running commands with
   `session_busy`.
 - **Copy-on-write** where the filesystem supports it: `clonefile` of the whole directory on
-  APFS, and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
+  APFS (`restore`: of each directory in it), and on Linux a reflink of each file (`FICLONE`) on Btrfs and XFS (`reflink=1`). Each
   copied service reports how in its `copy` field: `clonefile` or `reflink` when the filesystem
   accepted a clone of every file (on macOS also when the directory could not be cloned at
   once but each file could), or `copy`. A clone shares the original's blocks, though a
@@ -320,7 +320,7 @@ layouts on your worker before switching.
   includes holes in sparse files. On Linux and macOS, Stack keeps holes
   where the filesystems support it, so a copy can take less space than the warning reports.
   Otherwise it writes the holes as zeroes. The directory layout on macOS also keeps extended
-  attributes and modification times. The packed layout preserves file contents and permission
+  attributes and modification times, except a restored data directory's own. The packed layout preserves file contents and permission
   bits, including sticky and setgid directories. It omits extended attributes and modification
   times and refuses special mode bits on regular files. Stack refuses a mount nested inside a data directory (see
   above). A clone cannot cross volumes, so
@@ -343,7 +343,8 @@ layouts on your worker before switching.
   service's snapshot data is
   copied to a sibling of its data directory before any is replaced (a copy that fails removes
   the copies: nothing changed). A journal (`$STACK_STATE_DIR/init/<checkout>.restore.json`)
-  names the copies before they are made and then records each swap, and each data directory,
+  records each swap, with the copy's directory (device and inode), before the copies are filled.
+  Then each data directory,
   held open and checked as `up` recorded it and on its parent's mount, is exchanged with its
   copy in one step (`renameatx_np`/`renameat2`; two renames where the filesystem has no
   exchange). The old data
@@ -372,7 +373,10 @@ layouts on your worker before switching.
   `stack.toml` no longer defines must already be shown not to run (`stop_unconfirmed`
   otherwise). `restart` refuses with `restore_incomplete` while such a journal exists. A
   restore interrupted while still copying has replaced nothing: its partial copies are removed
-  then, by `down --purge`, or by `gc` once the checkout is deleted.
+  then, by `down --purge`, or by `gc` once the checkout is deleted. Only the directories the
+  journal recorded are removed. Anything else at such a path stays and is reported as
+  `left_in_place`. If a copy cannot be removed, the journal stays too (`restore_incomplete`, or
+  data kept by `gc`): make the copy removable, then retry.
 - **Saving publishes whole.** `save` builds the snapshot in a staging directory of the store
   and writes its `meta.json` last. `save --force` then exchanges it with the published
   snapshot in one step where the filesystem can (`renameatx_np`/`renameat2`; the step reports

@@ -1393,30 +1393,51 @@ fn gc_removes_a_deleted_checkouts_failed_stage_after_stopping_its_database() {
 }
 
 #[test]
-fn purge_and_gc_remove_the_copies_of_a_restore_killed_while_copying() {
-    let (f, dirs) = worktrees(PROJECT, 3);
-    for at in &dirs[1..] {
+fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, dirs) = worktrees(PROJECT, 4);
+    let killed = |at: &Path| {
         f.ok(at, &["up"]);
         f.ok(at, &["down"]);
         let target = f.data_dir(at).canonicalize().unwrap();
         let fresh = target.with_file_name(".db.stack-restore-99-1");
-        fs::create_dir(&fresh).unwrap();
-        fs::write(fresh.join("applied"), "partial").unwrap();
+        fs::create_dir_all(fresh.join("part")).unwrap();
+        fs::write(fresh.join("part/applied"), "partial").unwrap();
         let journal = json!({
-            "snapshot": "x", "phase": "copying", "token": "t", "markers": {},
-            "swaps": [{ "service": "db", "dir": f.data_dir(at), "target": target, "fresh": fresh, "aside": target.with_file_name(".db.stack-old-99-1"), "old": ino(&target), "new": [0, 0] }],
+            "snapshot": "x", "phase": "swapping", "token": "t", "markers": {},
+            "swaps": [{ "service": "db", "dir": f.data_dir(at), "target": target, "fresh": fresh, "aside": target.with_file_name(".db.stack-old-99-1"), "old": ino(&target), "new": ino(&fresh) }],
         });
         fs::write(f.journal(at), journal.to_string()).unwrap();
-        f.ok(&dirs[0], &["gc", "--reclaim-data"]);
-        assert!(fresh.exists() && f.journal(at).exists(), "a present checkout's restore is its own to finish");
-        if at == &dirs[1] {
-            f.ok(at, &["down", "--purge"]);
-        } else {
-            git(&dirs[0], &["worktree", "remove", "--force", at.to_str().unwrap()]);
-            f.ok(&dirs[0], &["gc", "--reclaim-data"]);
-        }
-        assert!(!fresh.exists() && !target.exists() && !f.journal(at).exists());
-    }
+        fresh
+    };
+    let delete = |at: &Path| git(&dirs[0], &["worktree", "remove", "--force", at.to_str().unwrap()]);
+    let gone = |at: &Path, fresh: &Path| !fresh.exists() && !f.data_dir(at).exists() && !f.journal(at).exists();
+
+    let fresh = killed(&dirs[1]);
+    f.ok(&dirs[0], &["gc", "--reclaim-data"]);
+    assert!(fresh.exists() && f.journal(&dirs[1]).exists(), "a present checkout's restore is its own to finish");
+    f.ok(&dirs[1], &["down", "--purge"]);
+    assert!(gone(&dirs[1], &fresh));
+
+    let fresh = killed(&dirs[2]);
+    let mode = |mode| fs::set_permissions(fresh.join("part"), fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    delete(&dirs[2]);
+    let kept = f.ok(&dirs[0], &["gc", "--reclaim-data"]);
+    assert!(kept.to_string().contains("removing the copy at"), "{kept}");
+    assert!(fresh.exists() && f.data_dir(&dirs[2]).exists() && f.journal(&dirs[2]).exists());
+    mode(0o755);
+    f.ok(&dirs[0], &["gc", "--reclaim-data"]);
+    assert!(gone(&dirs[2], &fresh));
+
+    let fresh = killed(&dirs[3]);
+    fs::rename(&fresh, fresh.with_file_name("moved")).unwrap();
+    fs::create_dir(&fresh).unwrap();
+    fs::write(fresh.join("only-copy"), "important").unwrap();
+    delete(&dirs[3]);
+    let left = f.ok(&dirs[0], &["gc"]);
+    assert!(left.to_string().contains("left_in_place"), "{left}");
+    assert!(fresh.join("only-copy").exists() && f.data_dir(&dirs[3]).exists() && !f.journal(&dirs[3]).exists());
 }
 
 #[test]

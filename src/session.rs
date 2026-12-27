@@ -5240,8 +5240,14 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let _ = crate::snapshot::discard_copies(state, &entry.project);
-        let (outcome, left) = reclaim_data(&entry, (!remove_data).then_some("`stack gc --reclaim-data` removes it"));
+        let undone = crate::snapshot::discard_copies(state, &entry.project);
+        if let Ok(Some(detail)) = &undone {
+            note(&entry.project, &entry.service, format!("interrupted restore undone: {detail}"));
+        }
+        let (outcome, left) = match undone {
+            Err(e) => (format!("data kept in {}: {} {}", entry.dir.display(), e.message, Value::Array(e.details)), Left::Kept),
+            Ok(_) => reclaim_data(&entry, (!remove_data).then_some("`stack gc --reclaim-data` removes it")),
+        };
         if left != Left::Kept {
             settled.push(entry.clone());
         }
