@@ -1016,34 +1016,41 @@ fn a_named_stop_leaves_what_a_dead_supervisor_left_to_the_one_that_took_over() {
     assert_eq!(result.unwrap_err().code, "stop_unconfirmed");
 }
 
-/// The supervisor recorded itself and `web` gone but still holds its lock, past [`APPLY_TIMEOUT`]:
-/// let go of before [`STOP_WAIT`] the shutdown is confirmed, held throughout it is not.
+/// The record names no supervisor, but one holds its lock past [`APPLY_TIMEOUT`]: it exits, or first
+/// records itself with an earlier revision and answers a second later, before [`STOP_WAIT`] and the
+/// shutdown is confirmed; or it stays, and the shutdown is not.
 #[test]
 fn a_shutdown_waits_for_the_lock_of_a_supervisor_that_is_gone_as_long_as_for_what_it_stops() {
     std::thread::scope(|scope| {
-        for (accounted, let_go) in [(false, true), (false, false), (true, true), (true, false)] {
+        for (accounted, holder) in [false, true].into_iter().flat_map(|a| ["exits", "answers", "stays"].map(|h| (a, h))) {
             scope.spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
+                let publish = |dir: &Path, supervisor, applied| write_state(dir, &record("/checkouts/mine", "mine-token", None, supervisor, applied).1).unwrap();
                 write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
                 let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
                 let started = Instant::now();
-                let held = if let_go {
-                    scope.spawn(move || {
-                        std::thread::sleep(APPLY_TIMEOUT + Duration::from_millis(500));
-                        drop(held);
-                    });
-                    None
-                } else {
-                    Some(held)
-                };
+                let (path, (returned, wait)) = (dir.path().to_path_buf(), std::sync::mpsc::channel::<()>());
+                let holding = scope.spawn(move || {
+                    let _ = wait.recv_timeout(if holder == "stays" { STOP_WAIT * 2 } else { APPLY_TIMEOUT + Duration::from_millis(500) });
+                    if holder == "answers" {
+                        let supervisor = child(true);
+                        publish(&path, Proc::observe(supervisor.id()), 1);
+                        std::thread::sleep(Duration::from_secs(1));
+                        publish(&path, None, 2);
+                        stop(supervisor);
+                    }
+                    drop(held);
+                });
                 let (asked, project) = mine();
                 let result = match accounted {
                     true => shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }),
                     false => shutdown(dir.path()),
                 };
-                assert_eq!(result.map_err(|e| e.code), if let_go { Ok(()) } else { Err("stop_unconfirmed") }, "accounted {accounted}");
-                assert!(started.elapsed() >= if let_go { APPLY_TIMEOUT } else { STOP_WAIT }, "accounted {accounted}: given up early");
-                drop(held);
+                let waited = started.elapsed();
+                drop(returned);
+                holding.join().unwrap();
+                assert_eq!(result.map_err(|e| e.code), if holder == "stays" { Err("stop_unconfirmed") } else { Ok(()) }, "accounted {accounted}, the holder {holder}");
+                assert!(waited >= if holder == "stays" { STOP_WAIT } else { APPLY_TIMEOUT }, "accounted {accounted}, the holder {holder}: given up early");
             });
         }
     });

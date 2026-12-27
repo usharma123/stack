@@ -841,11 +841,12 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
 /// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped,
 /// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
 /// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
-/// A shutdown waits [`STOP_WAIT`] for the lock of one no longer alive, `stop_unconfirmed` past it.
+/// A shutdown that found none alive waits [`STOP_WAIT`] from its start, `stop_unconfirmed` past it.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Published<'_>) -> Result<State> {
     signal_supervisor(&state, libc::SIGHUP);
     let mut started_wait = Instant::now();
     let mut spawns = 0;
+    let mut gone = false;
     let mut pause = Duration::from_millis(1);
     loop {
         seam("apply_poll");
@@ -880,7 +881,8 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        let (limit, code) = if spec.shutdown && !alive(&now) { (STOP_WAIT, "stop_unconfirmed") } else { (APPLY_TIMEOUT, "start_failed") };
+        gone |= spec.shutdown && !alive(&now);
+        let (limit, code) = if gone { (STOP_WAIT, "stop_unconfirmed") } else { (APPLY_TIMEOUT, "start_failed") };
         if started_wait.elapsed() >= limit {
             return Err(failed(code, format!("the service supervisor in {} did not answer within {}s", dir.display(), limit.as_secs()), dir));
         }
@@ -1065,6 +1067,7 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     // The pid signalled is the one the checked state names.
     signal_supervisor(&state, libc::SIGHUP);
     let started_wait = Instant::now();
+    let mut gone = false;
     let mut pause = Duration::from_millis(1);
     loop {
         seam("ack_poll");
@@ -1084,7 +1087,8 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        let limit = if alive(&now) { APPLY_TIMEOUT } else { STOP_WAIT };
+        gone |= !alive(&now);
+        let limit = if gone { STOP_WAIT } else { APPLY_TIMEOUT };
         if started_wait.elapsed() >= limit {
             return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), limit.as_secs()), dir));
         }
