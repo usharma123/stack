@@ -312,6 +312,8 @@ fn a_setup_that_failed_in_a_restart_blocks_neither_restart_nor_restore_of_the_da
     assert_eq!(applied, "migrate\nseed\n");
 }
 
+/// While `api` does not declare `db` it holds a socket whose peer is closed instead of connecting to
+/// it: the two start together then, and `api` answers `lost` until it is started again after `db`.
 #[test]
 fn restoring_a_dependency_never_reuses_a_connection_to_the_replaced_service() {
     let manifest = r#"
@@ -354,7 +356,10 @@ run='true'
     f.ok(&at, &["up"]);
     let before = pids(&f, &at);
     let first = run(&f, &at, &["request"]);
-    f.rewrite_stack(&at, &manifest.replace("depends_on=['db']", ""));
+    let independent = manifest
+        .replace("depends_on=['db']", "")
+        .replace(r#"socket.create_connection(("127.0.0.1",int(os.environ["DB_PORT"])))"#, "socket.socketpair()[0]");
+    f.rewrite_stack(&at, &independent);
     f.compile(&at);
     assert_eq!(f.json(&at, &["restart", "db"])["error"]["code"], "session_stale");
     stop(before["db"]);
