@@ -309,6 +309,11 @@ fn missing_exit_status_error(child: &OwnedChild) -> io::Error {
     }
 }
 
+/// How a retired command ended.
+fn exit_status(child: &OwnedChild) -> io::Result<std::process::ExitStatus> {
+    child.status.ok_or_else(|| wrap_wait_error(missing_exit_status_error(child), child))
+}
+
 pub struct Captured {
     pub exit_code: Option<i32>,
     /// The signal that ended the command, when one did and it was not cut short by the deadline.
@@ -1649,56 +1654,44 @@ pub(crate) fn capture_probe(command: &mut Command, timeout: Duration, limit: usi
 
 #[derive(Clone, Copy, PartialEq)]
 enum Capture {
+    /// A command run through [`output`], whose descendants are left alone when it ends in time.
+    Output,
     Provider,
     User,
     Helper,
     Probe,
 }
 
-/// Every command's group is killed on completion. User commands and Stack's
-/// helpers and probes receive signals without ending Stack. Their sessions are
-/// swept on interruption, and for helpers and probes also on ordinary completion.
-fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
-    use std::os::unix::process::CommandExt;
-    let passing = mode != Capture::Provider;
+/// Run a command with its output captured. Every command's group is killed on completion, except
+/// for [`Capture::Output`]. User commands and Stack's helpers and probes receive signals without
+/// ending Stack. Their sessions are swept on interruption, and for helpers and probes also on
+/// ordinary completion.
+fn run_piped(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<(OwnedChild, Piped)> {
+    let passing = !matches!(mode, Capture::Output | Capture::Provider);
     let at = if passing { Instant::now().checked_add(timeout) } else { None };
-    forwarder()?;
-    let held = forwarded_set();
-    let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    let spawned = if passing {
-        spawn_named_session(piped(command), caller_mask, mode == Capture::Probe, at)
-            .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
-    } else {
-        unsafe {
-            command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
+    let spawn = |caller_mask| {
+        if passing {
+            let (child, passed) = spawn_named_session(piped(command), caller_mask, mode == Capture::Probe, at)?;
+            return Ok((child, Some(passed)));
         }
-        spawn_named(command, false, false, spawn_piped).map(|(child, _)| (OwnedChild::new(child), None))
+        let (child, _) = spawn_owned(command, caller_mask, false, false, spawn_piped)?;
+        Ok((child, None))
     };
-    let (mut child, passed) = match spawned {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-            return Err(e);
-        }
-    };
-    let mut retired = false;
-    let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
+    let (child, piped) = run_owned(mode != Capture::Output, spawn, |child, passed, finish| {
         let left = at.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
-        collect(&mut child, bounded(left), limit, redactor, passed, |child, cut_short| {
-            let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, cut_short || matches!(mode, Capture::Helper | Capture::Probe) || cancelled(), true);
-            retired = true;
+        let left = if mode == Capture::Output { left } else { bounded(left) };
+        collect(child, left, limit, redactor, passed, |child, cut_short| {
+            finish(child, cut_short || matches!(mode, Capture::Helper | Capture::Probe));
         })
-    });
-    let _ = set_mask(libc::SIG_BLOCK, &held);
-    if !retired {
-        retire(&mut child, true, true);
+    })?;
+    if !piped.timed_out {
+        exit_status(&child)?;
     }
-    let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
-    if !piped.timed_out && child.status.is_none() {
-        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
-    }
+    Ok((child, piped))
+}
+
+fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
+    let (child, piped) = run_piped(command, timeout, limit, redactor, mode)?;
     use std::os::unix::process::ExitStatusExt;
     Ok(Captured {
         exit_code: if piped.timed_out { None } else { child.status.and_then(|s| s.code()) },
@@ -2524,7 +2517,7 @@ fn spawn_named_session(
     caller_mask: libc::sigset_t,
     stop_with_parent: bool,
     at: Option<Instant>,
-) -> io::Result<(Child, Passed, PendingSessionHelper)> {
+) -> io::Result<(OwnedChild, Passed)> {
     check_sigchld_waitable()?;
     let pending = own_session(command, stop_with_parent, Some(caller_mask))?;
     let spawn = |command: &mut Command| {
@@ -2537,7 +2530,7 @@ fn spawn_named_session(
     let (child, passed) = spawn_macos_session(command, spawn)?;
     #[cfg(not(target_os = "macos"))]
     let (child, passed) = spawn_named(command, true, false, spawn)?;
-    Ok((child, passed, pending))
+    Ok((OwnedChild::leading_session(child, pending), passed))
 }
 
 #[cfg(target_os = "macos")]
@@ -2635,6 +2628,85 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
     drop(registry);
     report_spawn(child.id());
     Ok((child, passed))
+}
+
+/// [`spawn_named`] for a command in no session of its own, which starts with `caller_mask`.
+fn spawn_owned(
+    command: &mut Command,
+    caller_mask: libc::sigset_t,
+    passing: bool,
+    leader: bool,
+    spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+) -> io::Result<(OwnedChild, Passed)> {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(move || restore_child_mask(Some(&caller_mask)));
+    }
+    let (child, passed) = spawn_named(command, passing, leader, spawn)?;
+    Ok((OwnedChild::new(child), passed))
+}
+
+/// Run a command from its spawn to its retirement, and return it with what `wait` made of it.
+///
+/// The forwarded signals are blocked while `spawn` starts the command (it gets the mask the
+/// command itself must start with), let through while `wait` watches it, and blocked again before
+/// the command is retired and until this returns. `wait` retires it by calling its last argument,
+/// told whether the command was cut short; when `wait` fails before that, the command is retired
+/// as cut short and the error tells what became of it. `kill_group` is for [`retire`].
+fn run_owned<S, T>(
+    kill_group: bool,
+    spawn: impl FnOnce(libc::sigset_t) -> io::Result<(OwnedChild, S)>,
+    wait: impl FnOnce(&mut OwnedChild, S, &dyn Fn(&mut OwnedChild, bool)) -> io::Result<T>,
+) -> io::Result<(OwnedChild, T)> {
+    forwarder()?;
+    let held = forwarded_set();
+    let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
+    let result = spawn(caller_mask).and_then(|(mut child, started)| {
+        let retired = Cell::new(false);
+        let finish = |child: &mut OwnedChild, cut_short: bool| {
+            let _ = set_mask(libc::SIG_BLOCK, &held);
+            retire(child, cut_short, kill_group);
+            retired.set(true);
+        };
+        let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| wait(&mut child, started, &finish));
+        if !retired.get() {
+            finish(&mut child, true);
+        }
+        let waited = waited.map_err(|e| wrap_wait_error(e, &child))?;
+        Ok((child, waited))
+    });
+    let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
+    result
+}
+
+/// [`run_owned`] for a command whose output is not read: until it exits, `at` comes, or signals
+/// passed on to it end the wait (see [`Passed::expired`]). Returns whether `at` came first.
+fn run_watched(
+    at: Option<Instant>,
+    kill_group: bool,
+    spawn: impl FnOnce(libc::sigset_t) -> io::Result<(OwnedChild, Passed)>,
+) -> io::Result<(OwnedChild, bool)> {
+    let spawn = |caller_mask| {
+        let (child, passed) = spawn(caller_mask)?;
+        let watch = ExitWatch::new(child.pid());
+        Ok((child, (passed, watch)))
+    };
+    run_owned(kill_group, spawn, |child, (mut passed, mut watch), finish| {
+        let (timed_out, cut_short) = loop {
+            if child.check_exited()? {
+                break (false, false);
+            }
+            if at.is_some_and(|at| Instant::now() >= at) {
+                break (true, true);
+            }
+            if passed.expired() {
+                break (false, true);
+            }
+            watch.wait(EXIT_CHECK_INTERVAL);
+        };
+        finish(child, cut_short);
+        Ok(timed_out)
+    })
 }
 
 /// The registry's lock, with every signal that arrived so far handled, and that arrival number.
@@ -2923,55 +2995,21 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// signal ended) and whether the deadline passed.
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     let at = Instant::now().checked_add(timeout).into_iter().chain(deadline()).min();
-    forwarder()?;
-    let held = forwarded_set();
-    let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    let result = run_held(command, at, &held, caller_mask);
-    let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    return result;
-
-    fn run_held(
-        command: &mut Command,
-        at: Option<Instant>,
-        held: &libc::sigset_t,
-        caller_mask: libc::sigset_t,
-    ) -> io::Result<DeadlineRun> {
-        command.stdin(Stdio::null());
-        let (child, mut passed, pending) = spawn_named_session(command, caller_mask, false, at)?;
-        let mut child = OwnedChild::leading_session(child, pending);
-        let mut watch = ExitWatch::new(child.pid());
-        let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
-            loop {
-                if child.check_exited()? {
-                    break Ok((false, false));
-                }
-                if at.is_some_and(|at| Instant::now() >= at) {
-                    break Ok((true, true));
-                }
-                if passed.expired() {
-                    break Ok((false, true));
-                }
-                watch.wait(EXIT_CHECK_INTERVAL);
-            }
-        });
-        let _ = set_mask(libc::SIG_BLOCK, held);
-        let cut_short = !matches!(waited, Ok((false, false)));
-        retire(&mut child, cut_short, true);
-        let (timed_out, _) = waited.map_err(|e| wrap_wait_error(e, &child))?;
-        if !timed_out && child.status.is_none() {
-            return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
-        }
-        let code = child.status.and_then(|status| {
-            use std::os::unix::process::ExitStatusExt;
-            status.code().or_else(|| status.signal().map(|s| 128 + s))
-        });
-        Ok(DeadlineRun {
-            exit_code: if timed_out { None } else { code },
-            timed_out,
-            cleanup: child.cleanup.clone(),
-            reap_error: child.reap_error.clone(),
-        })
-    }
+    command.stdin(Stdio::null());
+    let (child, timed_out) = run_watched(at, true, |caller_mask| spawn_named_session(command, caller_mask, false, at))?;
+    let exit_code = if timed_out {
+        None
+    } else {
+        use std::os::unix::process::ExitStatusExt;
+        let status = exit_status(&child)?;
+        status.code().or_else(|| status.signal().map(|s| 128 + s))
+    };
+    Ok(DeadlineRun {
+        exit_code,
+        timed_out,
+        cleanup: child.cleanup.clone(),
+        reap_error: child.reap_error.clone(),
+    })
 }
 
 /// Run a command on stack's own stdin, stdout and stderr until it exits, with no deadline, and
@@ -2988,40 +3026,12 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 /// interrupts directly; a SIGTERM sent to stack alone is passed on to the command itself.
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::CommandExt;
-    forwarder()?;
     let terminal = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().any(|fd| unsafe { libc::isatty(fd) } == 1);
-    let held = forwarded_set();
-    let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
     if !terminal {
         command.process_group(0);
     }
-    unsafe {
-        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-    }
-    let (mut child, mut passed) = match spawn_named(command, true, terminal, Command::spawn) {
-        Ok((child, passed)) => (OwnedChild::new(child), passed),
-        Err(e) => {
-            let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-            return Err(e);
-        }
-    };
-    let mut watch = ExitWatch::new(child.pid());
-    let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| loop {
-        if child.check_exited()? {
-            break Ok(false);
-        }
-        if passed.expired() {
-            break Ok(true);
-        }
-        watch.wait(EXIT_CHECK_INTERVAL);
-    });
-    let _ = set_mask(libc::SIG_BLOCK, &held);
-    retire(&mut child, !matches!(waited, Ok(false)), false);
-    let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let _ = waited.map_err(|e| wrap_wait_error(e, &child))?;
-    child
-        .status
-        .ok_or_else(|| wrap_wait_error(missing_exit_status_error(&child), &child))
+    let (child, _) = run_watched(None, false, |caller_mask| spawn_owned(command, caller_mask, true, terminal, Command::spawn))?;
+    exit_status(&child)
 }
 
 /// Most bytes [`output`] keeps of each stream under a deadline; provider output is far smaller.
@@ -3053,37 +3063,8 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
 }
 
 fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output> {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-    forwarder()?;
-    let held = forwarded_set();
-    let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    unsafe {
-        command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
-    }
-    let mut child = match spawn_named(command, false, false, spawn_piped) {
-        Ok((child, _)) => OwnedChild::new(child),
-        Err(e) => {
-            let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-            return Err(e);
-        }
-    };
-    let mut retired = false;
-    let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
-        collect(&mut child, timeout, OUTPUT_LIMIT, None, None, |child, timed_out| {
-            let _ = set_mask(libc::SIG_BLOCK, &held);
-            retire(child, timed_out, false);
-            retired = true;
-        })
-    });
-    let _ = set_mask(libc::SIG_BLOCK, &held);
-    if !retired {
-        retire(&mut child, true, false);
-    }
-    let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
-    let piped = piped.map_err(|e| wrap_wait_error(e, &child))?;
-    if !piped.timed_out && child.status.is_none() {
-        return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
-    }
+    use std::os::unix::process::ExitStatusExt;
+    let (child, piped) = run_piped(command, timeout, OUTPUT_LIMIT, None, Capture::Output)?;
     Ok(Output {
         status: child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)),
         stdout: piped.stdout.into_bytes(),
