@@ -619,9 +619,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A temporary file beside `path` holding all of `bytes`, readable by its owner only (the mode
 /// set on the file itself, never on `path` after it is published), ready to rename over it.
 fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
-    use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    stage_in(parent, bytes)
+}
+
+/// [`stage`] in the directory `parent`, which must exist.
+fn stage_in(parent: &Path, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -804,6 +809,7 @@ pub(crate) struct Published<'a> {
     spec: Spec,
     state: State,
     delivery: grants::Delivery,
+    expected: Option<&'a Expected<'a>>,
 }
 
 fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnOnce(&mut Spec)) -> Result<Published<'_>> {
@@ -823,13 +829,14 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
         }
     }
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
-    Ok(Published { dir, spec, state, delivery })
+    Ok(Published { dir, spec, state, delivery, expected: None })
 }
 
 /// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped,
 /// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
 /// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
-pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Published<'_>) -> Result<State> {
+/// Each look at its state, and the record settled over, is [`state_of`] the `expected` checkout.
+pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expected }: Published<'_>) -> Result<State> {
     signal_supervisor(&state, libc::SIGHUP);
     let mut started_wait = Instant::now();
     let mut spawns = 0;
@@ -837,19 +844,16 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
     loop {
         seam("apply_poll");
         delivery.send_ready()?;
-        let now = read_state(dir)?.unwrap_or_default();
+        let now = state_of(dir, expected)?;
         if now.applied >= spec.revision {
             return Ok(now);
         }
         if !alive(&now) && (spawns == 0 || spawns == 1 && started_wait.elapsed() > Duration::from_millis(500)) {
             if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-                let left = recover(dir, &now, spec.token.as_deref());
-                if !left.is_empty() {
-                    return Err(unconfirmed(left));
-                }
+                stop_left(dir, &now, spec.token.as_deref())?;
                 if spec.shutdown {
-                    let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-                    replace_state(dir, &done)?;
+                    let done = State { project: spec.project.clone(), token: spec.token.clone(), ..now.finished(spec.revision) };
+                    replace_state(dir, &done, expected)?;
                     return Ok(done);
                 }
                 drop(lock);
@@ -862,18 +866,27 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
         if started_wait.elapsed() >= APPLY_TIMEOUT {
-            return Err(failed("start_failed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
+            let code = if expected.is_some() { "stop_unconfirmed" } else { "start_failed" };
+            return Err(failed(code, format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
         }
         std::thread::sleep(pause);
         let elapsed = started_wait.elapsed();
-        let cap = if elapsed < Duration::from_millis(50) {
-            Duration::from_millis(1)
-        } else if elapsed < Duration::from_millis(250) {
+        let cap = if expected.is_some() || elapsed >= Duration::from_millis(250) {
+            Duration::from_millis(10)
+        } else if elapsed >= Duration::from_millis(50) {
             Duration::from_millis(2)
         } else {
-            Duration::from_millis(10)
+            Duration::from_millis(1)
         };
         pause = (pause * 2).min(cap);
+    }
+}
+
+impl State {
+    /// This record once its supervisor is gone and nothing it names is left (see [`stop_left`]),
+    /// acknowledging `applied`.
+    fn finished(&self, applied: u64) -> State {
+        State { supervisor: None, applied, services: settled(&self.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..self.clone() }
     }
 }
 
@@ -899,27 +912,21 @@ fn settled(services: &IndexMap<String, Instance>) -> IndexMap<String, Instance> 
 /// Never creates `dir`: a supervisor whose directory was removed must not bring it back (with
 /// every parent the removal took) by writing its last record.
 fn write_state(dir: &Path, state: &State) -> std::io::Result<()> {
-    let bytes = record_bytes(state);
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&bytes)?;
-    tmp.persist(state_path(dir)).map_err(|e| e.error)?;
+    stage_in(dir, &record_bytes(state))?.persist(state_path(dir)).map_err(|e| e.error)?;
     Ok(())
 }
 
 /// [`write_state`] by a command, over the record it read: staged completely first, then the
-/// record about to be replaced read again, and replaced only when it is still one this Stack
-/// can read (or gone). One that became unreadable meanwhile (damaged, a newer Stack's) is kept.
-fn replace_state(dir: &Path, state: &State) -> Result<()> {
+/// record about to be replaced read again, and replaced only when it is still [`state_of`] the
+/// `expected` checkout. One that became unreadable meanwhile (damaged, a newer Stack's) is kept.
+fn replace_state(dir: &Path, state: &State, expected: Option<&Expected>) -> Result<()> {
     let path = state_path(dir);
-    let bytes = record_bytes(state);
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_error(path.display(), e))?;
-    tmp.write_all(&bytes).map_err(|e| io_error(path.display(), e))?;
-    seam("state_replace");
-    read_state(dir)?;
-    tmp.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
+    let staged = stage_in(dir, &record_bytes(state)).map_err(|e| io_error(path.display(), e))?;
+    seam("state_staged");
+    state_of(dir, expected)?;
+    staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
     Ok(())
 }
-
 
 /// Make `specs` the services' definitions and run `names` (others keep running, or not, as they
 /// were). Returns once the supervisor spawned them.
@@ -1018,7 +1025,7 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     let (mut spec, checked) = read_spec_identified(dir)?;
     ours(dir, &spec, expected).map_err(|why| not_evidence(dir, why))?;
     seam("after_spec_check");
-    let state = identified_state(dir, expected)?;
+    let state = state_of(dir, Some(expected))?;
     accounts_for(&spec, &state, expected.asked).map_err(|why| not_evidence(dir, why))?;
     spec.shutdown = true;
     spec.services.values_mut().for_each(|s| s.want = false);
@@ -1033,55 +1040,8 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     }
     ours(dir, &again, expected).map_err(|why| not_evidence(dir, why))?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
-    signal_supervisor(&state, libc::SIGHUP);
-    let started_wait = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    loop {
-        seam("ack_poll");
-        let now = identified_state(dir, expected)?;
-        if now.applied >= spec.revision {
-            break;
-        }
-        if !alive(&now) {
-            if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-                settle_dead(dir, expected, &now, spec.revision)?;
-                break;
-            }
-        }
-        if crate::process::expired() {
-            return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
-        }
-        if started_wait.elapsed() >= APPLY_TIMEOUT {
-            return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
-        }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(10));
-    }
+    apply_published(Published { dir, spec, state, delivery: grants::Delivery::default(), expected: Some(expected) })?;
     wait_gone_with(dir, None, Some(expected))
-}
-
-/// For a recovering shutdown whose supervisor is dead (`state`, read and identified, and its
-/// lifetime lock held by the caller): stop what it left by the expected token, then record its services gone at `revision`, after reading
-/// the state about to be replaced again and finding it still this checkout's.
-fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) -> Result<()> {
-    let left = recover(dir, state, Some(expected.token));
-    if !left.is_empty() {
-        return Err(unconfirmed(left));
-    }
-    let done = State { supervisor: None, applied: revision, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
-    publish_state_checked(dir, expected, &done)
-}
-
-/// Write `state` in a recovering shutdown: staged completely (mode included), then the state
-/// about to be replaced read again and required to name this checkout, then only the rename.
-fn publish_state_checked(dir: &Path, expected: &Expected, state: &State) -> Result<()> {
-    let path = state_path(dir);
-    let bytes = record_bytes(state);
-    let staged = stage(&path, &bytes).map_err(|e| io_error(path.display(), e))?;
-    seam("state_staged");
-    identified_state(dir, expected)?;
-    staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
-    Ok(())
 }
 
 /// `spec.json` and the device and inode of the file it was read from.
@@ -1096,9 +1056,12 @@ fn read_spec_identified(dir: &Path) -> Result<(Spec, (u64, u64))> {
     Ok((spec, (meta.dev(), meta.ino())))
 }
 
-/// `state.json`, only when it names the `expected` checkout itself.
-fn identified_state(dir: &Path, expected: &Expected) -> Result<State> {
-    let state = read_state(dir)?.ok_or_else(|| not_evidence(dir, "its state.json is gone".into()))?;
+/// `state.json`, an empty record when there is none; with `expected`, only one there that names
+/// that checkout itself.
+fn state_of(dir: &Path, expected: Option<&Expected>) -> Result<State> {
+    let state = read_state(dir)?;
+    let Some(expected) = expected else { return Ok(state.unwrap_or_default()) };
+    let state = state.ok_or_else(|| not_evidence(dir, "its state.json is gone".into()))?;
     if state.project.as_deref() != Some(expected.project) || state.token.as_deref() != Some(expected.token) {
         return Err(not_evidence(dir, format!("its state.json in {} does not name this checkout", dir.display())));
     }
@@ -1229,16 +1192,9 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
                 Some(expected) => Some(expected.token.to_string()),
                 None => read_spec(dir)?.and_then(|s| s.token),
             };
-            let survivors = recover(dir, &state, token.as_deref());
-            if !survivors.is_empty() {
-                return Err(unconfirmed(survivors));
-            }
+            stop_left(dir, &state, token.as_deref())?;
             if names.is_none() {
-                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
-                match accounted {
-                    Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
-                    None => replace_state(dir, &settled_state)?,
-                }
+                replace_state(dir, &state.finished(state.applied), accounted)?;
             }
             return cleanup_stopped(dir, names);
         }
@@ -1403,6 +1359,12 @@ pub fn recover(dir: &Path, state: &State, token: Option<&str>) -> Vec<serde_json
     }
     let (strays, others, unverified) = scan(state, token, &exempt);
     strays.iter().map(|s| serde_json::json!({ "service": s.service, "pid": s.chain[0].pid })).chain(others.iter().map(|p| serde_json::json!({ "pid": p.pid }))).chain(unverified).collect()
+}
+
+/// [`recover`]; `stop_unconfirmed` for anything it returns.
+fn stop_left(dir: &Path, state: &State, token: Option<&str>) -> Result<()> {
+    let left = recover(dir, state, token);
+    if left.is_empty() { Ok(()) } else { Err(unconfirmed(left)) }
 }
 
 /// What may still run of the services the supervisor in `dir` recorded while no supervisor

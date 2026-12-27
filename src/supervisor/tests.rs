@@ -505,10 +505,10 @@ fn a_recovering_shutdown_never_writes_over_a_record_swapped_in_while_it_waits_fo
     let ours = child(true);
     write(dir.path(), &record("/checkouts/mine", "mine-token", None, Proc::observe(ours.id()), 1));
     let foreign = record("/checkouts/theirs", "their-token", None, None, 1);
-    let result = recover_swapping(dir.path(), "ack_poll", foreign.clone());
+    let result = recover_swapping(dir.path(), "apply_poll", foreign.clone());
     let after = files(dir.path());
     stop(ours);
-    refused(result, "ack_poll");
+    refused(result, "apply_poll");
     assert_eq!(after, (serde_json::to_vec(&foreign.0).unwrap(), serde_json::to_vec(&foreign.1).unwrap()), "its files changed");
 }
 
@@ -790,8 +790,7 @@ fn expiry_does_not_prevent_publishing_a_shutdown() {
 /// the answer is looked for.
 fn shutdown_with(dir: &Path, accounted: bool, action: impl FnOnce() + 'static) -> Result<()> {
     let (asked, project) = mine();
-    let at = if accounted { "ack_poll" } else { "apply_poll" };
-    at_seam(at, 2, action, || match accounted {
+    at_seam("apply_poll", 2, action, || match accounted {
         true => shutdown_accounted(dir, &Expected { project: &project, token: "mine-token", asked: &asked }),
         false => shutdown(dir),
     })
@@ -1016,7 +1015,7 @@ fn a_dead_supervisors_state_that_becomes_unreadable_before_it_is_settled_is_kept
         write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(service.id()), None, 1));
         let path = state_path(dir.path());
         let (target, spoiled) = (path.clone(), bad.clone());
-        let result = at_seam("state_replace", 1, move || spoil(&target, &spoiled), || wait_gone(dir.path(), None));
+        let result = at_seam("state_staged", 1, move || spoil(&target, &spoiled), || wait_gone(dir.path(), None));
         stop(service);
         assert_eq!(result.expect_err(kind).code, code, "{kind}");
         assert_eq!(found(&path), bad, "{kind}: the record was settled over");
