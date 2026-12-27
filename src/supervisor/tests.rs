@@ -2552,3 +2552,70 @@ fn private_log_rotation_and_a_hard_link_in_the_staging_slot() {
         assert_eq!(fs::metadata(dir.join("logs").join(name)).unwrap().mode() & 0o777, 0o600);
     }
 }
+
+fn kill_and_wait(pid: u32) {
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    while !has_exited(pid) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The last state, naming a probe group with a live process, is published after the wait read one
+/// with no service left; the supervisor then exits and its lock is free.
+#[test]
+fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one() {
+    use std::process::{Command, Stdio};
+    for accounted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = child(true);
+        let mut leader = Command::new("sh").args(["-c", "read line"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let group = leader.id();
+        let member = Command::new("sleep").arg("30").process_group(group as i32).spawn().unwrap();
+        release_probe_child(&mut leader);
+        leader.wait().unwrap();
+        let running = record("/checkouts/mine", "mine-token", None, Proc::observe(supervisor.id()), 1);
+        write(dir.path(), &running);
+        let last = State { supervisor: None, unconfirmed_probe_groups: vec![group], probe_groups_boot: procinfo::boot_id(), ..running.1 };
+        let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+        let (target, supervisor_pid) = (dir.path().to_path_buf(), supervisor.id());
+        let exits = move || {
+            write_state(&target, &last).unwrap();
+            kill_and_wait(supervisor_pid);
+            drop(held);
+        };
+        let (asked, project) = mine();
+        let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+        let result = at_seam("wait_read", 1, exits, || wait_gone_with(dir.path(), None, accounted.then_some(&expected)));
+        let left = unresolved(dir.path());
+        stop(supervisor);
+        assert!(stop(member), "the probe group was signalled");
+        assert_eq!(left[0]["probe_group"], group, "accounted {accounted}: {left:?}");
+        let e = result.expect_err("confirmed while a probe group runs");
+        assert_eq!((e.code, &e.details[0]["probe_group"]), ("stop_unconfirmed", &serde_json::json!(group)), "accounted {accounted}");
+    }
+}
+
+/// Between the two looks a clean state is replaced by another clean one, or goes with its directory:
+/// there is nothing to recover, so no lock is taken for it.
+#[test]
+fn a_clean_state_that_changed_is_only_looked_at_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for case in ["no lock file", "read-only lock file", "directory removed"] {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("supervisors/mine");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir, &record("/checkouts/mine", "mine-token", None, None, 1));
+        if case == "read-only lock file" {
+            fs::write(dir.join("lock"), "").unwrap();
+            fs::set_permissions(dir.join("lock"), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let (target, next) = (dir.clone(), record("/checkouts/mine", "mine-token", None, None, 2).1);
+        let changes = move || match case {
+            "directory removed" => fs::remove_dir_all(&target).unwrap(),
+            _ => replace(&state_path(&target), &record_bytes(&next)),
+        };
+        at_seam("wait_read", 1, changes, || wait_gone(&dir, None)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(dir.exists(), case != "directory removed", "{case}: made again");
+        assert_eq!(dir.join("lock").exists(), case == "read-only lock file", "{case}: a lock file was made");
+    }
+}
