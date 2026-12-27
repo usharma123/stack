@@ -298,7 +298,7 @@ mod tests {
         let cache = tmp.path().join("cache");
         let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://127.0.0.1:{}/repo.git", silent.local_addr().unwrap().port());
-        let cut_short = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cut_short = crate::process::Cancel::new();
         let (requested, request) = std::sync::mpsc::channel();
         let cut = cut_short.clone();
         thread::spawn(move || {
@@ -306,12 +306,12 @@ mod tests {
             let mut line = String::new();
             std::io::BufRead::read_line(&mut std::io::BufReader::new(&conn), &mut line).unwrap();
             requested.send(line).unwrap();
-            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            cut.cancel();
             let _ = std::io::copy(&mut &conn, &mut std::io::sink());
         });
         let cut = {
             let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_secs(20)));
-            let _cancel = crate::process::cancel_scope(cut_short.clone());
+            let _cancel = crate::process::cancellation_scope(Some(cut_short));
             ensure_mirror(&cache, &url, false).expect_err("the remote never answers")
         };
         let request = request.try_recv().unwrap_or_else(|_| panic!("git never reached the remote: {cut}"));

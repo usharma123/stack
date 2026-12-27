@@ -162,36 +162,13 @@ pub fn bounded(limit: Duration) -> Duration {
     remaining().map_or(limit, |r| r.min(limit))
 }
 
-thread_local! {
-    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Lifts this thread's cancellation flag when dropped.
-#[must_use = "cancellation applies only while the scope is alive"]
-pub struct CancelScope;
-
-impl Drop for CancelScope {
-    fn drop(&mut self) {
-        CANCEL.with(|c| c.borrow_mut().take());
-    }
-}
-
-/// Let another thread end the command this thread runs through [`output`]: once `flag` is set,
-/// the command is ended as if its deadline had passed (its process group killed), and so is
-/// every later one, until the scope is dropped.
-pub fn cancel_scope(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> CancelScope {
-    CANCEL.with(|c| *c.borrow_mut() = Some(flag));
-    CancelScope
-}
-
-/// This thread's cancellation flag is set, or the call it works for was cancelled.
+/// The call this thread works for was cancelled.
 pub fn cancelled() -> bool {
-    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)))
-        || CALL.with(|c| c.borrow().as_ref().is_some_and(Cancel::is_cancelled))
+    CALL.with(|c| c.borrow().as_ref().is_some_and(Cancel::is_cancelled))
 }
 
 fn cancellable() -> bool {
-    CANCEL.with(|c| c.borrow().is_some()) || CALL.with(|c| c.borrow().is_some())
+    CALL.with(|c| c.borrow().is_some())
 }
 
 /// Whether everything a cut-short command started inside its session was confirmed stopped.
@@ -3739,7 +3716,7 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
 /// Start a command in a session of its own, with no input or output, and wait up to `wait` for
 /// it to exit. A command still running then is left to finish on its own, never signalled: for
 /// commands that may start a process outliving them which nothing here may stop. A cancellation
-/// (see [`cancel_scope`]) also ends the wait. Returns its exit status, or `None` if it was left
+/// (see [`cancellation_scope`]) also ends the wait. Returns its exit status, or `None` if it was left
 /// running.
 pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<std::process::ExitStatus>> {
     use std::os::unix::process::CommandExt;

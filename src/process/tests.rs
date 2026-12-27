@@ -151,16 +151,14 @@ fn output_is_not_started_once_the_deadline_passed() {
 
 #[test]
 fn another_thread_can_end_output_with_its_group_and_nothing_starts_after() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     let tmp = tempfile::tempdir().unwrap();
     let started = tmp.path().join("started");
-    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = Cancel::new();
     let worker = {
-        let flag = flag.clone();
+        let cancel = cancel.clone();
         let started = started.clone();
         std::thread::spawn(move || {
-            let _cancel = cancel_scope(flag);
+            let _cancel = cancellation_scope(Some(cancel));
             let script = "sleep 30 & echo $!; touch \"$1\"; wait";
             let out = output(Command::new("sh").args(["-c", script, "sh"]).arg(&started)).unwrap();
             let child: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
@@ -173,7 +171,7 @@ fn another_thread_can_end_output_with_its_group_and_nothing_starts_after() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let start = Instant::now();
-    flag.store(true, Ordering::SeqCst);
+    cancel.cancel();
     let (succeeded, child, later) = worker.join().unwrap();
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     assert!(!succeeded);
