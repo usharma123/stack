@@ -836,9 +836,10 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
     Ok(Published { dir, spec, state, delivery, expected: None })
 }
 
-/// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped,
-/// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
-/// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
+/// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped
+/// only while its lifetime lock is held here: a supervisor holding it may have started services it
+/// has not recorded yet. One is started right after that lock is let go, and takes it itself, for
+/// life. Each one started has [`APPLY_TIMEOUT`] to answer.
 /// Each look at its state, and the record settled over, is [`state_of`] the `expected` checkout.
 /// A shutdown that found none alive waits [`STOP_WAIT`] from its start, `stop_unconfirmed` past it.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expected }: Published<'_>) -> Result<State> {
