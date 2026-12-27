@@ -850,16 +850,18 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expect
         }
         if !alive(&now) && (spawns == 0 || spawns == 1 && started_wait.elapsed() > Duration::from_millis(500)) {
             if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
-                stop_left(dir, &now, spec.token.as_deref())?;
-                if spec.shutdown {
-                    let done = State { project: spec.project.clone(), token: spec.token.clone(), ..now.finished(spec.revision) };
-                    replace_state(dir, &done, expected)?;
-                    return Ok(done);
+                if state_of(dir, expected)? == now {
+                    stop_left(dir, &now, spec.token.as_deref())?;
+                    if spec.shutdown {
+                        let done = State { project: spec.project.clone(), token: spec.token.clone(), ..now.finished(spec.revision) };
+                        replace_state(dir, &done, expected)?;
+                        return Ok(done);
+                    }
+                    drop(lock);
+                    spawn(dir)?;
+                    started_wait = Instant::now();
+                    spawns += 1;
                 }
-                drop(lock);
-                spawn(dir)?;
-                started_wait = Instant::now();
-                spawns += 1;
             }
         }
         if crate::process::expired() {
@@ -1056,16 +1058,13 @@ fn read_spec_identified(dir: &Path) -> Result<(Spec, (u64, u64))> {
     Ok((spec, (meta.dev(), meta.ino())))
 }
 
-/// `state.json`, an empty record when there is none; with `expected`, only one there that names
-/// that checkout itself.
+/// `state.json`, an empty record when there is none; with `expected`, only one that is
+/// [`evidence`] of that checkout.
 fn state_of(dir: &Path, expected: Option<&Expected>) -> Result<State> {
-    let state = read_state(dir)?;
-    let Some(expected) = expected else { return Ok(state.unwrap_or_default()) };
-    let state = state.ok_or_else(|| not_evidence(dir, "its state.json is gone".into()))?;
-    if state.project.as_deref() != Some(expected.project) || state.token.as_deref() != Some(expected.token) {
-        return Err(not_evidence(dir, format!("its state.json in {} does not name this checkout", dir.display())));
+    match expected {
+        Some(e) => evidence(dir, e),
+        None => Ok(read_state(dir)?.unwrap_or_default()),
     }
-    Ok(state)
 }
 
 /// Let a test act at a known point in a supervisor update.
@@ -1151,7 +1150,8 @@ fn lock_held(dir: &Path) -> Lock {
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
+/// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
+/// is held, so never behind another that took over. With `None`, the
 /// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
 /// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
 /// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
@@ -1168,10 +1168,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     let mut last_supervisor = None;
     loop {
         seam("wait_poll");
-        let state = match accounted {
-            Some(expected) => evidence(dir, expected)?,
-            None => read_state(dir)?.unwrap_or_default(),
-        };
+        let state = state_of(dir, accounted)?;
         let left: Vec<serde_json::Value> = state
             .services
             .iter()
@@ -1188,15 +1185,19 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             return cleanup_stopped(dir, names);
         }
         if gone && !exiting {
-            let token = match accounted {
-                Some(expected) => Some(expected.token.to_string()),
-                None => read_spec(dir)?.and_then(|s| s.token),
-            };
-            stop_left(dir, &state, token.as_deref())?;
-            if names.is_none() {
-                replace_state(dir, &state.finished(state.applied), accounted)?;
+            if let Some(_guard) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                if state_of(dir, accounted)? == state {
+                    let token = match accounted {
+                        Some(expected) => Some(expected.token.to_string()),
+                        None => read_spec(dir)?.and_then(|s| s.token),
+                    };
+                    stop_left(dir, &state, token.as_deref())?;
+                    if names.is_none() {
+                        replace_state(dir, &state.finished(state.applied), accounted)?;
+                    }
+                    return cleanup_stopped(dir, names);
+                }
             }
-            return cleanup_stopped(dir, names);
         }
         if Instant::now() >= deadline {
             let mut details = left;
