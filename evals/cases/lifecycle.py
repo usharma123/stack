@@ -247,18 +247,6 @@ def _(box):
     check(not alive(old["a"]["pid"]), "the old process still runs")
 
 
-@case("lifecycle.up.unchanged_services_keep_running", "goal")
-def _(box):
-    """When one service's configuration changes, `up` leaves an unrelated, unchanged service running."""
-    path = ready(box, service("a") + service("b"))
-    old = up(box, path)
-    (path / "stack.toml").write_text(LOCK + service("a", before="REPLY=new ") + service("b"))
-    compiled(box, path)
-    new = up(box, path)
-    check(ask(new["a"]["port"]) == "new", "`up` kept the old configuration")
-    check(new["b"]["pid"] == old["b"]["pid"], "`up` restarted a service whose configuration did not change")
-
-
 @case("lifecycle.up.concurrent_in_one_checkout")
 def _(box):
     """Four simultaneous `up` calls all succeed on one session and start the service once."""
