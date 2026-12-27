@@ -1938,28 +1938,22 @@ pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<See
 /// keeps it (reported as skipped). With the result, a warning for each service that needed a plain
 /// copy.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
-    restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?, None)
+    let seed = prepare_seed(ctx, report, name)?;
+    restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), false, || Ok(()))
 }
 
-/// Named seeds may only fill missing directories. Prepared startup may
-/// replace a stale set and must revalidate the key after copying.
-pub(crate) struct PreparedRestore {
-    pub(crate) replace: bool,
-    pub(crate) clean_env: bool,
-}
-
-pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mode: Option<PreparedRestore>) -> Result<(Value, Vec<String>)> {
-    let replace = mode.as_ref().is_some_and(|m| m.replace);
-    restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, || {
-        if let Some(mode) = mode {
-            let key = prepared::current_key(ctx, mode.clean_env)?;
-            if seed.generation.meta.prepared_key.as_ref() != Some(&key) {
-                return Err(StackError::new("snapshot_failed", "the project or init inputs changed during the prepared copy")
-                    .hint("no database was replaced; check the changes and retry startup"));
-            }
-        }
-        Ok(())
-    })
+/// Named seeds may only fill missing directories. Prepared startup may `replace` a stale set.
+/// `None`, with no database replaced, when `current` no longer holds once every copy is made.
+pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, replace: bool, current: impl FnOnce() -> bool) -> Result<Option<(Value, Vec<String>)>> {
+    let mut changed = false;
+    let restored = restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, || {
+        changed = !current();
+        if changed { Err(StackError::new("snapshot_failed", "the project or init inputs changed during the prepared copy")) } else { Ok(()) }
+    });
+    match restored {
+        Err(e) if changed && e.code != "restore_incomplete" => Ok(None),
+        restored => restored.map(Some),
+    }
 }
 
 /// Restores from `generation`, which this command has verified (see [`Generation::verify`]).

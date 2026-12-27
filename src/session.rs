@@ -1512,7 +1512,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         return Err(steps.fail("compile", e, false));
     }
     let mut names = needed(&report.stack, opts.task.as_deref());
-    let mut digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, &names)
+    let digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, &names)
         .map_err(|e| steps.clone().fail("compile", e, false))?;
 
     steps.begin("install");
@@ -1610,7 +1610,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         if opts.prepared {
             use crate::snapshot::prepared::{begin, Decision};
             steps.begin("prepared");
-            let decision = begin(ctx, &report, &mut digests, &statuses, opts.replace_stale)
+            let decision = begin(ctx, &report, &digests, &statuses, opts.replace_stale)
                 .map_err(|e| steps.clone().fail("prepared", e, false))?;
             match decision {
                 Decision::Restart => return Ok(None),
@@ -1650,13 +1650,10 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         }
         timings.mark("data");
         if let Some(seed) = seed {
-            if opts.prepared && !crate::snapshot::prepared::still_matches(ctx, &report, &digests)
-                .map_err(|e| steps.clone().fail("prepared", e, false))? {
-                return Ok(None);
-            }
-            let mode = opts.prepared.then_some(crate::snapshot::PreparedRestore { replace, clean_env: report.clean_env });
-            match crate::snapshot::restore_seed(ctx, &statuses, seed, mode) {
-                Ok((detail, copied_in_full)) => {
+            let current = || !opts.prepared || crate::snapshot::prepared::still_matches(ctx, &report, &digests).unwrap_or(false);
+            match crate::snapshot::restore_seed(ctx, &statuses, seed, replace, current) {
+                Ok(None) => return Ok(None),
+                Ok(Some((detail, copied_in_full))) => {
                     warnings.extend(copied_in_full);
                     if opts.prepared {
                         steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"], "replaced_stale": replace }));

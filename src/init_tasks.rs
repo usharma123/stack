@@ -615,7 +615,7 @@ pub(crate) fn run(
         outcome.status = InitState::Done;
         report.init.insert(service.clone(), outcome);
     }
-    if has_inputs {
+    if has_inputs && report.init.values().any(|outcome| !outcome.ran.is_empty()) {
         let current = Digests::read(&ctx.root, stack, &services).map_err(|e| progress(report, "init", e, None))?;
         for (service, outcome) in &mut report.init {
             if outcome.status == InitState::Done && current.lists[service] != digests.lists[service] {
