@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -67,6 +68,7 @@ def main():
     parser.add_argument("--source", help="checkout to measure for code size")
     parser.add_argument("--out", help="write the full record here")
     options = parser.parse_args()
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     record = dict(at=time.strftime("%Y-%m-%dT%H:%M:%S"), binary=str(Path(options.binary).resolve()))
     if not options.no_cases:
         outcomes = record["cases"] = behaviour(options.binary, options.only, options.jobs, options.cases)
