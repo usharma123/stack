@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+use super::macos_session::*;
+use super::session_helper::*;
 use super::*;
 
 mod mcp;
@@ -1075,7 +1078,7 @@ fn macos_legacy_control_pipes_run_a_real_helper_and_disarm_old_callbacks() {
         let pending = own_session(&mut command, false, None).unwrap();
         macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
         let mut child = command.spawn().unwrap();
-        let helper = pending.finish(child.id());
+        let helper = pending.finish(child.id()).unwrap();
         let pid = helper.pid().expect("a handshake on this attempt's descriptors");
         assert_eq!(crate::procinfo::session(pid), Some(child.id()));
         helper.shutdown();
@@ -1178,7 +1181,7 @@ fn exercise_session_helper(fallback: bool) {
     let pending = own_session(&mut command, false, None).unwrap();
     macos_pipe::FORCE_FIFO.with(|flag| flag.set(false));
     let mut child = command.spawn().unwrap();
-    let mut helper = pending.finish(child.id());
+    let mut helper = pending.finish(child.id()).unwrap();
     let helper_pid = helper.pid().expect("in-session helper started");
     assert_eq!(crate::procinfo::session(helper_pid), Some(child.id()));
     wait_for("secondary-group worker to start", || moved_file.exists());

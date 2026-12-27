@@ -1,6 +1,7 @@
 //! One open procfs root per session scan.
 
-use super::{liveness_with, parse_linux_stat_is_dead_zombie, parse_linux_stat_process, scan_session_with, session_lookup, SessionScan};
+use super::procfs::*;
+use super::{liveness_with, scan_session_with, session_lookup, SessionScan};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -33,15 +34,15 @@ impl View {
         let status = self.read("self/status").map_err(|e| format!("cannot read /proc/self/status ({e})"))?;
         let root = self.0.fd().map_err(|e| format!("cannot inspect /proc ({e})"))?;
         let has_pid_ns = fs::readlinkat(root, "self/ns/pid", Vec::new()) != Err(rustix::io::Errno::NOENT);
-        super::verify_proc_namespace_fields(&stat, &status, std::process::id(), has_pid_ns)
+        verify_proc_namespace_fields(&stat, &status, std::process::id(), has_pid_ns)
     }
 
     fn verify_mount(&self) -> Result<(), String> {
         let root = self.0.fd().map_err(|e| format!("cannot inspect /proc ({e})"))?;
         let info = self.read(&format!("self/fdinfo/{}", root.as_raw_fd()));
-        let id = info.ok().and_then(|info| super::parse_fdinfo_mnt_id(&info));
+        let id = info.ok().and_then(|info| parse_fdinfo_mnt_id(&info));
         let mounts = self.read("self/mountinfo").map_err(|e| format!("cannot read /proc/self/mountinfo ({e})"))?;
-        super::verify_proc_mountinfo(&mounts, id)
+        verify_proc_mountinfo(&mounts, id)
     }
 
     fn zombie(&self, pid: u32) -> Option<bool> {
