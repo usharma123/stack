@@ -988,6 +988,39 @@ fn a_supervisor_started_after_a_slow_stop_still_has_its_time_to_answer() {
     assert_eq!(applied.unwrap().applied, 2);
 }
 
+/// The supervisor recorded itself and `web` gone but still holds its lock, past [`APPLY_TIMEOUT`]:
+/// let go of before [`STOP_WAIT`] the shutdown is confirmed, held throughout it is not.
+#[test]
+fn a_shutdown_waits_for_the_lock_of_a_supervisor_that_is_gone_as_long_as_for_what_it_stops() {
+    std::thread::scope(|scope| {
+        for (accounted, let_go) in [(false, true), (false, false), (true, true), (true, false)] {
+            scope.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
+                let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+                let started = Instant::now();
+                let held = if let_go {
+                    scope.spawn(move || {
+                        std::thread::sleep(APPLY_TIMEOUT + Duration::from_millis(500));
+                        drop(held);
+                    });
+                    None
+                } else {
+                    Some(held)
+                };
+                let (asked, project) = mine();
+                let result = match accounted {
+                    true => shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }),
+                    false => shutdown(dir.path()),
+                };
+                assert_eq!(result.map_err(|e| e.code), if let_go { Ok(()) } else { Err("stop_unconfirmed") }, "accounted {accounted}");
+                assert!(started.elapsed() >= if let_go { APPLY_TIMEOUT } else { STOP_WAIT }, "accounted {accounted}: given up early");
+                drop(held);
+            });
+        }
+    });
+}
+
 #[test]
 fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
     for names in [Some(vec!["web".to_string()]), None] {

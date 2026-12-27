@@ -836,6 +836,7 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
 /// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
 /// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
 /// Each look at its state, and the record settled over, is [`state_of`] the `expected` checkout.
+/// A shutdown waits [`STOP_WAIT`] for the lock of one no longer alive, `stop_unconfirmed` past it.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expected }: Published<'_>) -> Result<State> {
     signal_supervisor(&state, libc::SIGHUP);
     let mut started_wait = Instant::now();
@@ -867,9 +868,11 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expect
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        if started_wait.elapsed() >= APPLY_TIMEOUT {
-            let code = if expected.is_some() { "stop_unconfirmed" } else { "start_failed" };
-            return Err(failed(code, format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
+        let gone = spec.shutdown && !alive(&now);
+        let limit = if gone { STOP_WAIT } else { APPLY_TIMEOUT };
+        if started_wait.elapsed() >= limit {
+            let code = if gone || expected.is_some() { "stop_unconfirmed" } else { "start_failed" };
+            return Err(failed(code, format!("the service supervisor in {} did not answer within {}s", dir.display(), limit.as_secs()), dir));
         }
         std::thread::sleep(pause);
         let elapsed = started_wait.elapsed();
