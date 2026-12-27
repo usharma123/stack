@@ -517,25 +517,35 @@ fn a_request_that_found_no_connection_in_time_is_made_once_more() {
     assert_eq!(proxy.served(), 2);
 }
 
+/// Finds no connection in time, counting the attempts and firing `cancel` during each.
+#[derive(Debug)]
+struct NoConnection {
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancel: Option<crate::process::Cancel>,
+}
+
+impl ureq::unversioned::transport::Connector<()> for NoConnection {
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(&self, _: &ureq::unversioned::transport::ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+        self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        Err(ureq::Error::Timeout(ureq::Timeout::Connect))
+    }
+}
+
 #[test]
 fn a_request_that_never_finds_a_connection_is_made_twice_and_once_when_cancelled() {
-    for (cancelled, connections, error) in [(false, 2, "timeout: connect"), (true, 1, "timeout: global")] {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("https://{}/tool", silent.local_addr().unwrap());
+    for (cancelled, expected, error) in [(false, 2, "timeout: connect"), (true, 1, "timeout: global")] {
         let cancel = crate::process::Cancel::new();
         let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
-        let accepting = std::thread::spawn(move || {
-            let first = silent.accept().unwrap();
-            if cancelled {
-                cancel.cancel();
-            }
-            (silent, first)
-        });
-        let result = download_with(&url, connecting_within(Duration::from_secs(1), None));
+        let attempts = std::sync::Arc::default();
+        let connector = NoConnection { attempts: std::sync::Arc::clone(&attempts), cancel: cancelled.then_some(cancel) };
+        let result = stream_via("http://127.0.0.1/tool", direct_download_config(), connector, &mut Vec::new(), &Expect::limit(LIMIT));
         assert_eq!(result.unwrap_err().to_string(), error);
-        let (silent, _first) = accepting.join().unwrap();
-        silent.set_nonblocking(true).unwrap();
-        assert_eq!(1 + silent.incoming().take_while(Result::is_ok).count(), connections);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), expected);
     }
 }
 
