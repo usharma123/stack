@@ -970,6 +970,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     for root in &keys {
         crate::snapshot::prepared::require_idle_at(state, root)?;
     }
+    crate::commands::refuse_setup(state, &new)?;
 
     let new_index = session::index_path(state, &new);
     if new_index.exists() {
@@ -1396,6 +1397,20 @@ mod tests {
         let entry = datadirs::Entry { project: old.into(), service: "web".into(), dir: data.clone(), checkout: token, supervisor: None, location, identity, project_at: Default::default() };
         datadirs::record_all(state, vec![entry]).unwrap();
         data
+    }
+
+    #[test]
+    fn a_checkout_whose_setup_still_runs_is_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let data = recorded_data(&state, &old, &new);
+        fs::rename(&new, &old).unwrap();
+        let setup = crate::commands::register(&state, &old, crate::commands::StartedBy::Setup("web"), Path::new("/bin/sh")).unwrap();
+        fs::rename(&old, &new).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err("moved under its setup").code, "session_busy");
+        assert!(data.is_dir());
+        drop(setup);
+        assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1);
     }
 
     #[test]

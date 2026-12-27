@@ -1287,6 +1287,7 @@ reports it); data that is already gone is dropped from the record.
 | Code | When |
 |---|---|
 | `mv_services_running` | Something recorded for the old path may still run: a live pid, an open port, a supervisor that still holds its lock or does not report a service stopped, an interrupted start, or a process carrying the checkout's token. Running services were started with the old path in their configuration, so only that path can stop them: move the directory back, run `stack -C <old> down`, move it again and rerun `stack mv` |
+| `session_busy` | A service's `setup` still runs, or may, though its `up` is gone: wait until it and everything it started have ended, then rerun `stack mv`. If no process is named, check that it is gone, move the directory back and run `stack -C <old> down --forget-unrecorded` first |
 | `mv_target_has_state` | The new path has a session of its own: run `stack -C <new> down`, or move elsewhere |
 | `mv_source_exists` | The old path still exists, so nothing was moved. A copy needs no `mv`; it gets its own ports on `up` |
 | `mv_nothing_recorded` | Nothing is recorded for the old path; `stack ps` lists what is |
