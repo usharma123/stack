@@ -831,8 +831,9 @@ mod imp {
         }
     }
 
-    /// The names in `dir`, without `.` and `..`.
-    fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    /// The names in `dir`, without `.` and `..`; with `directories`, without those listed as
+    /// anything else.
+    fn names(dir: &OwnedFd, directories: bool) -> io::Result<Vec<CString>> {
         unsafe {
             let copy = libc::dup(dir.as_raw_fd());
             if copy < 0 {
@@ -858,7 +859,8 @@ mod imp {
                     break;
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
-                if name != c"." && name != c".." {
+                let kept = !directories || matches!((*entry).d_type, libc::DT_DIR | libc::DT_UNKNOWN);
+                if kept && name != c"." && name != c".." {
                     names.push(name.to_owned());
                 }
             }
@@ -945,9 +947,13 @@ mod imp {
         /// The mount the entry `name` in `dir` (whose `fstatat`, not following a link, is `st`)
         /// is on: a file mounted over is on its own; an error when it cannot be told.
         fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &libc::stat) -> io::Result<Mount>;
+        /// Whether a mount can cover anything but a directory.
+        fn mounts_on_files(&self) -> bool {
+            true
+        }
         /// The names in `dir`, all of them, or an error.
         fn list(&self, dir: &OwnedFd) -> io::Result<Vec<CString>> {
-            names(dir)
+            names(dir, false)
         }
     }
 
@@ -964,6 +970,11 @@ mod imp {
 
         fn entry_mount(&self, dir: &OwnedFd, name: &CStr, st: &libc::stat) -> io::Result<Mount> {
             Ok(Mount { dev: id(st)[0], id: crate::mounts::at(dir, name)?.map(|m| m.id) })
+        }
+
+        /// Not on macOS, whose `mount` refuses one with `ENOTDIR`.
+        fn mounts_on_files(&self) -> bool {
+            !cfg!(target_os = "macos")
         }
     }
 
@@ -1008,7 +1019,8 @@ mod imp {
     /// mount as named in the directory held open (a file mounted over is not), just before it
     /// is removed. A directory is removed only while its name still is the directory emptied.
     fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>, mut visit: Option<&mut Visitor<'_>>) -> io::Result<u64> {
-        let entries = within.boundary.list(dir)?;
+        let files = within.boundary.mounts_on_files();
+        let entries = if files || mode != Walk::Check || visit.is_some() { within.boundary.list(dir)? } else { names(dir, true)? };
         if let Some(named) = named {
             let current = named.mount(within.boundary)?;
             if !current.same(&within.mount) {
@@ -1059,9 +1071,13 @@ mod imp {
                     }
                 }
             } else {
-                let mount = match within.boundary.entry_mount(dir, &name, &st) {
-                    Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
-                    other => other?,
+                let mount = if files || id(&st)[0] != within.mount.dev {
+                    match within.boundary.entry_mount(dir, &name, &st) {
+                        Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
+                        other => other?,
+                    }
+                } else {
+                    within.mount
                 };
                 if !mount.same(&within.mount) {
                     if mode == Walk::Size {
@@ -1399,6 +1415,35 @@ pub(crate) mod tests {
         fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<imp::Mount> {
             Ok(self.answer(imp::Kernel.entry_mount(dir, name, st)?, st))
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_mount_on_a_nested_directory_is_refused_and_none_fits_on_a_file() {
+        struct Unmount(std::ffi::CString);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                unsafe { libc::unmount(self.0.as_ptr(), libc::MNT_FORCE) };
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("data/db/base/1")).unwrap();
+        std::fs::write(root.join("data/db/file"), "x").unwrap();
+        let mount = |at: &str| {
+            let at = std::ffi::CString::new(root.join(at).to_str().unwrap()).unwrap();
+            let done = unsafe { libc::mount(c"devfs".as_ptr(), at.as_ptr(), libc::MNT_RDONLY, std::ptr::null_mut()) };
+            if done == 0 { Ok(Unmount(at)) } else { Err(std::io::Error::last_os_error()) }
+        };
+        let clear = || {
+            let dir = std::fs::File::open(&root).unwrap().into();
+            let visited = super::inspect_below(dir, &root, Path::new("data/db"), &imp::Kernel, Some(&mut |_, _| Ok(())));
+            [super::nested_mount_below(&root, Path::new("data/db")), visited].map(|found| matches!(found, Ok(None)))
+        };
+        assert_eq!(mount("data/db/file").err().and_then(|e| e.raw_os_error()), Some(libc::ENOTDIR));
+        assert_eq!(clear(), [true, true]);
+        let _mounted = mount("data/db/base/1").unwrap();
+        assert_eq!(clear(), [false, false]);
     }
 
     /// The kernel's answers, except that listing the directory with the inode of `at` fails
