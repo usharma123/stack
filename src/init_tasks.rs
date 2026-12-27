@@ -351,34 +351,37 @@ pub fn set_markers(state: &Path, root: &Path, markers: &IndexMap<String, Option<
 /// `down --purge` removed the rest of its data, so their init runs again on the next `up`.
 pub fn forget(state: &Path, root: &Path, kept: &[String]) -> Result<()> {
     let _guard = markers_lock(state, root)?;
-    let path = markers_file(state, root);
-    let mut all: Markers = read_json(&path)?;
-    all.services.retain(|service, _| kept.contains(service));
-    if all.services.is_empty() {
-        return crate::session::remove_if_exists(&path);
-    }
-    write_json(&path, &all)
+    let mut services = read_markers(state, root)?;
+    services.retain(|service, _| kept.contains(service));
+    replace_markers(state, root, services)
 }
 
-/// A checkout moved from `old` to `new` (`stack mv`): its markers follow it, and a marker whose
-/// data directory was moved (`moved` lists where each was and where it is now) names the new place.
-/// A rename keeps the directory's identity, so its init still counts as done. Best effort.
-pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)]) {
-    let (from, to) = (markers_file(state, old), markers_file(state, new));
-    let Ok(mut all) = read_json::<Markers>(&from) else { return };
-    if all.services.is_empty() || to.exists() {
-        return;
+/// Make `services` all the markers of the checkout at `root`: no file when there are none.
+pub fn replace_markers(state: &Path, root: &Path, services: IndexMap<String, Marker>) -> Result<()> {
+    let path = markers_file(state, root);
+    if services.is_empty() {
+        return crate::session::remove_if_exists(&path);
     }
-    for marker in all.services.values_mut() {
+    write_json(&path, &Markers { services })
+}
+
+/// A checkout moved from `old` to `new` (`stack mv`): its markers, when it has any, replace those
+/// an earlier checkout left at `new`, and a marker whose data directory was moved (`moved` lists
+/// where each was and where it is now) names the new place. A rename keeps the directory's identity,
+/// so its init still counts as done. The markers of `old` stay until the caller removes them.
+pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let mut services = read_markers(state, old)?;
+    if services.is_empty() {
+        return Ok(());
+    }
+    for marker in services.values_mut() {
         if let Some(dir) = marker.data_dir.as_mut() {
             if let Some((_, now)) = moved.iter().find(|(was, _)| *was == dir.location) {
                 dir.location = crate::datadirs::locate(now).0.unwrap_or_else(|| now.clone());
             }
         }
     }
-    if write_json(&to, &all).is_ok() {
-        let _ = std::fs::remove_file(from);
-    }
+    replace_markers(state, new, services)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -707,8 +710,8 @@ mod tests {
         let dir = |path: &str| DirIdentity { location: path.into(), identity: [1, 2], created: None };
         set_marker(state.path(), old, "db", Some(marker(Some(dir("/data/old/db"))))).unwrap();
         set_marker(state.path(), old, "worker", Some(marker(None))).unwrap();
-        rekey(state.path(), old, new, &[(PathBuf::from("/data/old/db"), PathBuf::from("/data/new/db"))]);
-        assert!(read_markers(state.path(), old).unwrap().is_empty());
+        rekey(state.path(), old, new, &[(PathBuf::from("/data/old/db"), PathBuf::from("/data/new/db"))]).unwrap();
+        assert_eq!(read_markers(state.path(), old).unwrap()["db"].data_dir, Some(dir("/data/old/db")), "kept until the move is complete");
         let moved = read_markers(state.path(), new).unwrap();
         assert_eq!(moved["db"].data_dir, Some(dir("/data/new/db")));
         assert!(moved.contains_key("worker"));

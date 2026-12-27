@@ -929,17 +929,18 @@ struct DataMove {
 }
 
 /// `stack mv <old> <new>`: the checkout at `old` was moved to `new`; move what Stack recorded
-/// for it (session, port reservations, identity tokens, completion records) to the new path,
-/// and the service data directories `up` recorded for it to where the provider keeps data for
-/// the new path. Relative paths are resolved against `base`.
+/// for it (session, port reservations, identity tokens, init markers, completion records) to the
+/// new path, and the service data directories `up` recorded for it to where the provider keeps data
+/// for the new path. Relative paths are resolved against `base`.
 ///
 /// The checkout token is derived from the path (see [`checkout`]), so it changes with the move:
 /// each data directory moved gets the new token in its marker and its record, as `up` would write
 /// them, and data recorded for another directory once at `old` stays where it is, for `gc` to
-/// report. Only with nothing running. Everything is checked before anything changes, and nothing is
-/// refused once a port reservation moved. A failure to write after that puts the data directories
-/// back, keeps the session and the data record of `old`, and leaves the reservations and tokens that
-/// moved at `new`: running it again finishes the move.
+/// report. Only with nothing running, a service's setup included. Nothing is refused once a port
+/// reservation moved, and a refusal before that leaves everything as it was. A failure to write
+/// after that puts the data directories back, keeps the session, init markers and data record of
+/// `old`, and leaves the reservations and tokens that moved at `new`: running it again finishes the
+/// move.
 pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport> {
     let new = normalize(&base.join(new)).canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
         StackError::new("mv_target_missing", format!("{} is not an existing directory", new.display())).hint(format!(
@@ -1030,6 +1031,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     }
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
+    let markers_before = crate::init_tasks::read_markers(state, &new)?;
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
     let recorded = (|| {
         for m in moves {
@@ -1058,6 +1060,9 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             }
             session::save_at(state, &new, &session)?;
         }
+        let places: Vec<(PathBuf, PathBuf)> =
+            done.iter().flat_map(|(e, to)| e.location.iter().chain([&e.dir]).map(move |from| (from.clone(), to.clone()))).collect();
+        crate::init_tasks::rekey(state, &old, &new, &places)?;
         let moved = |(entry, to): &(datadirs::Entry, PathBuf)| {
             let (location, identity) = datadirs::locate(to);
             let (dir, checkout) = (to.clone(), new_token.clone().unwrap_or_default());
@@ -1068,10 +1073,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     })();
     let ((ports_moved, ports_replaced), (tokens_moved, tokens_replaced)) = recorded.inspect_err(|_| {
         undo_moves(&done);
+        let _ = crate::init_tasks::replace_markers(state, &new, markers_before);
         let _ = session::remove_if_exists(&new_index);
         let _ = session.as_ref().filter(|_| mirror.exists()).map(|session| write_json(&mirror, session));
     })?;
     session::remove_if_exists(&old_index)?;
+    crate::init_tasks::replace_markers(state, &old, Default::default())?;
     if ports_replaced + tokens_replaced > 0 {
         notes.push(format!(
             "replaced {ports_replaced} port reservation(s) and {tokens_replaced} identity token(s) a compile at {} had assigned",
@@ -1088,9 +1095,6 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     if old_completed.exists() && !new_completed.exists() {
         let _ = fs::rename(&old_completed, &new_completed);
     }
-    let moved: Vec<(PathBuf, PathBuf)> =
-        done.iter().flat_map(|(e, to)| e.location.iter().chain([&e.dir]).map(move |from| (from.clone(), to.clone()))).collect();
-    crate::init_tasks::rekey(state, &old, &new, &moved);
     if let Some((from, _)) = done.iter().find(|(e, _)| e.dir.components().any(|c| c.as_os_str() == "daemons")) {
         let record = from.dir.parent().and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_default();
         notes.push(format!("{} came from the directory mise's preset kept for the old path; mise's own record of that path ({record}) stays, and can be deleted", from.dir.display()));
@@ -1399,6 +1403,30 @@ mod tests {
         data
     }
 
+    /// Record a finished init of `service` for the checkout at `root`, against `data` when it has any.
+    fn initialised(state: &Path, root: &Path, service: &str, data: Option<&Path>) {
+        let data_dir = data.map(|d| crate::init_tasks::DirIdentity::of(d).unwrap());
+        let marker = crate::init_tasks::Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
+        crate::init_tasks::set_marker(state, root, service, Some(marker)).unwrap();
+    }
+
+    /// The services with an init marker for the checkout at `root`, and where each one's data is.
+    fn markers(state: &Path, root: &Path) -> Vec<(String, Option<PathBuf>)> {
+        crate::init_tasks::read_markers(state, root).unwrap().into_iter().map(|(n, m)| (n, m.data_dir.map(|d| d.location))).collect()
+    }
+
+    #[test]
+    fn the_init_markers_of_a_moved_checkout_replace_those_an_earlier_one_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let data = recorded_data(&state, &old, &new);
+        initialised(&state, &old, "web", Some(&data));
+        initialised(&state, &new, "other", None);
+        let moved = mv(&state, dir.path(), &old, &new).unwrap();
+        assert_eq!(markers(&state, &new), [("web".to_string(), Some(moved.data[0].to.clone()))]);
+        assert!(markers(&state, &old).is_empty());
+    }
+
     #[test]
     fn a_checkout_whose_setup_still_runs_is_not_moved() {
         let dir = tempfile::tempdir().unwrap();
@@ -1464,9 +1492,9 @@ mod tests {
     }
 
     #[test]
-    fn a_move_whose_session_or_ledger_cannot_be_written_is_finished_by_the_next() {
+    fn a_move_whose_records_cannot_be_written_is_finished_by_the_next() {
         use std::os::unix::fs::PermissionsExt;
-        for (blocked, indexed) in [("state/sessions", true), ("new/.stack", true), ("state/data.lock", true), ("state/data.lock", false)] {
+        for (blocked, indexed) in [("state/init", true), ("state/sessions", true), ("new/.stack", true), ("state/data.lock", true), ("state/data.lock", false)] {
             let ledger = blocked == "state/data.lock";
             if !ledger && unsafe { libc::geteuid() } == 0 {
                 continue;
@@ -1478,6 +1506,8 @@ mod tests {
             let session = Session { id: "s".into(), project: old.clone(), services: [("web".to_string(), service)].into_iter().collect(), ..Session::default() };
             let copy = new.join(".stack/session.json");
             write_json(&if indexed { session::index_path(&state, &old) } else { copy.clone() }, &session).unwrap();
+            initialised(&state, &old, "web", Some(&data));
+            initialised(&state, &new, "other", None);
             let path = new.parent().unwrap().join(blocked);
             if ledger {
                 fs::remove_file(&path).unwrap();
@@ -1491,11 +1521,14 @@ mod tests {
                 fs::remove_dir(&path).unwrap();
             }
             assert_eq!(failed.code, "io", "{blocked}: {failed:?}");
+            assert_eq!(markers(&state, &old), [("web".to_string(), Some(data.clone()))], "{blocked}");
+            assert_eq!(markers(&state, &new), [("other".to_string(), None)], "{blocked}");
             assert!(data.is_dir() && !session::index_path(&state, &new).exists(), "{blocked}: left at the new path");
             assert!(session::session_record(&copy).unwrap().is_none_or(|s| s.project == old), "{blocked}: the copy in the checkout names the new path");
             let moved = mv(&state, dir.path(), &old, &new).unwrap_or_else(|e| panic!("{blocked}: {e:?}"));
             let saved = session::session_record(&session::index_path(&state, &new)).unwrap().unwrap();
             assert_eq!(moved.data.len(), 1, "{blocked}");
+            assert_eq!(markers(&state, &new), [("web".to_string(), Some(moved.data[0].to.clone()))], "{blocked}");
             assert_eq!((saved.project.as_path(), saved.services["web"].data_dir.as_deref().map(Path::new)), (new.as_path(), Some(moved.data[0].to.as_path())), "{blocked}");
             assert!(moved.data[0].to.is_dir() && !session::index_path(&state, &old).exists(), "{blocked}");
         }
@@ -1505,13 +1538,12 @@ mod tests {
     fn a_checkout_with_only_init_markers_left_is_moved() {
         let dir = tempfile::tempdir().unwrap();
         let (state, old, new) = reserved(dir.path());
-        let marker = crate::init_tasks::Marker { data_dir: None, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
-        crate::init_tasks::set_marker(&state, &old, "web", Some(marker)).unwrap();
+        initialised(&state, &old, "web", None);
         fs::create_dir(state.join("identities.lock")).unwrap();
         assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "io");
         fs::remove_dir(state.join("identities.lock")).unwrap();
         mv(&state, dir.path(), &old, &new).unwrap();
-        assert!(crate::init_tasks::read_markers(&state, &new).unwrap().contains_key("web"));
+        assert_eq!(markers(&state, &new), [("web".to_string(), None)]);
         assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "mv_nothing_recorded");
     }
 

@@ -1267,7 +1267,8 @@ with a `/`, or `.` or `..`, is taken for a misplaced path.
 
 When a checkout was moved or renamed (`git worktree move`, `mv`), its records still name the
 old path, and Stack reports `session_conflict` in it. `stack mv <old> <new>` carries them over:
-the session record, port reservations and identity tokens, so the checkout keeps its ports.
+the session record, port reservations, identity tokens and the record of finished
+[init](data.md#init-tasks), so the checkout keeps its ports and no database is initialised twice.
 Relative paths resolve against the working directory. Service data is kept per checkout path,
 so `mv` also moves each data directory `up` recorded for the checkout to where Stack keeps data
 for the new path (`$STACK_STATE_DIR/data/<key of the new path>/<service>`). The
