@@ -403,8 +403,9 @@ macro_rules! waits {
 }
 
 const WAITS: &str = waits!();
-/// Write the PID atomically and wait for release in that same process.
-const STARTS: &str = concat!(r#"exec 9<>"$1.alive"; echo $$ > "$1.tmp" && mv "$1.tmp" "$1" && exec "#, waits!());
+/// Write the PID atomically and wait for release in that same process, the only one to hold fd 9:
+/// `mv` may still be exiting once the PID is there.
+const STARTS: &str = concat!(r#"exec 9<>"$1.alive"; echo $$ > "$1.tmp" && mv "$1.tmp" "$1" 9>&- && exec "#, waits!());
 
 /// The PID a command running [`STARTS`] wrote to `file`.
 fn pid_in(file: &std::path::Path) -> Option<i32> {
