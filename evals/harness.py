@@ -195,7 +195,10 @@ class Sandbox:
         return [f"{pid} {commands[pid]}" for pid in sorted(found) if pid in commands]
 
     def close(self):
-        """Stop everything, remove the sandbox and return processes that survived `down`."""
+        """Stop everything, remove the sandbox and return processes that survived `down`.
+
+        A survivor gets time to exit by itself: a killed Postgres keeps one of the few shared-memory segments.
+        """
         for child in self.children:
             if child.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
@@ -205,10 +208,14 @@ class Sandbox:
             if (path / "stack.toml").exists():
                 with contextlib.suppress(AssertionError):
                     self.stack("down", "--purge", "--json", "-C", path, timeout=60)
-        left = self.processes()
-        for line in left:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(int(line.split()[0]), signal.SIGKILL)
+        left = running = self.processes()
+        for stop, patience in ((signal.SIGINT, 5), (signal.SIGKILL, 0)):
+            for line in running:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(int(line.split()[0]), stop)
+            deadline = time.monotonic() + patience
+            while (running := self.processes() if running else []) and time.monotonic() < deadline:
+                time.sleep(0.05)
         subprocess.run(["chmod", "-R", "u+w", str(self.root)], capture_output=True)
         shutil.rmtree(self.root, ignore_errors=True)
         return left
