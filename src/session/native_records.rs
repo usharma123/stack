@@ -275,12 +275,12 @@ fn reclaimed_data_holding_a_mount_is_kept_with_its_record() {
             crate::datadirs::imp_boundary::Kernel.entry_mount(fd, name, st)
         }
     }
-    let (outcome, left) = reclaim_data_with(&entry, true, |held| held.remove_within(Some(MARKER_SUFFIX), &Bind(mounted)));
+    let (outcome, left) = reclaim_data_with(&entry, None, |held| held.remove_within(Some(MARKER_SUFFIX), &Bind(mounted)));
     assert!(outcome.contains("could not be removed") && outcome.contains("mounted inside it is a mount point"), "{outcome}");
     assert_eq!(left, Left::Kept, "its record is kept");
     assert_eq!(fs::read(dir.join("mounted/rows")).unwrap(), b"keep");
     assert!(data_marker(&dir).exists());
-    let (outcome, left) = reclaim_data(&entry, true);
+    let (outcome, left) = reclaim_data(&entry, None);
     assert!(outcome.contains("removed (4 bytes)") && left == Left::Nothing, "{outcome}");
     assert!(!dir.exists());
 }
@@ -419,7 +419,7 @@ fn a_data_record_whose_supervisor_record_cannot_be_read_is_never_confirmed_stopp
             identity,
             project_at: Default::default(),
         };
-        let (outcome, left) = reclaim_data_with(&entry, true, |_| panic!("{kind}: data removed on an unreadable record"));
+        let (outcome, left) = reclaim_data_with(&entry, None, |_| panic!("{kind}: data removed on an unreadable record"));
         assert!(outcome.contains("data kept") && left == Left::Kept, "{kind}: {outcome}");
         assert_eq!(fs::read(dir.join("rows")).unwrap(), b"keep", "{kind}");
         assert_eq!(fs::read(sup.join("state.json")).unwrap(), bytes, "{kind}: the record was written over");

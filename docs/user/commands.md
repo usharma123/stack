@@ -1147,7 +1147,7 @@ reported with its size and kept; `--reclaim-data` removes it. Data is removed on
   (aliases such as macOS's `/tmp` and `/var` resolved), with no link on the way and the same
   device and inode. A directory above it replaced by a link, even to the same place, or a copy
   put in its place marker and all, is left alone; it is removed through the directory checked,
-  never by looking its path up again. Data recorded before its directory existed is kept until
+  never by looking its path up again. Data recorded before its directory existed, if anything is there, is kept until
   an `up` sees it,
 - the data directory and everything in it are on its parent's mount. Stack checks the whole
   tree before deleting anything. It keeps the data if a directory cannot be opened or listed,

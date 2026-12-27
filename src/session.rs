@@ -5215,10 +5215,7 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let (outcome, left) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, Left::Kept),
-            None => reclaim_data(&entry, remove_data),
-        };
+        let (outcome, left) = reclaim_data(&entry, (!remove_data).then_some("`stack gc --reclaim-data` removes it"));
         if left != Left::Kept {
             settled.push(entry.clone());
         }
@@ -5279,13 +5276,8 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
         if entry.project != ctx.root {
             continue;
         }
-        let (outcome, left) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, Left::Kept),
-            None if token.as_deref() != Some(entry.checkout.as_str()) && entry.dir.exists() => {
-                (format!("data in {} left alone: it was recorded for an earlier directory at this checkout's path", entry.dir.display()), Left::Disowned)
-            }
-            None => reclaim_data(&entry, true),
-        };
+        let own = token.as_deref() == Some(entry.checkout.as_str());
+        let (outcome, left) = reclaim_data(&entry, (!own).then_some("it was recorded for an earlier directory at this checkout's path"));
         let kept = left != Left::Nothing;
         data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept });
         if !kept {
@@ -5311,7 +5303,7 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
 /// What is left at a recorded data directory's place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Left {
-    /// Nothing: removed now, or gone already.
+    /// Nothing: removed now, gone already, or never created.
     Nothing,
     /// Something no longer shown to be that checkout's, left alone.
     Disowned,
@@ -5323,21 +5315,33 @@ enum Left {
 ///
 /// The directory is only ever the one `up` recorded, reached by its recorded location with no
 /// link followed (see [`crate::datadirs::hold`]); its marker is read, and it is removed, through
-/// the handles that check opened, never by looking a path up again.
+/// the handles that check opened, never by looking a path up again. What else is found at the
+/// path it was recorded by is left alone. With `keep`, data that could be removed is not, for
+/// that reason.
 ///
 /// Nothing on another mount is removed: a data directory that is a mount point, or holds one, is
 /// kept and reported (see [`crate::datadirs::Held::remove`]).
-fn reclaim_data(entry: &crate::datadirs::Entry, remove: bool) -> (String, Left) {
-    reclaim_data_with(entry, remove, |held| held.remove(MARKER_SUFFIX))
+fn reclaim_data(entry: &crate::datadirs::Entry, keep: Option<&str>) -> (String, Left) {
+    reclaim_data_with(entry, keep, |held| held.remove(MARKER_SUFFIX))
 }
 
-fn reclaim_data_with(entry: &crate::datadirs::Entry, remove: bool, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, Left) {
+fn reclaim_data_with(entry: &crate::datadirs::Entry, keep: Option<&str>, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, Left) {
     use crate::datadirs::Found;
     let dir = &entry.dir;
     let shown = dir.display();
+    let absent = |path: &Path| matches!(path.try_exists(), Ok(false));
+    let nothing = |outcome: String| match absent(dir) {
+        true => (outcome, Left::Nothing),
+        false => (format!("{outcome}; what is at that path now is not the directory Stack recorded, and is left alone"), Left::Disowned),
+    };
+    let places = [Some(dir), entry.location.as_ref()].into_iter().flatten();
+    if let Some(kept) = places.clone().filter(|p| !absent(p)).find_map(|p| legacy_kept(p)) {
+        return (kept, Left::Kept);
+    }
     let held = match crate::datadirs::hold(entry) {
         Found::Held(held) => held,
-        Found::Gone => return (format!("data directory {shown} is already gone"), Left::Nothing),
+        Found::Gone => return nothing(format!("data directory {shown} is already gone")),
+        Found::Unbound(_) if places.clone().all(|p| absent(p)) => return nothing(format!("data directory {shown} is not there")),
         Found::Other(why) => return (format!("data in {shown} left alone: {why}"), Left::Disowned),
         Found::Unbound(why) => {
             return (format!("data kept in {shown}: {why}; check it and remove it by hand if it is no longer needed"), Left::Kept);
@@ -5356,11 +5360,11 @@ fn reclaim_data_with(entry: &crate::datadirs::Entry, remove: bool, removal: impl
     if !running.is_empty() {
         return (format!("data kept in {shown}: process {running:?} of the deleted checkout still runs; stop it, then run `stack gc` again"), Left::Kept);
     }
-    if !remove {
-        return (format!("data kept in {shown} ({} bytes); `stack gc --reclaim-data` removes it", held.size()), Left::Kept);
+    if let Some(why) = keep {
+        return (format!("data kept in {shown} ({} bytes); {why}", held.size()), Left::Kept);
     }
     match removal(held) {
-        Ok(bytes) => (format!("data in {shown} removed ({bytes} bytes)"), Left::Nothing),
+        Ok(bytes) => nothing(format!("data in {shown} removed ({bytes} bytes)")),
         Err(e) => (format!("data in {shown} could not be removed: {e}"), Left::Kept),
     }
 }

@@ -7452,7 +7452,6 @@ fn down_purge_removes_the_data_up_recorded_only_where_gc_would_and_releases_port
 fn down_purge_says_what_it_left_and_keeps_its_record() {
     let fixture = Fixture::with_bundle(WEB);
     let (_port, data) = up_with_data(&fixture, &[], 8192);
-    let ledger = fixture.dir.path().join("state/data.json");
     let marker = data.with_file_name("web.stack-checkout");
     let purge = || json_result(&fixture.ok(&["down", "--purge", "--json"]))["data"]["purge"].clone();
     let left = |why: &str| {
@@ -7480,15 +7479,69 @@ fn down_purge_says_what_it_left_and_keeps_its_record() {
     left("no longer carries this checkout's marker");
     fs::write(&marker, owner).unwrap();
 
-    let recorded = fs::read_to_string(&ledger).unwrap();
-    let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
-    fs::write(&ledger, recorded.replace(&token, &"0".repeat(32))).unwrap();
-    left("an earlier directory at this checkout's path");
-    fs::write(&ledger, recorded).unwrap();
-
     let p = purge();
     assert_eq!((&p["complete"], &p["data"][0]["kept"]), (&json!(true), &json!(false)), "{p}");
     assert!(!data.exists() && !marker.exists());
+}
+
+/// A fixture whose data directories are reached through the link `state/data`, stopped after an
+/// `up`: the link, the service's data directory as recorded, and where it really is.
+fn linked_data() -> (Fixture, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let fixture = Fixture::with_bundle(WEB);
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let link = root.join("state/data");
+    fs::create_dir(root.join("permanent")).unwrap();
+    std::os::unix::fs::symlink(root.join("permanent"), &link).unwrap();
+    let (_, data) = up_with_data(&fixture, &[], 8192);
+    fixture.ok(&["down"]);
+    let actual = data.canonicalize().unwrap();
+    (fixture, link, data, actual)
+}
+
+#[test]
+fn down_purge_never_removes_an_earlier_checkouts_data() {
+    let (fixture, link, _, actual) = linked_data();
+    let app = fixture.dir.path().join("app");
+    fs::rename(&app, fixture.dir.path().join("previous")).unwrap();
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
+    for linked in [true, false] {
+        if !linked {
+            fs::remove_file(&link).unwrap();
+        }
+        let p = json_result(&fixture.ok(&["down", "--purge", "--json"]))["data"]["purge"].clone();
+        assert!(actual.join("rows").exists(), "linked {linked}: {p}");
+        assert_eq!((&p["complete"], &p["data"][0]["kept"]), (&json!(false), &json!(true)), "linked {linked}: {p}");
+        assert!(p["data"][0]["outcome"].as_str().unwrap().contains("an earlier directory at this checkout's path"), "{p}");
+    }
+}
+
+#[test]
+fn down_purge_reports_a_copy_beside_data_it_removed_or_found_gone() {
+    for gone in [false, true] {
+        let (fixture, link, data, actual) = linked_data();
+        fs::remove_file(&link).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::copy(actual.join("rows"), data.join("rows")).unwrap();
+        if gone {
+            fs::remove_dir_all(&actual).unwrap();
+        }
+        for _ in 0..2 {
+            let p = json_result(&fixture.ok(&["down", "--purge", "--json"]))["data"]["purge"].clone();
+            assert_eq!((&p["complete"], &p["data"][0]["kept"]), (&json!(false), &json!(true)), "gone {gone}: {p}");
+            assert!(data.join("rows").exists() && !actual.exists(), "gone {gone}: {p}");
+        }
+    }
+}
+
+#[test]
+fn down_purge_is_complete_when_the_data_never_came_to_exist() {
+    let fixture = Fixture::with_bundle(&format!("{WEB}depends_on=['pre']\n[services.pre]\nrun='exit 1'\n"));
+    fixture.postgres_web();
+    let up = json_result(&fixture.command(&["up", "--json", "--timeout", "5s"]).output().unwrap());
+    assert_eq!(up["ok"], false, "{up}");
+    let p = json_result(&fixture.ok(&["down", "--purge", "--json"]))["data"]["purge"].clone();
+    assert_eq!((&p["complete"], &p["data"][0]["service"], &p["data"][0]["kept"]), (&json!(true), &json!("web"), &json!(false)), "{p}");
 }
 
 #[test]
