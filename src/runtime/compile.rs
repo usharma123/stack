@@ -405,7 +405,7 @@ fn older_lock(version: u32) -> StackError {
 }
 
 fn take_artifacts(tools: &mut IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, Option<ArtifactSpec>>> {
-    tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin).map_err(|e| e.about("tool", name, origin))?))).collect()
+    tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin)?))).collect()
 }
 
 /// Each composed tool's verified artifact declaration, composed by the rule `compose` applies
@@ -496,7 +496,7 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>) -> 
     for (name, e) in &stack.tools {
         let artifact = artifacts.remove(name);
         if let Err(error) = crate::tool::check_native(name, &e.value, &e.origin, artifact.is_some()) {
-            errors.push(error.about("tool", name, &e.origin));
+            errors.push(error);
             continue;
         }
         out.push(match artifact {
@@ -521,7 +521,7 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>) -> 
         };
         let version = e.value.version.as_deref().unwrap_or("latest");
         if let Err(error) = check_preset_version(name, preset, version, &e.origin) {
-            errors.push(error.about("service", name, &e.origin));
+            errors.push(error);
             continue;
         }
         out.push(Wanted::service(name, preset.recipe().name(), version));

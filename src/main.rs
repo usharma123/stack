@@ -1690,14 +1690,13 @@ fn human_detail(detail: &serde_json::Value) -> String {
             scalar(&map["changed"])
         );
     }
-    let origin = detail["origin"].as_str().unwrap_or_default();
     map.iter()
         .map(|(k, v)| match v {
             Value::Object(o) => format!(
                 "{k}: {}",
                 o.iter().map(|(k, v)| format!("{k} {}", scalar(v))).collect::<Vec<_>>().join(", ")
             ),
-            v => format!("{k}: {}", stack::error::shown_from(origin, &scalar(v))),
+            v => format!("{k}: {}", scalar(v)),
         })
         .collect::<Vec<_>>()
         .join("; ")

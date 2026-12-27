@@ -137,7 +137,7 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
 }
 
 #[test]
-fn text_from_a_bundle_is_shown_without_its_control_characters_and_bounded() {
+fn text_from_a_bundle_is_shown_without_its_control_characters() {
     let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
     let show = |rest: &str, args: &[&str]| {
         fs::write(fixture.root().join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n{rest}")).unwrap();
@@ -160,38 +160,6 @@ fn text_from_a_bundle_is_shown_without_its_control_characters_and_bounded() {
     }
     let json = json_result(&show("[tools]\nfoo = \"path:missing\\u001b[31mMARK\"\n", &["inspect", "--json"]));
     assert_eq!(json["data"]["versions"][0]["requested"], "path:missing\u{1b}[31mMARK", "{json}");
-
-    let long = "9".repeat(500);
-    for (rest, why) in [
-        (format!("[tools]\njq = 'ref:{long}'\n"), "uses the `ref:` selector"),
-        (format!("[tools]\njq = 'sub-{long}:1'\n"), "which Stack's own runtime does not support"),
-        (format!("[tools]\njq = 'x{long}'\n"), "is not a version: write an exact version"),
-        (format!("[tools]\nt = {{ version = '1', github = '{long}', asset = 't' }}\n"), "is not owner/repo"),
-        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}/' }}\n"), "is not a file name"),
-        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}{{x}}' }}\n"), "uses a placeholder other than"),
-        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}.7z' }}\n"), "is packed in a format"),
-        (format!("[tools]\nt = {{ version = '1', url = '{long}' }}\n"), "is not an https URL"),
-        (format!("[tools]\nt = {{ version = '1', url = 'https://x/t', bin = ['../{long}'] }}\n"), "must not have empty"),
-        (format!("[tools]\nt = {{ version = 'x{long}', url = 'https://x/t' }}\n"), "is not a version"),
-        (format!("[services.db]\npreset = '{long}'\n"), "is longer than 200 characters"),
-        (format!("[services.db]\npreset = 'redis'\nversion = '{long}'\n"), "is not available"),
-        (format!("[services.db]\npreset = 'postgres'\nversion = 'x{long}'\n"), "is not a version"),
-        (format!("[services.db]\nrun = 'true'\nport = '{long}'\n"), "use \"auto\" or 1-65535"),
-        (format!("[services.db]\nrun = 'true'\nport = ['{long}']\n"), "use \"auto\" or 1-65535"),
-        (format!("[services.db]\nrun = 'true'\nidentity = {{ command = 'true', timeout = '{long}x' }}\n"), "invalid duration"),
-    ] {
-        let out = show(&rest, &["inspect"]);
-        let human = String::from_utf8(out.stderr).unwrap();
-        let error = json_result(&show(&rest, &["inspect", "--json"]))["error"].clone();
-        for text in [&human, error["message"].as_str().unwrap()] {
-            assert!(text.contains("...") && text.contains(why) && !text.contains(&"9".repeat(201)), "{rest}: {text}");
-        }
-        if rest.contains("version") && rest.contains("preset") {
-            assert!(error["details"][0]["requested"].as_str().unwrap().contains(&long), "{rest}: {error}");
-        }
-    }
-    let error = json_result(&show("[services.db]\nrun = 'true'\nport = ['abc']\n", &["inspect", "--json"]))["error"].clone();
-    assert_eq!(error["message"], "service 'db' in bundle:test has port [\"abc\"]; use \"auto\" or 1-65535");
 }
 
 #[test]
