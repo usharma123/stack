@@ -194,7 +194,7 @@ pub fn resolve_ancestor(name: &str, chain: &[Named]) -> Result<u32> {
         .details(chain.iter().map(|p| serde_json::to_value(p).expect("process names serialize")).collect()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LeaseSummary {
     /// `ttl`, `owner_pid`, `ttl+owner_pid`, or `none` (lives until `stack down`, or no session).
     pub kind: &'static str,
@@ -226,18 +226,7 @@ pub struct LeaseSummary {
 
 impl LeaseSummary {
     pub fn none() -> Self {
-        Self {
-            kind: "none",
-            ttl_secs: None,
-            owner_pid: None,
-            owner_alive: None,
-            owner_identity: None,
-            owner_unknown: None,
-            renewed_at: 0,
-            expires_at: None,
-            expired: false,
-            expired_reason: None,
-        }
+        Self { kind: "none", ..Self::default() }
     }
 
     /// `lease` as it stands now.
