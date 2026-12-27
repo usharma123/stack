@@ -62,8 +62,6 @@ fn open_dir(parent: RawFd, name: &CStr) -> io::Result<File> {
     let access = libc::O_PATH;
     #[cfg(target_os = "macos")]
     let access = libc::O_SEARCH;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let access = libc::O_RDONLY;
     open_at(parent, name, access | libc::O_DIRECTORY)
 }
 
@@ -165,11 +163,6 @@ fn clone_capability(caps: &libc::vol_capabilities_attr_t) -> Support {
     } else {
         Support::No("the volume does not support clonefile".into())
     }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn probe_at(_: &File) -> Support {
-    Support::Unknown("copy-on-write is not checked on this platform".into())
 }
 
 #[cfg(test)]

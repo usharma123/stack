@@ -355,6 +355,7 @@ pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
 }
 
 pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     if fs::read_to_string(path).ok().as_deref() == Some(contents) {
         return Ok(());
     }
@@ -363,12 +364,8 @@ pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_error(parent.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
-        temp.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| io_error(temp.path().display(), e))?;
-    }
+    let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
+    temp.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| io_error(temp.path().display(), e))?;
     std::io::Write::write_all(&mut temp, contents.as_bytes()).map_err(|e| io_error(temp.path().display(), e))?;
     temp.persist(path).map_err(|e| io_error(path.display(), e.error))?;
     Ok(())

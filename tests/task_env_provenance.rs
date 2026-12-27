@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! A task's `[env]` values: `stack run` runs the task body itself, with the environment planning
 //! read from the project's own configuration, so the value any command gets is the one the task
 //! gets. `[env]` is literal text (only `{{project_root}}` and `{{bundle_dir}}` are expanded) and

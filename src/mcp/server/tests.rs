@@ -371,7 +371,6 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
 
 /// If an explicitly cancelled call retires and is forgotten before an unrelated later
 /// provider-overlap signal claims deferred shutdown, the server worker must still emit its warning.
-#[cfg(unix)]
 #[test]
 fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
     use std::os::unix::process::ExitStatusExt;
@@ -428,7 +427,6 @@ fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "run by a_cancelled_call_warns_when_later_shutdown_never_owned_its_report"]
 fn cancelled_call_later_shutdown_child() {
@@ -658,7 +656,6 @@ fn pipelined_init(valid: bool) {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_queued_call_stays_with_the_checkout_it_waited_for_when_an_alias_moves() {
     use std::os::unix::fs::symlink;

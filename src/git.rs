@@ -153,7 +153,7 @@ pub fn materialize(mirror: &Path, commit: &str, dest: &Path) -> Result<()> {
     fs::rename(&tree, dest).map_err(|e| io_error(dest.display(), e))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;

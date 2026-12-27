@@ -670,7 +670,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn lsof_is_found_in_its_standard_locations_when_path_lacks_it() {
         use std::os::unix::fs::PermissionsExt;

@@ -751,7 +751,6 @@ fn concurrently_propagates_a_worker_panic() {
 }
 
 /// Environment whose PATH holds only a fake client named `bin` running `script`.
-#[cfg(unix)]
 fn fake_client(bin: &str, script: &str) -> (tempfile::TempDir, IndexMap<String, String>) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -799,7 +798,6 @@ fn dependencies_start_first_and_restarting_one_restarts_what_depends_on_it() {
     assert!(prerequisites_of(&services, &names(&["db", "other"])).is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     let check = |data_dir: &str| Check {
@@ -964,14 +962,12 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     finish();
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_returns_client_output() {
     let (_dir, env) = fake_client("psql", r#"echo "$PGCONNECT_TIMEOUT $1""#);
     assert_eq!(run_probe(&env, "psql", &["arg"], &IndexSet::new(), false).unwrap(), "3 arg\n");
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
     let (_dir, env) = fake_client(
@@ -984,7 +980,6 @@ fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_rejects_oversized_output_instead_of_reading_its_tail() {
     let (_dir, env) = fake_client(
@@ -1015,7 +1010,6 @@ const AWKWARD: &[&str] = &[
     "ünïcødé ✓",
 ];
 
-#[cfg(unix)]
 #[test]
 fn shell_quoted_words_reach_a_command_unchanged() {
     for shell in ["sh", "bash", "zsh"] {
@@ -1031,7 +1025,6 @@ fn shell_quoted_words_reach_a_command_unchanged() {
 }
 
 /// A plan that runs `/bin/true`, holding a task's script (written in `cache`) when `script`.
-#[cfg(unix)]
 fn plan_running(cache: &Path, script: bool) -> ExecPlan {
     let task = crate::runtime::task::command(if script { "#!/bin/sh\ntrue" } else { "true" }, &[], cache).unwrap();
     ExecPlan {
@@ -1054,7 +1047,6 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn only_a_refused_launch_reports_that_nothing_ran() {
     let cache = tempfile::tempdir().unwrap();
@@ -1075,7 +1067,6 @@ fn only_a_refused_launch_reports_that_nothing_ran() {
 }
 
 /// `start` with every spawn busy: the thread's deadline passes while the second one runs.
-#[cfg(unix)]
 #[test]
 fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
     let cache = tempfile::tempdir().unwrap();

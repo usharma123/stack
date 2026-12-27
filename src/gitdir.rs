@@ -26,13 +26,10 @@ pub struct GitDirs {
 /// Read at most `limit` bytes of UTF-8 from `path` without blocking on FIFOs or non-regular files.
 fn read_bounded_file(path: &Path, limit: u64) -> Option<String> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
+    opts.custom_flags(libc::O_NONBLOCK);
     let file = opts.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -225,7 +222,7 @@ fn parse_worktrees_z(text: &str) -> Vec<Worktree> {
     out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -306,12 +303,9 @@ mod tests {
             assert_eq!(repository(&inner), None, "{text:?}");
         }
         fs::remove_file(&dot).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(inner.join("missing"), &dot).unwrap();
-            assert_eq!(repository(&inner), None);
-            fs::remove_file(&dot).unwrap();
-        }
+        std::os::unix::fs::symlink(inner.join("missing"), &dot).unwrap();
+        assert_eq!(repository(&inner), None);
+        fs::remove_file(&dot).unwrap();
         fs::create_dir(&dot).unwrap();
         fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert_eq!(repository(&inner), None, "HEAD alone is not a repository");

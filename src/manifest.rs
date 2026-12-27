@@ -764,7 +764,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn bundle_name_errors_can_report_a_cache_path_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
         let dir = Path::new(std::ffi::OsStr::from_bytes(b"/cache-\xff/bundle"));
@@ -1210,7 +1209,6 @@ mod tests {
         assert_eq!(read_bundle(bundle.path(), "path:../b").unwrap_err().code, "bundle_invalid");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_bundle_toml_is_read_only_as_a_regular_file() {
         let outside = tempfile::tempdir().unwrap();

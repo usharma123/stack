@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! `stack doctor` and MCP `stack_doctor` check pinned releases in the store. Artifacts come
 //! from loopback. Failing sentinels for the retired programs come first on PATH and log any
 //! invocation. No test may leave a log or any of the old provider's files.

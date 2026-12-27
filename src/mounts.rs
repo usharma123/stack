@@ -22,7 +22,7 @@ pub struct Ids {
     pub unique: Option<u64>,
 }
 
-/// The mount the open `fd` is on. A failed lookup on Linux or macOS is an error.
+/// The mount the open `fd` is on. A failed lookup is an error.
 pub fn of(fd: &OwnedFd) -> io::Result<Option<Ids>> {
     imp::ids(fd.as_raw_fd(), c"")
 }
@@ -37,17 +37,12 @@ pub fn at(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Ids>> {
 /// The mount of what `path` resolves to (links followed, as `stat` follows them), from a
 /// descriptor opened on it (Linux `O_PATH`, which needs no permission on the object itself).
 pub fn of_path(path: &std::path::Path) -> io::Result<Option<Ids>> {
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
-        return Ok(None);
-    }
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
     #[cfg(target_os = "linux")]
     let flags = libc::O_PATH | libc::O_CLOEXEC;
     #[cfg(target_os = "macos")]
     let flags = libc::O_EVTONLY | libc::O_CLOEXEC;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
     let fd = unsafe { libc::open(path.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -121,13 +116,12 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod imp {
     use super::Ids;
     use std::ffi::CStr;
     use std::io;
 
-    #[cfg(target_os = "macos")]
     pub fn ids(dir: libc::c_int, name: &CStr) -> io::Result<Option<Ids>> {
         let mut attrs = libc::attrlist {
             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -158,11 +152,6 @@ mod imp {
         }
         let id = u64::from(result[1]) << 32 | u64::from(result[2]);
         Ok(Some(Ids { id, unique: None }))
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn ids(_: libc::c_int, _: &CStr) -> io::Result<Option<Ids>> {
-        Ok(None)
     }
 
     pub fn namespace() -> Option<u64> {
@@ -202,13 +191,9 @@ mod tests {
             assert_eq!(at(&dir, name).unwrap(), own, "{name:?}");
         }
         assert_eq!(of_path(&tmp.path().join("a")).unwrap(), own);
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(of_path(&tmp.path().join("l")).is_err(), "a dangling link resolves to nothing");
-            assert!(own.is_some());
-            assert!(at(&dir, c"missing").is_err());
-        } else {
-            assert_eq!(own, None);
-        }
+        assert!(of_path(&tmp.path().join("l")).is_err(), "a dangling link resolves to nothing");
+        assert!(own.is_some());
+        assert!(at(&dir, c"missing").is_err());
         assert_eq!(namespace().is_some(), BINDS);
     }
 }

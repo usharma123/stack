@@ -3424,7 +3424,7 @@ fn can_probe_directly(spec: &supervisor::ServiceSpec, bin: &Path) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn can_probe_directly(_spec: &supervisor::ServiceSpec, _bin: &Path) -> bool {
-    cfg!(target_os = "macos")
+    true
 }
 
 /// Probe the service's own server before keying, just as the preset does. Only a

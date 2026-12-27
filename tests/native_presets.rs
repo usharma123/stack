@@ -8,7 +8,6 @@
 //! programs. Each server is a script: `--version` answers as the real one does, and running it
 //! listens on its port and answers the identity question Stack asks over the wire
 //! (`tests/support/servers.rs`). No PostgreSQL or Valkey on the machine is used.
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

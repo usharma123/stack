@@ -5,7 +5,6 @@
 //! Every value here is fake. Each test runs in its own temporary directory with the state,
 //! cache, home and XDG state directories set to it, and real Git repositories (linked worktrees
 //! need a real `.git`).
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;

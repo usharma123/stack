@@ -126,16 +126,13 @@ pub fn rekey(state: &Path, old: &Path, new: &Path) -> Result<(usize, usize)> {
 }
 
 pub(crate) fn random_token() -> Result<String> {
+    use std::io::Read;
     let mut seed = Vec::with_capacity(64);
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .map_err(|e| io_error("/dev/urandom", e))?;
-        seed.extend_from_slice(&bytes);
-    }
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| io_error("/dev/urandom", e))?;
+    seed.extend_from_slice(&bytes);
     seed.extend_from_slice(format!("{:?}{}", std::time::SystemTime::now(), std::process::id()).as_bytes());
     Ok(format!("stack-{}", &sha256_hex(&seed)[..32]))
 }

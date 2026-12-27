@@ -1145,7 +1145,6 @@ mod tests {
         assert_eq!(a.remove, ["HIDDEN"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolving_a_grant_does_not_give_fnox_the_commands_managed_passwords() {
         let dir = tempfile::tempdir().unwrap();
@@ -1165,7 +1164,6 @@ mod tests {
         run_within(&request, &exe, &["env", "--json", "--describe"], "describe", &["K".into()], Duration::from_secs(3)).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_hanging_fnox_is_killed_with_its_process_group_and_reported_without_its_output() {
         use std::fs::{File, OpenOptions};

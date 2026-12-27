@@ -94,16 +94,10 @@ impl Planned {
 }
 
 /// Whether two existing directories are one, by device and inode.
-#[cfg(unix)]
 fn same_dir(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
     id(a).is_some_and(|a| Some(a) == id(b))
-}
-
-#[cfg(not(unix))]
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a.canonicalize().ok().is_some_and(|a| Some(a) == b.canonicalize().ok())
 }
 
 /// Whether `root/dir` exists as a real directory inside the project, by the rule skill links
@@ -365,7 +359,6 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(text.as_bytes())?;
-    #[cfg(unix)]
     std::fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())

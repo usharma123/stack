@@ -1,7 +1,6 @@
 //! `up` and `restart` timeouts, through the CLI and MCP: a registry host the system resolver
 //! never answers for cannot hold startup past its timeout, and a timeout too long to track is
 //! refused before any work.
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;

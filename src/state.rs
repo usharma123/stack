@@ -209,18 +209,10 @@ impl SharedLock {
 
 /// Whether `file` is the file now at `path`.
 fn still_at(file: &File, path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (file.metadata(), fs::metadata(path)) {
-            (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, path);
-        true
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),
+        _ => false,
     }
 }
 
@@ -286,7 +278,7 @@ fn read_snapshot<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Optio
 }
 
 /// Plan against a private copy. Writers always replan under the exclusive lock and replace the file
-/// atomically. On Unix the open file pins its inode.
+/// atomically. The open file pins its inode.
 pub(crate) fn update_registry<T, R>(
     file: &Path,
     lock: &Path,
@@ -296,8 +288,6 @@ where
     T: DeserializeOwned + Default + Serialize,
 {
     for _ in 0..2 {
-        #[cfg(not(unix))]
-        let _reader = SharedLock::shared(lock)?;
         let (mut current, snapshot) = read_snapshot(file)?;
         let planned = plan(&mut current);
         if matches!(planned, Ok((_, true))) {
@@ -378,7 +368,7 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// Same answer as `kill -0 <pid>`: the process exists and may be signalled by us.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -386,16 +376,7 @@ pub fn pid_alive(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
-#[cfg(not(unix))]
-pub fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -550,7 +531,6 @@ mod tests {
         assert_eq!(SharedLock::shared(&path).err().map(|e| e.code), Some("lock_busy"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_lock_file_replaced_while_it_is_locked_is_locked_anew_and_its_holder_can_tell() {
         let dir = tempfile::tempdir().unwrap();

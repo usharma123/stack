@@ -446,7 +446,6 @@ fn arguments_describe_what_they_do_now() {
     }
 }
 
-#[cfg(unix)]
 fn make_fifo(path: &std::path::Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -455,7 +454,6 @@ fn make_fifo(path: &std::path::Path) {
     assert_eq!(rc, 0, "mkfifo({}) failed: {}", path.display(), std::io::Error::last_os_error());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed() {
     use std::fs::OpenOptions;
@@ -936,7 +934,6 @@ fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
     assert_eq!(cancelled_unconfirmed_warning("stack_exec", &confirmed), None);
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "run by a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed"]
 fn cancelled_mcp_exec_with_up_server_child() {

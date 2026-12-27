@@ -547,15 +547,9 @@ fn disk_usage(path: &Path) -> Option<u64> {
     Some(total)
 }
 
-#[cfg(unix)]
 fn on_disk(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.blocks().saturating_mul(512)
-}
-
-#[cfg(not(unix))]
-fn on_disk(meta: &fs::Metadata) -> u64 {
-    meta.len()
 }
 
 /// `12.3 MiB`.
@@ -1386,7 +1380,7 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

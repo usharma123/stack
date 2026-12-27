@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Project discovery and the other CLI ergonomics, in a native sandbox.
 
 use serde_json::{json, Value};

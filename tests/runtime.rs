@@ -1,4 +1,3 @@
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;
@@ -11,7 +10,6 @@ use tempfile::TempDir;
 
 #[path = "support/child.rs"]
 mod child;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "runtime/interrupted.rs"]
 mod interrupted;
 
@@ -3484,7 +3482,6 @@ fn a_failed_start_reports_the_services_error_without_the_supervisors_animation()
     fixture.ok(&["down"]);
 }
 
-#[cfg(unix)]
 #[test]
 fn non_unicode_arguments_never_crash_usage_errors() {
     use std::os::unix::ffi::OsStrExt;

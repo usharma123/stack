@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Agent skills on Stack's own runtime: a tool whose lock target names
 //! a `skills_dir` and carries a `skills` artifact is installed as one store entry, `inspect`
 //! lists its skills from that entry, `stack skill` and MCP `stack_skill` read them, and

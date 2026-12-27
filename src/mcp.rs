@@ -17,7 +17,7 @@ mod schema;
 mod scope;
 mod server;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use server::serve as serve_for_test;
 
 use schema::{definition, tools_for, validate};

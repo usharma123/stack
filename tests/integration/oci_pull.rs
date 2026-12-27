@@ -97,19 +97,16 @@ fn manifest_for(blob: &[u8]) -> (Vec<u8>, String) {
 }
 
 fn bundle() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
     std::fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='shared'\n").unwrap();
     std::fs::write(dir.path().join("bin/tool"), "#!/bin/sh\necho shared\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.path().join("bin/tool"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    std::fs::set_permissions(
+        dir.path().join("bin/tool"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     dir
 }
 
@@ -278,7 +275,6 @@ fn layers_with_links_excluded_directories_or_overlong_paths_never_reach_the_cach
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_link_added_to_a_cached_bundle_is_refused_when_it_is_read() {
     let source = bundle();

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Stack's own supervisor (`stack __supervise <dir>`), driven directly through the files it
 //! reads and writes: `spec.json` (what should run) and `state.json` (what runs).
 

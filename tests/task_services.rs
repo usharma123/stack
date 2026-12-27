@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! `[tasks.<name>].services` on `stack run` and MCP `stack_run`: omitted, every service must
 //! verify; `[]`, none; a list, exactly those, without their `depends_on`. A service the task does
 //! not require runs it either way, with that service's endpoints withheld while it is

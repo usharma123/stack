@@ -29,7 +29,7 @@ pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else {
 /// file is written again by a routine that cannot share extents, and its logical length is
 /// returned: `sendfile` on Linux (a read and write loop where the kernel refuses it before
 /// moving a byte), `fcopyfile` on macOS with data, extended attributes, times and ACLs but
-/// never `COPYFILE_CLONE`, a read and write loop elsewhere. Never `std::fs::copy`, `io::copy`
+/// never `COPYFILE_CLONE`. Never `std::fs::copy`, `io::copy`
 /// or `copy_file_range`: each may clone, and whether it did is not reported. On Linux and
 /// macOS a copy keeps holes where the filesystems support sparse transfers.
 ///
@@ -104,11 +104,6 @@ fn transfer(source: &fs::File, dest: &fs::File, _len: u64) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn transfer(source: &fs::File, dest: &fs::File, _len: u64) -> io::Result<()> {
-    read_write(source, dest)
-}
-
 /// Read and write every byte: no `io::copy`, which hands file-to-file copies to the kernel.
 #[cfg(not(target_os = "macos"))]
 fn read_write(mut source: &fs::File, mut dest: &fs::File) -> io::Result<()> {
@@ -164,7 +159,6 @@ fn denied(step: Step) -> bool {
 }
 
 #[cfg(not(test))]
-#[allow(dead_code)]
 fn denied(_: Step) -> bool {
     false
 }
@@ -189,8 +183,7 @@ pub enum Support {
     Yes(&'static str),
     /// It does not support clones.
     No(String),
-    /// It could not be checked (missing or unwritable directory, another error, an unchecked
-    /// platform).
+    /// It could not be checked (missing or unwritable directory, or another error).
     Unknown(String),
 }
 
@@ -198,7 +191,7 @@ mod storage;
 pub use storage::probe;
 pub(crate) use storage::ProbeDir;
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod sparse_tests;
 
 #[cfg(test)]

@@ -433,7 +433,6 @@ mod tests {
     /// The kernel's own answers: this process runs; a child that exited and was reaped is gone;
     /// one that exited and was not reaped (a zombie) is gone too; PID 1, another user's process
     /// whenever this one is not root, runs, though it may not be signalled.
-    #[cfg(unix)]
     #[test]
     fn the_kernel_tells_a_running_process_from_an_exited_one_and_a_zombie() {
         assert_eq!(procinfo::liveness(std::process::id()), Liveness::Running);

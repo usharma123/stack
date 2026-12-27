@@ -180,7 +180,6 @@ impl Script {
         let prefix = format!(".{ENTRY_PREFIX}");
         let mut builder = tempfile::Builder::new();
         builder.prefix(&prefix).rand_bytes(ENTRY_RANDOM);
-        #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let staging = builder.tempdir_in(&parent).map_err(|e| io_error(parent.display(), e))?;
         let lock = staging.path().join(LOCK);
@@ -217,7 +216,6 @@ fn scripts_dir(cache: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(cache).map_err(|e| io_error(cache.display(), e))?;
     let parent = cache.canonicalize().map_err(|e| io_error(cache.display(), e))?.join(PURPOSE);
     let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(&parent) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_error(parent.display(), e)),
@@ -255,14 +253,11 @@ fn sweep(parent: &Path) {
     }
 }
 
-/// `path` created new, with `mode` on Unix, never through a link.
+/// `path` created new, with `mode`, never through a link.
 fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
     options.open(path)
 }
 
@@ -272,7 +267,6 @@ fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
 fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -335,11 +329,8 @@ fn retry_busy_with<T>(
 /// Whether `e` is the spawn's own `ETXTBSY`: raw, as the failed exec reports it. A wrapped
 /// error (from waiting on a started command) never is.
 fn busy(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    return e.get_ref().is_none() && e.raw_os_error() == Some(libc::ETXTBSY);
-    #[cfg(not(unix))]
-    return false;
+    e.get_ref().is_none() && e.raw_os_error() == Some(libc::ETXTBSY)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

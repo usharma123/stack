@@ -389,13 +389,11 @@ const RESCAN_EVERY: Duration = Duration::from_millis(250);
 /// stops), which are stopped alike, and is asked once more before anything is reported gone.
 /// Returns what is still alive or still listening, and what could not be signalled in a bound
 /// way.
-#[cfg(unix)]
 pub fn stop(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn() -> Vec<Found>>, grace: Duration) -> Vec<Value> {
     stop_observing(strays, others, rescan, grace, &crate::procinfo::in_group)
 }
 
 /// [`stop`], with the groups' members found by `observe`.
-#[cfg(unix)]
 fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn() -> Vec<Found>>, grace: Duration, observe: &dyn Fn(u32) -> Vec<Process>) -> Vec<Value> {
     let mut processes: Vec<(Process, i32, Known)> = strays
         .iter()
@@ -538,7 +536,7 @@ pub fn unconfirmed(left: Vec<Value>) -> crate::error::StackError {
     crate::error::StackError::new("stop_unconfirmed", message).hint(hint).details(left)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -865,10 +863,4 @@ mod tests {
         let _ = worker.wait();
         assert!(survived, "kill_in_session sent a numeric signal to an unpinned secondary group");
     }
-}
-
-/// Without Unix signals nothing is stopped, so everything is reported as surviving.
-#[cfg(not(unix))]
-pub fn stop(strays: &[Stray], others: &[Process], _rescan: Option<&dyn Fn() -> Vec<Found>>, _grace: Duration) -> Vec<Value> {
-    strays.iter().map(Stray::json).chain(others.iter().map(|p| json!({ "pid": p.pid, "unrecorded": true }))).collect()
 }

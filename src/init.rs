@@ -148,7 +148,6 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     }
     let mut staged = tempfile::Builder::new();
     staged.prefix(".stack.toml.");
-    #[cfg(unix)]
     staged.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     let mut staged = staged
         .tempfile_in(root)
@@ -218,14 +217,11 @@ impl Tree {
     /// or symlink cannot block or escape the checkout.
     fn read(&self, name: &str) -> Option<String> {
         use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
         let path = self.file(name)?;
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        }
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         let file = opts.open(&path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -872,7 +868,6 @@ run = "secret-command"
         assert!(found(dir.path()).is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn detect_never_follows_a_link_out_of_the_project() {
         use std::os::unix::fs::symlink;
@@ -899,6 +894,7 @@ run = "secret-command"
 
     #[test]
     fn concurrent_inits_leave_exactly_one_whole_manifest() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let writers = 12;
         let barrier = std::sync::Barrier::new(writers);
@@ -926,17 +922,12 @@ run = "secret-command"
         assert_eq!(project.tools.len(), 250);
         assert_eq!(project.tools["probe249"].as_str(), Some(format!("1.{}", won[0]).as_str()));
         assert_eq!(names(dir.path()), [PROJECT_FILE]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let plain = dir.path().join("plain");
-            std::fs::write(&plain, "").unwrap();
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&dir.path().join(PROJECT_FILE)), mode(&plain));
-        }
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join(PROJECT_FILE)), mode(&plain));
     }
 
-    #[cfg(unix)]
     #[test]
     fn init_never_writes_through_a_link_in_the_projects_place() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Parallel safety and leases: GC that never waits on another checkout, `gc --dry-run`, the
 //! structured lease, and fewer round-trips, in a native sandbox.
 

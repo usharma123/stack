@@ -146,10 +146,7 @@ fn walk(
             continue;
         }
         let dir = entries.fd()?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let listed = entry.file_type();
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let listed = FileType::Unknown;
         let kind = match (leaf, listed) {
             (false, FileType::RegularFile) => continue,
             (false, FileType::Directory) => FileType::Directory,

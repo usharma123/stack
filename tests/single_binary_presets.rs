@@ -1,6 +1,5 @@
 //! Exercise Mailpit's launcher and connection variables from a loopback fixture release.
 //! The opt-in live test uses all four upstream services in two simultaneous checkouts.
-#![cfg(unix)]
 
 #[path = "support/native.rs"]
 mod native;

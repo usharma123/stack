@@ -825,56 +825,10 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod imp {
-    use super::Process;
-
-    pub fn pid_namespace() -> Option<u64> {
-        None
-    }
-
-    pub fn boot_id() -> Option<String> {
-        None
-    }
-
-    pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
-        Err("process enumeration is not supported on this platform".into())
-    }
-
-    pub fn pids() -> Vec<u32> {
-        Vec::new()
-    }
-
-    pub fn process(_: u32) -> Option<Process> {
-        None
-    }
-
-    pub fn zombie(_: u32) -> Option<bool> {
-        None
-    }
-
-    pub fn environ(_: u32) -> Option<Vec<Vec<u8>>> {
-        None
-    }
-
-    pub fn started_unix_ms(_: u64) -> Option<u64> {
-        None
-    }
-
-    pub fn comm(_: u32) -> Option<String> {
-        None
-    }
-
-    pub fn argv0(_: u32) -> Option<Vec<u8>> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_boot_id_is_the_kernels_identity_of_this_boot_and_stable() {
         let first = imp::boot_id().expect("a boot id");

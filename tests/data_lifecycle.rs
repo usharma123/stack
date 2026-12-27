@@ -5,7 +5,6 @@
 //! `usharma123/stack-binaries` publishes PostgreSQL 17.11 and Valkey 8.1.12
 //! (`tests/support/servers.rs`), served from loopback and pinned in the committed version 4
 //! `stack.lock`. An init task finds its data directory by asking the server.
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;

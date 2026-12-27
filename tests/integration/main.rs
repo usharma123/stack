@@ -2,11 +2,9 @@
 //! this one's environment, working directory or signal handlers. A test that changes process-wide
 //! state, or that CI selects with `--test <name>`, stays a crate of its own in tests/.
 
-#[cfg(unix)]
 #[path = "../support/child.rs"]
 mod child;
 
-#[cfg(unix)]
 #[path = "../support/python.rs"]
 mod python;
 

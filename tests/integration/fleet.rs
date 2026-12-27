@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Labels, `ps` selections and the fleet forms of `status`, `logs` and `down`, across two
 //! worktrees of one repository running a listening service under Stack's own supervisor, in a
 //! native sandbox.

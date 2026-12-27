@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Stack's own runtime behind the session commands: `compile`,
 //! `inspect`, `install`, `env`, `exec`, `run`, `up` and `gc`, on the CLI and over MCP, from a
 //! version 4 lock and the store. Every command runs with a failing sentinel for each program of

@@ -390,13 +390,10 @@ fn only_skill<'a>(discovery: &'a Discovery, tool: &str) -> Result<&'a str> {
 
 /// Open a file whose last component must not be a symbolic link.
 fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+    options.custom_flags(libc::O_NOFOLLOW);
     options.open(path)
 }
 

@@ -239,7 +239,6 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
 
 /// `down --purge` and `gc --reclaim-data` (both through `reclaim_data`) keep data that holds
 /// a mount, and its record, so a later pass can try again; with no mount it is removed.
-#[cfg(unix)]
 #[test]
 fn reclaimed_data_holding_a_mount_is_kept_with_its_record() {
     use std::os::unix::fs::MetadataExt;
@@ -393,7 +392,6 @@ fn unreadable_states() -> [(&'static str, Vec<u8>); 2] {
 /// The data-removal check of `down --purge` and `gc --reclaim-data` (SessionLifecycle's
 /// RmCheck): a supervisor record that cannot be read is never taken for one saying the
 /// service stopped, so the data is kept, with its record, and nothing is removed.
-#[cfg(unix)]
 #[test]
 fn a_data_record_whose_supervisor_record_cannot_be_read_is_never_confirmed_stopped() {
     for (kind, bytes) in unreadable_states() {

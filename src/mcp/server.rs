@@ -88,7 +88,6 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
-    #[cfg(unix)]
     crate::process::start_mcp_shutdown()?;
     let admission = policy.clone();
     serve_with(input, output, Arc::new(move |params, target| call_at(profile, &admission, params, target)), profile, policy)
@@ -873,6 +872,7 @@ impl Drop for Progress {
 
 /// `file:///path` (or `file://localhost/path`) as a path; anything else is not a local root.
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
     let rest = uri.strip_prefix("file://")?;
     let path = rest.strip_prefix("localhost").unwrap_or(rest);
     if !path.starts_with('/') {
@@ -894,15 +894,7 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
             }
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
-    }
-    #[cfg(not(unix))]
-    {
-        Some(PathBuf::from(String::from_utf8_lossy(&decoded).into_owned()))
-    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
 }
 
 #[cfg(test)]

@@ -765,11 +765,6 @@ fn full_flush(file: &fs::File) -> bool {
         let _ = file;
         true
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = file;
-        false
-    }
 }
 
 /// What a build gave.
@@ -1054,8 +1049,8 @@ pub(crate) fn stopped() -> Option<String> {
 }
 
 /// Copy the directory `src` to `dst` (which must not exist), modes and times kept where the
-/// platform clones. On macOS one `clonefile`, or an error. Elsewhere directory by directory, each
-/// file reflinked (`FICLONE` on Linux, which Btrfs and XFS support) or copied and compared byte for
+/// platform clones. On macOS one `clonefile`, or an error. On Linux directory by directory, each
+/// file reflinked (`FICLONE`, which Btrfs and XFS support) or copied and compared byte for
 /// byte, then the filesystem flushed (`syncfs`). Only directories and regular files are copied.
 pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     #[cfg(target_os = "macos")]
@@ -1066,13 +1061,10 @@ pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     {
         let mut buffer = None;
         copy_dir(src, dst, &mut buffer)?;
-        #[cfg(target_os = "linux")]
-        {
-            let dir = fs::File::open(dst)?;
-            use std::os::fd::AsRawFd;
-            if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+        let dir = fs::File::open(dst)?;
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(if buffer.is_none() { "reflink" } else { "copy" })
     }

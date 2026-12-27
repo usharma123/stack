@@ -574,13 +574,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
 }
 
 fn is_addr_specific_error(e: &io::Error) -> bool {
-    #[cfg(windows)]
-    const WSAEACCES: i32 = 10013;
-    #[cfg(windows)]
-    if e.raw_os_error() == Some(WSAEACCES) {
-        return true;
-    }
-
     matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
@@ -1447,20 +1440,17 @@ impl Drop for Staging {
 /// Best-effort recursive removal, first granting the owner access to every directory.
 fn remove_tree(path: &Path) {
     fn grant(path: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return;
-            };
-            if !meta.is_dir() {
-                return;
-            }
-            let mode = meta.permissions().mode() | 0o700;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-                grant(&entry.path());
-            }
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            grant(&entry.path());
         }
     }
     grant(path);

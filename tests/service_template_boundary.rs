@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Template syntax in a service version is never evaluated.
 //!
 //! These tests drive the stack binary in a native sandbox, where the failing sentinels show no

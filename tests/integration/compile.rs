@@ -1117,7 +1117,6 @@ fn service_names_colliding_with_preset_secondary_ports_are_rejected() {
     assert_ne!(report.ports["api.v2"], report.secondary_ports["db.http"]);
 }
 
-#[cfg(unix)]
 #[test]
 fn links_in_git_and_local_bundles_are_refused_not_left_unhashed() {
     let sb = Sandbox::new();
@@ -1154,7 +1153,6 @@ fn links_in_git_and_local_bundles_are_refused_not_left_unhashed() {
     assert_eq!(sb.compile(&root, Mode::UseLock).unwrap().bundles[0].content_hash, by_git);
 }
 
-#[cfg(unix)]
 #[test]
 fn paths_bin_must_stay_inside_the_hashed_bundle() {
     let sb = Sandbox::new();

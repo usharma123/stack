@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! The shared native sandbox (`tests/support/native.rs`) against the binary: every artifact
 //! format it builds installs and runs, each kind of pin it writes is one native compile keeps,
 //! and its tripwire notices a provider run.

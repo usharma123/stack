@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! The README's claim, as one test: several worktrees of one repository, each with its own real
 //! Postgres and Redis, started at once, never see each other's data, ports or services, and stop
 //! completely at once.

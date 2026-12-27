@@ -170,15 +170,9 @@ pub fn locate(dir: &Path) -> (Option<PathBuf>, Option<[u64; 2]>) {
     (Some(location.clone()), identity(&location))
 }
 
-#[cfg(unix)]
 fn identity(path: &Path) -> Option<[u64; 2]> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_dir()).map(|m| [m.dev(), m.ino()])
-}
-
-#[cfg(not(unix))]
-fn identity(_: &Path) -> Option<[u64; 2]> {
-    None
 }
 
 /// Bind the entry recording `dir` for `checkout` to where `dir` now resolves and which
@@ -304,21 +298,17 @@ pub fn hold(entry: &Entry) -> Found {
     imp::hold(location, identity)
 }
 
-#[cfg(unix)]
 pub use imp::{exchange, named_mount_point, nested_mount_below, remove_tree, Held, Nested, Swapped};
-#[cfg(unix)]
 pub(crate) use imp::{inspect_below, open_child_dir, open_regular};
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) use imp::{named_mount_point_within, nested_mount_below_within, NO_EXCHANGE};
 /// How data walks learn which mount an entry is on.
-#[cfg(unix)]
 pub(crate) mod imp_boundary {
     pub(crate) use super::imp::{Boundary, Kernel};
     #[cfg(test)]
     pub(crate) use super::imp::Mount;
 }
 
-#[cfg(unix)]
 mod imp {
     use super::{Component, Found, Path};
     use std::ffi::{CStr, CString, OsStr};
@@ -597,11 +587,6 @@ mod imp {
         let rc = unsafe { libc::renameatx_np(fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_SWAP) };
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::syscall(libc::SYS_renameat2, fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_EXCHANGE) };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let rc = {
-            let _ = (fa, fb, a, b);
-            return Ok(false);
-        };
         if rc == 0 {
             return Ok(true);
         }
@@ -879,8 +864,6 @@ mod imp {
             {
                 *libc::__error() = value;
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = value;
         }
     }
 
@@ -1106,89 +1089,6 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
-mod imp {
-    use super::{Found, Path};
-
-    pub fn hold(_: &Path, _: [u64; 2]) -> Found {
-        Found::Unbound("Stack reclaims data only on Unix".into())
-    }
-}
-
-#[cfg(not(unix))]
-pub struct Held;
-
-#[cfg(not(unix))]
-pub fn remove_tree(path: &Path) -> std::io::Result<u64> {
-    std::fs::remove_dir_all(path).map(|()| 0)
-}
-
-#[cfg(not(unix))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Swapped {
-    Exchanged,
-    Renamed,
-}
-
-#[cfg(not(unix))]
-#[derive(Debug, Clone)]
-pub struct Nested {
-    pub at: PathBuf,
-    pub differs: String,
-}
-
-#[cfg(not(unix))]
-pub fn named_mount_point(_: &Path) -> std::io::Result<Option<String>> {
-    Err(std::io::Error::other("not supported"))
-}
-
-#[cfg(not(unix))]
-pub fn nested_mount_below(_: &Path, _: &Path) -> std::io::Result<Option<Nested>> {
-    Err(std::io::Error::other("not supported"))
-}
-
-#[cfg(not(unix))]
-pub fn exchange(_: &Path, _: &Path) -> std::io::Result<bool> {
-    Ok(false)
-}
-
-#[cfg(not(unix))]
-impl Held {
-    pub fn identity(&self) -> [u64; 2] {
-        [0, 0]
-    }
-    pub fn sibling(&self, _: &std::ffi::OsStr) -> Option<[u64; 2]> {
-        None
-    }
-    pub fn on_parent_mount(&self) -> std::io::Result<bool> {
-        Err(std::io::Error::other("not supported"))
-    }
-    pub fn mount_point(&self) -> std::io::Result<Option<String>> {
-        Err(std::io::Error::other("not supported"))
-    }
-    pub fn nested_mount(&self) -> std::io::Result<Option<Nested>> {
-        Err(std::io::Error::other("not supported"))
-    }
-    pub fn still_at(&self, _: &Path) -> bool {
-        false
-    }
-    pub fn swap_in(&self, _: &std::ffi::OsStr, _: &std::ffi::OsStr) -> std::io::Result<Swapped> {
-        Err(std::io::Error::other("not supported"))
-    }
-    pub fn beside(&self, _: &str) -> Option<Vec<u8>> {
-        None
-    }
-    pub fn size(&self) -> u64 {
-        0
-    }
-    pub fn remove(self, _: &str) -> std::io::Result<u64> {
-        Err(std::io::Error::other("not supported"))
-    }
-    pub fn move_to(self, _: &Path, _: &str) -> std::io::Result<()> {
-        Err(std::io::Error::other("not supported"))
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1212,7 +1112,6 @@ pub(crate) mod tests {
 
     /// `parent/data` with a file, its marker beside it, and a file of someone's beside both;
     /// the entry `up` would record for it.
-    #[cfg(unix)]
     fn recorded(root: &Path) -> (PathBuf, Entry) {
         let parent = root.join("parent");
         std::fs::create_dir_all(parent.join("data/sub")).unwrap();
@@ -1225,7 +1124,6 @@ pub(crate) mod tests {
         (parent, Entry { location, identity, ..entry("/gone", "pg", dir.to_str().unwrap(), "t1") })
     }
 
-    #[cfg(unix)]
     fn held(found: Found) -> Held {
         match found {
             Found::Held(held) => held,
@@ -1234,7 +1132,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn refused(found: Found) -> String {
         match found {
             Found::Other(why) => why,
@@ -1245,17 +1142,14 @@ pub(crate) mod tests {
     }
 
     /// Whether the copy of `recorded` at `root` is all there.
-    #[cfg(unix)]
     fn intact(root: &Path) -> bool {
         std::fs::read(root.join("data/rows")).is_ok_and(|b| b == b"123") && root.join("data/sub/more").exists() && root.join("data.stack-checkout").exists()
     }
 
-    #[cfg(unix)]
     fn copy(from: &Path, to: &Path) {
         assert!(std::process::Command::new("cp").arg("-Rp").arg(from).arg(to).status().unwrap().success());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_recorded_directory_is_reclaimed_through_what_was_checked_and_nothing_beside_it() {
         let root = tempfile::tempdir().unwrap();
@@ -1270,7 +1164,6 @@ pub(crate) mod tests {
         assert!(matches!(hold(&entry), Found::Gone));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_platform_alias_in_the_recorded_path_is_not_a_redirection() {
         let root = tempfile::tempdir().unwrap();
@@ -1283,7 +1176,6 @@ pub(crate) mod tests {
         assert!(!real.join("parent/data").exists() && real.join("parent/unsaved.txt").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_link_or_a_copy_in_the_recorded_place_is_never_taken_for_it() {
         let root = tempfile::tempdir().unwrap();
@@ -1309,7 +1201,6 @@ pub(crate) mod tests {
         assert!(matches!(hold(&Entry { location: None, ..entry }), Found::Unbound(_)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn what_replaces_the_checked_directory_before_its_removal_is_left_alone() {
         let root = tempfile::tempdir().unwrap();
@@ -1334,7 +1225,6 @@ pub(crate) mod tests {
         assert!(parent.join("data/rows").exists() && parent.join("data.stack-checkout").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_checked_directory_is_moved_whole_and_a_replaced_one_is_not() {
         let root = tempfile::tempdir().unwrap();
@@ -1357,7 +1247,6 @@ pub(crate) mod tests {
         assert!(!to.exists() && parent.join("data/rows").exists() && parent.join("data.stack-checkout").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn size_and_removal_never_follow_links() {
         let root = tempfile::tempdir().unwrap();
@@ -1375,13 +1264,11 @@ pub(crate) mod tests {
     /// Where each directory is mounted, as the kernel says, except the directories (by inode)
     /// a test puts on another mount: with its own device, or as a bind mount of the same
     /// filesystem (same device, another mount id), from the `after`-th question about it on.
-    #[cfg(unix)]
     pub(crate) struct Mounted {
         at: Vec<(u64, bool, usize)>,
         asked: std::cell::RefCell<std::collections::HashMap<u64, usize>>,
     }
 
-    #[cfg(unix)]
     impl Mounted {
         pub(crate) fn new(at: &[(&Path, bool, usize)]) -> Self {
             use std::os::unix::fs::MetadataExt;
@@ -1390,7 +1277,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Mounted {
         fn answer(&self, real: imp::Mount, st: &libc::stat) -> imp::Mount {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
@@ -1407,7 +1293,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl imp::Boundary for Mounted {
         fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
             Ok(self.answer(imp::Kernel.mount(dir, st)?, st))
@@ -1448,14 +1333,12 @@ pub(crate) mod tests {
 
     /// The kernel's answers, except that listing the directory with the inode of `at` fails
     /// (as `readdir` does on an I/O error) from the `after`-th time on.
-    #[cfg(unix)]
     struct Unlistable {
         at: u64,
         after: usize,
         asked: std::cell::Cell<usize>,
     }
 
-    #[cfg(unix)]
     impl imp::Boundary for Unlistable {
         fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
             imp::Kernel.mount(dir, st)
@@ -1476,7 +1359,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn nothing_on_another_mount_inside_the_data_is_removed() {
         for bind in [false, true] {
@@ -1492,7 +1374,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_mount_covering_a_held_name_preserves_the_directory_under_it() {
         use std::os::fd::OwnedFd;
@@ -1543,7 +1424,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_data_directory_that_is_itself_a_mount_point_is_not_emptied() {
         for bind in [false, true] {
@@ -1556,7 +1436,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_mount_inside_a_directory_is_found_as_removal_finds_it() {
         for (mounted, bind) in [("data/sub", false), ("data/sub", true), ("data/sub/more", false), ("data/sub/more", true)] {
@@ -1578,7 +1457,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_mount_check_that_cannot_finish_is_an_error_never_one_filesystem() {
         use std::os::unix::fs::MetadataExt;
@@ -1595,14 +1473,12 @@ pub(crate) mod tests {
 
     /// Every directory the walk keeps to is on mount id 7 of device `dev`; entries are as
     /// `entry` says, from `(dev, id)` of the kernel's answer.
-    #[cfg(unix)]
     struct Ids {
         dir: Option<u64>,
         entry: fn(u64) -> imp::Mount,
         at: u64,
     }
 
-    #[cfg(unix)]
     impl imp::Boundary for Ids {
         fn mount(&self, _: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
             #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
@@ -1616,7 +1492,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn mount_ids_decide_where_the_kernel_gives_them_and_devices_where_it_does_not() {
         let m = |dev, id| imp::Mount { dev, id };
         assert!(m(1, Some(7)).same(&m(2, Some(7))), "an overlay file of another device, on the same mount");
@@ -1629,7 +1504,6 @@ pub(crate) mod tests {
     /// The overlay shape (another device, the same mount id) is no mount: checked and removed.
     /// A bind mount (same device, another id), another filesystem without ids, or an id known
     /// for one side only, is refused, and nothing is removed.
-    #[cfg(unix)]
     #[test]
     fn removal_and_its_check_judge_a_file_by_mount_id_when_there_is_one() {
         use std::os::unix::fs::MetadataExt;
@@ -1663,7 +1537,6 @@ pub(crate) mod tests {
 
     /// A directory mounted inside that cannot be opened (mode 000 to whoever walks): judged as
     /// named, a mount, not an error opening it.
-    #[cfg(unix)]
     #[test]
     fn a_mounted_directory_that_cannot_be_opened_is_still_a_mount() {
         use std::os::unix::fs::PermissionsExt;
@@ -1683,7 +1556,6 @@ pub(crate) mod tests {
 
     /// A file mounted over at a stored service root: judged a mount before it is found to be no
     /// directory.
-    #[cfg(unix)]
     #[test]
     fn a_file_mounted_on_the_way_down_is_a_mount_not_a_wrong_type() {
         let root = tempfile::tempdir().unwrap();
@@ -1697,10 +1569,8 @@ pub(crate) mod tests {
 
     /// The kernel's answers, except that the directory with the inode `at` is gone by the time
     /// its mount is asked as named.
-    #[cfg(unix)]
     struct Vanishing(u64);
 
-    #[cfg(unix)]
     impl imp::Boundary for Vanishing {
         fn mount(&self, dir: &std::os::fd::OwnedFd, st: &libc::stat) -> std::io::Result<imp::Mount> {
             imp::Kernel.mount(dir, st)
@@ -1716,7 +1586,6 @@ pub(crate) mod tests {
 
     /// A directory gone between being looked at and its mount being asked stops the check:
     /// nothing is removed.
-    #[cfg(unix)]
     #[test]
     fn a_directory_that_vanishes_during_the_check_refuses_the_removal() {
         use std::os::unix::fs::MetadataExt;
@@ -1729,7 +1598,6 @@ pub(crate) mod tests {
         assert!(intact(&parent));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_data_directory_that_is_a_mount_point_says_how_its_mount_differs() {
         let root = tempfile::tempdir().unwrap();
@@ -1742,7 +1610,6 @@ pub(crate) mod tests {
 
     /// A mount put at a path inside the data after the check that found none: the removal
     /// learns it from the directory it opened there, and stops before going into it.
-    #[cfg(unix)]
     #[test]
     fn a_mount_put_inside_the_data_during_its_removal_stops_it_there() {
         let root = tempfile::tempdir().unwrap();
@@ -1755,7 +1622,6 @@ pub(crate) mod tests {
     }
 
     /// Data removed by its path (snapshot restore's old data): the same refusal.
-    #[cfg(unix)]
     #[test]
     fn a_tree_removed_by_its_path_is_never_removed_across_a_mount() {
         let root = tempfile::tempdir().unwrap();
@@ -1773,7 +1639,6 @@ pub(crate) mod tests {
     /// A single file mounted over inside the data (a bind mount of one file, or one from
     /// another filesystem): refused before anything is removed, or, mounted after the check,
     /// the removal stops at it. What a mount holds is not counted either.
-    #[cfg(unix)]
     #[test]
     fn a_file_mounted_over_inside_the_data_is_never_removed() {
         for bind in [false, true] {
@@ -1800,7 +1665,6 @@ pub(crate) mod tests {
     /// itself or one inside it: the check refuses before anything is removed, so nothing is
     /// removed on a check that did not finish. Failing only once the removal lists it again,
     /// the removal stops there.
-    #[cfg(unix)]
     #[test]
     fn a_listing_that_fails_refuses_the_removal_before_anything_is_removed() {
         use std::os::unix::fs::MetadataExt;
@@ -1822,7 +1686,6 @@ pub(crate) mod tests {
 
     /// A directory inside the data that cannot be opened (no permission): refused before
     /// anything is removed.
-    #[cfg(unix)]
     #[test]
     fn a_directory_inside_that_cannot_be_opened_refuses_the_removal() {
         use std::os::unix::fs::PermissionsExt;
@@ -1841,7 +1704,6 @@ pub(crate) mod tests {
     /// A tree removed by its path (a snapshot restore's old data, or its copy) is reached with no
     /// link followed: a link anywhere above it refuses it, and a path that names another
     /// directory now than the one recorded (a stale path) is left alone.
-    #[cfg(unix)]
     #[test]
     fn a_tree_removed_by_its_path_follows_no_link_and_is_only_the_recorded_directory() {
         let root = tempfile::tempdir().unwrap();
@@ -1865,7 +1727,6 @@ pub(crate) mod tests {
     }
 
     /// The kernel's answer for directories on one filesystem: one mount, so the data is removed.
-    #[cfg(unix)]
     #[test]
     fn directories_on_one_mount_are_on_the_same_mount() {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -1885,10 +1746,9 @@ pub(crate) mod tests {
             imp::Boundary::mount(&imp::Kernel, &fd, &st).unwrap()
         };
         assert_eq!(mount(root.path()), mount(&root.path().join("a/b")));
-        assert_eq!(mount(root.path()).id.is_some(), cfg!(any(target_os = "linux", target_os = "macos")));
+        assert!(mount(root.path()).id.is_some());
     }
 
-    #[cfg(unix)]
     #[test]
     fn bind_records_the_directory_once_it_exists() {
         let state = tempfile::tempdir().unwrap();

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! A saved task plan, through the public API: planned, then a normal compile publishes a new
 //! definition, then the plan runs. Its own test binary.
 

@@ -1,6 +1,6 @@
-//! Bounded command capture with process-group cleanup on Unix, and operation deadlines.
+//! Bounded command capture with process-group cleanup, and operation deadlines.
 //!
-//! # Preconditions for callers on Unix
+//! # Preconditions for callers
 //!
 //! Numeric primary-group signalling and session sweeping rely on keeping each spawned direct child
 //! waitable (unreaped) until retirement finishes, which reserves its PID, primary PGID, and SID
@@ -60,7 +60,6 @@ impl Cancel {
         self.0.fired.get().copied()
     }
 
-    #[cfg(unix)]
     fn mark_shutdown_owned_report(&self) {
         self.0.shutdown_owned_report.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -72,7 +71,6 @@ impl Cancel {
     }
 }
 
-#[cfg(unix)]
 fn current_call() -> Option<Cancel> {
     CALL.with(|c| c.borrow().clone())
 }
@@ -308,7 +306,6 @@ pub fn wait_error_detail(err: &io::Error) -> Option<&WaitError> {
     err.get_ref()?.downcast_ref::<WaitError>()
 }
 
-#[cfg(unix)]
 fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
     use std::os::unix::process::ExitStatusExt;
     let exit_code = child.status.and_then(|s| s.code());
@@ -327,7 +324,6 @@ fn wrap_wait_error(err: io::Error, child: &OwnedChild) -> io::Error {
     )
 }
 
-#[cfg(unix)]
 fn missing_exit_status_error(child: &OwnedChild) -> io::Error {
     if child.reap_error.is_some() {
         io::Error::other(format!("cannot reap child process {}", child.pid))
@@ -711,7 +707,6 @@ impl Tail {
 
 /// Longest teardown waits outside `REGISTRY` for a killed direct child to exit before handing
 /// it off to a detached reaper thread.
-#[cfg(unix)]
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 
 /// Longest startup waits outside `REGISTRY` for the macOS in-session helper handshake.
@@ -768,7 +763,6 @@ impl OwnedChild {
 
     /// A child started by a command [`own_session`] prepared. Finishes the macOS helper
     /// handshake outside `REGISTRY`.
-    #[cfg(unix)]
     fn leading_session(child: Child, pending: PendingSessionHelper) -> Self {
         let pid = child.id();
         #[cfg(target_os = "macos")]
@@ -805,7 +799,6 @@ impl OwnedChild {
 
     /// Check whether the direct child has exited without reaping it; clears `waitable` if the
     /// child can no longer be waited on (`ECHILD`).
-    #[cfg(unix)]
     fn check_exited(&mut self) -> io::Result<bool> {
         let Some(child) = self.child.as_ref() else {
             self.waitable = false;
@@ -825,7 +818,6 @@ impl OwnedChild {
     /// Confirm the direct child is still waitable right before numeric signalling. Only `ECHILD`
     /// (`Waitability::Lost`) clears `self.waitable`; an unrelated `waitid` failure
     /// (`Waitability::InspectionFailed`) skips numeric signalling without suppressing reaping.
-    #[cfg(unix)]
     fn confirm_waitable(&mut self) -> Waitability {
         if !self.waitable || self.child.is_none() {
             return Waitability::Lost;
@@ -841,7 +833,6 @@ impl OwnedChild {
     }
 
     /// Record unconfirmed cleanup from a waitability check failure.
-    #[cfg(unix)]
     fn record_waitability_failure(&mut self, waitability: Waitability) {
         self.cleanup_ran = true;
         self.cleanup = match waitability {
@@ -859,7 +850,6 @@ impl OwnedChild {
 
     /// Send SIGKILL to the child's initial process group (pinned while the direct child is
     /// waitable) and to the child itself, without sweeping secondary groups or reaping.
-    #[cfg(unix)]
     fn kill_primary_group(&mut self) {
         if self.teardown != Teardown::Active {
             return;
@@ -880,7 +870,6 @@ impl OwnedChild {
     }
 
     /// Send SIGKILL to the leader child alone (for a command sharing stack's own process group).
-    #[cfg(unix)]
     fn kill_leader_only(&mut self) {
         if self.teardown != Teardown::Active || self.confirm_waitable() != Waitability::Waitable {
             return;
@@ -892,7 +881,6 @@ impl OwnedChild {
 
     /// Run the bounded session sweep for secondary groups outside the registry lock while the
     /// direct child remains waitable (not yet reaped).
-    #[cfg(unix)]
     fn sweep_session(&mut self) {
         if self.teardown != Teardown::Active || !self.session {
             return;
@@ -917,7 +905,7 @@ impl OwnedChild {
     /// longer waitable after `ECHILD`), `false` if it has not yet finished exiting or failed with
     /// a non-`ECHILD` error so the caller keeps the handle for bounded retry or reaper handoff.
     fn try_reap(&mut self) -> bool {
-        #[cfg(all(unix, test))]
+        #[cfg(test)]
         if let Some(err) = take_test_reap_error() {
             return self.try_reap_with(|_| Err(err));
         }
@@ -959,10 +947,7 @@ impl OwnedChild {
     /// Record a failed nonblocking reap, marking cleanup unverifiable when no prior unconfirmed
     /// status was already recorded.
     fn record_reap_error(&mut self, err: &io::Error) {
-        #[cfg(unix)]
         let is_echild = err.raw_os_error() == Some(libc::ECHILD);
-        #[cfg(not(unix))]
-        let is_echild = false;
         if is_echild {
             self.waitable = false;
         }
@@ -979,7 +964,6 @@ impl OwnedChild {
     /// Wait outside `REGISTRY` (up to `limit`) for the child to exit while keeping it unreaped
     /// (`WNOWAIT`) so its PID stays reserved until the caller reacquires `REGISTRY` and calls
     /// [`try_reap`](Self::try_reap).
-    #[cfg(unix)]
     fn wait_exited_unreaped(&mut self, limit: Duration) {
         if self.teardown != Teardown::Active || !self.waitable {
             return;
@@ -1043,12 +1027,9 @@ impl OwnedChild {
         if self.try_reap() {
             return;
         }
-        #[cfg(unix)]
-        {
-            self.wait_exited_unreaped(REAP_LIMIT);
-            if self.try_reap() {
-                return;
-            }
+        self.wait_exited_unreaped(REAP_LIMIT);
+        if self.try_reap() {
+            return;
         }
         self.handoff_reaper(start_reaper());
     }
@@ -1060,15 +1041,8 @@ impl OwnedChild {
         if self.teardown != Teardown::Active {
             return;
         }
-        #[cfg(unix)]
-        {
-            self.kill_primary_group();
-            self.sweep_session();
-        }
-        #[cfg(not(unix))]
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-        }
+        self.kill_primary_group();
+        self.sweep_session();
         self.finish_reap();
         self.shutdown_helper();
     }
@@ -1086,10 +1060,10 @@ fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc:
     PendingSessionHelper::prepare(command, stop_with_parent, mask)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 struct PendingSessionHelper;
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<PendingSessionHelper> {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id() as libc::pid_t;
@@ -1099,7 +1073,6 @@ fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc:
                 return Err(io::Error::last_os_error());
             }
             if stop_with_parent {
-                #[cfg(target_os = "linux")]
                 if libc::prctl(
                     libc::PR_SET_PDEATHSIG,
                     libc::SIGKILL as libc::c_ulong,
@@ -1119,7 +1092,6 @@ fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc:
     Ok(PendingSessionHelper)
 }
 
-#[cfg(unix)]
 fn restore_child_mask(mask: Option<&libc::sigset_t>) -> io::Result<()> {
     if let Some(mask) = mask {
         os_check(unsafe { libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) })?;
@@ -1127,29 +1099,21 @@ fn restore_child_mask(mask: Option<&libc::sigset_t>) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const HELPER_KILLED: u8 = 1;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const HELPER_NOT_IN_SESSION: u8 = 2;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const HELPER_UNBOUND: u8 = 3;
 
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_INVALID_TARGET: i32 = 2;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_NOT_IN_SESSION: i32 = 3;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_KILL_FAILED: i32 = 4;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_UNBOUND: i32 = 5;
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const DISPOSABLE_EXIT_RECYCLED_SESSION: i32 = 6;
 
@@ -1161,7 +1125,6 @@ const DISPOSABLE_EXIT_RECYCLED_SESSION: i32 = 6;
 /// a group whose ID was recycled into another session across that gap, this verifies the
 /// single-threaded child's own kernel-reported `getpgrp()` and `getsid(0)` after `setpgid`
 /// succeeds (while the child itself pins the joined group) before sending `kill(0, SIGKILL)`.
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn disposable_join_and_kill(
@@ -1203,7 +1166,6 @@ fn disposable_join_and_kill(
 
 /// Map a disposable child's `waitpid` status to the helper's protocol reply byte based on the
 /// evidence available.
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn classify_disposable_status(status: libc::c_int) -> u8 {
     if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
@@ -1220,7 +1182,6 @@ fn classify_disposable_status(status: libc::c_int) -> u8 {
 
 /// Validate the macOS helper startup handshake `[helper_pid, helper_sid]` against the command's
 /// session leader PID.
-#[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn validate_helper_handshake(buf: &[u8; std::mem::size_of::<[libc::pid_t; 2]>()], leader_pid: u32) -> Option<u32> {
     let half = std::mem::size_of::<libc::pid_t>();
@@ -1640,7 +1601,6 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
 
 /// Pure check of a `sigaction(SIGCHLD, NULL, &old)` result: fails closed on syscall error as well
 /// as on `SIG_IGN` or `SA_NOCLDWAIT`.
-#[cfg(unix)]
 fn sigchld_disposition_allows_wait(
     rc: libc::c_int,
     sa_sigaction: libc::sighandler_t,
@@ -1659,7 +1619,6 @@ fn sigchld_disposition_allows_wait(
 /// kernel: if `SIGCHLD` was inherited as `SIG_IGN` or carries `SA_NOCLDWAIT`, reset it to
 /// `SIG_DFL`. Called at binary startup before spawning any child; fails closed if `SIGCHLD`
 /// cannot be inspected or reset.
-#[cfg(unix)]
 pub fn ensure_waitable_children() -> io::Result<()> {
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
@@ -1674,14 +1633,8 @@ pub fn ensure_waitable_children() -> io::Result<()> {
     check_sigchld_waitable()
 }
 
-#[cfg(not(unix))]
-pub fn ensure_waitable_children() -> io::Result<()> {
-    Ok(())
-}
-
 /// Verify the current `SIGCHLD` disposition does not let the kernel auto-reap exited children
 /// (`SIG_IGN` or `SA_NOCLDWAIT`), failing closed if the disposition cannot be inspected.
-#[cfg(unix)]
 fn check_sigchld_waitable() -> io::Result<()> {
     let (rc, old) = unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
@@ -1699,7 +1652,6 @@ fn check_sigchld_waitable() -> io::Result<()> {
 }
 
 /// Result of inspecting whether a direct child PID is still owned and waitable without reaping.
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Waitability {
     /// `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` succeeded: direct child is owned and unreaped.
@@ -1711,7 +1663,6 @@ enum Waitability {
     InspectionFailed(String),
 }
 
-#[cfg(unix)]
 fn classify_waitid_error(err: &io::Error) -> Waitability {
     if err.raw_os_error() == Some(libc::ECHILD) {
         Waitability::Lost
@@ -1722,12 +1673,10 @@ fn classify_waitid_error(err: &io::Error) -> Waitability {
 
 /// Inspect whether `pid` is still a waitable direct child of this process (running or unreaped
 /// zombie), reserving its PID, primary PGID and SID from reuse.
-#[cfg(unix)]
 fn inspect_waitable_pid(pid: u32) -> Waitability {
     inspect_waitable_pid_until(pid, None)
 }
 
-#[cfg(unix)]
 fn inspect_waitable_pid_until(pid: u32, deadline: Option<Instant>) -> Waitability {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -1749,24 +1698,21 @@ fn inspect_waitable_pid_until(pid: u32, deadline: Option<Instant>) -> Waitabilit
     }
 }
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn is_waitable_pid(pid: u32) -> bool {
     inspect_waitable_pid(pid) == Waitability::Waitable
 }
 
 /// Longest [`end_session`] keeps looking for processes that are still there.
-#[cfg(unix)]
 const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long [`end_session`] keeps rescanning while the only outcome of each pass is a
 /// [`crate::stopping::SessionSignal::RefusedRetryable`] primary-group kill, measured from the end
 /// of the first refused pass.
-#[cfg(unix)]
 const REFUSED_RESCAN_GRACE: Duration = Duration::from_millis(250);
 
 /// The first retryable primary-group refusal and the PIDs retained across scans. The
 /// refusal matters immediately, but its grace starts only when that first pass finishes.
-#[cfg(unix)]
 struct Refusal {
     group: u32,
     reason: String,
@@ -1775,7 +1721,6 @@ struct Refusal {
 }
 
 /// Keep the current scan's order, followed by any IDs it could not account for.
-#[cfg(unix)]
 fn merge_pids(mut pids: Vec<u32>, extra: &[u32]) -> Vec<u32> {
     pids.extend_from_slice(extra);
     if pids.len() > 1 {
@@ -1787,7 +1732,6 @@ fn merge_pids(mut pids: Vec<u32>, extra: &[u32]) -> Vec<u32> {
 
 /// Every exit from the sweep comes here. An unresolved refusal makes survival
 /// unverifiable, even when the last scan saw live processes at the deadline.
-#[cfg(unix)]
 fn settle_session_sweep(outcome: Cleanup, refused: Option<Refusal>) -> Cleanup {
     let Some(r) = refused else { return outcome };
     let (reason, pids) = match outcome {
@@ -1802,7 +1746,6 @@ fn settle_session_sweep(outcome: Cleanup, refused: Option<Refusal>) -> Cleanup {
 
 /// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
 /// signalling.
-#[cfg(unix)]
 fn end_session_with_clock(
     helper: Option<&crate::procinfo::Process>,
     budget: Duration,
@@ -1981,7 +1924,6 @@ fn end_session_with_clock(
     settle_session_sweep(outcome, refused)
 }
 
-#[cfg(unix)]
 fn end_session_with(
     helper: Option<&crate::procinfo::Process>,
     budget: Duration,
@@ -1998,7 +1940,6 @@ fn end_session_with(
 /// in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops immediately without
 /// signalling if the leader loses waitability, and bounds enumeration and signalling by
 /// [`SESSION_END_LIMIT`].
-#[cfg(unix)]
 fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] helper: Option<&mut SessionHelper>) -> Cleanup {
     end_session_listed(
         leader,
@@ -2011,7 +1952,6 @@ fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] hel
 
 /// [`end_session`] with the session scan supplied by `list`, so a test can feed the real
 /// signalling path a scan that is stale by the time its kill is sent.
-#[cfg(unix)]
 fn end_session_listed(
     leader: u32,
     waitable: &mut bool,
@@ -2101,7 +2041,6 @@ fn end_session_listed(
 }
 
 /// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`).
-#[cfg(unix)]
 fn exited_pid(pid: u32) -> io::Result<bool> {
     loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -2124,7 +2063,6 @@ fn exited_pid(pid: u32) -> io::Result<bool> {
 }
 
 /// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
-#[cfg(unix)]
 fn exited(child: &Child) -> io::Result<bool> {
     exited_pid(child.id())
 }
@@ -2153,7 +2091,6 @@ fn start_reaper() -> io::Result<std::sync::mpsc::Sender<Child>> {
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         self.terminate();
-        #[cfg(unix)]
         if self.teardown == Teardown::ReapOnly && !self.try_reap() {
             queue_for_reap(self.child.take().expect("still waitable"));
         }
@@ -2162,17 +2099,14 @@ impl Drop for OwnedChild {
 
 /// Only populated when a background reaper failed. Poll one owned child per turn. This path never
 /// sends signals.
-#[cfg(unix)]
 static REAP_QUEUE: std::sync::Mutex<VecDeque<Child>> = std::sync::Mutex::new(VecDeque::new());
 
-#[cfg(unix)]
 fn queue_for_reap(mut child: Child) {
     drop(child.stdin.take());
     REAP_QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(child);
     notify_shutdown_waiter();
 }
 
-#[cfg(unix)]
 fn reap_one_pending() -> bool {
     let mut queue = match REAP_QUEUE.try_lock() {
         Ok(queue) => queue,
@@ -2199,14 +2133,12 @@ fn reap_one_pending() -> bool {
 /// The watching thread is never joined. It ends when the child exits or is reaped; one that
 /// was not yet waiting when the child was reaped finds no such child, or at worst waits,
 /// without reaping, for a later child that got the same ID.
-#[cfg(unix)]
 struct ExitWatch {
     exit: std::sync::mpsc::Receiver<()>,
     /// The thread answered or ended: nothing more will wake a wait.
     spent: bool,
 }
 
-#[cfg(unix)]
 impl ExitWatch {
     /// Watch `pid`. Called with the forwarded signals blocked, so the thread never takes one.
     fn new(pid: u32) -> Self {
@@ -2237,7 +2169,6 @@ impl ExitWatch {
     }
 }
 
-#[cfg(unix)]
 fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -2268,7 +2199,6 @@ const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Block until a pipe in `fds` has data or EOF, or `wait` elapses. Signals end the wait early;
 /// the caller re-checks state either way.
-#[cfg(unix)]
 fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
     let mut polled: Vec<libc::pollfd> = fds
         .iter()
@@ -2300,14 +2230,12 @@ fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
 ///
 /// For stack's own provider commands. Interrupt, terminate and hangup signals stack receives
 /// meanwhile are passed on to the command's group and then end stack, as for [`output`].
-#[cfg(unix)]
 pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_with(command, timeout, limit, None, Capture::Provider)
 }
 
 /// A provider probe with output filtering, keeping the provider's signal
 /// handling and process group. This is not a user command or passing target.
-#[cfg(unix)]
 pub(crate) fn capture_filtered(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>) -> io::Result<Captured> {
     capture_with(command, timeout, limit, redactor, Capture::Provider)
 }
@@ -2328,7 +2256,6 @@ pub(crate) fn capture_filtered(command: &mut Command, timeout: Duration, limit: 
 /// command leads a session of its own: when it is cut short (the timeout, a cancellation, the
 /// grace after a signal), everything still in that session is killed too, whatever group it
 /// moved to (see [`end_session`]); what called `setsid` to leave is not.
-#[cfg(unix)]
 pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>) -> io::Result<Captured> {
     if redactor.is_some_and(|r| !r.conflicts.is_empty()) {
         return Err(io::Error::other("a granted value could be reproduced by its redaction marker, so output cannot be captured safely"));
@@ -2339,7 +2266,6 @@ pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, 
 /// [`capture_redacted`] with nothing to redact, for a command of stack's own that must leave
 /// nothing running however it ends: its session is swept also when it exits on its own, cleanly or
 /// not.
-#[cfg(unix)]
 pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_with(command, timeout, limit, None, Capture::Helper)
 }
@@ -2347,12 +2273,10 @@ pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> 
 /// Like [`capture_swept`], for a version probe that must stop even if Stack itself dies. On Linux
 /// the kernel signals the probe, on macOS its session helper stops its group on loss of the control
 /// pipe. Not for a build helper, which watches its own parent.
-#[cfg(unix)]
 pub(crate) fn capture_probe(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_with(command, timeout, limit, None, Capture::Probe)
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq)]
 enum Capture {
     Provider,
@@ -2364,7 +2288,6 @@ enum Capture {
 /// Every command's group is killed on completion. User commands and Stack's
 /// helpers and probes receive signals without ending Stack. Their sessions are
 /// swept on interruption, and for helpers and probes also on ordinary completion.
-#[cfg(unix)]
 fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
     let passing = mode != Capture::Provider;
@@ -2423,19 +2346,16 @@ fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor
 }
 
 /// Spawn in a new process group with piped output and empty input.
-#[cfg(unix)]
 fn spawn_piped(command: &mut Command) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
     piped(command.process_group(0)).spawn()
 }
 
-#[cfg(unix)]
 fn piped(command: &mut Command) -> &mut Command {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
 }
 
 /// What a piped child wrote, and whether `timeout` passed first.
-#[cfg(unix)]
 struct Piped {
     timed_out: bool,
     stdout: Tail,
@@ -2446,7 +2366,6 @@ struct Piped {
 /// `timeout` passed) and keep what it wrote meanwhile. With `passed`, the child's group is
 /// one signals are passed on to: once [`Passed::expired`], the wait ends too, and the child is
 /// finished as a command cut short, though not reported as timed out.
-#[cfg(unix)]
 fn collect(
     child: &mut OwnedChild,
     timeout: Duration,
@@ -2527,7 +2446,6 @@ fn collect(
 /// writes the signal to a pipe with its arrival number; [`forwarder`] does the rest in an
 /// ordinary thread. Admission, publication of the waitable child, forwarding and retirement
 /// all take this lock. No numeric signal is sent before publication or after reaping.
-#[cfg(unix)]
 struct Registry {
     commands: Vec<Named>,
     /// Unconfirmed cleanup diagnostics recorded by retiring user commands while deferred
@@ -2536,7 +2454,6 @@ struct Registry {
 }
 
 /// Lifecycle phase of a [`Named`] command in the process-wide signal registry.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// A macOS session launch has crossed admission but has no waitable child yet.
@@ -2570,7 +2487,6 @@ enum Phase {
 /// only its leader is signalled, and only with SIGTERM, which a terminal never sends (an
 /// interrupt or hangup from the terminal already reached it). `forwarded` counts the signals
 /// passed on to it.
-#[cfg(unix)]
 struct Named {
     group: i32,
     program: String,
@@ -2585,7 +2501,6 @@ struct Named {
     unconfirmed: Option<(String, Option<Cancel>)>,
 }
 
-#[cfg(unix)]
 impl Named {
     /// Whether `signal` applies to this command: an attached terminal foreground command (`leader`)
     /// receives `SIGINT` and `SIGHUP` directly from the terminal rather than through Stack, so
@@ -2616,10 +2531,9 @@ impl Named {
 /// hangup signal, before its whole process group is killed. A second such signal kills it at once.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static CANCEL_GRACE_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 
-#[cfg(unix)]
 fn cancel_grace() -> Duration {
     #[cfg(test)]
     if let Some(grace) = *CANCEL_GRACE_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
@@ -2629,11 +2543,9 @@ fn cancel_grace() -> Duration {
 }
 
 /// Signals passed on to `passing` commands so far.
-#[cfg(unix)]
 static PASSED_ON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The first signal passed on to a `passing` command, 0 before one came.
-#[cfg(unix)]
 static TERMINATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// The first interrupt, terminate or hangup signal stack passed on to a user's command instead
@@ -2642,20 +2554,13 @@ static TERMINATION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 /// none came. Also set for a signal that came as the command was exiting, too late to reach it.
 /// Every signal that arrived while a command ran is handled before its run returns (see
 /// [`settle`]), so read once it returns, this already counts them.
-#[cfg(unix)]
 pub fn passed_on() -> Option<i32> {
     Some(TERMINATION.load(std::sync::atomic::Ordering::SeqCst)).filter(|s| *s != 0)
-}
-
-#[cfg(not(unix))]
-pub fn passed_on() -> Option<i32> {
-    None
 }
 
 /// Signals passed on to the command named with `group`, and whether to stop waiting for it. Made by
 /// [`spawn_named`] as it names the command, under the registry's lock: every signal passed on to
 /// the command after that, however soon, moves [`PASSED_ON`] past `seen`.
-#[cfg(unix)]
 struct Passed {
     group: i32,
     seen: u64,
@@ -2663,7 +2568,6 @@ struct Passed {
     first: Option<Instant>,
 }
 
-#[cfg(unix)]
 impl Passed {
     /// Whether a signal was passed on to the command and it must now be killed: a second one
     /// came, or [`CANCEL_GRACE`] passed since the first. What becomes of a command that exited
@@ -2684,7 +2588,6 @@ impl Passed {
     }
 }
 
-#[cfg(unix)]
 static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
     commands: Vec::new(),
     shutdown_unconfirmed: Vec::new(),
@@ -2692,19 +2595,18 @@ static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
 
 /// One budget for dispatch, the startup handshake, cancellation grace, session sweep,
 /// reap and best-effort diagnostics. Later signals and the exit path share the cutoff.
-#[cfg(unix)]
 const SHUTDOWN_WAIT_LIMIT: Duration = Duration::from_secs(17);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static SHUTDOWN_LIMIT_OVERRIDE: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
 
 /// Optional test hook invoked strictly outside `REGISTRY` right after deferred shutdown claims
 /// termination and advances `HANDLED`. The shutdown clock is already running.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_shutdown_wait_start() {
     let hook = SHUTDOWN_WAIT_HOOK
         .lock()
@@ -2716,17 +2618,17 @@ fn on_shutdown_wait_start() {
 }
 
 /// Optional test diagnostic sink replacing direct `STDERR_FILENO` writes during deferred shutdown.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
 /// Pause after spawning the diagnostic writer, before waiting for completion.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_DIAG_BUDGET_GATE: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_shutdown_diag_budget_start() {
     let hook = SHUTDOWN_DIAG_BUDGET_GATE
         .lock()
@@ -2740,11 +2642,11 @@ fn on_shutdown_diag_budget_start() {
 /// Optional test hook invoked in [`wait_for_deferred_shutdown`] right as a returning caller enters
 /// the deferred-shutdown park, proving it actually reached the exit wait before a diagnostic sink
 /// is released.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_EXIT_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_enter_deferred_shutdown_wait() {
     let hook = SHUTDOWN_EXIT_WAIT_HOOK
         .lock()
@@ -2755,7 +2657,6 @@ fn on_enter_deferred_shutdown_wait() {
     }
 }
 
-#[cfg(unix)]
 fn shutdown_wait_limit() -> Duration {
     #[cfg(test)]
     if let Some(limit) = *SHUTDOWN_LIMIT_OVERRIDE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
@@ -2765,7 +2666,6 @@ fn shutdown_wait_limit() -> Duration {
 }
 
 /// Portion of [`shutdown_wait_limit`] reserved for best-effort stderr diagnostics.
-#[cfg(unix)]
 fn shutdown_diagnostic_budget(total: Duration) -> Duration {
     (total / 4)
         .min(Duration::from_millis(500))
@@ -2773,12 +2673,12 @@ fn shutdown_diagnostic_budget(total: Duration) -> Duration {
 }
 
 /// Test-only seam forcing writer-thread spawn failure in `write_bounded_stderr`.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static FORCE_DIAG_SPAWN_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Test-only seam simulating a non-terminating `libc::raise(signal)` (such as Linux PID 1
 /// where `SIG_DFL` is ignored by the kernel).
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static SIMULATE_NON_TERMINATING_RAISE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Restore `signal`'s default action, unblock it in the calling thread, and raise it to end Stack
@@ -2786,7 +2686,6 @@ static SIMULATE_NON_TERMINATING_RAISE: std::sync::atomic::AtomicBool = std::sync
 /// example Linux PID 1, where `SIGNAL_UNKILLABLE` drops `SIG_DFL` signals), immediately exit with
 /// `128 + signal` without flushing stdio or running exit handlers. Async-signal-safe so it can be
 /// called from [`report_signal`] as well as the signal dispatcher.
-#[cfg(unix)]
 fn terminate_for_signal(signal: libc::c_int) -> ! {
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
@@ -2807,19 +2706,14 @@ fn terminate_for_signal(signal: libc::c_int) -> ! {
 
 /// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
 /// Additional warnings while that writer is occupied are dropped and counted.
-#[cfg(unix)]
 const MAX_BEST_EFFORT_STDERR_WRITERS: usize = 1;
 
-#[cfg(unix)]
 static BEST_EFFORT_STDERR_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(unix)]
 static BEST_EFFORT_STDERR_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(unix)]
 struct BestEffortWriterSlot;
 
-#[cfg(unix)]
 impl BestEffortWriterSlot {
     fn try_acquire() -> Option<Self> {
         use std::sync::atomic::Ordering::SeqCst;
@@ -2836,7 +2730,6 @@ impl BestEffortWriterSlot {
     }
 }
 
-#[cfg(unix)]
 impl Drop for BestEffortWriterSlot {
     fn drop(&mut self) {
         BEST_EFFORT_STDERR_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -2845,23 +2738,15 @@ impl Drop for BestEffortWriterSlot {
 
 /// Number of best-effort cancellation stderr warnings dropped because the single bounded writer
 /// slot was already occupied (or its thread could not be spawned).
-#[cfg(unix)]
 pub fn best_effort_stderr_dropped() -> u64 {
     BEST_EFFORT_STDERR_DROPPED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-#[cfg(not(unix))]
-pub fn best_effort_stderr_dropped() -> u64 {
-    0
-}
-
 /// Stable Rust exposes relative timeouts. Resample the monotonic deadline between short waits.
-#[cfg(unix)]
 const SHUTDOWN_SLICE: Duration = Duration::from_millis(10);
 
 /// Best-effort diagnostic, strictly outside the registry. A writer that cannot
 /// start in time must never fall back to a blocking write on the calling thread.
-#[cfg(unix)]
 fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWriterSlot>) {
     use std::sync::atomic::Ordering::SeqCst;
     let counted = slot.is_some();
@@ -2930,7 +2815,6 @@ fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWr
 
 /// Format an unconfirmed cleanup diagnostic associated with its user command (`program` and leader
 /// PID).
-#[cfg(unix)]
 fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_error: Option<&str>) -> Option<String> {
     let summary = cleanup.unconfirmed_summary()?;
     let label = if program.is_empty() {
@@ -2947,7 +2831,6 @@ fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_e
 
 /// The first report starts one clock, even if the exit path sees an in-flight
 /// report before the dispatcher has obtained the registry.
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct ShutdownBudget {
     wait_until: Instant,
@@ -2955,7 +2838,6 @@ struct ShutdownBudget {
     diagnostic: Duration,
 }
 
-#[cfg(unix)]
 fn shutdown_budget() -> ShutdownBudget {
     static BUDGET: std::sync::OnceLock<ShutdownBudget> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -2968,17 +2850,14 @@ fn shutdown_budget() -> ShutdownBudget {
 
 /// Set under the registry lock before publishing HANDLED. The exit path must
 /// also be able to observe this decision while another thread holds that lock.
-#[cfg(unix)]
 static DEFAULT_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-#[cfg(unix)]
 fn deferred_signal() -> Option<libc::c_int> {
     Some(DEFAULT_SIGNAL.load(std::sync::atomic::Ordering::SeqCst)).filter(|s| *s != 0)
 }
 
 /// Give the dispatcher the remaining time to settle pending reports and flush
 /// diagnostics. Never take the registry or extend the deadline on the exit path.
-#[cfg(unix)]
 pub fn wait_for_deferred_shutdown() {
     use std::sync::atomic::Ordering::SeqCst;
     let arrival = ARRIVALS.load(SeqCst);
@@ -3006,10 +2885,7 @@ pub fn wait_for_deferred_shutdown() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn wait_for_deferred_shutdown() {}
-
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
     deferred_signal().is_some()
 }
@@ -3018,7 +2894,6 @@ pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
 /// `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be outstanding at
 /// a time; additional warnings while that slot is occupied (or if the writer thread cannot spawn)
 /// are dropped and counted in [`best_effort_stderr_dropped`].
-#[cfg(unix)]
 pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
     if bytes.is_empty() || budget.is_zero() {
         return;
@@ -3032,17 +2907,10 @@ pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
     write_bounded_stderr(bytes, cutoff, Some(slot));
 }
 
-#[cfg(not(unix))]
-pub fn write_best_effort_stderr(bytes: &[u8], _budget: Duration) {
-    let _ = io::Write::write_all(&mut io::stderr(), bytes);
-}
-
 /// Nonblocking write end of the wakeup pipe notified when a command retires during deferred
 /// shutdown so [`forwarder`]'s poll loop re-evaluates shutdown completion immediately.
-#[cfg(unix)]
 static SHUTDOWN_WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-#[cfg(unix)]
 fn notify_shutdown_waiter() {
     let fd = SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
@@ -3056,12 +2924,10 @@ fn notify_shutdown_waiter() {
     }
 }
 
-#[cfg(unix)]
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(unix)]
 fn try_lock_registry() -> Option<std::sync::MutexGuard<'static, Registry>> {
     match REGISTRY.try_lock() {
         Ok(guard) => Some(guard),
@@ -3070,7 +2936,6 @@ fn try_lock_registry() -> Option<std::sync::MutexGuard<'static, Registry>> {
     }
 }
 
-#[cfg(unix)]
 fn try_lock_registry_until(deadline: Instant) -> Option<std::sync::MutexGuard<'static, Registry>> {
     if let Some(guard) = try_lock_registry() {
         return Some(guard);
@@ -3090,21 +2955,18 @@ fn try_lock_registry_until(deadline: Instant) -> Option<std::sync::MutexGuard<'s
 }
 
 /// Signals reported so far: each report carries its number, taken before writing it.
-#[cfg(unix)]
 static ARRIVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Every report numbered up to this one was handled (passed on without ending stack: one that
 /// ends stack leaves nothing to wait for).
-#[cfg(unix)]
 static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fallback for a caller exiting with a report still pending at the cutoff.
-#[cfg(unix)]
 static FIRST_REPORT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Held by a test to keep reports read meanwhile from being handled, as a busy machine may
 /// delay the thread that handles them.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static READER_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Where a command is in its admission (see [`spawn_named`]) or retirement (see [`retire`]),
@@ -3112,7 +2974,7 @@ static READER_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `Admitted` after the admission boundary, before the spawn, `Registered` once it is named
 /// and the lock released, before its run watches it, and `Retiring` once its run is done
 /// watching, before retirement takes the lock.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Deciding,
@@ -3122,11 +2984,11 @@ enum Stage {
 }
 
 /// Run by a test at each [`Stage`], in the thread running the command.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static STAGE_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(Stage) + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn stage(reached: Stage) {
     if let Some(hook) = STAGE_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
         hook(reached);
@@ -3135,11 +2997,11 @@ fn stage(reached: Stage) {
 
 /// One-shot hook invoked outside `REGISTRY` right after `settle(pending)` returns in `retire`'s
 /// `Phase::Settling` loop and before reacquiring `REGISTRY`.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static AFTER_SETTLE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_after_settle() {
     let hook = AFTER_SETTLE_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(hook) = hook {
@@ -3149,11 +3011,11 @@ fn on_after_settle() {
 
 /// One-shot hook invoked outside both `REGISTRY` and its own mutex just before a command runs its
 /// bounded session sweep.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static SWEEP_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_sweep() {
     let hook = SWEEP_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(hook) = hook {
@@ -3162,11 +3024,11 @@ fn on_sweep() {
 }
 
 /// Optional queue of synthetic reap errors injected into `OwnedChild::try_reap` by unit tests.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn take_test_reap_error() -> Option<io::Error> {
     TEST_REAP_ERRORS
         .lock()
@@ -3177,11 +3039,11 @@ fn take_test_reap_error() -> Option<io::Error> {
 
 /// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did not
 /// reap immediately.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 static REAP_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
 
-#[cfg(all(unix, test))]
+#[cfg(test)]
 fn on_reap_wait() {
     let hook = REAP_WAIT_HOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if let Some(hook) = hook {
@@ -3203,7 +3065,7 @@ fn on_helper_shutdown() {
 }
 
 /// Times [`settle`] had to wait, for a test that holds the reader back.
-#[cfg(all(unix, test))]
+#[cfg(test)]
 static SETTLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Wait until every report numbered up to `arrival` was handled: passed on, with what stack
@@ -3212,7 +3074,6 @@ static SETTLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// after a signal that came between commands; what ran it must not judge it, nor start the
 /// next, before then. A report counted is already being written (see [`report_signal`]), so
 /// this ends. Never called holding the registry's lock, which handling takes.
-#[cfg(unix)]
 fn settle(arrival: u64) {
     #[cfg(test)]
     if HANDLED.load(std::sync::atomic::Ordering::SeqCst) < arrival {
@@ -3224,19 +3085,16 @@ fn settle(arrival: u64) {
 }
 
 /// The write end of the pipe the handler reports signals through, once [`forwarder`] runs.
-#[cfg(unix)]
 static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Bytes of one report: the signal, then its arrival number. Smaller than `PIPE_BUF`, so each
 /// is written whole; the reader collects whole reports.
-#[cfg(unix)]
 const REPORT_SIZE: usize = 16;
 
 /// Tell [`forwarder`] which signal came, and when. Only atomics, `write`, `signal` and
 /// `raise`, which are async-signal-safe; errno is kept for the interrupted code. A report that
 /// cannot be written (thousands queued) takes the default action at once, ending stack, so no
 /// report is ever lost.
-#[cfg(unix)]
 extern "C" fn report_signal(signal: libc::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
     let _ = FIRST_REPORT.compare_exchange(0, signal, SeqCst, SeqCst);
@@ -3260,26 +3118,22 @@ unsafe fn errno_location() -> *mut libc::c_int {
     libc::__error()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 unsafe fn errno_location() -> *mut libc::c_int {
     libc::__errno_location()
 }
 
 /// The dispatcher owns its timeout.
-#[cfg(unix)]
 static MCP_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Start before reading the first frame.
-#[cfg(unix)]
 pub(crate) fn start_mcp_shutdown() -> io::Result<()> {
     forwarder()?;
     MCP_SERVER.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
-#[cfg(unix)]
 mod dispatch;
-#[cfg(unix)]
 use dispatch::forwarder;
 
 /// What is told the PID of a spawned command (see [`on_next_spawn`]).
@@ -3310,7 +3164,6 @@ impl Drop for SpawnHook {
 /// The forwarded signals stay blocked while the helper is forked. On macOS reserve
 /// admission before spawn, then publish the waitable leader after exec. In between,
 /// independent launches and signal delivery to other commands must still make progress.
-#[cfg(unix)]
 fn spawn_named_session(
     command: &mut Command,
     caller_mask: libc::sigset_t,
@@ -3390,14 +3243,12 @@ fn spawn_macos_session(command: &mut Command, spawn: impl FnOnce(&mut Command) -
     Ok((child, passed))
 }
 
-#[cfg(unix)]
 fn forward_to_waitable(group: i32, leader: bool, signal: libc::c_int, deadline: Instant) {
     if group > 1 && inspect_waitable_pid_until(group as u32, Some(deadline)) == Waitability::Waitable {
         unsafe { libc::kill(if leader { group } else { -group }, signal) };
     }
 }
 
-#[cfg(unix)]
 fn report_spawn(pid: u32) {
     #[cfg(test)]
     stage(Stage::Registered);
@@ -3407,7 +3258,6 @@ fn report_spawn(pid: u32) {
 }
 
 /// For commands without a macOS session helper, spawn and publish under the same lock.
-#[cfg(unix)]
 fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl FnOnce(&mut Command) -> io::Result<Child>) -> io::Result<(Child, Passed)> {
     check_sigchld_waitable()?;
     let (mut registry, since) = admitted()?;
@@ -3435,7 +3285,6 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
 /// The registry's lock, with every signal that arrived so far handled, and that arrival number.
 /// Handling takes the lock, and [`HANDLED`] moves only under it, so until it is released no report
 /// handled meanwhile can change the decision. Settling waits without the lock, then decides again.
-#[cfg(unix)]
 fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
     loop {
         #[cfg(test)]
@@ -3470,7 +3319,6 @@ fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
 ///   outside the lock. Otherwise, secondary groups are left untouched; the primary group is
 ///   still killed when `kill_group` is set (captured/timed runs), or left running when false
 ///   (`run_attached` and `output_within`).
-#[cfg(unix)]
 fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     #[cfg(test)]
     stage(Stage::Retiring);
@@ -3593,7 +3441,6 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
 }
 
 /// Forget unnamed commands every signal they received was handled for, once reaped.
-#[cfg(unix)]
 fn forget_settled(registry: &mut Registry, deadline: Option<Instant>) {
     let handled = HANDLED.load(std::sync::atomic::Ordering::SeqCst);
     for i in (0..registry.commands.len()).rev() {
@@ -3607,11 +3454,9 @@ fn forget_settled(registry: &mut Registry, deadline: Option<Instant>) {
 }
 
 /// The signals `run_with_deadline` and `output` pass on to their command.
-#[cfg(unix)]
 const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
 /// The forwarded signals, as a set to block.
-#[cfg(unix)]
 fn forwarded_set() -> libc::sigset_t {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -3623,13 +3468,11 @@ fn forwarded_set() -> libc::sigset_t {
     }
 }
 
-#[cfg(unix)]
 fn os_check(rc: libc::c_int) -> io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Set this thread's signal mask, returning the previous one.
-#[cfg(unix)]
 fn set_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
     unsafe {
         let mut old: libc::sigset_t = std::mem::zeroed();
@@ -3644,7 +3487,6 @@ fn set_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<libc::sigset_t
 /// size limit. Leave stdin and the command's foreground group unchanged.
 /// A detached descendant can keep writing after its parent exits. Like
 /// capture, bound the final drain instead of waiting for it indefinitely.
-#[cfg(unix)]
 pub(crate) fn filter_output<T>(command: &mut Command, redactor: &Redactor, run: impl FnOnce(&mut Command) -> io::Result<T>) -> io::Result<T> {
     use std::os::fd::AsFd;
 
@@ -3674,7 +3516,6 @@ pub(crate) fn filter_output<T>(command: &mut Command, redactor: &Redactor, run: 
 
 /// Install the forwarding handler for each signal that is not ignored, returning the
 /// dispositions to restore. On failure, whatever was installed is restored first.
-#[cfg(unix)]
 fn install_forwarding(handler: extern "C" fn(libc::c_int)) -> io::Result<Vec<(libc::c_int, libc::sigaction)>> {
     let mut previous = Vec::new();
     for signal in FORWARDED {
@@ -3702,7 +3543,6 @@ fn install_forwarding(handler: extern "C" fn(libc::c_int)) -> io::Result<Vec<(li
     Ok(previous)
 }
 
-#[cfg(unix)]
 fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
     for (signal, old) in previous {
         unsafe {
@@ -3726,7 +3566,6 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// one arriving in between is delivered (and forwarded) once unblocked. The command starts
 /// with the caller's signal mask. Returns the exit code (128 + the signal for a command a
 /// signal ended) and whether the deadline passed.
-#[cfg(unix)]
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
     let at = Instant::now().checked_add(timeout).into_iter().chain(deadline()).min();
     forwarder()?;
@@ -3792,7 +3631,6 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 /// started running, as a shell would. On a terminal the command stays in stack's
 /// group, the terminal's foreground job, so it can read the terminal and gets the terminal's own
 /// interrupts directly; a SIGTERM sent to stack alone is passed on to the command itself.
-#[cfg(unix)]
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::CommandExt;
     forwarder()?;
@@ -3831,16 +3669,11 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
         .ok_or_else(|| wrap_wait_error(missing_exit_status_error(&child), &child))
 }
 
-#[cfg(not(unix))]
-pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
-    command.status()
-}
-
 /// Most bytes [`output`] keeps of each stream under a deadline; provider output is far smaller.
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
 /// `Command::output` with empty input, bounded by this thread's deadline. Without one it is
-/// exactly that. Within one (on Unix) the command gets its own process group, which is killed
+/// exactly that. Within one the command gets its own process group, which is killed
 /// with every descendant still in it when the deadline passes; the result is then that of a
 /// killed process, with the output written until then. One that finishes in time leaves its
 /// descendants alone, as `Command::output` does. A command that cannot start before the
@@ -3852,21 +3685,18 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
     if cancelled() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled before it could start"));
     }
-    #[cfg(unix)]
     if let Some(remaining) = remaining() {
         if remaining.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the deadline passed before it could start"));
         }
         return output_within(command, remaining);
     }
-    #[cfg(unix)]
     if cancellable() {
         return output_within(command, Duration::from_secs(u32::MAX.into()));
     }
     command.output()
 }
 
-#[cfg(unix)]
 fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     forwarder()?;
@@ -3911,7 +3741,6 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
 /// commands that may start a process outliving them which nothing here may stop. A cancellation
 /// (see [`cancel_scope`]) also ends the wait. Returns its exit status, or `None` if it was left
 /// running.
-#[cfg(unix)]
 pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<std::process::ExitStatus>> {
     use std::os::unix::process::CommandExt;
     unsafe {
@@ -3942,7 +3771,6 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
     }
 }
 
-#[cfg(unix)]
 fn handoff_detached(reaper: std::sync::mpsc::Sender<Child>, child: Child) -> io::Result<()> {
     let Err(disconnected) = reaper.send(child) else { return Ok(()) };
     queue_for_reap(disconnected.0);
@@ -3956,34 +3784,5 @@ fn handoff_detached(reaper: std::sync::mpsc::Sender<Child>, child: Child) -> io:
     Err(io::Error::other("background reaper disconnected"))
 }
 
-#[cfg(not(unix))]
-pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<std::process::ExitStatus>> {
-    let _ = (command, wait);
-    Err(io::Error::new(io::ErrorKind::Unsupported, "detached commands currently require Unix"))
-}
-
-#[cfg(not(unix))]
-pub fn run_with_deadline(_: &mut Command, _: Duration) -> io::Result<DeadlineRun> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "command deadlines currently require Unix"))
-}
-
-#[cfg(not(unix))]
-pub fn capture(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
-    capture_redacted(command, timeout, limit, None)
-}
-
-#[cfg(not(unix))]
-pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
-    capture_redacted(command, timeout, limit, None)
-}
-
-#[cfg(not(unix))]
-pub fn capture_redacted(_: &mut Command, _: Duration, _: usize, _: Option<&Redactor>) -> io::Result<Captured> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "bounded process capture currently requires Unix",
-    ))
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

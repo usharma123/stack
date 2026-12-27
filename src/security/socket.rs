@@ -194,11 +194,6 @@ fn peer(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
     Ok((uid, pid))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer(_: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
-    Err(denied("cannot authenticate Unix peers on this platform"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

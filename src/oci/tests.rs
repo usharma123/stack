@@ -531,24 +531,22 @@ fn install_into(blob: &[u8], limits: ExtractLimits) -> (Result<()>, Vec<String>)
 }
 
 fn bundle_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("bin")).unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='x'\n").unwrap();
     fs::write(dir.path().join("bin/tool"), "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            dir.path().join("bin/tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    fs::set_permissions(
+        dir.path().join("bin/tool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     dir
 }
 
 #[test]
 fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
     let source = bundle_dir();
     let blob = archive(source.path()).unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -556,11 +554,7 @@ fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
     let crashed = cache.path().join(".oci-x.staging-crashed");
     fs::create_dir_all(crashed.join("z")).unwrap();
     fs::write(crashed.join("z/partial"), "x").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(crashed.join("z"), fs::Permissions::from_mode(0o000)).unwrap();
-    }
+    fs::set_permissions(crashed.join("z"), fs::Permissions::from_mode(0o000)).unwrap();
     let leftovers = || {
         let mut names: Vec<String> = fs::read_dir(cache.path())
             .unwrap()
@@ -717,7 +711,6 @@ fn layers_cannot_carry_content_the_hash_would_skip() {
     assert!(install_into(&lookalikes, EXTRACT_LIMITS).0.is_ok());
 }
 
-#[cfg(unix)]
 #[test]
 fn publishing_refuses_links_instead_of_dropping_them() {
     let source = bundle_dir();
@@ -865,19 +858,16 @@ fn restrictive_directory_modes_cannot_block_cleanup_or_reuse() {
 
 #[test]
 fn archive_is_deterministic_and_round_trips() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("bin")).unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='x'\n").unwrap();
     fs::write(dir.path().join("bin/tool"), "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            dir.path().join("bin/tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    fs::set_permissions(
+        dir.path().join("bin/tool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     let a = archive(dir.path()).unwrap();
     assert_eq!(a, archive(dir.path()).unwrap());
 

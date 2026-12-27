@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Agent skills through the stack binary, in a native sandbox: the sandbox serves releases of
 //! fnox, mbx and jq whose lock targets name a `skills_dir`, installed before the scenario
 //! starts, and no provider may run.

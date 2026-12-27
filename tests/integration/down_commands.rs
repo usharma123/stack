@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! `down` and `status` with commands Stack started for the checkout still running (`exec`, `run`,
 //! MCP calls), in a native sandbox: `down` stops the services but is not
 //! confirmed while one runs, and never signals it; `status` lists the registered ones. The

@@ -1,6 +1,5 @@
 //! CLI and stdio MCP, with no developer HOME, credentials or project state.
 //! STACK_TEST_BINARY selects the packaged artifact in the Services matrix.
-#![cfg(unix)]
 
 #[path = "support/releases.rs"]
 mod releases;

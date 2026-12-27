@@ -37,7 +37,6 @@ pub fn find_executable(paths: &std::ffi::OsStr, dir: &Path, name: &str) -> Optio
 
 /// Whether `execve` would let this process run `path`: the kernel's own check, for this
 /// process's user and groups and any ACL, not the mode bits alone.
-#[cfg(unix)]
 fn may_execute(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
@@ -48,11 +47,6 @@ fn may_execute(path: &Path) -> bool {
             libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
         }
     }
-}
-
-#[cfg(not(unix))]
-fn may_execute(path: &Path) -> bool {
-    crate::hash::is_executable(path)
 }
 
 #[cfg(test)]
@@ -72,7 +66,6 @@ mod tests {
         find_executable(paths, dir, "tool")
     }
 
-    #[cfg(unix)]
     #[test]
     fn finds_the_first_executable_file_as_the_os_does() {
         use std::os::unix::fs::PermissionsExt;
