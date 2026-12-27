@@ -90,12 +90,12 @@ pub(crate) fn keep(e: StackError) -> StackError {
     StackError { no_next: true, ..e.hint("this stack.lock was written by a newer stack; upgrade stack") }
 }
 
-/// Whether the text of a lock, valid or not, names a writer that is not this release or an older one.
+/// Whether a lock names a writer that is not this release or an older one.
 pub(crate) fn by_newer_stack(text: &str) -> bool {
     let version = |release: &str| js_semver::Version::parse(release).ok();
-    text.lines().find_map(|line| line.trim_start().strip_prefix("written_by")).is_some_and(|by| {
-        let release = by.trim_matches([' ', '\t', '=', '"', '\'']).trim_start_matches("stack ");
-        version(release).is_none_or(|by| Some(by) > version(env!("CARGO_PKG_VERSION")))
+    let lock = text.parse::<toml::Table>().unwrap_or_default();
+    lock.get("written_by").and_then(|by| by.as_str()).is_some_and(|by| {
+        version(by.trim_start_matches("stack ")).is_none_or(|by| Some(by) > version(env!("CARGO_PKG_VERSION")))
     })
 }
 

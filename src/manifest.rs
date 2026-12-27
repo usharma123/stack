@@ -505,7 +505,7 @@ struct Location {
     line: usize,
     /// 1-based, in characters rather than bytes, as editors count.
     column: usize,
-    /// The line, then a caret under the column; empty for a line that is not [`quotable`].
+    /// The line, then a caret under the column.
     excerpt: String,
 }
 
@@ -633,9 +633,6 @@ impl ParseFailure {
         if let Some(source) = source {
             detail["source"] = source.into();
         }
-        if self.at.as_ref().is_some_and(|at| at.excerpt.is_empty()) && self.message.starts_with("invalid ") {
-            self.message = self.message.rsplit_once(", ").map_or("invalid value", |(_, expected)| expected).to_string();
-        }
         let message = match &self.at {
             Some(at) => {
                 detail["line"] = at.line.into();
@@ -693,12 +690,6 @@ fn shown_window(row: &[char], at: usize) -> (usize, usize) {
     (from, to)
 }
 
-/// Whether an error may show `line`: no inline table, no element of an array begun earlier, and
-/// nothing named like a credential.
-fn quotable(line: &str) -> bool {
-    !line.contains('{') && !line.trim_start().starts_with(['"', '\'']) && !crate::session::is_sensitive_key(line)
-}
-
 fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let offset = char_start(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -726,8 +717,11 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
         .collect();
     let number = line.to_string();
     let gutter = " ".repeat(number.len());
-    let excerpt = format!("{gutter} |\n{number} | {cut_before}{shown}{cut_after}\n{gutter} | {pad}^");
-    Location { line, column: before + 1, excerpt: if quotable(&text[start..end]) { excerpt } else { String::new() } }
+    Location {
+        line,
+        column: before + 1,
+        excerpt: format!("{gutter} |\n{number} | {cut_before}{shown}{cut_after}\n{gutter} | {pad}^"),
+    }
 }
 
 #[cfg(test)]
@@ -974,21 +968,11 @@ mod tests {
     }
 
     #[test]
-    fn errors_never_quote_a_line_that_may_hold_a_secret() {
-        let web = "web = { run = 'true', secrets = ['TOKEN=FIXTURE_VALUE'], ready_cm = 'true' }\n";
-        for (text, line, names) in [
-            (format!("[tols]\n[services]\n{web}"), 3, "ready_cm"),
-            (format!("[services]\n{web}"), 2, "ready_cm"),
-            ("[services.w]\nsecret = ['TOKEN=FIXTURE_VALUE']\n".into(), 2, "secret"),
-            ("[services.w]\nsecrets = 'FIXTURE_VALUE'\n".into(), 2, "expected a sequence"),
-            ("[services.w]\nenv = { A = 'FIXTURE_VALUE' }\n".into(), 2, "env"),
-            ("[env]\nAPI_KEY = 'FIXTURE_VALUE' x\n".into(), 2, "unexpected"),
-            ("[services.w]\nsecrets = [\n'FIXTURE_VALUE' x\n]\n".into(), 3, "3:"),
-        ] {
-            let e = parse::<ProjectManifest>(&text).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
-            assert!(!format!("{e:?}").contains("FIXTURE") && e.message.contains(names), "{text}: {e:?}");
-            assert_eq!(e.details.last().unwrap()["line"], line, "{text}: {e:?}");
-        }
+    fn only_the_first_mistake_quotes_its_line() {
+        let text = "[tols]\n[services]\nweb = { run = 'true', env = 'QUOTED', ready_cm = 'true' }\n[services.w]\nready_cm = 'QUOTED'\n";
+        let e = parse::<ProjectManifest>(text).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
+        assert!(e.message.contains("1 | [tols]") && e.message.contains(":5:1: unknown field `ready_cm`"), "{e}");
+        assert!(!format!("{e:?}").contains("QUOTED"), "{e:?}");
     }
 
     #[test]

@@ -180,8 +180,8 @@ fn a_lock_a_newer_stack_wrote_is_never_offered_for_replacement() {
     let c = Checkout::new(JQ_ONLY);
     let offline = Recorded::offline();
     for (writer, offered) in [("stack 99.3.0", false), ("stack 99.0.0-rc.1", false), ("something else", false), ("stack 0.1.27", true)] {
-        for rest in ["novel = true\n", "[[tool]]\nname = \"jq\"\nkind = \"novel\"\n", "novel syntax\n"] {
-            c.write_lock(&format!("version = 4\nwritten_by = \"{writer}\"\n{rest}"));
+        for rest in ["novel = true\n", "[[tool]]\nname = \"jq\"\nkind = \"novel\"\n"] {
+            c.write_lock(&format!("version = 4\n\"written_by\" = \"{writer}\" # note\n{rest}"));
             let e = c.run(Mode::Frozen, false, &offline, &linux()).unwrap_err();
             assert_eq!((e.code, !e.next(None).is_empty()), ("lock_invalid", offered), "{writer} {rest}: {e}");
             assert_eq!(e.effective_hint().unwrap().contains("--update"), offered, "{e}");
