@@ -20,6 +20,7 @@
 
 use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
+use crate::runtime::store::remove_forcibly;
 use crate::state::FileLock;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Compression, GzBuilder};
@@ -1187,7 +1188,7 @@ impl Client {
         let prefix = format!(".{name}.verify-");
         for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
             if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                remove_tree(&entry.path());
+                let _ = remove_forcibly(&entry.path());
             }
         }
         let staging = Staging(tempfile::Builder::new().prefix(&prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?.keep());
@@ -1355,7 +1356,7 @@ fn install_with(blob: &[u8], dest: &Path, limits: ExtractLimits, before: impl Fn
         .flatten()
     {
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            remove_tree(&entry.path());
+            let _ = remove_forcibly(&entry.path());
         }
     }
     let staging = Staging(
@@ -1415,28 +1416,8 @@ struct Staging(std::path::PathBuf);
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        remove_tree(&self.0);
+        let _ = remove_forcibly(&self.0);
     }
-}
-
-/// Best-effort recursive removal, first granting the owner access to every directory.
-fn remove_tree(path: &Path) {
-    fn grant(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
-        if !meta.is_dir() {
-            return;
-        }
-        let mode = meta.permissions().mode() | 0o700;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            grant(&entry.path());
-        }
-    }
-    grant(path);
-    let _ = fs::remove_dir_all(path);
 }
 
 /// Unpack only regular files and directories, within `limits`, refusing any entry that would

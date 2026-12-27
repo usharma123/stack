@@ -1769,23 +1769,18 @@ fn seal_link(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes `path` and everything under it, read-only directories included, following no link
-/// (a link at `path` is removed itself). Nothing there is fine.
-fn remove_forcibly(path: &Path) -> std::io::Result<()> {
-    fn writable(path: &Path) -> std::io::Result<()> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            for found in fs::read_dir(path)? {
-                writable(&found?.path())?;
+/// Removes `path` and everything under it, directories their owner cannot write or list included,
+/// following no link (a link at `path` is removed itself). Nothing there is fine.
+pub(crate) fn remove_forcibly(path: &Path) -> std::io::Result<()> {
+    fn grant(path: &Path) {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                grant(&entry.path());
             }
         }
-        Ok(())
     }
-    match writable(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        _ => {}
-    }
+    grant(path);
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
