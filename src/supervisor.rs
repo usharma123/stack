@@ -1123,7 +1123,7 @@ pub fn shutdown(dir: &Path) -> Result<()> {
 
 /// What a probe of a supervisor directory's lifetime lock establishes (see [`lock_held`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lock {
+pub(crate) enum Lock {
     /// A supervisor process holds it: it still runs.
     Held,
     /// No lock file, or a shared lock on it was taken: no supervisor process holds it.
@@ -1139,7 +1139,7 @@ enum Lock {
 /// one (never blocking on a FIFO, never following a link), and releases it at once by closing
 /// the descriptor; a supervisor starting meanwhile retries its exclusive lock for two seconds
 /// (see [`supervise`]), so a probe normally only delays it.
-fn lock_held(dir: &Path) -> Lock {
+pub(crate) fn lock_held(dir: &Path) -> Lock {
     use std::os::fd::AsRawFd;
     let lock = match open_regular(&dir.join("lock")) {
         Ok(Some((lock, _))) => lock,
@@ -1236,16 +1236,18 @@ fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
 }
 
 /// Remove the supervisor directory `dir` (its spec, state and the services' logs) once nothing
-/// it recorded runs. Whether it was removed (or was not there).
+/// it recorded runs, holding its lifetime lock: never while a supervisor does. Whether it was
+/// removed (or was not there).
 pub fn forget(dir: &Path) -> bool {
+    if dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return true;
+    }
+    let Ok(Some(_lock)) = readable(dir).and_then(|()| crate::state::FileLock::try_acquire(&dir.join("lock"))) else { return false };
     let Ok(state) = read_state(dir).map(Option::unwrap_or_default) else { return false };
-    if read_spec(dir).is_err() || alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
+    if alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
         return false;
     }
-    match fs::remove_dir_all(dir) {
-        Ok(()) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
+    fs::remove_dir_all(dir).is_ok()
 }
 
 /// Supervisor directories in the Stack state `state` whose checkout is shown to be gone (see

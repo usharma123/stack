@@ -989,7 +989,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         .filter(|e| e.project == old)
         .partition(|e| moved_token.as_deref() == Some(e.checkout.as_str()));
 
-    let running = still_running(session.as_ref(), &own, moved_token.as_deref());
+    let old_supervisor = crate::supervisor::dir(state, &old);
+    let supervised = || crate::supervisor::lock_held(&old_supervisor) != crate::supervisor::Lock::Free;
+    let mut running = still_running(session.as_ref(), &own, moved_token.as_deref());
+    if supervised() {
+        running.push(format!("the lock of its supervisor in {} is held, or cannot be shown free", old_supervisor.display()));
+    }
     if !running.is_empty() {
         return Err(StackError::new("mv_services_running", format!("services recorded for {} may still be running", old.display()))
             .hint(format!(
@@ -1018,11 +1023,10 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
     let (ports_moved, ports_replaced) = ports::rekey(state, &old, &new)?;
-    let old_supervisor = crate::supervisor::dir(state, &old);
-    if !crate::supervisor::forget(&old_supervisor) && old_supervisor.join("auth").symlink_metadata().is_ok() {
+    if !crate::supervisor::forget(&old_supervisor) && (supervised() || old_supervisor.join("auth").symlink_metadata().is_ok()) {
         let _ = ports::rekey(state, &new, &old);
-        return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
-            .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
+        return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's directory")
+            .hint("move the checkout back, confirm its private endpoints are intact and run `stack down` before retrying"));
     }
     let (tokens_moved, tokens_replaced) = identity::rekey(state, &old, &new).inspect_err(|_| {
         let _ = ports::rekey(state, &new, &old);
@@ -1354,6 +1358,34 @@ mod tests {
         assert!((64 * 1024..1024 * 1024).contains(&used), "{used}");
         assert_eq!(disk_usage(&dir.path().join("missing")), None);
         assert_eq!(disk_usage(&outside), None, "not a directory");
+    }
+
+    /// The supervisor has not recorded anything yet, and both copies of the session are lost: only
+    /// its lock shows that it runs.
+    #[test]
+    fn a_checkout_whose_supervisor_holds_its_lock_is_not_moved() {
+        for auth in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let top = dir.path().canonicalize().unwrap();
+            let (state, old, new) = (top.join("state"), top.join("old"), top.join("new"));
+            fs::create_dir(&new).unwrap();
+            let tokens = json!({ "tokens": [{ "project": old, "service": "web", "token": "stack-0123456789abcdef0123456789abcdef" }] });
+            write_json(&state.join("identities.json"), &tokens).unwrap();
+            let supervisor = crate::supervisor::dir(&state, &old);
+            fs::create_dir_all(&supervisor).unwrap();
+            if auth {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(supervisor.join("auth")).unwrap();
+            }
+            let held = FileLock::try_acquire(&supervisor.join("lock")).unwrap().unwrap();
+            let refused = mv(&state, &top, &old, &new).map(|r| r.to).expect_err("moved while its supervisor runs");
+            assert_eq!(refused.code, "mv_services_running", "auth {auth}");
+            assert!(refused.hint.unwrap().contains("move the directory back to"), "auth {auth}");
+            assert!(supervisor.join("lock").exists() && identity::holders(&state).unwrap()[0].0 == old, "auth {auth}: something changed");
+            drop(held);
+            mv(&state, &top, &old, &new).unwrap();
+            assert!(!supervisor.exists());
+        }
     }
 
     #[test]

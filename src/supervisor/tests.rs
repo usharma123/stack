@@ -2530,3 +2530,16 @@ fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one()
         assert_eq!((e.code, &e.details[0]["probe_group"]), ("stop_unconfirmed", &serde_json::json!(group)), "accounted {accounted}");
     }
 }
+
+#[test]
+fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = dir.path().join("supervisors/mine");
+    assert!(forget(&supervisor) && !supervisor.parent().unwrap().exists(), "nothing there is nothing to remove, or to create");
+    fs::create_dir_all(&supervisor).unwrap();
+    write(&supervisor, &record("/checkouts/mine", "mine-token", None, None, 1));
+    let held = crate::state::FileLock::try_acquire(&supervisor.join("lock")).unwrap().unwrap();
+    assert!(!forget(&supervisor) && supervisor.join("lock").exists(), "removed under the supervisor holding its lock");
+    drop(held);
+    assert!(forget(&supervisor) && !supervisor.exists());
+}
