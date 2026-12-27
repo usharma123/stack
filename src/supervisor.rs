@@ -1122,34 +1122,35 @@ pub fn shutdown(dir: &Path) -> Result<()> {
     wait_gone(dir, None)
 }
 
-/// What a probe of a supervisor directory's lifetime lock establishes (see [`lock_held`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What trying a supervisor directory's lifetime lock establishes (see [`try_lock`]).
+#[derive(Debug)]
 pub(crate) enum Lock {
     /// A supervisor process holds it: it still runs.
     Held,
-    /// No lock file, or a shared lock on it was taken: no supervisor process holds it.
-    Free,
+    /// No supervisor process holds it: there is no lock file, or it is locked here while this
+    /// value is kept.
+    Free(Option<fs::File>),
     /// Neither could be shown (the path is not a regular file, or opening or locking it
     /// failed otherwise). Never taken for the supervisor being gone.
     Unknown,
 }
 
-/// Probe `dir`'s lifetime lock: [`supervise`] takes `dir/lock` exclusively for life and the
-/// kernel releases it only when that process is torn down, whatever its record says. The probe
-/// takes a shared lock, non-blocking, on a read-only descriptor opened as [`open_regular`] opens
-/// one (never blocking on a FIFO, never following a link), and releases it at once by closing
-/// the descriptor; a supervisor starting meanwhile retries its exclusive lock for two seconds
-/// (see [`supervise`]), so a probe normally only delays it.
-pub(crate) fn lock_held(dir: &Path) -> Lock {
+/// Try `dir`'s lifetime lock without waiting: [`supervise`] takes `dir/lock` exclusively for life
+/// and the kernel releases it only when that process is torn down, whatever its record says. An
+/// existing file is locked, exclusively, on a read-only descriptor opened as [`open_regular`]
+/// opens one (never blocking on a FIFO, never following a link); none is created. A supervisor
+/// starting meanwhile retries for two seconds (see [`supervise`]), so a lock let go at once
+/// normally only delays it.
+pub(crate) fn try_lock(dir: &Path) -> Lock {
     use std::os::fd::AsRawFd;
     let lock = match open_regular(&dir.join("lock")) {
         Ok(Some((lock, _))) => lock,
-        Ok(None) => return Lock::Free,
+        Ok(None) => return Lock::Free(None),
         Err(_) => return Lock::Unknown,
     };
     loop {
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            return Lock::Free;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Lock::Free(Some(lock));
         }
         match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::EINTR) => continue,
@@ -1163,7 +1164,7 @@ pub(crate) fn lock_held(dir: &Path) -> Lock {
 /// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
 /// is held, so never behind another that took over. With `None`, the
 /// supervisor is gone once its record says so, a probe of its lifetime lock shows it free
-/// ([`lock_held`]) and the record, read again after that, is unchanged: it writes its last one
+/// ([`try_lock`]) and the record, read again after that, is unchanged: it writes its last one
 /// before it exits, and a lock held, or one whose state is unknown, never confirms. Past the
 /// deadline that is `stop_unconfirmed`, naming the last supervisor pid a look saw during this
 /// wait, or `null` when none did.
@@ -1190,7 +1191,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
         let gone = !alive(&state);
         let supervisor = names.is_none() && !gone;
-        let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
+        let exiting = names.is_none() && gone && !matches!(try_lock(dir), Lock::Free(_));
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
         if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
@@ -1238,18 +1239,18 @@ fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
 }
 
 /// Remove the supervisor directory `dir` (its spec, state and the services' logs) once nothing
-/// it recorded runs, holding its lifetime lock: never while a supervisor does. Whether it was
-/// removed (or was not there).
+/// it recorded runs, holding its lifetime lock when there is one (see [`try_lock`]): never while a
+/// supervisor does. Whether it was removed (or was not there).
 pub fn forget(dir: &Path) -> bool {
-    if dir.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return true;
-    }
-    let Ok(Some(_lock)) = readable(dir).and_then(|()| crate::state::FileLock::try_acquire(&dir.join("lock"))) else { return false };
+    let Lock::Free(_held) = try_lock(dir) else { return false };
     let Ok(state) = read_state(dir).map(Option::unwrap_or_default) else { return false };
-    if alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
+    if read_spec(dir).is_err() || alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
         return false;
     }
-    fs::remove_dir_all(dir).is_ok()
+    match fs::remove_dir_all(dir) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Supervisor directories in the Stack state `state` whose checkout is shown to be gone (see

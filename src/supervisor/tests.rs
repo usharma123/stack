@@ -2568,3 +2568,25 @@ fn a_clean_state_that_changed_is_only_looked_at_again() {
         assert_eq!(dir.join("lock").exists(), case == "read-only lock file", "{case}: a lock file was made");
     }
 }
+
+#[test]
+fn forgetting_a_supervisor_uses_only_the_lock_file_that_is_there() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let top = tempfile::tempdir().unwrap();
+    let (dir, outside) = (top.path().join("mine"), top.path().join("outside"));
+    fs::create_dir(&dir).unwrap();
+    write(&dir, &record("/checkouts/mine", "mine-token", None, None, 1));
+    symlink(&outside, dir.join("lock")).unwrap();
+    assert!(!forget(&dir) && dir.exists(), "a link shows nothing of the lock");
+    assert!(!outside.exists(), "the link was followed");
+    fs::remove_file(dir.join("lock")).unwrap();
+    let probe = child(false);
+    let left = record("/checkouts/mine", "mine-token", Proc::observe(probe.id()), None, 1);
+    write(&dir, &left);
+    let refused = !forget(&dir);
+    stop(probe);
+    assert!(refused && !dir.join("lock").exists(), "a lock file was made and left");
+    fs::write(dir.join("lock"), "").unwrap();
+    fs::set_permissions(dir.join("lock"), fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(forget(&dir) && !dir.exists(), "a lock file that can only be read is still one");
+}

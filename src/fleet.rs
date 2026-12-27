@@ -990,7 +990,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         .partition(|e| moved_token.as_deref() == Some(e.checkout.as_str()));
 
     let old_supervisor = crate::supervisor::dir(state, &old);
-    let supervised = || crate::supervisor::lock_held(&old_supervisor) != crate::supervisor::Lock::Free;
+    let supervised = || !matches!(crate::supervisor::try_lock(&old_supervisor), crate::supervisor::Lock::Free(_));
     let mut running = still_running(session.as_ref(), &own, moved_token.as_deref());
     if supervised() {
         running.push(format!("the lock of its supervisor in {} is held, or cannot be shown free", old_supervisor.display()));
