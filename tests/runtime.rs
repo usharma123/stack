@@ -5547,12 +5547,22 @@ fn a_snapshot_is_never_restored_under_a_setup_whose_up_was_killed() {
     up.wait().unwrap();
     fs::remove_file(app.join("hold")).unwrap();
     let restore = json_result(&fixture.command(&["snapshot", "restore", "base", "--json"]).output().unwrap());
+    let interrupted = fixture.dir.path().join("state/init").join(format!("{}.staging.json", stack::state::project_key(&app.canonicalize().unwrap())));
+    fs::create_dir_all(interrupted.parent().unwrap()).unwrap();
+    fs::write(&interrupted, r#"{"dir":"/","identity":[0,0],"services":[]}"#).unwrap();
+    let beside_interrupted = [&["up"][..], &["restart"], &["snapshot", "save", "other"], &["snapshot", "restore", "base"]]
+        .map(|args| (args, json_result(&fixture.command(&[args, &["--json"]].concat()).output().unwrap())));
+    fs::remove_file(&interrupted).unwrap();
     let kept = pid_alive(setup);
     unsafe { libc::kill(setup as i32, libc::SIGKILL) };
     assert!(kept, "the setup was stopped: {restore}");
     assert_eq!(fs::read_to_string(data.join("rows")).unwrap(), "after", "data replaced under a running setup: {restore}");
     assert_eq!(restore["error"]["code"], "session_busy", "{restore}");
     assert_eq!(restore["error"]["details"][0]["pid"], setup, "{restore}");
+    for (args, refused) in beside_interrupted {
+        assert_eq!(refused["error"]["code"], "session_busy", "{args:?} with an interrupted preparation: {refused}");
+        assert_eq!(refused["error"]["details"][0]["pid"], setup, "{args:?}: {refused}");
+    }
     fixture.ok(&["down"]);
 }
 

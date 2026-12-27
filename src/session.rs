@@ -2906,12 +2906,12 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mu
     crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     crate::snapshot::prepared::require_idle(ctx)?;
-    crate::snapshot::prepared::refuse_pending(ctx)?;
     let mut session = load(ctx)?.ok_or_else(|| {
         StackError::new("no_session", "no session for this project").hint("run `stack up`")
     })?;
-    settle_executions(ctx, &mut session, "restart")?;
     commands::refuse_setup(&ctx.state, &ctx.root)?;
+    settle_executions(ctx, &mut session, "restart")?;
+    crate::snapshot::prepared::refuse_pending(ctx)?;
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
@@ -3051,13 +3051,15 @@ pub(crate) fn with_stopped_for(
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     if startup.is_none() {
         crate::snapshot::prepared::require_idle(ctx)?;
-        crate::snapshot::prepared::refuse_pending(ctx)?;
     }
     let mut session = load(ctx)?;
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     if let Some(s) = session.as_mut() {
         settle_executions(ctx, s, "snapshot")?;
     }
-    commands::refuse_setup(&ctx.state, &ctx.root)?;
+    if startup.is_none() {
+        crate::snapshot::prepared::refuse_pending(ctx)?;
+    }
     let mut report = ctx.compile_locked(true)?;
     if let Some((up, build)) = &startup {
         if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
