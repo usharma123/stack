@@ -1127,6 +1127,7 @@ fn resolve_old(state: &Path, old: &Path, new: &Path) -> Result<PathBuf> {
             || tokens.iter().any(|(p, _)| p == c)
             || data.iter().any(|e| e.project == *c)
             || mirror.as_ref().is_some_and(|m| m.project == *c)
+            || crate::init_tasks::read_markers(state, c).is_ok_and(|m| !m.is_empty())
     };
     candidates.iter().find(|c| recorded(c)).cloned().ok_or_else(|| {
         StackError::new("mv_nothing_recorded", format!("nothing is recorded for {}", old.display()))
@@ -1479,6 +1480,20 @@ mod tests {
             assert_eq!((saved.project.as_path(), saved.services["web"].data_dir.as_deref().map(Path::new)), (new.as_path(), Some(moved.data[0].to.as_path())), "{blocked}");
             assert!(moved.data[0].to.is_dir() && !session::index_path(&state, &old).exists(), "{blocked}");
         }
+    }
+
+    #[test]
+    fn a_checkout_with_only_init_markers_left_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let marker = crate::init_tasks::Marker { data_dir: None, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
+        crate::init_tasks::set_marker(&state, &old, "web", Some(marker)).unwrap();
+        fs::create_dir(state.join("identities.lock")).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "io");
+        fs::remove_dir(state.join("identities.lock")).unwrap();
+        mv(&state, dir.path(), &old, &new).unwrap();
+        assert!(crate::init_tasks::read_markers(&state, &new).unwrap().contains_key("web"));
+        assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "mv_nothing_recorded");
     }
 
     #[test]
