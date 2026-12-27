@@ -34,13 +34,13 @@ use version::Spec;
 #[cfg(test)]
 pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
 
-/// Every catalog name, tools then services.
+/// Every catalog name, tools then services, in the order of [`Recipe`].
 pub(crate) const NAMES: [&str; 18] = [
     "bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv",
     "cockroach", "mailpit", "meilisearch", "nats-server", "postgres", "qdrant", "spicedb", "temporal", "valkey",
 ];
 
-/// A tool Stack knows how to resolve.
+/// A tool Stack knows how to resolve, in the order of [`NAMES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recipe {
     Bun,
@@ -284,26 +284,7 @@ impl Release {
 
 impl Recipe {
     pub(crate) fn name(self) -> &'static str {
-        match self {
-            Recipe::Bun => "bun",
-            Recipe::Fnox => "fnox",
-            Recipe::Go => "go",
-            Recipe::Jq => "jq",
-            Recipe::Node => "node",
-            Recipe::Pnpm => "pnpm",
-            Recipe::Python => "python",
-            Recipe::Rust => "rust",
-            Recipe::Uv => "uv",
-            Recipe::Cockroach => "cockroach",
-            Recipe::Mailpit => "mailpit",
-            Recipe::Meilisearch => "meilisearch",
-            Recipe::Nats => "nats-server",
-            Recipe::Postgres => "postgres",
-            Recipe::Qdrant => "qdrant",
-            Recipe::Spicedb => "spicedb",
-            Recipe::Temporal => "temporal",
-            Recipe::Valkey => "valkey",
-        }
+        NAMES[self as usize]
     }
 
     /// Whether a `[[service]]` may run it.
