@@ -5403,6 +5403,36 @@ time.sleep(600)'"#;
     fixture.ok(&["down"]);
 }
 
+/// `web`'s setup of a killed `up` still runs, on the data a restore replaces.
+#[test]
+fn a_snapshot_is_never_restored_under_a_setup_whose_up_was_killed() {
+    let fixture = Fixture::with_bundle(&format!("{WEB}setup='test ! -f hold || {{ echo $$ > setup-pid.new; mv setup-pid.new setup-pid; exec sleep 20; }}'\n"));
+    let app = fixture.dir.path().join("app");
+    let (_, data) = up_with_data(&fixture, &[], 64);
+    fs::write(data.join("rows"), "before").unwrap();
+    fixture.ok(&["snapshot", "save", "base"]);
+    fs::write(data.join("rows"), "after").unwrap();
+    fixture.ok(&["down"]);
+    fs::write(app.join("hold"), "").unwrap();
+    let mut up = fixture.command(&["up"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_until("the setup runs", || app.join("setup-pid").exists(), String::new);
+    let setup: u32 = fs::read_to_string(app.join("setup-pid")).unwrap().trim().parse().unwrap();
+    let registry = fixture.dir.path().join("state/commands").join(format!("{}.json", stack::checkout::identity(&app).unwrap()));
+    let recorded = || fs::read(&registry).is_ok_and(|all| String::from_utf8_lossy(&all).contains(&format!("\"pid\": {setup},")));
+    wait_until("the setup is recorded", recorded, || format!(": {:?}", fs::read_to_string(&registry)));
+    up.kill().unwrap();
+    up.wait().unwrap();
+    fs::remove_file(app.join("hold")).unwrap();
+    let restore = json_result(&fixture.command(&["snapshot", "restore", "base", "--json"]).output().unwrap());
+    let kept = pid_alive(setup);
+    unsafe { libc::kill(setup as i32, libc::SIGKILL) };
+    assert!(kept, "the setup was stopped: {restore}");
+    assert_eq!(fs::read_to_string(data.join("rows")).unwrap(), "after", "data replaced under a running setup: {restore}");
+    assert_eq!(restore["error"]["code"], "session_busy", "{restore}");
+    assert_eq!(restore["error"]["details"][0]["pid"], setup, "{restore}");
+    fixture.ok(&["down"]);
+}
+
 #[test]
 fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_after_the_old_stops() {
     let fixture = Fixture::with_bundle(WEB);

@@ -906,6 +906,10 @@ unconfirmed until the file is deleted. `up` reads it only to warn that what that
 may still run beside the services it starts; it does not clear it: a session then exists, which
 `status` goes by, and the next `down` decides.
 
+A `setup` that outlived the `up` or `restart` that ran it may still change the services' data. Until
+it has ended, `up`, `restart`, `snapshot save` and `snapshot restore` fail `session_busy`, with its
+`pid` in the details.
+
 How Stack knows:
 
 - **The command registry.** Every command is registered before it starts and removed when it

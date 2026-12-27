@@ -1305,6 +1305,11 @@ fn a_setup_whose_up_was_killed_keeps_down_unconfirmed_until_it_ends() {
     unsafe { libc::kill(up as i32, libc::SIGKILL) };
     reaper.wait(up);
     let (_, status) = fixture.json(&["status"]);
+    for args in [&["up", "--timeout", "5s"][..], &["restart"], &["up", "--timeout", "5s", "--prepared", "--replace-stale"]] {
+        let (_, refused) = fixture.json(args);
+        assert_eq!(refused["error"]["code"], "session_busy", "{args:?}: {refused}");
+        assert_eq!(refused["error"]["details"][0]["pid"], setup, "{args:?}: {refused}");
+    }
     let (code, down) = fixture.json(&["down"]);
     let kept = alive(setup);
     end(setup);
