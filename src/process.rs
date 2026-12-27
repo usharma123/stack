@@ -781,32 +781,21 @@ impl OwnedChild {
             self.waitable = false;
             return Ok(true);
         };
-        match exited(child) {
-            Ok(done) => Ok(done),
-            Err(e) => {
-                if e.raw_os_error() == Some(libc::ECHILD) {
-                    self.waitable = false;
-                }
-                Err(e)
+        exited(child.id()).inspect_err(|e| {
+            if e.raw_os_error() == Some(libc::ECHILD) {
+                self.waitable = false;
             }
-        }
+        })
     }
 
     /// Confirm the direct child is still waitable right before numeric signalling. Only `ECHILD`
     /// (`Waitability::Lost`) clears `self.waitable`; an unrelated `waitid` failure
     /// (`Waitability::InspectionFailed`) skips numeric signalling without suppressing reaping.
     fn confirm_waitable(&mut self) -> Waitability {
-        if !self.waitable || self.child.is_none() {
+        if self.child.is_none() {
             return Waitability::Lost;
         }
-        match inspect_waitable_pid(self.pid) {
-            Waitability::Waitable => Waitability::Waitable,
-            Waitability::Lost => {
-                self.waitable = false;
-                Waitability::Lost
-            }
-            Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
-        }
+        confirm_waitable_pid(self.pid, &mut self.waitable)
     }
 
     /// Record unconfirmed cleanup from a waitability check failure.
@@ -942,27 +931,14 @@ impl OwnedChild {
     /// (`WNOWAIT`) so its PID stays reserved until the caller reacquires `REGISTRY` and calls
     /// [`try_reap`](Self::try_reap).
     fn wait_exited_unreaped(&mut self, limit: Duration) {
-        if self.teardown != Teardown::Active || !self.waitable {
+        if self.teardown != Teardown::Active || !self.waitable || self.child.is_none() {
             return;
         }
         #[cfg(test)]
         on_reap_wait();
-        let Some(child) = self.child.as_ref() else {
-            return;
-        };
         let deadline = Instant::now() + limit;
-        let mut watch = ExitWatch::new(child.id());
-        loop {
-            match exited(child) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(e) => {
-                    if e.raw_os_error() == Some(libc::ECHILD) {
-                        self.waitable = false;
-                    }
-                    return;
-                }
-            }
+        let mut watch = ExitWatch::new(self.pid);
+        while matches!(self.check_exited(), Ok(false)) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) else {
                 return;
             };
@@ -1648,6 +1624,27 @@ fn classify_waitid_error(err: &io::Error) -> Waitability {
     }
 }
 
+/// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`). With `WNOHANG` in `flags`
+/// it only looks; without, it waits for the exit. Interrupted, it tries again until `deadline`.
+fn wait_unreaped(pid: u32, flags: libc::c_int, deadline: Option<Instant>) -> io::Result<bool> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags | libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted || deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(err);
+        }
+    }
+}
+
+/// Whether the child `pid` has exited, leaving it unreaped (see `OwnedChild::terminate`).
+fn exited(pid: u32) -> io::Result<bool> {
+    wait_unreaped(pid, libc::WNOHANG, None)
+}
+
 /// Inspect whether `pid` is still a waitable direct child of this process (running or unreaped
 /// zombie), reserving its PID, primary PGID and SID from reuse.
 fn inspect_waitable_pid(pid: u32) -> Waitability {
@@ -1655,24 +1652,21 @@ fn inspect_waitable_pid(pid: u32) -> Waitability {
 }
 
 fn inspect_waitable_pid_until(pid: u32, deadline: Option<Instant>) -> Waitability {
-    loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            return Waitability::Waitable;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted || deadline.is_some_and(|end| Instant::now() >= end) {
-            return classify_waitid_error(&err);
-        }
+    match wait_unreaped(pid, libc::WNOHANG, deadline) {
+        Ok(_) => Waitability::Waitable,
+        Err(err) => classify_waitid_error(&err),
     }
+}
+
+/// [`inspect_waitable_pid`], unless `waitable` says the child was already lost. Clears `waitable`
+/// when the child is lost now.
+fn confirm_waitable_pid(pid: u32, waitable: &mut bool) -> Waitability {
+    if !*waitable {
+        return Waitability::Lost;
+    }
+    let found = inspect_waitable_pid(pid);
+    *waitable = found != Waitability::Lost;
+    found
 }
 
 #[cfg(test)]
@@ -1946,19 +1940,7 @@ fn end_session_listed(
     end_session_with(
         helper_identity.as_ref(),
         SESSION_END_LIMIT,
-        || {
-            if !*waitable {
-                return Waitability::Lost;
-            }
-            match inspect_waitable_pid(leader) {
-                Waitability::Waitable => Waitability::Waitable,
-                Waitability::Lost => {
-                    *waitable = false;
-                    Waitability::Lost
-                }
-                Waitability::InspectionFailed(why) => Waitability::InspectionFailed(why),
-            }
-        },
+        || confirm_waitable_pid(leader, waitable),
         |deadline| {
             #[cfg(target_os = "macos")]
             pass_cache.borrow_mut().clear();
@@ -2015,33 +1997,6 @@ fn end_session_listed(
             }
         },
     )
-}
-
-/// Whether the child `pid` has exited, leaving it unreaped (`WNOWAIT`).
-fn exited_pid(pid: u32) -> io::Result<bool> {
-    loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            return Ok(info.si_signo != 0);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-/// Whether the child has exited, leaving it unreaped (see `OwnedChild::terminate`).
-fn exited(child: &Child) -> io::Result<bool> {
-    exited_pid(child.id())
 }
 
 #[cfg(test)]
@@ -2120,16 +2075,11 @@ impl ExitWatch {
     /// Watch `pid`. Called with the forwarded signals blocked, so the thread never takes one.
     fn new(pid: u32) -> Self {
         let (exited, exit) = std::sync::mpsc::channel();
-        let pid = pid as libc::id_t;
         let spent = std::thread::Builder::new()
             .name("exit-watch".into())
-            .spawn(move || loop {
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let rc = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
-                if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    let _ = exited.send(());
-                    break;
-                }
+            .spawn(move || {
+                let _ = wait_unreaped(pid, 0, None);
+                let _ = exited.send(());
             })
             .is_err();
         Self { exit, spent }

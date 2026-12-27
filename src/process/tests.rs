@@ -492,7 +492,7 @@ fn a_command_that_ended_but_is_not_yet_reaped_is_not_left_running() {
     assert_eq!(child.id(), pid as u32);
     assert!(alive(pid) && gate.running(), "a running command is left");
     gate.finish(pid);
-    wait_for("the released command to end", || exited(&child).unwrap());
+    wait_for("the released command to end", || exited(child.id()).unwrap());
     assert!(!alive(pid), "a zombie runs no more");
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "{pid} is unreaped, so still found");
     child.wait().unwrap();
@@ -2879,8 +2879,8 @@ fn cancel_racing_wrapper_exit() {
     at_stage(Stage::Registered, move || {
         wait_for("worker to report PID/PGID/leader SID", || moved_at_reg.exists());
         let (_, _, leader_pid) = parse_pid_pgid_sid(&moved_at_reg);
-        wait_for("wrapper to exit without reaping it", || exited_pid(leader_pid).unwrap_or(false));
-        assert!(exited_pid(leader_pid).unwrap(), "wrapper must have exited before cancel fires");
+        wait_for("wrapper to exit without reaping it", || exited(leader_pid).unwrap_or(false));
+        assert!(exited(leader_pid).unwrap(), "wrapper must have exited before cancel fires");
         cancel_at_reg.cancel();
     });
     let script = r#"
@@ -4866,7 +4866,7 @@ fn a_wait_for_a_child_ends_when_it_exits_and_leaves_it_to_be_reaped() {
     let start = Instant::now();
     watch.wait(Duration::from_secs(60));
     assert!(start.elapsed() < Duration::from_secs(30), "waited {:?}", start.elapsed());
-    assert!(exited(&child).unwrap());
+    assert!(exited(child.id()).unwrap());
     assert!(child.wait().unwrap().success());
     let start = Instant::now();
     watch.wait(Duration::from_millis(50));
