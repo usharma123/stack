@@ -289,6 +289,7 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
 /// Lines for people, prefixed with the service when several are shown. Fails when stdout
 /// does, such as a pipe whose reader is gone.
 pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std::io::Result<()> {
+    let service = crate::out::shown(service, &[]);
     crate::out::with_stdout(|out| {
         for line in lines {
             match width {

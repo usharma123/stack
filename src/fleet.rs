@@ -849,7 +849,7 @@ pub fn print_fleet_status(r: &FleetStatusReport) {
 pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
     let mut result = Ok(());
     for c in &r.checkouts {
-        let name = c.checkout.name();
+        let name = crate::out::shown(c.checkout.name(), &[]);
         if let Some(e) = &c.error {
             crate::diagnostic!("# {} [{name}]: error[{}]: {}", c.checkout.path.display(), e.code, e.message);
         }
@@ -866,6 +866,7 @@ pub fn print_fleet_logs(r: &FleetLogsReport) -> std::io::Result<()> {
         if result.is_ok() {
             result = crate::out::with_stdout(|out| {
                 for (service, lines) in services {
+                    let service = crate::out::shown(service, &[]);
                     for line in lines {
                         writeln!(out, "[{name}:{service}] {line}")?;
                     }

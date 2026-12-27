@@ -46,7 +46,13 @@ impl Fixture {
 
     /// Append `text`'s lines to what Stack's supervisor kept of `service`'s output, stamped now.
     fn logs(&self, service: &str, text: &str) {
-        let dir = self.root.join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs");
+        self.logs_in(&self.app(), service, text);
+    }
+
+    /// [`Fixture::logs`] of the checkout `at`.
+    fn logs_in(&self, at: &Path, service: &str, text: &str) {
+        let at = at.canonicalize().unwrap();
+        let dir = self.root.join("state/supervisors").join(stack::state::project_key(&at)).join("logs");
         fs::create_dir_all(&dir).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let stamped: String = text.lines().map(|l| format!("{now} {l}\n")).collect();
@@ -210,6 +216,26 @@ fn an_error_quotes_the_projects_own_text_whole_and_once() {
         let human = String::from_utf8(out.stderr).unwrap();
         assert!(human.lines().next().unwrap().ends_with(&message), "{manifest}: {human}");
     }
+}
+
+#[test]
+fn log_lines_have_an_escaped_prefix_and_the_services_own_bytes() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let dir = fixture.root().join("c\u{1b}[31mMARK");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[services.\"w\\u001b[31mMARK\"]\nrun='true'\n").unwrap();
+    fixture.ok_in(&dir, &["compile"]);
+    let raw = "\u{1b}[31mred\u{1b}[0m";
+    for service in ["web", "w\u{1b}[31mMARK"] {
+        fixture.logs_in(&dir, service, raw);
+    }
+    let lines = |args: &[&str]| stdout(&fixture.ok_in(&dir, args)).lines().map(String::from).collect::<Vec<_>>();
+    let logs = lines(&["logs"]);
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert!(logs.iter().any(|l| l.starts_with("w\\u{1b}[31mMARK") && l.ends_with(&format!(" | {raw}"))), "{logs:?}");
+    let mut fleet = lines(&["logs", "--project"]);
+    fleet.sort();
+    assert_eq!(fleet, [format!("[c\\u{{1b}}[31mMARK:w\\u{{1b}}[31mMARK] {raw}"), format!("[c\\u{{1b}}[31mMARK:web] {raw}")]);
 }
 
 #[test]
