@@ -185,8 +185,8 @@ The `prepared` step in `stack up --json` reports one of three outcomes.
   the entire set. It retries failed init and never publishes existing local data.
 
 Both commands cover all PostgreSQL and Redis databases in the checkout. A task's
-`services` list determines which checks the task requires. `run --up` still starts
-the whole stack. If any covered init is stale, both prepared commands fail with
+`services` list determines which checks the task requires. With `--prepared`, `run --up`
+starts the whole stack. If any covered init is stale, both prepared commands fail with
 `init_stale` before running the requested task. Choose how to handle local rows.
 
 - To **keep the data**, run `stack up --reinit <service>` for each stale service,

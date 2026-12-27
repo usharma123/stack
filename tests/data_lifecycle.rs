@@ -1344,3 +1344,6 @@ fn changed_inputs_invalidate_a_completed_prefix_after_init_fails() {
 
 #[path = "data_lifecycle/prepared.rs"]
 mod prepared;
+
+#[path = "data_lifecycle/selective.rs"]
+mod selective;

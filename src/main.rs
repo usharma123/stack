@@ -229,7 +229,7 @@ enum Cmd {
         /// Keep only a small set of caller variables, then apply the Stack environment
         #[arg(long)]
         clean_env: bool,
-        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
+        /// Start the services the task needs and run their pending or failed init first
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a

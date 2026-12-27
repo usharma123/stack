@@ -51,7 +51,7 @@ environment (`DATABASE_URL`, `REDIS_URL`, `<NAME>_PORT`), so nothing hardcodes a
 ## For coding agents
 
 Give each agent a worktree with the committed `stack.toml` and `stack.lock`. One call
-starts the stack if needed and runs the test task.
+starts the services the test task needs and runs it.
 
 ```sh
 stack run --up --timeout 5m --json test

@@ -81,7 +81,8 @@ differs.
   keeps those values afterwards.
 - **Configuration changes need a fresh start.** A session records a fingerprint of the
   compiled configuration services see (everything but `[tasks]`) and ports. After a change,
-  services count as unverified until `stack up` restarts them. Adding or editing a task needs
+  services count as unverified until `stack up`, `exec --up` or `run --up` restarts those the
+  session was running, all together. Adding or editing a task needs
   no restart. A session started by Stack 0.1.22 or earlier, whose fingerprint included tasks,
   needs one restart after its first task edit.
 - **Lifetimes are owned.** A session can be leased for a TTL or to a process. The owner is the

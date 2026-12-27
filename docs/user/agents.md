@@ -129,9 +129,9 @@ stack exec --require-all -- <command>    # anything else
 stack down                               # before you finish or remove the checkout
 ```
 
-To save a round-trip, `stack exec --up -- <command>` and `stack run --up <task>` start the
-stack if the session is missing, stale or expired, a service fails verification, or init is
-pending or failed. If another command is still initializing this checkout, a `session_busy`
+To save a round-trip, `stack exec --up -- <command>` starts the stack, and `stack run --up
+<task>` the services the task needs, if the session is missing, stale or expired, one of those
+services fails verification, or its init is pending or failed. If another command is still initializing this checkout, a `session_busy`
 response means you can retry once it finishes. After `stack up --no-init`, omit `--up`
 to keep skipping init.
 Check `data.warnings` for stale init on required services even when the command passed.
@@ -292,6 +292,9 @@ discovery omit this field. For example, this command ran in the API checkout and
   exits mid-scan can hand off to a child the single pass misses. To know the services are up,
   read `data.started and data.healthy`, or skip the check and run `stack exec --up` or
   `--require-all`.
+- After `stack run --up <task>` started only what that task needs, `data.healthy` is false: not
+  everything is running, and `data.checks` gives the rest as `not_launched`. That is no failure
+  of the task. To get what another task needs, use `stack run --up` (`up` on `stack_run`) for it.
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).

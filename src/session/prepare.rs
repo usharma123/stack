@@ -18,6 +18,8 @@ use std::time::Duration;
 /// Options of `up` that are not about the lease.
 #[derive(Debug, Clone, Default)]
 pub struct UpOptions {
+    /// Start only the services this task needs, and those running that depend on one restarted.
+    pub task: Option<String>,
     /// Scoped MCP skips the machine-wide garbage collection pass.
     pub checkout_only: bool,
     /// Filter the caller environment during planning and execution.
@@ -94,8 +96,8 @@ pub struct Prepare {
     pub checkout_only: bool,
     /// Filter the caller environment during planning and execution.
     pub clean_env: bool,
-    /// `--up`: start the stack first when there is no session, or it is stale, expired,
-    /// incomplete, unhealthy or still needs initialization.
+    /// `--up`: start the stack (for a task, the services it needs) first when there is no
+    /// session, or it is stale, expired, incomplete, unhealthy or still needs initialization.
     pub up: bool,
     /// Pass `--prepared` to implicit startup.
     pub prepared: bool,
@@ -150,7 +152,7 @@ impl Prepare {
                         return Err(StackError::new("service_unavailable", format!("stack is not ready after startup: {reason}"))
                             .hint("run `stack status` to check the session before retrying"));
                     }
-                    prepared.push(start(ctx, self, &reason)?);
+                    prepared.push(start(ctx, self, self.task_of(target), &reason)?);
                     self.replace_stale = false;
                     started = true;
                 }
@@ -160,6 +162,14 @@ impl Prepare {
                     self.install = false;
                 }
             }
+        }
+    }
+
+    /// The task whose services `--up` starts. A command, and prepared data, take every service.
+    fn task_of<'a>(self, target: Target<'a>) -> Option<&'a str> {
+        match target {
+            Target::Task { name, .. } if !self.prepared => Some(name),
+            _ => None,
         }
     }
 
@@ -177,7 +187,8 @@ impl Prepare {
         if self.prepared {
             crate::snapshot::prepared::check(report)?;
         }
-        if self.up {
+        let starts = if self.up { super::needed(&report.stack, self.task_of(target)) } else { Vec::new() };
+        if self.up && (!starts.is_empty() || report.stack.services.is_empty()) {
             if let Some(reason) = session_needs_up(session, report) {
                 return Ok(ControlFlow::Break(Step::Up(reason)));
             }
@@ -196,7 +207,7 @@ impl Prepare {
         loop {
             let (env, checks) = releases.check(session, timings)?;
             let internal = matches!(target, Target::Task { init: Some(_), .. });
-            let needed = checks.iter().filter(|c| !internal && (self.up || required.contains(&&c.service)));
+            let needed = checks.iter().filter(|c| !internal && (starts.contains(&c.service) || required.contains(&&c.service)));
             let mut init_warnings = Vec::new();
             for (service, state) in super::init_states(ctx, report, needed)? {
                 match state {
@@ -212,7 +223,7 @@ impl Prepare {
                 }
             }
             if self.up {
-                if let Some(c) = checks.iter().find(|c| !c.ready) {
+                if let Some(c) = checks.iter().find(|c| !c.ready && starts.contains(&c.service)) {
                     let why = c.reason.as_deref().unwrap_or("unknown");
                     return Ok(ControlFlow::Break(Step::Up(format!("{} is not verified: {why}", c.service))));
                 }
@@ -259,14 +270,14 @@ fn prepared_lease(ttl_secs: Option<u64>) -> LeaseOptions {
 }
 
 /// Startup uses the time left on the command's deadline, at most the default.
-fn start(ctx: &Ctx, prepare: Prepare, reason: &str) -> Result<Value> {
+fn start(ctx: &Ctx, prepare: Prepare, task: Option<&str>, reason: &str) -> Result<Value> {
     let lease = prepared_lease(prepare.ttl_secs);
     let timeout = crate::process::remaining().map_or(DEFAULT_STARTUP_TIMEOUT, |r| r.min(DEFAULT_STARTUP_TIMEOUT));
     if timeout.is_zero() {
         return Err(StackError::new("timed_out", "no time is left to start the stack"));
     }
     let started = up_with(ctx, lease, timeout, UpOptions {
-        checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, prepared: prepare.prepared,
+        task: task.map(String::from), checkout_only: prepare.checkout_only, clean_env: prepare.clean_env, prepared: prepare.prepared,
         replace_stale: prepare.replace_stale, ..UpOptions::default()
     })?;
     let mut detail = json!({
@@ -302,7 +313,7 @@ mod tests {
                 tx.send(crate::process::deadline()).unwrap();
             }
         })));
-        start(&ctx, Prepare { up: true, checkout_only: true, ..Prepare::default() }, "no session").unwrap();
+        start(&ctx, Prepare { up: true, checkout_only: true, ..Prepare::default() }, None, "no session").unwrap();
         assert_eq!(rx.try_recv().unwrap(), Some(at));
         assert_eq!(crate::process::deadline(), Some(at));
     }

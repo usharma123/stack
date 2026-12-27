@@ -776,7 +776,8 @@ fn spawn(dir: &Path) -> Result<()> {
 }
 
 /// Write `spec.json` with `change` applied, have the supervisor apply it (starting one when none
-/// runs, after stopping what a dead one left running), and return its state once it did.
+/// runs, after stopping what a dead one left running), and return its state once it did. A new
+/// supervisor runs only what `change` asks for.
 ///
 /// The revision written is above both the spec's and the last one the state acknowledges. A spec or
 /// state that exists but cannot be read is an error, never a fresh start.
@@ -797,6 +798,9 @@ pub(crate) struct Published<'a> {
 fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnOnce(&mut Spec)) -> Result<Published<'_>> {
     let mut spec = read_spec(dir)?.unwrap_or_default();
     let state = read_state(dir)?.unwrap_or_default();
+    if !alive(&state) {
+        spec.services.values_mut().for_each(|s| s.want = false);
+    }
     change(&mut spec);
     spec.revision = spec.revision.max(state.applied) + 1;
     let path = spec_path(dir);

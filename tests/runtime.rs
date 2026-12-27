@@ -8565,4 +8565,159 @@ fn a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is() {
     fixture.ok(&["down"]);
 }
 
+#[test]
+fn a_reassigned_preset_port_reaches_a_service_that_only_reads_it() {
+    let (fixture, client, monitor) = queue_with_pinned_client();
+    let web = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let path = fixture.dir.path().join("app/stack.toml");
+    let mut manifest = fs::read_to_string(&path).unwrap();
+    manifest += &format!("[services.web]\nport={web}\nrun='''echo \"$NATS_MONITOR_PORT\" > monitor; {LISTEN}'''\n[tasks.read]\nrun='cat monitor'\nservices=['web']\n");
+    fs::write(&path, manifest).unwrap();
+    fixture.ok(&["compile"]);
+    let first = json_result(&fixture.ok(&["--json", "run", "--up", "read"]));
+    let foreign = std::net::TcpListener::bind(("127.0.0.1", monitor)).unwrap();
+    fixture.ok(&["up", "--reassign-ports"]);
+    drop(foreign);
+    let second = json_result(&fixture.ok(&["--json", "run", "read"]));
+    let between = nats_ports(&json_result(&fixture.ok(&["inspect", "--json"]))).1;
+    let data = json_result(&fixture.ok(&["compile", "--reassign-ports", "--json"]));
+    let (same, moved) = nats_ports(&data);
+    fixture.ok(&["up"]);
+    let read = json_result(&fixture.ok(&["--json", "run", "read"]));
+    fixture.ok(&["down"]);
+    assert_eq!(same, client);
+    assert!(monitor != between && between != moved);
+    assert_eq!(first["data"]["stdout"], format!("{monitor}\n"));
+    assert_eq!(second["data"]["stdout"], format!("{between}\n"));
+    assert_eq!(read["data"]["stdout"], format!("{moved}\n"));
+}
 
+#[test]
+fn a_new_identity_token_reaches_every_running_service() {
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("app/stack.toml");
+    let manifest = format!("{}[services.db]\nrun='''echo \"$STACK_IDENTITY_DB\" > token; {LISTEN}'''\n[services.web]\nrun='''echo \"$STACK_IDENTITY_DB\" > webtoken; {LISTEN}'''\n[tasks.request]\nrun='cmp token webtoken'\nservices=['web']\n", sandbox::lock_table());
+    fs::write(&path, &manifest).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up"]);
+    fs::write(&path, format!("{manifest}[services.db.identity]\ncommand='cat token'\ntimeout='2s'\n")).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up", "--timeout", "8s"]);
+    let run = json_result(&fixture.command(&["--json", "run", "--up", "request"]).output().unwrap());
+    fixture.ok(&["down"]);
+    assert_eq!(run["data"]["exit_code"], 0, "{run}");
+}
+
+#[test]
+fn a_restart_for_a_changed_configuration_resolves_each_grant_once() {
+    let fixture = Fixture::new();
+    let script = FAKE_FNOX.replacen("#!/bin/sh", r#"#!/bin/sh
+if [ -f "$REVIEW_FIXTURE/fnox.log" ] && [ "$(grep -c -- --keys "$REVIEW_FIXTURE/fnox.log")" -ge 2 ]; then
+    touch "$REVIEW_FIXTURE/third-request"
+    exit 3
+fi"#, 1);
+    let tool = sandbox::Tool::artifact("fnox", "1.39.0", sandbox::Payload::tar_gz("fnox", &script));
+    let manifest = |prefix: &str| format!("{}[tools]\n{}\n[services.api]\nsecrets=['DEPLOY_KEY']\nrun='''{prefix}{LISTEN}'''\n", sandbox::lock_table(), tool.declaration());
+    let path = fixture.dir.path().join("app/stack.toml");
+    fs::write(&path, manifest("")).unwrap();
+    lock_tools(&fixture, std::slice::from_ref(&tool));
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up"]);
+    fs::write(&path, manifest("true; ")).unwrap();
+    fixture.ok(&["compile"]);
+    let up = json_result(&fixture.command(&["--json", "up"]).output().unwrap());
+    let live = json_result(&fixture.command(&["--json", "status"]).output().unwrap())["data"]["checks"][0]["pid"].clone();
+    fixture.ok(&["down"]);
+    assert_eq!(up["ok"], true, "extra grant={} pid={live} up={up}", fixture.dir.path().join("third-request").exists());
+}
+
+#[test]
+fn a_new_supervisor_starts_nothing_whose_setup_did_not_run() {
+    let fixture = Fixture::new();
+    let app = fixture.dir.path().join("app");
+    let manifest = format!(r#"{}
+[services.db]
+run='''{LISTEN}'''
+[services.worker]
+setup='test ! -f blocked && echo setup >> events'
+run='''echo started >> events; {LISTEN}'''
+[tasks.db]
+run='true'
+services=['db']
+[tasks.worker]
+run='cat events'
+services=['worker']
+"#, sandbox::lock_table());
+    fs::write(app.join("stack.toml"), manifest).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up"]);
+    fs::write(app.join("blocked"), "").unwrap();
+    let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
+    assert!(supervisor > 1);
+    assert_eq!(unsafe { libc::kill(supervisor as i32, libc::SIGKILL) }, 0);
+    wait_until("supervisor has exited", || !pid_alive(supervisor), String::new);
+    let task = |name| json_result(&fixture.command(&["--json", "run", "--up", "--timeout", "10s", name]).output().unwrap());
+    let db = task("db");
+    let worker = task("worker");
+    let events = fs::read_to_string(app.join("events")).unwrap();
+    fixture.ok(&["down"]);
+    assert_eq!(events, "setup\nstarted\n", "DB request={} worker request={worker}", db["ok"]);
+    assert_eq!(worker["error"]["code"], "setup_failed", "{worker}");
+}
+
+#[test]
+fn a_dependent_never_starts_against_a_dependency_of_another_configuration() {
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("app/stack.toml");
+    let manifest = format!(r#"{}
+[services.db]
+run='''echo v1 > version; {LISTEN}'''
+[services.api]
+depends_on=['db']
+run='''cp version connected; {LISTEN}'''
+[tasks.request]
+run='cat connected'
+services=['api']
+[tasks.db]
+run='true'
+services=['db']
+"#, sandbox::lock_table());
+    fs::write(&path, &manifest).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up"]);
+    fs::write(&path, manifest.replace("depends_on=['db']", "").replace("echo v1", "echo v2")).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["run", "--up", "db"]);
+    fs::write(&path, &manifest).unwrap();
+    fixture.ok(&["compile"]);
+    let restart = json_result(&fixture.command(&["--json", "restart", "api"]).output().unwrap());
+    let request = json_result(&fixture.command(&["--json", "run", "request"]).output().unwrap());
+    fixture.ok(&["down"]);
+    assert_ne!(request["data"]["stdout"], "v2\n", "restart={} request={request}", restart["ok"]);
+    assert_ne!(restart["ok"], true, "{restart}");
+}
+
+/// A restart an older Stack left unfinished kept the time its services verified before it.
+#[test]
+fn what_an_older_stack_left_restarting_stays_unverified_until_it_is_checked() {
+    let fixture = Fixture::new();
+    let service = |name: &str| format!("[services.{name}]\nrun='''{LISTEN}'''\n[tasks.{name}]\nrun='true'\nservices=['{name}']\n");
+    fs::write(fixture.dir.path().join("app/stack.toml"), sandbox::lock_table() + &service("db") + &service("other")).unwrap();
+    fixture.ok(&["compile"]);
+    fixture.ok(&["up"]);
+    let mut record = fixture.session();
+    record["launching"] = json!(true);
+    record["services"]["db"].as_object_mut().unwrap().remove("started_at_ms");
+    for path in fixture.session_paths() {
+        fs::write(path, record.to_string()).unwrap();
+    }
+    fixture.ok(&["run", "--up", "other"]);
+    let status = json_result(&fixture.command(&["--json", "status"]).output().unwrap());
+    let other = json_result(&fixture.command(&["--json", "run", "other"]).output().unwrap());
+    fixture.ok(&["run", "--up", "db"]);
+    let healthy = json_result(&fixture.ok(&["--json", "status"]))["data"]["healthy"].clone();
+    fixture.ok(&["down"]);
+    assert_eq!(status["data"]["checks"][0]["reason_code"], "launch_incomplete", "{status}");
+    assert_eq!(other["data"]["exit_code"], 0, "{other}");
+    assert_eq!(healthy, true);
+}

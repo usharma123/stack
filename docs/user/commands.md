@@ -112,8 +112,8 @@ outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as
 | `compile` | New or changed requests (`--update`: all; `--locked`: none). Writes `stack.lock` and ports | No | No | No | `stack.toml` |
 | `install` | No: uses `stack.lock` (`lock_outdated` if stale) | Pinned tools and service binaries | No | No | Current `stack.lock` |
 | `up` | No, like `install` | Whatever is missing | Every service (keeps unchanged ones running) | Every service, waiting until ready | Current `stack.lock` |
-| `restart` | No | No | Named services (all when none named) | Every service | A session from `up` with unchanged configuration |
-| `run` | No | The task's missing pins | Only with `--up` | Every service; all must pass | Current `stack.lock` |
+| `restart` | No | No | Named services (all when none named) | Every service the session runs | A session from `up` with unchanged configuration |
+| `run` | No | The task's missing pins | Only with `--up`: the services the task needs | Every service; those the task requires must pass | Current `stack.lock` |
 | `exec` | No | Only with `--install` (else `tools_not_installed`) | Only with `--up` | Every service; unverified ones withheld, required ones refused | `install` or `up`, or `--install`/`--up` |
 | `env` | No | No | No | Like `exec` | `install` or `up` |
 | `status` | No | No | No | Every service, now | Nothing (reports `not started`, exit 0) |
@@ -265,8 +265,9 @@ the template helper. Linux keeps the helper for wrapper scripts and servers usin
 ## up
 
 Installs what is missing, starts every service, checks each one and records a session.
-Running it again is safe: a service whose configuration has not changed keeps running, so to
-load code you edited use `restart`. When every pinned release is already installed, the
+Running it again is safe: while the compiled configuration is unchanged, running services keep
+running, so to load code you edited use `restart`. When it changed (anything but `[tasks]`),
+the session's running services all [restart](guarantees.md). When every pinned release is already installed, the
 install step is skipped and says so (`skipped` in its detail); a pin that is missing installs
 as usual.
 
@@ -481,10 +482,11 @@ repository. See [service data](data.md#snapshots).
 
 ## restart
 
-Stops the named services (all when none are named), waits until they are gone, starts them
-again and verifies the whole stack. Other services keep running. The [startup deadline](#up)
+Stops the named services (all the session launched when none are named), waits until they are
+gone, starts them again and verifies them and the others still running, which keep running. The [startup deadline](#up)
 applies here too, including time spent stopping services. Fails with `no_session`
-before `up`, `session_stale` when the configuration changed since `up` (run `up`), and
+before `up`, `session_stale` when the configuration changed since `up` or a service it would
+restart has not verified since it was launched (run `up`), and
 `session_busy` while commands are running in the session. `session_busy` (from `up` too)
 lists each Stack process running a command (`details[].pid` and `command`). `down` is not
 refused while commands run: it is how you stop everything, and those commands lose their
@@ -588,7 +590,8 @@ Programs that check for a terminal may disable prompts or buffer their output.
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants one key from the built-in store or pinned fnox. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
-  changed), expired, incomplete or has a service that does not verify. It also runs pending
+  changed), expired, incomplete or has a service that does not verify. ([`run --up`](#run)
+  starts and checks only what its task needs.) It also runs pending
   init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
   pending. With or without `--up`, a required service with stale init produces a warning
   on stderr and in JSON `data.warnings`. Use `stack up --reinit <service>` to rerun init.
@@ -639,8 +642,17 @@ not added). When a required service does not verify, the task is refused with
 is installed or run. Any other service that does not verify is withheld as `exec` withholds it:
 its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIED` and under
 `unverified`, and a warning names it on stderr. A service that verifies keeps its endpoints,
-listed or not. `--up` still starts the whole stack when it needs it. A task gets the secrets it
-declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
+listed or not.
+
+`--up` starts the services the task lists, those they depend on and those their init tasks list,
+and runs only their init tasks. It starts none for `services = []`, and all when the list is
+omitted or with `--prepared`. A broken service or a taken port the task does not need does not
+stop it. A later `run --up` or `up` adds the services it needs. While the configuration is
+unchanged, services already running keep running, except those that depend on one it starts
+again; when it changed, they restart too. Until everything runs, `status` reports the others as
+`not_launched`, so `healthy` is false.
+
+A task gets the secrets it declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
 work as for [`exec`](#exec). With `--up`, add `--prepared` before the task name to
 [reuse prepared data](data.md#prepared-databases) on startup. Ordinary runs warn about
 stale init for required services. Prepared runs fail with `init_stale` before the task.

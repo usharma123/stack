@@ -32,6 +32,8 @@ const INSTRUCTIONS: &str = "Pass the absolute checkout path as `dir`. Omit it on
     Stack searches upward for stack.toml up to the Git worktree root. Check `project` in the result. \
     Use stack_up for services, stack_run for tasks, stack_exec for other commands, stack_status to diagnose and stack_down to finish. \
     Unverified service endpoints are withheld. A `watch` list only makes stack_status, stack_exec and stack_run report changed files. \
+    With `up`, stack_run starts only what its task needs. stack_status then has `healthy: false`, meaning not everything is running: \
+    use stack_run with `up` to get what another task needs. \
     Nothing reloads automatically. Use stack_restart with `changed: true` to restart affected services. \
     Use `project: true` or `labels` on stack_status, stack_logs and stack_down to select multiple checkouts. \
     Results match --json. Check `ok` for tool success and `passed` for command exit or service health. \
@@ -320,6 +322,7 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
                 },
                 timeout,
                 session::UpOptions {
+                    task: None,
                     checkout_only,
                     clean_env: false,
                     reassign_ports: args["reassign_ports"] == true,

@@ -300,7 +300,7 @@ const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after q
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
     props["clean_env"] = json!({ "type": "boolean", "description": "Restrict env" });
-    props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
+    props["up"] = json!({ "type": "boolean", "description": "Start what it needs" });
     props["ttl"] = json!({ "type": "string", "description": "With up, e.g. 30m" });
 }
 
@@ -347,7 +347,7 @@ fn tool_definitions() -> Vec<Value> {
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
         tool("stack_up", annotations("Start services", false, Some(true), true, true),
-            "Start and verify. Unchanged services are kept, not restarted.",
+            "Start and verify. Unchanged config: kept, not restarted.",
             schema(json!({
                 "ttl": { "type": "string", "description": "Idle TTL" },
                 "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner" },
