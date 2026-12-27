@@ -327,7 +327,6 @@ pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) ->
 /// Adds `missing` platforms to `pin`, at its resolved version (and tag).
 fn extend(s: &mut Session, wanted: &Wanted, pin: Pin, missing: &[String]) -> Result<Resolved, Error> {
     let source = match wanted.recipe()? {
-        // A pinned version is exact whatever its component count, and keeps its build.
         Some(recipe) => Source::Catalog(recipe, recipe.pinned(&pin.resolved, pin.tag.as_deref(), s)?),
         None => Source::Generic { version: pin.resolved.clone(), tag: pin.tag.clone() },
     };
@@ -400,7 +399,6 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
                 None => return gone(&d.url),
             },
             Digest::Listed { url, file } => {
-                // A checksum file that does not exist is a missing line, as below.
                 let found = match s.text_opt(&url)? {
                     Some(text) => catalog::find_checksum(&text, &file),
                     None => Err(ChecksumError::Missing),
@@ -410,8 +408,6 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
                         Some(size) => (sha256, size),
                         None => return gone(&d.url),
                     },
-                    // No line for it: a build the upstream does not publish is a miss, but one it
-                    // serves without a digest fails closed.
                     Err(ChecksumError::Missing) => {
                         return match s.size(&d.url)? {
                             None => gone(&d.url),
@@ -490,7 +486,6 @@ pub(crate) fn steps<'a>(existing: Option<&'a Lock>, wanted: &[Wanted], platforms
         let step = match pin {
             Some(pin) if !update.includes(&w.name) && w.answered_by(pin) => {
                 let needed = w.lock_platforms(platforms)?;
-                // Frozen plans borrow the artifact rows unless the policy drops a platform.
                 let mut kept = Cow::Borrowed(pin);
                 if pin.platforms.iter().any(|p| !needed.contains(p)) {
                     let trimmed = kept.to_mut();
@@ -544,8 +539,6 @@ pub(crate) fn refresh(s: &mut Session, existing: Option<&Lock>, wanted: &[Wanted
                 rows.push(row.pin);
             }
             Err(error) => {
-                // A bad version says nothing about the next request. Stop on transport,
-                // integrity or upstream errors instead of making more calls to a failing host.
                 let independent = matches!(error, Error::Version { .. } | Error::Invalid(_) | Error::NotFound { .. });
                 failures.push((w, error));
                 if !independent || crate::process::expired() {
@@ -563,8 +556,6 @@ pub(crate) fn refresh(s: &mut Session, existing: Option<&Lock>, wanted: &[Wanted
     crate::runtime::lock::validate(&lock).map_err(|e| Error::Invalid(e.0))?;
     Ok(Refreshed { lock, unsupported })
 }
-
-// ---- the network ----
 
 /// [`Fetch`] over HTTPS, through `runtime::fetch`'s rules: HTTPS for every hop, redirects
 /// checked by `fetch::redirect_target`, bodies bounded.

@@ -28,7 +28,6 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
         cmd.arg("-C").arg(dir);
     }
     cmd.args(args);
-    // Bounded by the caller's deadline, as when `up` fetches a locked bundle.
     let out = crate::process::output(&mut cmd)
         .map_err(|e| StackError::new("git_unavailable", format!("cannot run git: {e}")))?;
     if !out.status.success() {
@@ -51,20 +50,17 @@ pub fn mirror_path(cache: &Path, url: &str) -> PathBuf {
 /// Clone a bare mirror if missing; refresh branches and tags when `fetch` is set.
 pub fn ensure_mirror(cache: &Path, url: &str, fetch: bool) -> Result<PathBuf> {
     let mirror = mirror_path(cache, url);
-    // A mirror only ever appears whole, so one that exists can be read without the lock.
     let missing = !mirror.exists();
     if !missing && !fetch {
         return Ok(mirror);
     }
     let _lock = lock(&mirror)?;
     if !mirror.exists() {
-        // Cloned aside first: a clone cut short (by a deadline, say) must not pass for a mirror.
         let staging = Staging::new(&mirror)?;
         let target = staging.dir.join("mirror");
         git(None, &["clone", "--bare", "--quiet", url, &target.to_string_lossy()])?;
         fs::rename(&target, &mirror).map_err(|e| io_error(mirror.display(), e))?;
     } else if fetch && !missing {
-        // When it was missing, whoever held the lock meanwhile just cloned it fresh.
         git(
             Some(&mirror),
             &[
@@ -107,7 +103,6 @@ impl Staging {
             _ => {}
         }
         fs::create_dir_all(&root).map_err(|e| io_error(root.display(), e))?;
-        // Built in place, so the root is removed again if the next step fails.
         let mut staging = Self { root, dir: PathBuf::new() };
         staging.dir = tempfile::tempdir_in(&staging.root).map_err(|e| io_error(staging.root.display(), e))?.keep();
         Ok(staging)
@@ -145,8 +140,6 @@ pub fn materialize(mirror: &Path, commit: &str, dest: &Path) -> Result<()> {
     let tree = staging.dir.join("tree");
     fs::create_dir(&tree).map_err(|e| io_error(tree.display(), e))?;
 
-    // Through a file rather than a pipe, so each step is bounded by the caller's deadline.
-    // Absolute, since git resolves `-o` inside the mirror.
     let archive = std::path::absolute(staging.dir.join("tree.tar")).map_err(|e| io_error(dest.display(), e))?;
     let extracted = git(Some(mirror), &["archive", "--format=tar", "-o", &archive.to_string_lossy(), commit])
         .and_then(|_| {
@@ -210,7 +203,6 @@ mod tests {
                 thread::spawn(move || {
                     start.wait();
                     let mirror = ensure_mirror(&cache, &url, i % 2 == 0)?;
-                    // Each caller can use what it was handed, whoever cloned it.
                     assert!(has_commit(&mirror, &commit), "caller {i} got a mirror without {commit}");
                     materialize(&mirror, &commit, &dest)?;
                     assert!(dest.join("bundle.toml").is_file(), "caller {i} got an incomplete bundle");
@@ -239,7 +231,6 @@ mod tests {
         assert!(!waiter.is_finished(), "cloned without the mirror's lock");
         assert_eq!(entries(&cache.join("git")), [format!("{}.lock", mirror.file_name().unwrap().to_string_lossy())].into(), "staged without the lock");
 
-        // Another holder publishes the mirror, then lets go.
         git(None, &["clone", "--bare", "--quiet", &url, &mirror.to_string_lossy()]).unwrap();
         fs::write(mirror.join("published-by-the-holder"), "").unwrap();
         drop(held);
@@ -308,8 +299,6 @@ mod tests {
             return rerun_cleanly("a_clone_cut_short_publishes_nothing_and_leaves_nothing_behind", tmp.path());
         }
         let cache = tmp.path().join("cache");
-        // Takes the request and never answers it, as a stalled remote would, and cuts the clone
-        // short only once git is waiting on it: a busy machine may take any time to get there.
         let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://127.0.0.1:{}/repo.git", silent.local_addr().unwrap().port());
         let cut_short = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -321,18 +310,15 @@ mod tests {
             std::io::BufRead::read_line(&mut std::io::BufReader::new(&conn), &mut line).unwrap();
             requested.send(line).unwrap();
             cut.store(true, std::sync::atomic::Ordering::SeqCst);
-            // Held open until git is gone.
             let _ = std::io::copy(&mut &conn, &mut std::io::sink());
         });
         let cut = {
-            // The deadline only keeps a git that never reaches the remote from hanging the test.
             let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_secs(20)));
             let _cancel = crate::process::cancel_scope(cut_short.clone());
             ensure_mirror(&cache, &url, false).expect_err("the remote never answers")
         };
         let request = request.try_recv().unwrap_or_else(|_| panic!("git never reached the remote: {cut}"));
         assert!(request.starts_with("GET /repo.git/info/refs"), "{request:?}");
-        // Killed while waiting, so git never got to say why it failed.
         assert_eq!(cut.code, "git_failed", "{cut}");
         assert!(cut.message.ends_with("failed: "), "{cut}");
         let mirror = mirror_path(&cache, &url);

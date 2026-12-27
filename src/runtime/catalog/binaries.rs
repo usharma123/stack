@@ -143,8 +143,6 @@ pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform, platform: &st
         let what = if recipe == Recipe::Postgres { "PostgreSQL" } else { "Valkey" };
         return Ok(Planned::Unsupported(format!("Stack's {what} Linux builds are linked against glibc")));
     }
-    // Intel macOS is not built yet: its URL is still planned, so it is a recorded miss until
-    // a build is published, which then needs no change here.
     let (tag, asset) = naming(recipe, &release.version, platform);
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
     let digest = Digest::Listed { url: format!("{url}.sha256"), file: asset };

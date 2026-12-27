@@ -73,7 +73,6 @@ mod tests {
         fs::create_dir(repo.join(".git")).unwrap();
         fs::write(top.join(PROJECT_FILE), "").unwrap();
 
-        // Above the worktree root does not count.
         let d = find(&repo.join("src/deep"), None);
         assert!(!d.found);
         assert_eq!(d.root, repo.join("src/deep"));

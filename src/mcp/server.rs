@@ -88,9 +88,6 @@ enum Event {
 /// Serve `profile`'s tools until `input` ends, then let calls in flight finish and answer them.
 /// `tools/list` lists only the tools `profile` offers, and `tools/call` refuses the others.
 pub fn serve(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static, profile: Profile, policy: Policy) -> std::io::Result<()> {
-    // The dispatcher can still end signal shutdown if any worker, heartbeat
-    // or the server loop itself is blocked in Out::send. Ordinary EOF drains
-    // accepted calls without starting a shutdown clock.
     #[cfg(unix)]
     crate::process::start_mcp_shutdown()?;
     let admission = policy.clone();
@@ -114,9 +111,6 @@ fn serve_signalled(input: impl BufRead + Send + 'static, output: impl Write + Se
     let mut server = Server::new(Arc::new(Out(Mutex::new(Box::new(output)))), caller, events, profile, policy);
     server.signalled = signalled;
     let result = loop {
-        // A signal that would have ended the server was passed on to the command a call ran
-        // instead: nothing more starts, and the server ends as the signal asked once the calls
-        // in flight are answered or the dispatcher's deadline expires.
         if server.stopping() {
             server.drop_waiting();
             break Ok(());
@@ -245,8 +239,6 @@ struct Out(Mutex<Box<dyn Write + Send>>);
 
 impl Out {
     fn send(&self, message: &Value) {
-        // Independent workers can encode in parallel. Only the write and flush
-        // of one complete line need the shared output lock.
         let mut line = serde_json::to_vec(message).expect("JSON-RPC message serializes");
         line.push(b'\n');
         let mut out = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -421,7 +413,6 @@ impl Server {
         if items.is_empty() {
             return direct.error(&Value::Null, -32600, "invalid request: empty batch");
         }
-        // One owed response holds the batch open until every item is dispatched.
         let batch = Reply::Batch(Arc::new(Batch { out: self.out.clone(), state: Mutex::new((1, Vec::new())) }));
         for item in items {
             self.message(item, batch.clone());
@@ -491,7 +482,6 @@ impl Server {
                         "message": format!("server busy: {MAX_WAITING} calls are waiting to start; retry once some finish"),
                         "data": { "retryable": true, "running": self.running, "waiting": MAX_WAITING } } }));
                 }
-                // Calls after a held one are held too, so calls on one checkout keep their order.
                 if matches!(self.roots, Roots::Pending { .. }) && (needs_roots(self.profile, &self.policy, params) || !self.deferred.is_empty()) {
                     self.ask_roots_once();
                     self.deferred.push_back((message, reply));
@@ -511,7 +501,6 @@ impl Server {
                 }
             }
             "notifications/roots/list_changed" if self.client_roots => {
-                // Calls arriving from now on wait for the new list, not the old one.
                 self.roots = Roots::Pending { since: Instant::now(), asked: None };
                 self.ask_roots_once();
             }
@@ -532,7 +521,6 @@ impl Server {
         let Some(roots) = message["result"]["roots"].as_array() else {
             return self.roots_failed("invalid roots/list response");
         };
-        // A root that is not a local directory names no checkout.
         let paths: Vec<PathBuf> = roots.iter().filter_map(|r| r["uri"].as_str().and_then(file_uri_path)).collect();
         if paths.len() < roots.len() {
             if self.policy.scope.is_some() {
@@ -727,7 +715,6 @@ impl Server {
             if let Some(seam) = &before_admission {
                 seam();
             }
-            // The admission point.
             let admitted = !cancel.is_cancelled() && !signalled();
             let outcome = admitted.then(|| {
                 let token = &params["_meta"]["progressToken"];
@@ -738,16 +725,11 @@ impl Server {
                     let _progress = crate::progress::scope(progress.as_ref().map(Progress::sink));
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(&params, target)))
                 };
-                // The heartbeat stops before the response: no progress follows it.
                 drop(progress);
                 outcome
             });
             inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
             match outcome {
-                // Cancelled, or dropped for a signal at its admission: no response. If a running
-                // call finished with unconfirmed session cleanup and deferred signal shutdown has
-                // not taken ownership of this call's report, emit a bounded best-effort warning
-                // before discarding the result.
                 _ if cancel.is_cancelled() => {
                     if let Some(Ok(result)) = &outcome {
                         let tool = params["name"].as_str().unwrap_or("tool");
@@ -774,8 +756,6 @@ impl Server {
         });
         match spawned {
             Ok(worker) => self.workers.push(worker),
-            // The closure, and its `Ended`, were dropped: the worker and checkout are freed by
-            // the `Done` it sent.
             Err(e) => {
                 self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&message["id"].to_string());
                 failed_reply.error(&message["id"], -32603, format!("internal error: no thread for the call: {e}"));
@@ -796,7 +776,6 @@ impl Server {
             }
             match received.recv() {
                 Ok(Event::Done(project)) => self.done(project),
-                // Nothing more is read once input ended or failed.
                 Ok(Event::Line(_) | Event::Oversized | Event::End) => {}
                 Err(_) => break,
             }
@@ -850,7 +829,6 @@ struct ProgressState {
 
 impl ProgressState {
     fn notify(&self, step: Option<String>) {
-        // Held while sending, so `progress` only ever increases on the wire.
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.0 += 1;
         let message = match step {

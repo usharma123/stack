@@ -46,8 +46,6 @@ struct Tree {
     entries: Vec<Entry>,
 }
 
-// A depth-first listing. Depth zero means a direct child of the service root.
-// The payload concatenates all data ranges in this order, without padding.
 #[derive(Serialize, Deserialize)]
 struct Entry {
     depth: usize,
@@ -157,8 +155,6 @@ struct Writer {
 }
 
 impl Writer {
-    // Never read a large sparse file one zero at a time. On filesystems that
-    // don't expose extents the same zero-block filter works on sequential input.
     fn ranges(&mut self, file: &File, size: u64) -> io::Result<Vec<(u64, u64)>> {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut pos = 0;
@@ -240,8 +236,6 @@ impl Writer {
     }
 }
 
-// Transform only a verified private staging tree. A failed conversion is never
-// published, even on --force. Use the usual mount-aware discard for the tree.
 pub(super) fn seal(dir: &Path, meta: &mut Meta) -> Result<()> {
     let build = || -> io::Result<Vec<u8>> {
         let held = open_generation(dir)?.into();
@@ -307,7 +301,6 @@ pub(super) fn seal(dir: &Path, meta: &mut Meta) -> Result<()> {
     }
     meta.format = FORMAT;
     meta.manifest_digest = Some(format!("sha256:{}", sha256_hex(&bytes)));
-    // Validate the names that will be published, not just the open writer.
     let root = open_generation(dir).map_err(bad_image)?.into();
     Image::read(&root, meta).map(drop)
 }
@@ -383,7 +376,6 @@ impl Image {
             let extracted = root
                 .try_clone()
                 .and_then(|fd| self.extract(tree, fd.into()));
-            // A truncated or substituted source is invalid even if a read failed.
             self.check()?;
             let bytes = extracted.map_err(failed)?;
             if super::dir_at(to) != Some(id) {
@@ -448,8 +440,6 @@ impl Image {
     }
 }
 
-// Finalize a directory only after its last child. An archive with many sibling
-// directories needs only one open descriptor per level.
 fn finish(dirs: &mut Vec<(OwnedFd, u32)>, keep: usize) -> io::Result<()> {
     while dirs.len() > keep {
         let (dir, mode) = dirs.pop().unwrap();

@@ -8,7 +8,6 @@ use std::os::unix::fs::FileExt;
 
 /// The same clone request for a file copy and the storage probe.
 pub(super) fn reflink(source: &File, dest: &File) -> io::Result<()> {
-    // SAFETY: two valid open descriptors. FICLONE shares the source's extents or fails.
     if unsafe { libc::ioctl(dest.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
         Ok(())
     } else {
@@ -28,23 +27,17 @@ pub(super) fn transfer(source: &File, dest: &File, len: u64) -> io::Result<()> {
     while pos < len {
         let start = match seek(source, pos, libc::SEEK_DATA) {
             Ok(n) => n,
-            // No more data. Only a trailing hole (including an all-hole file) needs
-            // a truncate. Do not turn a source truncated under us into zeroes.
             Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
                 if source.metadata()?.len() != len {
                     return Err(short_source());
                 }
                 return dest.set_len(len);
             }
-            // A failed first seek left both cursors at zero. Even a file that
-            // cannot seek at all can still be copied without rewinding.
             Err(_) if pos == 0 => return sequential(source, dest),
             Err(e) => return Err(e),
         };
         let end = match seek(source, start, libc::SEEK_HOLE) {
             Ok(n) if pos <= start && start < len && n > start => n.min(len),
-            // Here SEEK_DATA succeeded, so the cursor must be reset. Once any data
-            // has moved, a bad range or failed seek is an error, never a restart.
             _ if pos == 0 => return from_start(source, dest),
             Err(e) => return Err(e),
             Ok(_) => return Err(io::Error::other("inconsistent data and hole offsets")),
@@ -55,7 +48,6 @@ pub(super) fn transfer(source: &File, dest: &File, len: u64) -> io::Result<()> {
             }
         }
 
-        // Extent seeks move the source cursor. Transfer at explicit offsets instead.
         let mut at = start;
         while at < end {
             if let Some(buf) = &mut buffer {
@@ -67,8 +59,6 @@ pub(super) fn transfer(source: &File, dest: &File, len: u64) -> io::Result<()> {
                 match send(source, dest, Some(at), end - at) {
                     Ok(0) => return Err(short_source()),
                     Ok(n) => at += n,
-                    // A refusal before the first byte (including a sandbox denial):
-                    // use one buffer for this and all subsequent ranges.
                     Err(_) if pos == 0 && at == start => buffer = Some(vec![0; 1 << 18]),
                     Err(e) => return Err(e),
                 }
@@ -118,7 +108,6 @@ fn seek(file: &File, at: u64, whence: libc::c_int) -> io::Result<u64> {
     retry(|| {
         #[cfg(test)]
         tests::before_seek(whence)?;
-        // SAFETY: the borrowed descriptor stays open for the call.
         let n = unsafe { libc::lseek(file.as_raw_fd(), off, whence) };
         u64::try_from(n).map_err(|_| io::Error::last_os_error())
     })
@@ -134,7 +123,6 @@ fn send(source: &File, dest: &File, at: Option<u64>, len: u64) -> io::Result<u64
     let mut off = at.map(offset).transpose()?;
     retry(|| {
         let ptr = off.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
-        // SAFETY: two open descriptors and a null pointer or a live, writable offset.
         let n = unsafe { libc::sendfile(dest.as_raw_fd(), source.as_raw_fd(), ptr, count) };
         #[cfg(test)]
         if n > 0 {
@@ -197,7 +185,6 @@ mod tests {
         let len = 1 << 20;
         source.set_len(len).unwrap();
         let dest = tempfile::tempfile().unwrap();
-        // Interrupt the first hole seek, then fail the data seek after that range.
         FAILURES.set(vec![(libc::SEEK_HOLE, libc::EINTR), (libc::SEEK_DATA, libc::EIO)]);
         assert_eq!(transfer(&source, &dest, len).unwrap_err().raw_os_error(), Some(libc::EIO));
         assert!((5..len).contains(&dest.metadata().unwrap().len()));
@@ -226,7 +213,6 @@ mod tests {
 
     #[test]
     fn either_end_can_be_non_seekable() {
-        // Pipes stand in for regular files opened non-seekable. Stay below PIPE_BUF.
         let data = b"short synthetic stream";
         let (reader, mut writer) = io::pipe().unwrap();
         writer.write_all(data).unwrap();

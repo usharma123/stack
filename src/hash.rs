@@ -50,7 +50,6 @@ pub const EXCLUDED: [&str; 2] = [".git", ".stack"];
 /// and the code points HFS+ ignores in names are dropped, as Git itself does when it protects
 /// `.git`. Folded on every platform, so a tree is the same bundle content wherever it is hashed.
 pub fn excluded(name: &std::ffi::OsStr) -> bool {
-    // The extra case folds and ignored code points below are all non-ASCII.
     if name.is_ascii() {
         return EXCLUDED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved));
     }
@@ -136,7 +135,6 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         let path = entry.path();
         let name = entry.file_name();
         let rel = path.strip_prefix(root).expect("path under root").to_path_buf();
-        // Checked before the exclusions, so a non-UTF-8 name cannot pose as one.
         if name.to_str().is_none() {
             return Err(StackError::new(
                 "bundle_invalid",
@@ -144,8 +142,6 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
             )
             .hint("rename the file; bundle paths must be UTF-8"));
         }
-        // Whatever their type: a worktree's or submodule's `.git` is a file. Never read through
-        // a bundle, so never hashed.
         if excluded(&name) {
             continue;
         }
@@ -216,26 +212,20 @@ mod tests {
 
     #[test]
     fn a_tree_of_regular_files_hashes_as_before() {
-        // Pinned (path, NUL, executable bit, length, contents per file, sorted): every
-        // stack.lock records hashes computed this way, so legitimate trees must not change.
         let dir = tree();
         let hash = hash_dir(dir.path()).unwrap();
         assert_eq!(hash, "sha256:791895fe3cb2f9c3a1ec36911896904511a4d63a32999f99ea9e2287e835bc12");
-        // Excluded directories and a worktree's `.git` file are not content, whatever they hold.
         fs::create_dir_all(dir.path().join(".stack/state")).unwrap();
         fs::write(dir.path().join(".stack/state/x"), "x").unwrap();
         fs::write(dir.path().join("bin/.git"), "gitdir: elsewhere\n").unwrap();
         symlink("/etc", dir.path().join(".stack/link")).unwrap();
         assert_eq!(hash_dir(dir.path()).unwrap(), hash);
-        // Nor are they spelled another way, which on a case-insensitive filesystem is the same
-        // directory: Git's repository there, or the state Stack writes.
         fs::create_dir_all(dir.path().join("bin/.Stack")).unwrap();
         fs::write(dir.path().join("bin/.Stack/x"), "x").unwrap();
         if fs::create_dir(dir.path().join(".GIT")).is_ok() {
             fs::write(dir.path().join(".GIT/config"), "[remote]\n").unwrap();
         }
         assert_eq!(hash_dir(dir.path()).unwrap(), hash);
-        // The file kept is the one hashed, byte for byte.
         let (again, kept) = hash_keeping(dir.path(), "bundle.toml").unwrap();
         assert_eq!((again, kept.as_deref()), (hash.clone(), Some(&b"[bundle]\nname = 'b'\n"[..])));
         assert_eq!(hash_keeping(dir.path(), "missing.toml").unwrap().1, None);
@@ -290,16 +280,13 @@ mod tests {
             assert_eq!(json["message"].as_str(), Some(err.message.as_str()), "{label}");
         };
 
-        // A symbolic link, refused by name.
         let dir = tree();
         symlink("tool", dir.path().join("bin").join(&hostile)).unwrap();
         safe(&hash_dir(dir.path()).unwrap_err(), "link");
 
-        // SAFETY: reads the effective user id; cannot fail.
         if unsafe { libc::geteuid() } == 0 {
-            return; // root reads and lists whatever the modes say
+            return;
         }
-        // A file that cannot be read, when hashed.
         let dir = tree();
         let file = dir.path().join("bin").join(&hostile);
         fs::write(&file, "x").unwrap();
@@ -309,7 +296,6 @@ mod tests {
         safe(&err, "unreadable file");
         assert!(err.message.starts_with(&format!("{}/bin/bad", dir.path().display())), "{}", err.message);
 
-        // A directory that cannot be listed, when hashed and when searched for exclusions.
         let dir = tree();
         let sub = dir.path().join(&hostile);
         fs::create_dir(&sub).unwrap();
@@ -338,7 +324,6 @@ mod tests {
     fn names_that_are_not_utf8_are_refused() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tree();
-        // Some file systems (APFS) refuse such names outright; nothing to check there.
         if fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"bin/\xff")), "x").is_err() {
             return;
         }

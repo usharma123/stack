@@ -426,7 +426,6 @@ pub(crate) fn presence_with(fs: &dyn Lookup, path: &Path, recorded: &Recorded) -
         Err(e) if not_there(&e) => {}
         Err(e) => return Presence::Unknown(format!("{shown} cannot be looked up ({e})")),
     }
-    // The deepest directory above the path that is there.
     let mut above = path.parent();
     let (found, node) = loop {
         let Some(dir) = above else {
@@ -440,7 +439,6 @@ pub(crate) fn presence_with(fs: &dyn Lookup, path: &Path, recorded: &Recorded) -
         }
     };
     if let Some(location) = &recorded.location {
-        // Another filesystem says so before anything above it is looked up.
         if node.dev != location.root[0] {
             return Presence::Unknown(format!(
                 "{shown} is not found, but {} is on another filesystem (device {}, not {}) than the checkout was on ({}): the \
@@ -631,15 +629,12 @@ mod tests {
         assert_eq!(location.mount_root, Path::new("/home/me/repos"), "a bind mount of the same device is a mount of its own");
         assert_eq!((location.root, location.root_born.as_deref()), ([ROOT_FS, 500], Some("srv")));
         assert_eq!(location.mount, Some(MountInstance { id: 50, unique: Some(1050), boot: "a".into(), namespace: NS }));
-        // Without the kernel saying which mount, nothing is recorded where mounts share devices.
         let blind = Seen::linux().dir("/", ROOT_FS, 2, None, None).dir("/wt", ROOT_FS, 5, None, None);
         assert_eq!(location_with(&blind, Path::new("/wt")), None);
-        // With no boot or namespace to read the id in, the mount's root is still recorded.
         let mut unread = bound();
         unread.namespace = None;
         let location = location_with(&unread, Path::new("/home/me/repos/wt")).unwrap();
         assert_eq!((location.mount_root.as_path(), location.mount), (Path::new("/home/me/repos"), None));
-        // macOS: by device alone.
         let mac = Seen::mac().dir("/", ROOT_FS, 2, None, None).dir("/Volumes", ROOT_FS, 3, None, None).dir("/Volumes/ext", VOLUME, 2, Some("x"), None).dir("/Volumes/ext/wt", VOLUME, 9, None, None);
         let location = location_with(&mac, Path::new("/Volumes/ext/wt")).unwrap();
         assert_eq!((location.mount_root.as_path(), location.root, location.mount), (Path::new("/Volumes/ext"), [VOLUME, 2], None));
@@ -651,13 +646,10 @@ mod tests {
         let at = recorded(&fs(), "/home/me/repos/wt");
         let wt = Path::new("/home/me/repos/wt");
         assert_eq!(presence_with(&fs(), wt, &at), Presence::Present);
-        // Deleted from the mount, which is there: gone, and so is a tree deleted with it.
         assert_eq!(presence_with(&fs().gone("/home/me/repos/wt"), wt, &at), Presence::Absent);
         assert_eq!(presence_with(&fs().gone("/home/me/repos/wt"), Path::new("/home/me/repos/a/b"), &at), Presence::Absent);
-        // A file where a directory above it was: nothing can be at the path.
         let filed = fs().gone("/home/me/repos/wt").file("/home/me/repos/x", ROOT_FS).failing("/home/me/repos/x/wt", libc::ENOTDIR);
         assert_eq!(presence_with(&filed, Path::new("/home/me/repos/x/wt"), &at), Presence::Absent);
-        // A lookup refused or failing says nothing, whether of the path or of a directory above.
         assert!(unknown(presence_with(&fs().failing("/home/me/repos/wt", libc::EACCES), wt, &at)).contains("cannot be looked up"));
         assert!(unknown(presence_with(&fs().failing("/home/me/repos/wt", libc::EIO), wt, &at)).contains("cannot be looked up"));
         let refused = fs().gone("/home/me/repos/wt").failing("/home/me", libc::EACCES);
@@ -672,16 +664,12 @@ mod tests {
         let at = recorded(&bound(), "/home/me/repos/wt");
         let why = unknown(presence_with(&unbound(bound()), Path::new("/home/me/repos/wt"), &at));
         assert!(why.contains("on another mount (rooted at /)") && why.contains("may not be there"), "{why}");
-        // Its mount point holding something does not make it the mount either.
         let full = unbound(bound()).dir("/home/me/repos/other", ROOT_FS, 601, None, Some((20, Some(1020))));
         assert!(matches!(presence_with(&full, Path::new("/home/me/repos/wt"), &at), Presence::Unknown(_)));
-        // Mounted again from the same directory, the checkout deleted from it: gone.
         let remounted = bound().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, Some("srv"), Some((51, Some(1051))));
         assert!(unknown(presence_with(&remounted, Path::new("/home/me/repos/wt"), &at)).contains("another mount id"));
-        // ...in a later boot, where the root's birth time recognises the directory mounted.
         let later = Seen { boot: Some("b"), ..bound().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, Some("srv"), Some((51, Some(1051)))) };
         assert_eq!(presence_with(&later, Path::new("/home/me/repos/wt"), &at), Presence::Absent);
-        // Not mounted in that later boot: still not a deletion.
         let later_down = Seen { boot: Some("b"), ..unbound(bound()) };
         assert!(matches!(presence_with(&later_down, Path::new("/home/me/repos/wt"), &at), Presence::Unknown(_)));
     }
@@ -693,10 +681,8 @@ mod tests {
     fn mount_ids_are_compared_only_where_they_mean_the_same_mount() {
         let wt = Path::new("/home/me/repos/wt");
         let at = recorded(&bound(), "/home/me/repos/wt");
-        // A reused id under another unique id: another mount.
         let reused = bound().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, Some("srv"), Some((50, Some(1077))));
         assert!(unknown(presence_with(&reused, wt, &at)).contains("another mount id"));
-        // No unique ids (before Linux 6.8): the reusable id, with the root's place and identity.
         let old_kernel = || {
             Seen::linux()
                 .dir("/", ROOT_FS, 2, None, Some((20, None)))
@@ -709,37 +695,27 @@ mod tests {
         assert_eq!(presence_with(&old_kernel().gone("/home/me/repos/wt"), wt, &old_at), Presence::Absent);
         let replaced = old_kernel().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, None, Some((51, None)));
         assert!(matches!(presence_with(&replaced, wt, &old_at), Presence::Unknown(_)));
-        // Another boot or namespace, and no birth time to recognise the root by: unknown.
         for fs in [Seen { boot: Some("b"), ..old_kernel().gone("/home/me/repos/wt") }, Seen { namespace: Some(NS + 1), ..old_kernel().gone("/home/me/repos/wt") }, Seen { boot: None, ..old_kernel().gone("/home/me/repos/wt") }] {
             assert!(unknown(presence_with(&fs, wt, &old_at)).contains("another boot or mount namespace"));
         }
-        // The same device and inode at the root's place, created at another time: another
-        // directory (a filesystem made again, a tmpfs mounted again).
         let remade = bound().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, Some("later"), Some((50, Some(1050))));
         assert!(unknown(presence_with(&remade, wt, &at)).contains("created at another time"));
-        // The same inode on another device: another filesystem.
         let other = bound().gone("/home/me/repos/wt").dir("/home/me/repos", VOLUME, 500, Some("srv"), Some((50, Some(1050))));
         assert!(unknown(presence_with(&other, wt, &at)).contains("on another filesystem"));
-        // The mount the deepest directory is on cannot be told: unknown.
         let blind = bound().gone("/home/me/repos/wt").dir("/home/me/repos", ROOT_FS, 500, Some("srv"), None);
         assert!(unknown(presence_with(&blind, wt, &at)).contains("which mount"));
     }
 
     #[test]
     fn a_checkout_on_a_volume_that_is_not_mounted_is_not_taken_for_deleted() {
-        // macOS: the volume's directory under /Volumes goes with it.
         let mac = || Seen::mac().dir("/", ROOT_FS, 2, None, None).dir("/Volumes", ROOT_FS, 3, None, None);
         let at = recorded(&mac().dir("/Volumes/ext", VOLUME, 2, Some("x"), None).dir("/Volumes/ext/repos", VOLUME, 5, None, None).dir("/Volumes/ext/repos/wt", VOLUME, 6, None, None), "/Volumes/ext/repos/wt");
         let why = unknown(presence_with(&mac(), Path::new("/Volumes/ext/repos/wt"), &at));
         assert!(why.contains("/Volumes is on another filesystem") && why.contains("may not be there"), "{why}");
-        // Another volume given the same device number, mounted at the same place: its root was
-        // created at another time.
         let other = mac().dir("/Volumes/ext", VOLUME, 2, Some("y"), None);
         assert!(unknown(presence_with(&other, Path::new("/Volumes/ext/repos/wt"), &at)).contains("created at another time"));
-        // Mounted again, the checkout deleted from it: gone.
         let mounted = mac().dir("/Volumes/ext", VOLUME, 2, Some("x"), None).dir("/Volumes/ext/repos", VOLUME, 5, None, None);
         assert_eq!(presence_with(&mounted, Path::new("/Volumes/ext/repos/wt"), &at), Presence::Absent);
-        // Linux: the mount point stays, empty, on the filesystem above it.
         let linux = || Seen::linux().dir("/", ROOT_FS, 2, None, Some((20, None))).dir("/mnt", ROOT_FS, 3, None, Some((20, None)));
         let at = recorded(&linux().dir("/mnt/ext", VOLUME, 2, None, Some((60, None))).dir("/mnt/ext/wt", VOLUME, 9, None, Some((60, None))), "/mnt/ext/wt");
         let empty = linux().dir("/mnt/ext", ROOT_FS, 40, None, Some((20, None)));
@@ -759,7 +735,6 @@ mod tests {
         let online = || base().dir("/mnt/wt", VOLUME, 2, Some("vol"), Some((60, Some(1060))));
         let at = recorded(&online(), "/mnt/wt");
         assert_eq!(at.location.as_ref().unwrap().mount_root, wt);
-        // Offline: the mount point, an empty directory of `/`, is at the path.
         let stub = base().dir("/mnt/wt", ROOT_FS, 77, Some("stub"), Some((20, Some(1020))));
         assert_eq!(presence_with(&stub, wt, &at), Presence::Present);
         for same_checkout in [false, true] {
@@ -768,10 +743,8 @@ mod tests {
             assert_eq!(kept, at, "the mount point never replaces the mount recorded");
         }
         assert!(on_mount_with(&stub, wt, at.location.as_ref().unwrap()).unwrap_err().contains("on another filesystem"));
-        // The mount point removed too: not shown gone, so nothing of it is reclaimed.
         let why = unknown(presence_with(&base(), wt, &at));
         assert!(why.contains("/mnt is on another filesystem") && why.contains("may not be there"), "{why}");
-        // Another volume mounted there, even one given the same device number: not it.
         let other = base().dir("/mnt/wt", VOLUME + 1, 2, Some("vol"), Some((61, Some(1061))));
         let renumbered = base().dir("/mnt/wt", VOLUME, 2, Some("other"), Some((61, Some(1061))));
         let no_birth = base().dir("/mnt/wt", VOLUME, 2, None, Some((61, Some(1061))));
@@ -780,22 +753,16 @@ mod tests {
             assert!(!Refresh::default().observe_with(fs, wt, &mut kept, true));
             assert_eq!(kept, at);
         }
-        // The same volume mounted again in a later boot, recognised by its root's birth time:
-        // the record gets its ids there.
         let later = Seen { boot: Some("b"), ..base().dir("/mnt/wt", VOLUME, 2, Some("vol"), Some((62, Some(1062)))) };
         let mut kept = at.clone();
         assert!(Refresh::default().observe_with(&later, wt, &mut kept, false));
         assert_eq!(kept.location.as_ref().unwrap().mount, Some(MountInstance { id: 62, unique: Some(1062), boot: "b".into(), namespace: NS }));
-        // Seen again in that boot: nothing more to record.
         assert!(!Refresh::default().observe_with(&later, wt, &mut kept, false));
-        // A record from another boot on a filesystem without birth times is never brought to this
-        // one: nothing there recognises the mount.
         let blind = || base().dir("/mnt/wt", VOLUME, 2, None, Some((60, Some(1060))));
         let old = recorded(&blind(), "/mnt/wt");
         let mut kept = old.clone();
         assert!(!Refresh::default().observe_with(&Seen { boot: Some("b"), ..blind() }, wt, &mut kept, true));
         assert_eq!(kept, old);
-        // A checkout deleted from the mount it was on, in the same boot: gone.
         let tree = |fs: Seen| fs.dir("/mnt/wt/repo", VOLUME, 5, None, Some((60, Some(1060))));
         let deep = recorded(&tree(online()), "/mnt/wt/repo");
         let mut kept = deep.clone();
@@ -825,7 +792,6 @@ mod tests {
     #[test]
     fn observation_completes_a_record_naming_no_mount_only_where_that_cannot_mislead() {
         let wt = Path::new("/home/me/repos/wt");
-        // Linux: the mount point of a same-filesystem bind mount has the recorded device.
         let device_only = Recorded { device: Some(ROOT_FS), location: None };
         let stub = unbound(bound()).dir("/home/me/repos/wt", ROOT_FS, 601, None, Some((20, Some(1020))));
         let mut kept = device_only.clone();
@@ -833,12 +799,9 @@ mod tests {
         assert_eq!(kept, device_only);
         let mut kept = Recorded::default();
         assert!(!Refresh::default().observe_with(&stub, wt, &mut kept, false));
-        // Shown to be the very directory recorded (a data record's checkout token): completed.
         let mut kept = device_only.clone();
         assert!(Refresh::default().observe_with(&bound(), wt, &mut kept, true));
         assert_eq!(kept, recorded(&bound(), "/home/me/repos/wt"));
-        // macOS: by the device recorded, which judges that record already; never another one,
-        // and never a record with no device.
         let mac = || Seen::mac().dir("/", ROOT_FS, 2, None, None).dir("/Users", ROOT_FS, 3, None, None).dir("/Users/wt", ROOT_FS, 4, None, None);
         let wt = Path::new("/Users/wt");
         let mut kept = device_only.clone();
@@ -862,17 +825,13 @@ mod tests {
         assert!(unknown(presence_with(&mac, Path::new("/Users/me/wt"), &Recorded { device: Some(VOLUME), location: None })).contains("another filesystem"));
         let why = unknown(presence_with(&mac, Path::new("/Users/me/wt"), &nothing));
         assert!(why.contains("recorded no filesystem") && why.contains("records an earlier Stack kept"), "{why}");
-        // Linux: the device of an unmounted same-filesystem bind mount's mount point is the same.
         let why = unknown(presence_with(&unbound(bound()), Path::new("/home/me/repos/wt"), &device_only));
         assert!(why.contains("only the device") && why.contains("bind mount"), "{why}");
         assert!(matches!(presence_with(&bound().gone("/home/me/repos/wt"), Path::new("/home/me/repos/wt"), &device_only), Presence::Unknown(_)));
         assert!(matches!(presence_with(&bound().gone("/home/me/repos/wt"), Path::new("/home/me/repos/wt"), &nothing), Presence::Unknown(_)));
-        // Older records still read, and read back with nothing new.
         let legacy: Recorded = serde_json::from_str(r#"{"project_device": 7}"#).unwrap();
         assert_eq!(legacy, Recorded { device: Some(7), location: None });
         assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"project_device":7}"#);
-        // A location that cannot be learned now never drops the one recorded, unless another
-        // filesystem is learned now: then it names a mount the checkout is not on.
         let full = recorded(&bound(), "/home/me/repos/wt");
         assert_eq!(Recorded { device: Some(ROOT_FS), location: None }.or_kept(&full), full);
         assert_eq!(Recorded::default().or_kept(&full), full);
@@ -917,30 +876,24 @@ mod tests {
             assert!(location.mount.is_some(), "{location:?}");
         }
         assert_eq!(presence(&wt, &at), Presence::Present);
-        // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
             let refused = presence(&wt, &at);
             std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(unknown(refused).contains("cannot be looked up"));
         }
-        // A legacy record of it, completed while it is there: by its device alone only where
-        // every mount has its own, else only once the caller shows the directory is the one.
         let mut legacy = Recorded { device: at.device, location: None };
         let mut refresh = Refresh::default();
         assert_eq!(refresh.observe(&wt, &mut legacy, false), !crate::mounts::BINDS);
         assert!(refresh.observe(&wt, &mut legacy, true) || !crate::mounts::BINDS);
         assert_eq!(legacy, at);
         assert!(!refresh.observe(&wt, &mut legacy, true), "nothing more to record");
-        // A command run in it adopts it whatever was recorded.
         assert_eq!(Recorded::adopted(&wt, &Recorded::default()), at);
         std::fs::remove_dir(&wt).unwrap();
         assert_eq!(presence(&wt, &at), Presence::Absent);
         assert!(gone(&wt, &at));
-        // Nothing to complete once it is gone.
         let mut missing = Recorded { device: at.device, location: None };
         assert!(!Refresh::default().observe(&wt, &mut missing, true));
-        // A record of another mount's root at that place: not this one.
         let elsewhere = Recorded { location: Some(Location { root: [location.root[0], location.root[1].wrapping_add(1)], ..location.clone() }), ..at.clone() };
         assert!(unknown(presence(&wt, &elsewhere)).contains("on another mount"));
         let other_device = Recorded { location: Some(Location { root: [location.root[0].wrapping_add(1), location.root[1]], ..location }), ..at };
@@ -955,7 +908,6 @@ mod tests {
         let first = token(&root).unwrap();
         assert_eq!(first.len(), 32);
         assert_eq!(token(&root).unwrap(), first, "stable for the same directory");
-        // Hold the old inode so the filesystem cannot hand it to the new directory.
         let held = parent.path().join("held");
         std::fs::rename(&root, &held).unwrap();
         std::fs::create_dir(&root).unwrap();

@@ -14,7 +14,6 @@ pub struct GcOptions {
     /// The pass `up` runs first: never wait for another project's lock (a busy candidate is
     /// skipped and reported), and never fail (problems become warnings).
     pub background: bool,
-    // TEMPORARY: accepted and ignored until 0.3.0 (`gc --stop-orphans`, MCP `stop_orphans`).
     /// Ignored: only a session an older Stack started under its retired supervisor was ever
     /// stopped this way, and this Stack does not control those processes.
     pub stop_orphans: bool,
@@ -121,9 +120,6 @@ pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
     let mut pass = GcPass::default();
     for path in index_files(state) {
         let outcome = (|| -> Result<()> {
-            // An unreadable record (the index's, or the checkout's own copy), whether or not the
-            // checkout looks reclaimable, is reported, that checkout left alone, and the pass
-            // goes on.
             let indexed = match readable_session(state, &path)? {
                 Ok(Some(indexed)) => indexed,
                 Ok(None) => return Ok(()),
@@ -297,7 +293,6 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
     let mut unavailable_checkouts = Vec::new();
     let now = now();
     for path in index_files(state) {
-        // As the pass decides it (see `gc_with`): both copies, before anything is planned.
         let session: Session = match readable_session(state, &path) {
             Ok(Ok(Some(s))) => s,
             Ok(Ok(None)) => continue,
@@ -357,8 +352,6 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
         Err(e) => warnings.push(e.to_string()),
     }
     let mut found: Vec<(usize, Option<PlannedPort>, Option<PlannedData>)> = Vec::new();
-    // Only checkouts shown to be gone; one whose presence cannot be shown is reported, as a pass
-    // leaves its ports and data alone.
     let mut gone = |project: &Path, at: &crate::checkout::Recorded| match crate::checkout::presence(project, at) {
         crate::checkout::Presence::Absent => true,
         crate::checkout::Presence::Present => false,

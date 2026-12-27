@@ -20,15 +20,11 @@ pub(super) fn observe(host: &mut Security) {
             .trim().parse().map_err(|_| EINVAL)
     }
 
-    // SAFETY: only our own PID, the descriptor is owned immediately and
-    // dropped on every path. Signal zero checks permission without delivery.
     let pid = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id() as libc::pid_t, 0u32) };
     host.pidfd = pidfd(result(pid).map(|fd| unsafe {
         let fd = OwnedFd::from_raw_fd(fd as i32);
         result(libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0i32, std::ptr::null::<libc::siginfo_t>(), 0u32))
     }));
-    // SAFETY: a version query takes a null attribute and zero size. It
-    // neither creates a ruleset nor applies one to this thread.
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
     host.landlock = landlock(result(unsafe {
         libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<libc::c_void>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION)
@@ -38,7 +34,6 @@ pub(super) fn observe(host: &mut Security) {
     host.seccomp = seccomp(status.as_deref(), || {
         const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
         const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-        // SAFETY: the query only reads this u32. No filter is installed.
         result(unsafe { libc::syscall(libc::SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0u32, &SECCOMP_RET_ERRNO as *const u32) })
     });
     host.user_namespaces = userns(
@@ -202,15 +197,13 @@ mod tests {
     fn denied_child() {
         let insn = |code, jt, k| libc::sock_filter { code, jt, jf: 0, k };
         let mut filter = [
-            insn(0x20, 0, 0), // load syscall number
+            insn(0x20, 0, 0),
             insn(0x15, 2, libc::SYS_pidfd_open as u32),
             insn(0x15, 1, libc::SYS_landlock_create_ruleset as u32),
-            insn(0x06, 0, 0x7fff_0000), // allow
+            insn(0x06, 0, 0x7fff_0000),
             insn(0x06, 0, 0x0005_0000 | EPERM as u32),
         ];
         let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
-        // SAFETY: install a deny-only filter in this disposable child.
-        // Synchronize the process leader too, which /proc/self/status describes.
         unsafe {
             assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0, "PR_SET_NO_NEW_PRIVS: {}", std::io::Error::last_os_error());
             assert_eq!(libc::syscall(libc::SYS_seccomp, 1u32, 1u32, &prog), 0, "seccomp filter with TSYNC: {}", std::io::Error::last_os_error());

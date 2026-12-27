@@ -39,14 +39,10 @@ fn read_images(tree: &Tree, database_setup: bool) -> Vec<Image> {
 }
 
 pub(super) fn conflicts(tree: &Tree, report: &Report, out: &mut Vec<String>) {
-    // `init --detect --service db=postgres` keeps the Compose image but names its
-    // replacement db. Only one PostgreSQL preset is allowed in a stack.
     let postgres = report.stack.services.iter().find(|(_, s)| s.value.preset.as_deref() == Some("postgres"));
     if postgres.is_none() && !report.stack.services.contains_key("redis") {
         return;
     }
-    // A custom setup or init task can create the requested database. It cannot
-    // add missing binaries to the preset's sealed release.
     let setup = postgres.is_some_and(|(name, s)| {
         s.value.setup.is_some() || report.stack.init.get(name).is_some_and(|tasks| !tasks.value.is_empty())
     });
@@ -102,7 +98,6 @@ impl<'a> Service<'a> {
             result.unsupported.push("Stack does not expand Compose variables. Choose a service explicitly.".into());
             return Some(result);
         }
-        // Do not echo URLs, userinfo or fragments of a malformed YAML expression.
         let (image, digest) = raw.split_once('@').map_or((raw, None), |(image, digest)| (image, Some(digest)));
         if !image.bytes().all(|b| b.is_ascii_alphanumeric() || b"/:._-".contains(&b))
             || image.contains("//")
@@ -129,7 +124,6 @@ impl<'a> Service<'a> {
                 return Some(result);
             }
         };
-        // In `0.8.1-pg17-bookworm` the first version belongs to the extension.
         let tag = if repo == "pgvector" {
             tag.split('-').find_map(|part| part.strip_prefix("pg")).unwrap_or_default()
         } else {

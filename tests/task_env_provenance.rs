@@ -99,7 +99,6 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
     fs::set_permissions(&hello, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(work.join("app/message.txt"), "harmless-project-message\n").unwrap();
     fs::write(work.join("app/stack.toml"), MANIFEST).unwrap();
-    // The provider's templates are not evaluated: the manifest written for them is refused.
     let (code, refused) = driver.stack(&["compile"]);
     assert_ne!(code, 0, "{refused}");
     assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
@@ -108,7 +107,6 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
 
     let (code, compiled) = driver.stack(&["compile"]);
     assert_eq!(code, 0, "{compiled}");
-    // What planning reads from the project's own configuration, as any command receives it.
     let (code, planned) = driver.stack(&["exec", "--", "sh", "-c", SHOW]);
     assert_eq!((code, &planned["data"]["exit_code"]), (0, &Value::from(0)), "{planned}");
     let planned = lines(&planned);
@@ -119,8 +117,6 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
     let (code, ran) = driver.stack(&["run", "probe"]);
     assert_eq!((code, &ran["data"]["exit_code"]), (0, &Value::from(0)), "{ran}");
     let ran = lines(&ran);
-    // The same values in the task's shell; the asset is read twice from the project, and the
-    // bundle's `paths.bin` still puts `hello` on PATH.
     assert_eq!(ran[..4], planned[..], "{ran:?}");
     assert_eq!(
         ran[4..],
@@ -158,7 +154,6 @@ fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message() 
         assert!(message.contains("task bodies are no longer templates"), "{message}");
         assert!(refused["error"]["hint"].as_str().unwrap().contains("shell `$VAR` expansion"), "{refused}");
     }
-    // Stack's own `{{bundle_dir}}` in a bundle task passes the check, and the project compiles.
     fs::write(work.join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[tasks.probe]\nrun = 'ls {{bundle_dir}}'\n").unwrap();
     fs::write(work.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n").unwrap();
     let (_, compiled) = driver.stack(&["compile"]);
@@ -175,15 +170,11 @@ fn explicit_env_values_keep_their_precedence_over_a_tools_environment_in_a_task(
     for sub in ["app", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
     }
-    // Two local tool directories (a `path:` tool exports only Go's GOROOT), and the explicit
-    // directories `[env]` names instead; each holds a marker naming itself.
     for name in ["java-install", "go-install", "explicit-java", "explicit-go"] {
         fs::create_dir_all(work.join(name).join("bin")).unwrap();
         fs::write(work.join(name).join("marker.txt"), format!("{name}\n")).unwrap();
     }
     let at = |name: &str| driver.at(name);
-    // A value is literal, so it is written out as it is meant (with no `{{`, which `[env]`
-    // refuses).
     let (dollar, shown) = ("'cost $HOME { env.HOME }'", "dollar=cost $HOME { env.HOME }");
     let manifest = format!(
         r#"[tools]
@@ -204,8 +195,6 @@ run = """
         explicit_go = at("explicit-go"),
         show = TOOL_SHOW,
     );
-    // Without the explicit values, the Go tool's own GOROOT is what a command gets: the explicit
-    // one below has something to win over.
     let unset: String = manifest.lines().filter(|l| !l.starts_with("JAVA_HOME") && !l.starts_with("GOROOT")).map(|l| format!("{l}\n")).collect();
     fs::write(work.join("app/stack.toml"), unset).unwrap();
     let (code, compiled) = driver.stack(&["compile"]);
@@ -227,8 +216,6 @@ run = """
     assert_eq!((code, &planned["data"]["exit_code"]), (0, &Value::from(0)), "{planned}");
     assert_eq!(lines(&planned), planned_lines);
 
-    // The task gets the same values: the explicit ones, not the tool's, and `DOLLAR` as
-    // evaluated once.
     let (code, ran) = driver.stack(&["run", "probe"]);
     assert_eq!((code, &ran["data"]["exit_code"]), (0, &Value::from(0)), "{ran}");
     assert_eq!(lines(&ran), planned_lines, "{ran}");

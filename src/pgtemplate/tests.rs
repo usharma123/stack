@@ -65,8 +65,6 @@ impl Drop for Settled {
     }
 }
 
-// ---- real Postgres -------------------------------------------------------------------------
-
 const PG_TOOLS: &[&str] = &["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"];
 
 #[derive(Clone, Debug)]
@@ -268,7 +266,6 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         assert!(!note.contains("built now") && note.contains("initialised from the template"), "{note}");
         let template = root.join(recipe_for(&bin).key).join("data");
 
-        // What initdb itself writes, beside it.
         run_initdb(&bin.join("initdb"), &fresh).unwrap();
         write_marker(&fresh, &marker(&bin)).unwrap();
         assert_eq!(listing(&second), listing(&fresh), "{}: same entries, modes and sizes as initdb's", bin.display());
@@ -280,7 +277,6 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
             assert!(!second.join(run_file).exists());
         }
 
-        // Its own identity, and Postgres' own tools read the edited files.
         let id = |d: &Path| control(&bin, d, "Database system identifier");
         let ids = [id(&template), id(&first), id(&second), id(&fresh)];
         for (i, a) in ids.iter().enumerate() {
@@ -300,7 +296,6 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         let check = tool(&bin, "pg_checksums", &["--check", "-D", second.to_str().unwrap()]);
         assert!(check.status.success() && String::from_utf8_lossy(&check.stdout).contains("Bad checksums:  0"), "{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
 
-        // It starts, names its own directory, takes writes and keeps them across a restart.
         let (server, port) = Server::start(&bin, &second);
         assert_eq!(fs::canonicalize(psql(&bin, port, "select current_setting('data_directory')")).unwrap(), fs::canonicalize(&second).unwrap());
         psql(&bin, port, "create table t (x int); insert into t values (1), (2)");
@@ -314,7 +309,6 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
         let record = read_any_record(template.parent().unwrap()).unwrap();
         assert_eq!(tree_digest(&template).unwrap().0, record.digest, "the template was never touched");
         assert!(record.full_flush, "macOS and Linux flush a template fully before publishing it");
-        // One write to the CI log even when another test's initdb is writing to it.
         let proof = format!("pgtemplate: PostgreSQL {major} clone and restart verified\n");
         eprint!("{proof}");
     }
@@ -333,7 +327,6 @@ fn crash(mut server: Server, data: &Path) {
     assert_eq!(status.signal(), Some(libc::SIGKILL), "expected a real postmaster crash: {status}");
 
     child::poll(Instant::now() + Duration::from_secs(20), || {
-        // SAFETY: IPC_STAT fills the zeroed descriptor for this segment.
         let mut info: libc::shmid_ds = unsafe { std::mem::zeroed() };
         if unsafe { libc::shmctl(segment, libc::IPC_STAT, &mut info) } < 0 {
             let e = std::io::Error::last_os_error();
@@ -344,7 +337,6 @@ fn crash(mut server: Server, data: &Path) {
         if info.shm_nattch != 0 {
             return None;
         }
-        // SAFETY: only this postmaster's unattached segment. IPC_RMID ignores the pointer.
         assert_eq!(unsafe { libc::shmctl(segment, libc::IPC_RMID, std::ptr::null_mut()) }, 0, "shmctl: {}", std::io::Error::last_os_error());
         Some(())
     }).expect("Postgres backends still attached to the crashed postmaster's segment");
@@ -357,11 +349,9 @@ fn a_clone_recovers_from_a_crash_through_its_edited_wal() {
         let root = tmp.path().join("templates");
         let data = tmp.path().join("d");
         make(&root, &bin, &data).unwrap();
-        // The startup message is no longer on stderr when the collector is on.
         writeln!(fs::OpenOptions::new().append(true).open(data.join("postgresql.auto.conf")).unwrap(), "logging_collector = on").unwrap();
         let (server, port) = Server::start(&bin, &data);
         assert_eq!(psql(&bin, port, "show logging_collector"), "on");
-        // No checkpoint before the crash: redo starts in the first segment, the edited one.
         psql(&bin, port, "create table t (x int); insert into t select generate_series(1, 20000)");
         crash(server, &data);
         let (server, port) = Server::start(&bin, &data);
@@ -405,8 +395,6 @@ fn concurrent_first_starts_build_one_template() {
         let handles: Vec<_> = (0..4)
             .map(|i| {
                 let (root, bin, target) = (&root, &bin, tmp.path().join(format!("d{i}")));
-                // Not the 60 s a start waits for another's build: on a loaded machine the one
-                // initdb here can take longer, and what a waiter does then is the test below.
                 let wait = (Duration::from_secs(300), RETIRE_WAIT);
                 scope.spawn(move || initialise_waiting(root, &recipe_for(bin), &bin.join("initdb"), &marker(bin), &target, &env_for(bin), wait).unwrap())
             })
@@ -425,15 +413,12 @@ fn a_build_that_died_or_another_boots_unflushed_template_is_never_used() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
     let key = recipe_for(&bin).key;
-    // A build that died before its rename, and a template directory without its record (a
-    // removal that stopped half way): neither is cloned.
     fs::create_dir_all(root.join(format!(".build-{key}-1-1")).join("data")).unwrap();
     fs::create_dir_all(root.join(&key).join("data")).unwrap();
     fs::write(root.join(&key).join("data").join("PG_VERSION"), "junk").unwrap();
     let note = make(&root, &bin, &tmp.path().join("d")).unwrap();
     assert!(note.contains("built now"), "{note}");
     assert_eq!(dirs_in(&root), vec![key.clone()]);
-    // A record of another recipe is not this template either.
     let record_path = root.join(&key).join(RECORD);
     let edit = |change: &dyn Fn(&mut Record)| {
         let mut record = read_any_record(&root.join(&key)).unwrap();
@@ -442,7 +427,6 @@ fn a_build_that_died_or_another_boots_unflushed_template_is_never_used() {
     };
     edit(&|r| r.recipe.push_str("env LC_ALL=xx\n"));
     assert!(make(&root, &bin, &tmp.path().join("e")).unwrap().contains("built now"));
-    // Not fully flushed: usable in the boot it was built in, rebuilt in another.
     edit(&|r| {
         r.full_flush = false;
         r.boot = crate::procinfo::boot_id();
@@ -463,7 +447,6 @@ fn a_changed_template_is_removed_and_a_failed_clone_keeps_it() {
     make(&root, &bin, &tmp.path().join("a")).unwrap();
     let dir = root.join(recipe_for(&bin).key);
 
-    // A clone that cannot be made (no parent here) falls back to initdb and leaves the template.
     match make(&root, &bin, &tmp.path().join("missing/parent/d")) {
         Err(Failure::Fallback(why)) => assert!(why.contains("cannot clone"), "{why}"),
         other => panic!("{other:?}"),
@@ -471,7 +454,6 @@ fn a_changed_template_is_removed_and_a_failed_clone_keeps_it() {
     assert!(dir.join(RECORD).exists());
     assert!(!make(&root, &bin, &tmp.path().join("b")).unwrap().contains("built now"));
 
-    // Anything written into the template since it was built: removed, and nothing is made.
     let conf = dir.join("data").join("postgresql.conf");
     let mut f = fs::OpenOptions::new().append(true).open(&conf).unwrap();
     f.write_all(b"\nfsync = off\n").unwrap();
@@ -491,7 +473,6 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
     let recipe = recipe_for(&bin);
-    // Someone else is building (holds the lock) and no template exists: wait, then initdb.
     fs::create_dir_all(&root).unwrap();
     let building = crate::state::FileLock::try_acquire(&root.join(format!("{}.lock", recipe.key))).unwrap().unwrap();
     let started = Instant::now();
@@ -506,8 +487,6 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
     let dir = root.join(&recipe.key);
     let mut record = read_any_record(&dir).unwrap();
     record.coarse = true;
-    // Written a day ahead rather than now, so that it is still too recent however long the
-    // start below takes to reach it. A time that is not yet past is refused as one just past is.
     record.newest_ms = now_ms(SystemTime::now() + Duration::from_secs(86_400));
     fs::write(dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
     match make(&root, &bin, &tmp.path().join("c")) {
@@ -519,15 +498,12 @@ fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
     assert!(make(&root, &bin, &tmp.path().join("c")).unwrap().contains("initialised from the template"));
 }
 
-// ---- without a server ----------------------------------------------------------------------
-
 #[test]
 fn only_plain_copies_are_read_back_even_in_a_mixed_tree() {
     use crate::cow::Cloned::{Copied, Shared};
     let tmp = tempfile::tempdir().unwrap();
     let (from, to) = (tmp.path().join("source"), tmp.path().join("copy"));
     let mut buffer = None;
-    // Neither path exists: even opening a shared file for comparison would fail.
     check_transfer(&from, &to, Shared, &mut buffer).unwrap();
 
     fs::write(&from, b"").unwrap();
@@ -569,7 +545,6 @@ fn plain_copies_must_match_every_chunk_and_the_original_length() {
     let mut buffer = None;
     let mut check = || check_transfer(&from, &to, crate::cow::Cloned::Copied(len), &mut buffer);
     check().unwrap();
-    // A changed byte in the hole, then one in the final short chunk.
     copy.write_all_at(b"x", 128 * 1024).unwrap();
     assert_eq!(check().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     copy.write_all_at(&[0], 128 * 1024).unwrap();
@@ -608,7 +583,6 @@ fn only_the_builder_can_clone_a_coarse_template_before_settle() {
     let newest = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let at = |age: Duration| newest + age;
     let tick = Duration::from_nanos(1);
-    // Refused until SETTLE has passed, and while the newest entry is from a time not yet past.
     assert!(unsettled(newest, newest - Duration::from_secs(1), false), "from the future");
     assert!(unsettled(newest, newest - tick, false), "from the future");
     assert!(unsettled(newest, at(Duration::ZERO), false), "age 0");
@@ -652,7 +626,6 @@ fn the_identity_edit_writes_exactly_the_verified_fields_or_nothing() {
         }
         assert_eq!(after[..8], 7u64.to_le_bytes());
         assert_eq!(after[layout.nonce..layout.nonce + NONCE_LEN], [0xAB; NONCE_LEN]);
-        // On 18 the bytes between the nonce and the checksum are padding: untouched.
         assert_eq!(after[layout.nonce + NONCE_LEN..layout.crc], before[layout.nonce + NONCE_LEN..layout.crc]);
         assert_eq!(after[layout.crc..layout.crc + 4], crc32c(&after[..layout.crc]).to_le_bytes());
         let wal = fs::read(data.join("pg_wal/000000010000000000000001")).unwrap();
@@ -668,15 +641,12 @@ fn the_identity_edit_writes_exactly_the_verified_fields_or_nothing() {
         assert!(distinguish_with(&data, 7, [0xAB; NONCE_LEN]).is_err(), "{name}");
         assert_eq!(before, files(), "{name}: nothing written");
     };
-    // A version whose layout is not verified (16, say), even with a checksum that would match.
     refused("unknown", &|d| synthetic(d, &Layout { major: 16, control_version: 1600, wal_magic: 0xD116, nonce: 256, crc: 288 }, 42, 42));
-    // The checksum not where the layout keeps it.
     refused("crc", &|d| {
         let mut c = fs::read(d.join("global/pg_control")).unwrap();
         c[100] ^= 1;
         fs::write(d.join("global/pg_control"), c).unwrap();
     });
-    // A WAL segment of another system, or of another release's page format.
     refused("other system", &|d| synthetic(d, &LAYOUTS[0], 42, 9));
     refused("other magic", &|d| {
         let p = d.join("pg_wal/000000010000000000000001");
@@ -745,7 +715,6 @@ fn the_required_template_fixture_never_substitutes_the_server_on_path() {
         return;
     }
 
-    // Give the test a complete 17 on PATH even when the explicitly chosen 18 is broken.
     let tmp = tempfile::tempdir().unwrap();
     let fallback = fake_pg_bin(&tmp.path().join("fallback"), "17.12");
     let selected = fake_pg_bin(&tmp.path().join("selected"), "18.7");
@@ -765,7 +734,6 @@ fn the_required_template_fixture_never_substitutes_the_server_on_path() {
         assert!(out.exit_code == Some(expected) && out.stderr.contains(message), "expected {message}: {}\n{}", out.stdout, out.stderr);
     };
     run(None, false, true, "selected PostgreSQL 17");
-    // Local discovery prefers the newest usable store entry whose server matches its label.
     let store = tmp.path().join("store/postgres");
     fake_pg_bin(&store.join("18.1/older"), "18.1");
     let current = fake_pg_bin(&store.join("18.7/current"), "18.7");
@@ -808,14 +776,12 @@ fn a_template_is_keyed_by_what_initdb_reads() {
         assert!(!seen.contains(&now), "{what} changed nothing");
         seen.push(now);
     };
-    // Initdb's inputs one level down, edited in place.
     fs::write(install.join("share/extension/plpgsql.control"), "edited").unwrap();
     changed("an extension script edited in place");
     fs::write(install.join("share/timezonesets/Default"), "x").unwrap();
     changed("a timezone set added");
     fs::write(install.join("lib/plpgsql.so"), "rebuilt module").unwrap();
     changed("the plpgsql module rewritten");
-    // A link child: its text and what it leads to.
     let outside = tmp.path().join("outside.sql");
     fs::write(&outside, "one").unwrap();
     std::os::unix::fs::symlink(&outside, install.join("share/extension/linked.sql")).unwrap();
@@ -824,20 +790,16 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     changed("a link's target rewritten outside the install");
     let other_dir = tmp.path().join("linked-dir");
     fs::create_dir_all(&other_dir).unwrap();
-    // On ext4 both creates can land in the same clock tick without changing
-    // the directory size. Give the directory a distinct initial mtime.
     fs::File::open(&other_dir).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
     std::os::unix::fs::symlink(&other_dir, install.join("share/extension/dir")).unwrap();
     changed("a linked directory added");
     fs::write(other_dir.join("f"), "x").unwrap();
     changed("an entry added in a linked directory");
-    // Keep the old inode allocated so the replacement has its own identity.
     fs::rename(bin.join("postgres"), tmp.path().join("old-postgres")).unwrap();
     fs::write(bin.join("postgres"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(bin.join("postgres"), fs::Permissions::from_mode(0o755)).unwrap();
     changed("the server replaced");
 
-    // No key: a dangling link, a loop, no postgres.bki, no plpgsql module.
     std::os::unix::fs::symlink(tmp.path().join("nowhere"), install.join("share/extension/dangling")).unwrap();
     assert!(key().unwrap_err().contains("leads nowhere"));
     fs::remove_file(install.join("share/extension/dangling")).unwrap();
@@ -848,14 +810,12 @@ fn a_template_is_keyed_by_what_initdb_reads() {
     fs::rename(install.join("lib/plpgsql.so"), install.join("lib/other.so")).unwrap();
     assert!(key().unwrap_err().contains("plpgsql"));
     fs::rename(install.join("lib/other.so"), install.join("lib/plpgsql.so")).unwrap();
-    // The share directory may be share/postgresql; with postgres.bki in neither, no key.
     fs::create_dir_all(install.join("share/postgresql/extension")).unwrap();
     fs::rename(install.join("share/postgres.bki"), install.join("share/postgresql/postgres.bki")).unwrap();
     key().unwrap();
     fs::remove_file(install.join("share/postgresql/postgres.bki")).unwrap();
     assert!(key().unwrap_err().contains("postgres.bki"));
 
-    // The postgres on PATH must be the one initdb runs; a relative PATH entry finds nothing.
     fs::write(install.join("share/postgres.bki"), "bki").unwrap();
     let other = fake_install(&tmp.path().join("other"), "#!/bin/sh\nexit 0\n");
     let path = std::env::join_paths([other.clone(), bin.clone()]).unwrap();
@@ -903,7 +863,6 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
         (made, root, target)
     };
 
-    // Built during a shortage: used for this data directory, not kept.
     let (made, root, target) = run("short", "max_connections = 25\nshared_buffers = 128MB\n", &LAYOUTS[0], false, false);
     let notes = made.unwrap();
     assert!(notes[0].contains("not kept as a template") && notes[0].contains("max_connections = 25"), "{notes:?}");
@@ -911,27 +870,20 @@ fn only_a_build_like_any_other_is_kept_and_a_failed_one_retries_at_the_data_dire
     assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:17");
     assert!(dirs_in(&root).is_empty(), "nothing kept, nothing left: {:?}", dirs_in(&root));
 
-    // A build whose identity cannot be edited is never used: see
-    // `a_build_the_identity_edit_refuses_is_neither_the_data_directory_nor_a_template`.
-
-    // An unconstrained build of a verified layout is kept, and cloned from next time.
     let (made, root, _) = run("kept", DEFAULT_CONF, &LAYOUTS[1], false, false);
     assert!(made.unwrap()[0].contains("built now"));
     assert_eq!(dirs_in(&root).len(), 1);
 
-    // The template's initdb fails where the template is: initdb runs once at the data directory.
     let (made, root, target) = run("full", DEFAULT_CONF, &LAYOUTS[0], true, false);
     let notes = made.unwrap();
     assert!(notes[0].contains("the template's initdb failed") && notes[0].contains("running initdb for this data directory"), "{notes:?}");
     assert!(target.join("global/pg_control").exists() && target.join(crate::supervisor::STACK_VERSION_FILE).exists());
     assert!(dirs_in(&root).is_empty(), "the failed build was discarded: {:?}", dirs_in(&root));
 
-    // Both fail: both reported.
     let (made, _, _) = run("broken", DEFAULT_CONF, &LAYOUTS[0], false, true);
     let e = made.unwrap_err();
     assert!(e.contains("the template's initdb failed") && e.contains("the data directory could not be made either"), "{e}");
 
-    // No usable template directory at all (a file in its place): initdb at the data directory.
     let base = tmp.path().join("nodir");
     fixture(&base.join("fixture"), &LAYOUTS[0], DEFAULT_CONF);
     let bin = fake_install(&base.join("install"), &copying_initdb(&base.join("fixture"), false, false));
@@ -984,13 +936,11 @@ fn a_build_the_identity_edit_refuses_is_neither_the_data_directory_nor_a_templat
         let target = base.join("staging/data");
         let notes = super::make(Some(&root), "postgres:18", &target, &path_env(&bin)).unwrap();
         assert!(notes[0].contains("running initdb for this data directory") && notes[0].contains("discarded"), "{how}: {notes:?}");
-        // The data directory is what initdb wrote there, untouched: not the build, not a clone.
         for file in ["global/pg_control", "pg_wal/000000010000000000000001", "postgresql.conf"] {
             assert_eq!(fs::read(target.join(file)).unwrap(), fs::read(good.join(file)).unwrap(), "{how}: {file}");
         }
         assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:18");
         assert!(dirs_in(&root).is_empty(), "{how}: nothing published, no build left: {:?}", dirs_in(&root));
-        // And the next start tries again, with the same result.
         let again = base.join("staging/again");
         assert!(super::make(Some(&root), "postgres:18", &again, &path_env(&bin)).unwrap()[0].contains("discarded"));
         assert!(dirs_in(&root).is_empty());
@@ -1007,8 +957,6 @@ fn a_published_template_whose_copy_the_edit_refuses_is_removed() {
     let root = tmp.path().join("templates");
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
     assert!(super::make(Some(&root), "postgres:18", &tmp.path().join("staging/a"), &path_env(&bin)).unwrap()[0].contains("built now"));
-    // As a template an earlier Stack published with a WAL segment the edit refuses: its record
-    // matches what is there, so only the edit of its copy can tell.
     let key = dirs_in(&root).remove(0);
     let dir = root.join(&key);
     damage(&dir.join("data"), "wal magic");
@@ -1023,7 +971,6 @@ fn a_published_template_whose_copy_the_edit_refuses_is_removed() {
     for file in ["global/pg_control", "pg_wal/000000010000000000000001"] {
         assert_eq!(fs::read(target.join(file)).unwrap(), fs::read(good.join(file)).unwrap(), "{file}: initdb's, untouched");
     }
-    // The next start builds a good one again.
     assert!(super::make(Some(&root), "postgres:18", &tmp.path().join("staging/c"), &path_env(&bin)).unwrap()[0].contains("built now"));
 }
 
@@ -1134,12 +1081,10 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
     assert!(started.elapsed() < Duration::from_secs(4), "the injected wait, not the default");
     assert!(p.dir.join(RECORD).exists(), "still there, as the log says");
     assert!(!p.tmp.path().join("staging/b").exists(), "and not used");
-    // Through `make`, the data directory is initdb's, untouched.
     let notes = p.make("c").unwrap();
     assert!(notes[0].contains("could not be taken within the wait"), "{notes:?}");
     assert_eq!(fs::read(p.tmp.path().join("staging/c/pg_wal/000000010000000000000001")).unwrap(), fs::read(p.good.join("pg_wal/000000010000000000000001")).unwrap());
     drop(held);
-    // The first start that can take the lock removes it.
     match p.initialise("d", Duration::from_millis(100)) {
         Err(Failure::Fallback(why)) => assert!(why.ends_with("it was removed"), "{why}"),
         other => panic!("{other:?}"),
@@ -1157,26 +1102,21 @@ fn retire_reports_what_became_of_the_template() {
     let key = p.key();
     let wait = Duration::from_millis(50);
     let record_a = p.record();
-    // Another template in its place (a rebuild): left alone, said so.
     let aside = p.replace();
     let record_b = p.record();
     assert_ne!(record_a, record_b);
     assert_eq!(retire(&p.root, &key, &p.dir, &record_a, false, None, wait), Retired::Replaced);
     assert!(p.dir.join(RECORD).exists());
-    // A record that cannot be read is not a replacement.
     fs::set_permissions(p.dir.join(RECORD), fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable = retire(&p.root, &key, &p.dir, &record_b, false, None, wait);
     fs::set_permissions(p.dir.join(RECORD), fs::Permissions::from_mode(0o600)).unwrap();
     assert!(matches!(&unreadable, Retired::Failed(e) if e.contains("cannot read its record")), "{unreadable:?}");
-    // A lock that cannot be opened is not contention.
     fs::remove_file(p.lock_path()).unwrap();
     fs::create_dir(p.lock_path()).unwrap();
     let unlockable = retire(&p.root, &key, &p.dir, &record_b, false, None, wait);
     fs::remove_dir(p.lock_path()).unwrap();
     assert!(matches!(&unlockable, Retired::Failed(e) if e.contains("cannot lock")), "{unlockable:?}");
     assert!(unlockable.says().starts_with("it was left in place: cannot lock"), "{}", unlockable.says());
-    // A record missing from a directory still there, or one that does not parse: not a
-    // replacement either.
     let bytes = fs::read(p.dir.join(RECORD)).unwrap();
     fs::remove_file(p.dir.join(RECORD)).unwrap();
     let missing = retire(&p.root, &key, &p.dir, &record_b, false, None, wait);
@@ -1185,12 +1125,9 @@ fn retire_reports_what_became_of_the_template() {
     fs::write(p.dir.join(RECORD), &bytes).unwrap();
     assert!(matches!(&missing, Retired::Failed(e) if e.contains("cannot read its record")), "{missing:?}");
     assert!(matches!(&garbled, Retired::Failed(e) if e.contains("cannot read its record")), "{garbled:?}");
-    // Held past the wait.
     let held = p.lock();
     assert_eq!(retire(&p.root, &key, &p.dir, &record_b, false, None, wait), Retired::LockHeld);
-    // A template that passes the check is kept.
     assert_eq!(retire(&p.root, &key, &p.dir, &record_b, true, Some(held), wait), Retired::Kept);
-    // Otherwise the generation copied goes, and then is gone.
     assert_eq!(retire(&p.root, &key, &p.dir, &record_b, false, None, wait), Retired::Removed);
     assert!(!p.dir.exists());
     assert_eq!(retire(&p.root, &key, &p.dir, &record_b, false, None, wait), Retired::Replaced, "already gone");
@@ -1217,8 +1154,6 @@ impl Drop for Mode {
 fn a_template_that_cannot_be_moved_aside_is_said_to_be_left_and_gc_does_not_list_it() {
     const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_GC_ISOLATED";
     if std::env::var_os(ISOLATED).is_none() {
-        // A concurrent fork in this test binary can briefly inherit the flock descriptor. GC
-        // intentionally skips busy locks, so run the immediate reacquisition checks alone.
         let name = "pgtemplate::tests::a_template_that_cannot_be_moved_aside_is_said_to_be_left_and_gc_does_not_list_it";
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
@@ -1234,7 +1169,6 @@ fn a_template_that_cannot_be_moved_aside_is_said_to_be_left_and_gc_does_not_list
     assert!(notes[0].contains("it was left in place: cannot move it aside") && !notes[0].contains("it was removed"), "{notes:?}");
     assert_eq!(fs::read(p.tmp.path().join("staging/b/pg_wal/000000010000000000000001")).unwrap(), fs::read(p.good.join("pg_wal/000000010000000000000001")).unwrap(), "initdb's");
     assert!(p.dir.join(RECORD).exists(), "still there, as the log says");
-    // `stack gc` judges it unusable but cannot move it either: not listed as removed.
     let mut record = p.record();
     record.format = "stack-pg-template-2".into();
     fs::write(p.dir.join(RECORD), serde_json::to_vec(&record).unwrap()).unwrap();
@@ -1283,9 +1217,6 @@ fn a_record_is_read_between_two_looks_at_its_directory_and_kept_only_if_they_agr
 #[test]
 fn a_template_replaced_while_its_record_is_read_is_read_again_under_the_lock() {
     let _settled = Settled::new();
-    // B is published at each of generation's three points: just before its first look at the
-    // directory (so a record read any earlier would be A's), after that look and before it
-    // reads the record, and after it read A's record and before it looks again.
     for point in [0, 1, 2] {
         let p = Published::new();
         let record_a = p.record();
@@ -1323,7 +1254,6 @@ fn a_copy_damaged_after_the_clone_keeps_a_good_template_and_a_bad_template_goes(
     assert!(notes[0].contains("cannot give the copy") && notes[0].contains("passes the check, so it was kept"), "{notes:?}");
     assert!(p.tmp.path().join("staging/b/global/pg_control").exists(), "initdb's");
     assert!(p.make("c").unwrap()[0].contains("initialised from the template"), "the next start clones it");
-    // The same failure from the template itself: it goes.
     p.damage_wal();
     let notes = p.make("d").unwrap();
     assert!(notes[0].contains("not a WAL segment") && notes[0].contains("it was removed"), "{notes:?}");
@@ -1362,7 +1292,6 @@ fn a_wrong_byte_in_a_plain_copy_discards_the_copy_and_keeps_the_template() {
     assert_eq!(p.record(), record);
     assert_eq!(tree_digest(&p.dir.join("data")).unwrap().0, record.digest);
 
-    // Also force the read/write loop and take the fallback through the preset.
     let _manual = deny(&[Step::FileClone, Step::KernelCopy]);
     DAMAGE_WAL_COPY.set(true);
     let notes = p.make("fallback").unwrap();
@@ -1377,7 +1306,6 @@ fn a_wrong_byte_in_a_plain_copy_discards_the_copy_and_keeps_the_template() {
 fn a_template_of_an_earlier_format_is_not_cloned() {
     let _settled = Settled::new();
     let p = Published::new();
-    // 3 keyed no locale data from LOCPATH or LOCALE_ARCHIVE.
     for (old, target) in [("stack-pg-template-2", "b"), ("stack-pg-template-3", "c")] {
         let mut record = read_any_record(&p.dir).unwrap();
         record.format = old.into();
@@ -1393,7 +1321,6 @@ fn a_release_without_a_verified_layout_builds_no_template() {
     let tmp = tempfile::tempdir().unwrap();
     let good = tmp.path().join("good");
     fixture(&good, &Layout { major: 16, control_version: 1300, wal_magic: 0xD113, nonce: 256, crc: 288 }, DEFAULT_CONF);
-    // An initdb that fails in a template build: not run there at all.
     let bin = fake_install(&tmp.path().join("install"), &copying_initdb(&good, true, false));
     let root = tmp.path().join("templates");
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
@@ -1409,8 +1336,6 @@ fn every_share_directory_holding_postgres_bki_is_keyed() {
     let tmp = tempfile::tempdir().unwrap();
     let install = tmp.path().join("install");
     let bin = fake_install(&install, "#!/bin/sh\nexit 0\n");
-    // Both `share` and `share/postgresql` hold postgres.bki, the second a link to a directory
-    // outside the install.
     let outside = tmp.path().join("pgshare");
     fs::create_dir_all(outside.join("extension")).unwrap();
     fs::write(outside.join("postgres.bki"), "bki").unwrap();
@@ -1461,20 +1386,17 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
     };
     let (found, before) = print();
     assert_eq!(found, 5, "every C library and loader, and nothing else: {before}");
-    // A loader in a multiarch directory replaced (a new file, as a package upgrade writes).
     let loader = tmp.path().join("lib/x86_64-linux-musl/ld-musl-x86_64.so.1");
     fs::remove_file(&loader).unwrap();
     fs::write(&loader, "new loader").unwrap();
     let (_, after) = print();
     assert_ne!(before, after);
-    // A multiarch directory that can be searched but not listed may hold a C library: no key.
     let hidden = tmp.path().join("lib/x86_64-linux-gnu");
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o311)).unwrap();
     let mut listing = Fingerprint::default();
     let refused = c_libraries(&mut listing, &[&lib]);
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(refused.as_ref().is_err_and(|e| e.contains("cannot list") && e.contains("x86_64-linux-gnu")), "{refused:?}");
-    // A multiarch link whose target cannot be reached (an unsearchable parent) is no key either.
     let base = tmp.path().join("linked");
     fs::create_dir_all(tmp.path().join("locked/real")).unwrap();
     fs::create_dir_all(&base).unwrap();
@@ -1485,7 +1407,6 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
     let refused = c_libraries(&mut probe, &[&base]);
     drop(locked);
     assert!(refused.as_ref().is_err_and(|e| e.contains("cannot read") && e.contains("x86_64-linux-gnu")), "{refused:?}");
-    // A dangling loader link there is no key, as anywhere else.
     std::os::unix::fs::symlink(tmp.path().join("nowhere"), tmp.path().join("lib/x86_64-linux-gnu/ld-musl-x86_64.so.1")).unwrap();
     let mut print = Fingerprint::default();
     assert!(c_libraries(&mut print, &[&lib]).unwrap_err().contains("leads nowhere"));
@@ -1494,7 +1415,6 @@ fn every_c_library_and_musl_loader_is_keyed_including_multiarch_directories() {
 #[test]
 fn locpath_or_a_locale_archive_set_makes_no_key_and_nixos_fallback_archive_is_keyed() {
     let tmp = tempfile::tempdir().unwrap();
-    // Where NixOS's fallback archive would be: not created yet.
     let nix = tmp.path().join("run/current-system/sw/lib/locale/locale-archive");
     let key = |vars: &[(&str, &str)]| locale_env(&vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect(), &nix);
     let mut seen = Vec::new();
@@ -1510,7 +1430,6 @@ fn locpath_or_a_locale_archive_set_makes_no_key_and_nixos_fallback_archive_is_ke
         seen.push(now);
     }
     assert_eq!(key(&[("LOCALE_ARCHIVEX", "/x"), ("LOCPATHS", "/x"), ("TZ", "/etc/zoneinfo/UTC")]).unwrap(), seen[0], "other names are not glibc's, and TZ is keyed apart");
-    // NixOS's fallback archive: created, then pointed elsewhere.
     let (archive, other) = (tmp.path().join("archive"), tmp.path().join("other"));
     fs::write(&archive, "archive").unwrap();
     fs::write(&other, "archive").unwrap();
@@ -1546,7 +1465,6 @@ fn the_service_environment_keeps_the_first_of_a_name_as_getenv_does_but_sees_loc
     let env = |vars: &[(&str, &str)]| first_of(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
     let got = env(&[("LANG", "C"), ("PATH", "/first"), ("LANG", "en_US.UTF-8"), ("PATH", "/second")]);
     assert_eq!((got.len(), &got[OsStr::new("PATH")], &got[OsStr::new("LANG")]), (2, &OsString::from("/first"), &OsString::from("C")));
-    // A later duplicate a shell would export instead: the one set wins, whichever comes first.
     for vars in [[("LOCALE_ARCHIVE", ""), ("LOCALE_ARCHIVE", "/x")], [("LOCALE_ARCHIVE", "/x"), ("LOCALE_ARCHIVE", "")]] {
         assert_eq!(env(&vars)[OsStr::new("LOCALE_ARCHIVE")], OsString::from("/x"), "{vars:?}");
     }
@@ -1575,13 +1493,10 @@ fn on_linux_locpath_or_a_locale_archive_set_makes_no_key() {
     for (name, value) in [("LOCPATH", "/usr/share/locale"), ("LOCALE_ARCHIVE", "/a"), ("LOCALE_ARCHIVE_2_27", "/a"), ("LOCALE_ARCHIVE_9_99", "/a")] {
         assert!(recipe(&vars(&bin, &[(name, value)])).unwrap_err().contains(&format!("{name} is set")), "{name}");
     }
-    // A later duplicate, as an environment passed to execve may hold.
     let duplicated = first_of([("PATH", bin.as_os_str()), ("LOCALE_ARCHIVE", OsStr::new("")), ("LOCALE_ARCHIVE", OsStr::new("/a"))].map(|(k, v)| (OsString::from(k), v.to_os_string())));
     assert!(recipe(&duplicated).unwrap_err().contains("LOCALE_ARCHIVE is set"));
     assert!(recipe(&vars(&bin, &[("LC_CTYPE", "/nested/zz_ZZ")])).unwrap_err().contains("with a `/`"));
 
-    // Through `make`: with one set, initdb for the data directory and the reason in the log;
-    // without, a template.
     let root = super::root(&tmp.path().join("state"));
     fs::create_dir_all(tmp.path().join("staging")).unwrap();
     for (name, value) in [("LOCPATH", "/usr/share/locale"), ("LOCALE_ARCHIVE", "/a")] {
@@ -1654,9 +1569,6 @@ fn fake_template(root: &Path, name: &str, install: &Path, snapshot: Option<Strin
 fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
     const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_GC_ISOLATED";
     if std::env::var_os(ISOLATED).is_none() {
-        // The dry run takes and releases each recipe lock, and a concurrent fork in this test
-        // binary can inherit one of those descriptors until it execs. GC intentionally skips
-        // busy locks, so run the dry run and the pass that follows it alone.
         let name = "pgtemplate::tests::gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock";
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
@@ -1689,7 +1601,6 @@ fn gc_removes_only_templates_nothing_can_use_and_judges_each_under_its_lock() {
         r.full_flush = false;
         r.boot = crate::procinfo::boot_id();
     });
-    // An unusable template whose recipe is locked (being rebuilt), and a build in progress.
     fake_template(&root, "jjjj", &install, Some("old".into()), &keep);
     let _rebuilding = crate::state::FileLock::try_acquire(&root.join("jjjj.lock")).unwrap().unwrap();
     let _building = crate::state::FileLock::try_acquire(&root.join("gggg.lock")).unwrap().unwrap();
@@ -1753,7 +1664,6 @@ fn a_read_only_warm_needs_a_settled_install_verified_layout_and_current_record()
         edit(&|r| { r.full_flush = false; r.boot = Some(boot.clone()); });
         assert_eq!(lookup(), hit);
     }
-    // A replacement after the read must fail the second directory identity check.
     let replaced = dir.clone();
     BETWEEN_READS.with(|h| *h.borrow_mut() = Some((2, Box::new(move || {
         fs::rename(&replaced, replaced.with_extension("old")).unwrap();
@@ -1809,7 +1719,6 @@ fn warm_skips_a_release_without_a_verified_layout_and_needs_initdb() {
 fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
     let _settled = Settled::new();
     let tmp = tempfile::tempdir().unwrap();
-    // Never run: the lock is taken first.
     let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nexit 1\n");
     let root = tmp.path().join("templates");
     fs::create_dir_all(&root).unwrap();
@@ -1828,15 +1737,11 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
 fn the_recipe_names_stacks_own_marker_and_a_fresh_cluster_has_only_that_marker() {
     let _settled = Settled::new();
     let tmp = tempfile::tempdir().unwrap();
-    // An initdb that makes the directory it is given, as `initdb -D <dir> ...` does.
     let bin = fake_install(&tmp.path().join("install"), "#!/bin/sh\nmkdir -p \"$2\"\n");
     let env = path_env(&bin);
     let recipe = Recipe::new(&bin.join("initdb"), &env).unwrap();
-    // The key text 0.1.24-0.1.28 gave native clusters, so their templates stay valid.
     assert!(recipe.text.ends_with(&format!("marker_file={}\n", crate::supervisor::STACK_VERSION_FILE)), "{}", recipe.text);
 
-    // Made by initdb (no template): the marker is Stack's, and the old provider's name is
-    // no longer written.
     let target = tmp.path().join("data");
     assert_eq!(super::make(None, "postgres:17", &target, &env).unwrap(), Vec::<String>::new());
     assert_eq!(fs::read_to_string(target.join(crate::supervisor::STACK_VERSION_FILE)).unwrap(), "postgres:17");

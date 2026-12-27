@@ -156,7 +156,6 @@ pub(crate) fn retain_probe_groups(groups: &mut Vec<u32>) -> Result<(), String> {
     let wanted: std::collections::HashSet<u32> = groups.iter().copied().collect();
     let mut live = std::collections::HashSet::new();
     for pid in pids.into_iter().filter(|&pid| pid > 1) {
-        // SAFETY: getpgid only reads the group of a listed process.
         let group = unsafe { libc::getpgid(pid as libc::pid_t) };
         if group < 0 {
             let err = std::io::Error::last_os_error();
@@ -169,7 +168,6 @@ pub(crate) fn retain_probe_groups(groups: &mut Vec<u32>) -> Result<(), String> {
         if !wanted.contains(&group) || live.contains(&group) {
             continue;
         }
-        // A name in /proc can end mid-character. Only the ASCII fields after it matter.
         #[cfg(target_os = "linux")]
         let dead = std::fs::read(format!("/proc/{pid}/stat")).ok().and_then(|stat| parse_linux_stat_is_dead_zombie(&String::from_utf8_lossy(&stat)));
         #[cfg(not(target_os = "linux"))]
@@ -185,7 +183,6 @@ pub(crate) fn retain_probe_groups(groups: &mut Vec<u32>) -> Result<(), String> {
         }
     }
     if let Some(why) = incomplete {
-        // Retry while a member is known live, even with an incomplete listing.
         return if live.is_empty() { Err(why) } else { Ok(()) };
     }
     groups.retain(|group| live.contains(group));
@@ -197,9 +194,6 @@ fn classify_getsid_result(pid: u32, rc: libc::pid_t, last_error: impl FnOnce() -
         return Ok(u32::try_from(rc).ok());
     }
     if rc == 0 {
-        // Valid kernel return (e.g. Linux kernel thread or process whose session leader is
-        // outside this PID namespace): never belongs to a Stack-created session, and errno was
-        // not set by getsid().
         return Ok(None);
     }
     let err = last_error();
@@ -219,7 +213,6 @@ fn session_lookup(pid: u32) -> Result<Option<u32>, String> {
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Ok(None);
     };
-    // SAFETY: getsid only reads.
     let rc = unsafe { libc::getsid(raw) };
     classify_getsid_result(pid, rc, std::io::Error::last_os_error)
 }
@@ -399,22 +392,17 @@ pub fn liveness(pid: u32) -> Liveness {
 }
 
 fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness {
-    // 0 and values that wrap negative would address process groups: no process has them.
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Liveness::Gone;
     };
-    // SAFETY: signal 0 performs only the existence and permission checks; nothing is delivered.
     if unsafe { libc::kill(raw, 0) } != 0 {
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
             Some(libc::ESRCH) => return Liveness::Gone,
-            // There, but not ours to signal.
             Some(libc::EPERM) => {}
             _ => return Liveness::Unknown(format!("whether process {pid} runs cannot be told ({e})")),
         }
     }
-    // The kernel still has it; a zombie has exited all the same. A status that cannot be read
-    // leaves it running.
     if zombie(pid) == Some(true) {
         Liveness::Gone
     } else {
@@ -603,7 +591,6 @@ mod imp {
     pub fn boot_id() -> Option<String> {
         let mut buf = [0u8; 64];
         let mut size = buf.len();
-        // SAFETY: sysctlbyname writes at most `size` bytes into `buf` and sets `size`.
         let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
         if rc != 0 {
             return None;
@@ -613,8 +600,6 @@ mod imp {
     }
 
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
-        // SAFETY: with a null buffer proc_listallpids returns the count; then it writes at most
-        // `size` bytes.
         unsafe {
             let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
             if count <= 0 {
@@ -645,7 +630,6 @@ mod imp {
 
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
         let pid = libc::c_int::try_from(pid).ok()?;
-        // SAFETY: proc_pidinfo writes at most `size` bytes into the zeroed struct.
         let info = unsafe {
             let mut info: libc::proc_bsdinfo = std::mem::zeroed();
             let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -673,7 +657,6 @@ mod imp {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
         let mut info = KinfoProc([0; SIZE]);
         let mut size = SIZE;
-        // SAFETY: sysctl writes at most `size` bytes into the buffer and sets `size`.
         if unsafe { libc::sysctl(mib.as_mut_ptr(), 4, info.0.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 || size != SIZE {
             return None;
         }
@@ -718,7 +701,6 @@ mod imp {
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
         let mut max: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
-        // SAFETY: sysctl writes at most `size` bytes into each buffer it is given.
         unsafe {
             if libc::sysctl(mib.as_mut_ptr(), 2, (&mut max as *mut libc::c_int).cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
                 return None;
@@ -727,7 +709,6 @@ mod imp {
         let mut buf = vec![0u8; usize::try_from(max).ok()?];
         let mut size = buf.len();
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        // SAFETY: as above.
         unsafe {
             if libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
                 return None;
@@ -812,9 +793,6 @@ mod imp {
     }
 
     pub fn process(pid: u32) -> Option<Process> {
-        // After fork, QEMU user mode can give the child its parent's start
-        // time in its own process stat. Read the thread-group leader's stat
-        // for ourselves so another process sees the same start tick.
         let path = if pid == std::process::id() {
             format!("/proc/self/task/{pid}/stat")
         } else {
@@ -854,7 +832,6 @@ mod imp {
     /// `started` is clock ticks after boot; the boot time (`btime`) is whole seconds.
     pub fn started_unix_ms(started: u64) -> Option<u64> {
         let boot: u64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
-        // SAFETY: sysconf has no preconditions.
         let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|h| *h > 0)?;
         Some(boot * 1000 + started * 1000 / hz)
     }
@@ -939,31 +916,22 @@ mod tests {
 
     #[test]
     fn procfs_namespace_and_mountinfo_verification_rejects_incomplete_or_mismatched_views() {
-        // Matching single-level NSpid passes.
         assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nNSpid:\t42\n", 42, true).is_ok());
-        // Ancestor namespace with different PID fails.
         assert!(verify_proc_namespace_fields("100 (stack) R 1", "Name:\tstack\nNSpid:\t100\t42\n", 42, true).is_err());
-        // Same numeric PID in two nested namespaces (equal-number collision) fails via NSpid level count.
         let err = verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nNSpid:\t42\t42\n", 42, true).unwrap_err();
         assert!(err.contains("NSpid"), "{err}");
-        // Missing NSpid fails closed when PID namespaces are active.
         assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, true).is_err());
         assert!(verify_proc_namespace_fields("42 (stack) R 1", "Name:\tstack\nPid:\t42\n", 42, false).is_ok());
 
-        // Normal procfs mount and explicit hidepid=0 / hidepid=off pass (with or without mnt_id).
         assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n", Some(25)).is_ok());
         assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n", None).is_ok());
         assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=0\n", Some(25)).is_ok());
         assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n", Some(25)).is_ok());
-        // Restricted hidepid options fail closed.
         for opt in ["hidepid=1", "hidepid=2", "hidepid=4", "hidepid=invisible", "hidepid=noaccess", "hidepid=ptraceable"] {
             let line = format!("25 1 0:21 / /proc rw - proc proc rw,{opt}\n");
             let err = verify_proc_mountinfo(&line, Some(25)).unwrap_err();
             assert!(err.contains("hidepid"), "{opt}: {err}");
         }
-        // Stacked /proc mount: mount IDs can disagree with stack ancestry, so an upper
-        // restricted mount (id 25, parent 40) listed BEFORE a lower unrestricted mount (id 40,
-        // parent 1) must fail when opened_mnt_id is 25 OR when opened_mnt_id is unknown (None).
         let out_of_order_stacked = "25 40 0:22 / /proc rw - proc proc rw,hidepid=2\n40 1 0:21 / /proc rw - proc proc rw\n";
         let err = verify_proc_mountinfo(out_of_order_stacked, Some(25)).unwrap_err();
         assert!(err.contains("hidepid=2"), "{err}");
@@ -971,11 +939,8 @@ mod tests {
             verify_proc_mountinfo(out_of_order_stacked, None).is_err(),
             "ambiguous stacked /proc without opened mount id must fail closed"
         );
-        // When the opened /proc directory's mount ID matches an unrestricted upper mount, it passes.
         assert!(verify_proc_mountinfo(out_of_order_stacked, Some(40)).is_ok());
-        // Missing opened mount id fails closed.
         assert!(verify_proc_mountinfo("25 1 0:21 / /proc rw - proc proc rw\n", Some(99)).is_err());
-        // Non-root bind mount or missing /proc mount fails closed.
         assert!(verify_proc_mountinfo("25 1 0:21 /sub /proc rw - proc proc rw\n", Some(25)).is_err());
         assert!(verify_proc_mountinfo("25 1 0:21 / /sys rw - sysfs sysfs rw\n", None).is_err());
         assert_eq!(parse_fdinfo_mnt_id("pos:\t0\nflags:\t02100000\nmnt_id:\t25\nino:\t1\n"), Some(25));
@@ -984,12 +949,10 @@ mod tests {
 
     #[test]
     fn linux_stat_zombie_requires_single_thread_and_fails_closed_when_count_unavailable() {
-        // Synthetic /proc/<pid>/stat with 22 standard fields (indices 0..=19 after `) `).
         let make_stat = |state: &str, num_threads: &str| {
             format!("73 (worker (1)) {state} 72 73 72 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 {num_threads} 0 12345 0 0")
         };
 
-        // Live sleeping process: live Process, not a dead zombie.
         let running = make_stat("S", "1");
         assert_eq!(
             parse_linux_stat_process(73, &running),
@@ -997,12 +960,10 @@ mod tests {
         );
         assert_eq!(parse_linux_stat_is_dead_zombie(&running), Some(false));
 
-        // Single-threaded zombie: dead (None process, Some(true) zombie).
         let dead_zombie = make_stat("Z", "1");
         assert_eq!(parse_linux_stat_process(73, &dead_zombie), None);
         assert_eq!(parse_linux_stat_is_dead_zombie(&dead_zombie), Some(true));
 
-        // Zombie leader with a live sibling thread (num_threads = 2): MUST remain live!
         let live_thread_group = make_stat("Z", "2");
         assert_eq!(
             parse_linux_stat_process(73, &live_thread_group),
@@ -1015,8 +976,6 @@ mod tests {
             "zombie leader with live sibling thread must not be counted as a dead zombie"
         );
 
-        // Zombie leader with zero or unavailable thread count: fail closed (None from both) so
-        // session scan retains PID as unreadable and never confirms cleanup.
         let zero_threads = make_stat("Z", "0");
         assert_eq!(parse_linux_stat_process(73, &zero_threads), None);
         assert_eq!(parse_linux_stat_is_dead_zombie(&zero_threads), None);
@@ -1028,9 +987,6 @@ mod tests {
 
     #[test]
     fn session_lookup_handles_zero_without_reading_stale_errno() {
-        // Linux returns 0 from getsid() for kernel threads (e.g. PID 2 kthreadd) and processes
-        // whose session leader is outside the visible PID namespace. Zero is a valid return,
-        // never a syscall error, and must not read stale errno.
         assert_eq!(
             classify_getsid_result(2, 0, || std::io::Error::from_raw_os_error(0)),
             Ok(None),
@@ -1079,8 +1035,6 @@ mod tests {
         assert!(scan.incomplete.is_some(), "unknown SID / unknown liveness must mark scan incomplete");
         assert_eq!(scan.unreadable_pids, vec![203], "unreadable non-zombie member must be recorded");
 
-        // Initial visibility restriction (e.g. hidepid=2) keeps returning visible members so
-        // callers can still signal what is bound while preventing confirmation.
         let restricted = scan_session_with(
             100,
             999,
@@ -1096,7 +1050,6 @@ mod tests {
         assert_eq!(restricted.members, vec![visible]);
         assert!(restricted.incomplete.as_deref().is_some_and(|r| r.contains("hidepid=2")));
 
-        // Deadline expiry aborts enumeration with Err rather than returning an empty scan.
         let err = scan_session_with(
             100,
             999,
@@ -1132,7 +1085,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_environment_is_told_from_the_arguments() {
-        // "/bin/x" and its NUL padded to 8 bytes.
         let parse = |argc: i32, args: &[u8]| {
             let mut buf = argc.to_ne_bytes().to_vec();
             buf.extend_from_slice(b"/bin/x\0\0");
@@ -1144,9 +1096,7 @@ mod tests {
         assert_eq!(parse(2, b"x\0y\0"), env);
         assert_eq!(parse(2, b"\0y\0"), env, "an empty argv[0]");
         assert_eq!(parse(3, b"\0\0\0"), env, "only empty arguments");
-        // A variable passed as an argument is an argument.
         assert_eq!(parse(1, b"STACK_CHECKOUT_TOKEN=t\0"), env);
-        // Padding that is not NULs is a layout this does not know.
         let mut odd = 1i32.to_ne_bytes().to_vec();
         odd.extend_from_slice(b"/bin/x\0zx\0A=1\0\0");
         assert_eq!(imp::parse_procargs(&odd), None);
@@ -1156,7 +1106,6 @@ mod tests {
     fn a_child_started_now_has_a_start_time_now() {
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         let before = now();
-        // Its own marker: another test counts the children carrying the default one.
         let mut child = child_with(|c| {
             c.env("STACK_PROCINFO_TEST", "started");
         });
@@ -1164,7 +1113,6 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let started = started.expect("start time readable");
-        // Linux rounds the boot time down to the second.
         assert!(started + 1500 >= before && started <= now(), "{started} vs {before}");
     }
 
@@ -1234,7 +1182,6 @@ mod tests {
         assert_eq!(found.pid, child.id());
         assert!(found.started > 0);
         assert_eq!(process(child.id()), Some(found), "the same observation twice");
-        // The environment is read once the child has exec'd; until then it is the parent's.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while environ_has(child.id(), "STACK_PROCINFO_TEST", "yes") != Some(true) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1243,7 +1190,6 @@ mod tests {
         assert_eq!(environ_has(child.id(), "STACK_PROCINFO_TEST", "no"), Some(false));
         assert_eq!(carrying("STACK_PROCINFO_TEST", "yes").iter().map(|p| p.pid).collect::<Vec<_>>(), [child.id()]);
         child.kill().unwrap();
-        // Not yet reaped: a zombie is no process.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while process(child.id()).is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));

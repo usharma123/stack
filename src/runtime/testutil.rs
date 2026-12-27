@@ -65,7 +65,6 @@ impl RedirectFixture {
         let count = served.clone();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        // `stop_rx` releases a response that stalls; `stop` ends the accept loop.
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {

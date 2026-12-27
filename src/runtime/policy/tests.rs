@@ -30,7 +30,6 @@ fn required_policies_refuse_an_unlisted_runtime_platform_and_best_effort_ones_ne
     assert_eq!(e.details, vec![json!({ "platform": "macos-arm64", "state": "unlisted", "platforms": ["linux-x64"] })]);
     let best_effort = Policy::from_settings(&LockSettings { platforms: Some(vec!["linux-x64".into()]), artifacts: None }).unwrap();
     best_effort.check_platform("macos-arm64").unwrap();
-    // `current` always lists the machine it was expanded on.
     let current = Policy::from_settings(&LockSettings { platforms: Some(vec!["current".into()]), artifacts: Some("required".into()) }).unwrap();
     current.check_runtime_platform().unwrap();
 }

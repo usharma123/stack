@@ -10,7 +10,6 @@ use std::time::Instant;
 
 fn nonblocking(stream: &impl AsRawFd) {
     let fd = stream.as_raw_fd();
-    // SAFETY: both calls operate on this test's own descriptor.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         assert_ne!(flags, -1);
@@ -20,7 +19,6 @@ fn nonblocking(stream: &impl AsRawFd) {
 
 #[test]
 fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_it() {
-    // A descriptor open for reading only: std's stdout would call this written.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("result");
     std::fs::write(&path, "kept\n").unwrap();
@@ -29,7 +27,6 @@ fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_
     assert_eq!(e.raw_os_error(), Some(libc::EBADF), "{e}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
 
-    // A pipe that takes everything, across as many writes as it needs.
     let (mut reader, writer) = std::io::pipe().unwrap();
     let line = vec![b'r'; 200_000];
     let read = std::thread::spawn(move || {
@@ -41,8 +38,6 @@ fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_
     drop(writer);
     assert_eq!(read.join().unwrap(), line);
 
-    // A non-blocking pipe with room for part of the line: the part, then the error, and no
-    // more once the reader makes room again.
     let (mut reader, mut writer) = std::io::pipe().unwrap();
     nonblocking(&reader);
     nonblocking(&writer);
@@ -56,14 +51,11 @@ fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_
     let e = write_fd(writer.as_raw_fd(), &vec![b'r'; length]).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
     let mut rest = Vec::new();
-    // Non-blocking, so the read ends at the end of what was written.
     let _ = reader.read_to_end(&mut rest);
     let written = rest.iter().filter(|b| **b == b'r').count();
     assert!(written > 0 && written < length, "{written} of {length}");
     assert_eq!(rest.len(), filled - 4096 + written);
 
-    // A result that fails the same way is the last thing written: with the pipe emptied
-    // and its writer still open, the next result is refused and nothing arrives.
     while writer.write(&[b'x'; 4096]).is_ok() {}
     assert!(!result_line_to(writer.as_raw_fd(), &json!({"first": true})));
     let _ = reader.read_to_end(&mut Vec::new());
@@ -73,7 +65,6 @@ fn the_result_writer_reports_what_the_descriptor_refuses_and_never_writes_after_
     assert!(later.is_empty(), "{}", String::from_utf8_lossy(&later));
     drop(writer);
 
-    // A closed reader.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let e = write_fd(writer.as_raw_fd(), b"{}\n").unwrap_err();
@@ -90,17 +81,14 @@ fn result_writer_child() {
     let Ok(mode) = std::env::var("STACK_TEST_RESULT_WRITER") else { return };
     let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     control.set_read_timeout(Some(WAIT)).unwrap();
-    io::stdout().flush().unwrap(); // libtest's preamble
+    io::stdout().flush().unwrap();
     control.write_all(b"ready").unwrap();
     let mut go = [0];
     control.read_exact(&mut go).unwrap();
 
     let value = if mode == "file" {
         let value = Call::new("errors").success(stack::error::registry_json());
-        // Measure this very object, including this call's duration_ms. The kernel can
-        // accept every byte except its newline. SIGXFSZ must become an ordinary EFBIG.
         let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: these settings are local to this isolated test process.
         unsafe {
             assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
             limit.rlim_cur = value.to_string().len() as libc::rlim_t;
@@ -109,7 +97,6 @@ fn result_writer_child() {
         }
         value
     } else {
-        // Larger than even a grown pipe. The empty pipe can always take a prefix.
         Call::new("exec").success(json!({"stdout": "x".repeat(2 * 1024 * 1024)}))
     };
     if result_line(&value) {
@@ -118,7 +105,6 @@ fn result_writer_child() {
     control.write_all(b"failed").unwrap();
     control.read_exact(&mut go).unwrap();
     assert!(!result_line(&json!({"second":true})));
-    // Run the normal shutdown flush, without a libtest footer on the tested stream.
     std::process::exit(contract::exit::ERROR.into());
 }
 
@@ -168,7 +154,6 @@ fn nothing_follows_a_json_result_that_failed_once_stdout_recovers() {
     nonblocking(&reader);
     nonblocking(&writer);
     failed_write("pipe", writer.into(), |failed| {
-        // First discard only libtest's preamble. Later take exactly the failed prefix.
         let mut bytes = Vec::new();
         assert_eq!(reader.read_to_end(&mut bytes).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         if failed {

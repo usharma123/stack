@@ -136,7 +136,6 @@ mod tests {
 
     #[test]
     fn errors_name_the_line_and_column_unless_about_the_whole_file() {
-        // A merge can leave a key twice; the parser's message does not say which.
         let e = parse("version = 3\n\n[[tool]]\nname = \"jq\"\nname = \"yq\"\n").unwrap_err();
         assert_eq!((e.code, e.message.as_str()), ("lock_invalid", "stack.lock:5:1: duplicate key"));
         let e = parse("version = 3\n[[tool]\n").unwrap_err();

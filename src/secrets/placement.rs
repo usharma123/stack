@@ -194,7 +194,6 @@ pub(super) fn check_outside(state: &Path, project: &Project) -> Result<()> {
             .hint("set STACK_STATE_DIR (or XDG_STATE_HOME) to a directory outside every Git worktree and Git directory")
     };
     let unreadable = |dir: &Path| store_invalid(format!("cannot tell whether {} is inside a Git worktree: {} cannot be read", store.display(), dir.display()), "placement cannot be checked");
-    // Canonical spelling alone is insufficient on case-insensitive filesystems.
     let mut ancestors = std::collections::BTreeSet::new();
     for dir in store.ancestors() {
         match fs::symlink_metadata(dir) {
@@ -220,7 +219,7 @@ pub(super) fn check_outside(state: &Path, project: &Project) -> Result<()> {
     for dir in &forbidden {
         let alias = match fs::metadata(dir) {
             Ok(meta) => ancestors.contains(&(meta.dev(), meta.ino())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false, // A listed worktree may be gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(_) => return Err(unreadable(dir)),
         };
         if alias || store.starts_with(dir) {

@@ -13,7 +13,6 @@ use std::sync::Arc;
 pub(super) struct Scope {
     registered: PathBuf,
     pub(super) root: PathBuf,
-    // Keep the inode pinned even if the registered tree is unlinked and replaced.
     directory: File,
 }
 

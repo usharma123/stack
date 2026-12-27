@@ -108,7 +108,6 @@ pub(crate) fn compose_env(input: &Input) -> Result<IndexMap<String, String>> {
     }
     let mut releases: HashSet<(&str, &str)> = HashSet::new();
     for name in stack.services.keys() {
-        // Services that run no catalog tool (a custom `run`) have no pin.
         let Some(pin) = input.lock.services.iter().find(|p| p.name == *name) else { continue };
         let tool = pin.tool.as_deref().unwrap_or(&pin.name);
         if stack.tools.contains_key(tool) || !releases.insert((tool, pin.resolved.as_str())) {
@@ -229,10 +228,6 @@ pub(crate) fn implicit_env(stack: &Composed, python: Option<&str>) -> IndexMap<S
     if !stack.tools.contains_key("python") {
         return env;
     }
-    // uv prefers an active Conda environment, then Python builds it manages itself, over the
-    // locked interpreter on PATH; `uv run` and `uv sync` would quietly use another release.
-    // Name the locked release and allow only installed interpreters, so uv finds this one on
-    // PATH (or a virtualenv built on it). A project's own `[env]` value wins for each variable.
     let mut add = |key: &str, value: &str| {
         if !stack.env.contains_key(key) {
             env.insert(key.to_string(), value.to_string());

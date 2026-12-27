@@ -87,12 +87,9 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
             Previous::Older(old) => return Err(older_lock(old.version)),
             Previous::Current(_) => {}
         }
-        // Before any bundle is fetched or the store is touched.
         policy.check_host(host)?;
     }
 
-    // Generic artifact declarations are the native runtime's own keys: taken out of every
-    // layer before composing, and composed beside it (see `artifact_specs`).
     let mut layers: Vec<(String, IndexMap<String, Option<ArtifactSpec>>)> = Vec::new();
     let project_artifacts = take_artifacts(&mut project.tools, "project")?;
     let override_artifacts = take_artifacts(&mut project.overrides.tools, "[override.tools]")?;
@@ -146,8 +143,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         _ => None,
     };
     let mut warnings = preset_warnings(&stack);
-    // A frozen command uses the lock it just checked. Only a writing, unlocked
-    // compile needs to resolve a second candidate or compare canonical forms.
     let mut new_lock = if opts.mode == Mode::Frozen {
         check_locked(current.expect("a frozen compile has a version 4 lock"), &locked, &wanted, &stack, &policy, host)?;
         None
@@ -199,8 +194,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
     let (ports, identities) = if opts.write {
         let mut requests: Vec<Request> = stack.services.iter().map(|(name, e)| Request { service: name.clone(), fixed: e.value.fixed_port() }).collect();
         requests.extend(wanted_secondary.iter().map(|service| Request { service: service.clone(), fixed: None }));
-        // Every step that can fail comes before the lock is written, so a failed compile leaves
-        // stack.lock as it was.
         let text = match (lock_changed, &new_lock) {
             (true, Some(lock)) => Some(v4::render(lock).map_err(|e| StackError::new("lock_invalid", format!("{LOCK_FILE}: {e}")))?),
             _ => None,
@@ -217,8 +210,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         ignore_warning = crate::ignore::update(&opts.root, project.skills.as_ref().map(|s| s.dir.as_str()));
         (ports, identities)
     } else {
-        // The session digest includes map order. Registries record insertion
-        // order, which can differ after a reassignment or manifest edit.
         let mut reserved = ports::lookup(&opts.state, &opts.root)?;
         let mut tokens = crate::identity::lookup(&opts.state, &opts.root)?;
         let ports = stack.services.keys().chain(&wanted_secondary).filter_map(|k| reserved.swap_remove_entry(k)).collect();
@@ -267,8 +258,6 @@ pub(crate) fn compile_checked(opts: &Options, native: &Native, preflight: Prefli
         skills_dir: project.skills.map(|s| s.dir),
     })
 }
-
-// ---- reading ----
 
 /// `stack.lock` by its version. Under `--update` a lock that cannot be read is replaced.
 /// What Stack 0.1.x generated in its old provider's directory under `.config/`, each by its
@@ -319,7 +308,6 @@ pub(crate) fn remove_generated_provider_files(root: &Path, skills_dir: Option<&s
     let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     let config = root.join(".config");
     let dir = config.join(PROVIDER_DIR);
-    // A link on the way may lead into another checkout, whose files are never touched.
     if !real_dir(&config) || !real_dir(&dir) {
         return None;
     }
@@ -348,8 +336,6 @@ pub(crate) fn remove_generated_provider_files(root: &Path, skills_dir: Option<&s
         }
     }
     let mut paths: Vec<String> = removed.iter().map(|name| format!(".config/{PROVIDER_DIR}/{name}")).collect();
-    // Only a directory this emptied: one it removed something from (or whose emptied
-    // subdirectory it removed), and that is empty now (`remove_dir` refuses one that is not).
     let conf_d = removed.contains(&"conf.d/stack.toml") && std::fs::remove_dir(dir.join("conf.d")).is_ok();
     if conf_d {
         paths.push(format!(".config/{PROVIDER_DIR}/conf.d/"));
@@ -410,8 +396,6 @@ fn older_lock(version: u32) -> StackError {
         .with_detail(json!({ "lock_version": version, "required_version": v4::VERSION }))
 }
 
-// ---- requests ----
-
 fn take_artifacts(tools: &mut IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, Option<ArtifactSpec>>> {
     tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin)?))).collect()
 }
@@ -427,8 +411,6 @@ fn artifact_specs(stack: &mut Composed, layers: &[(String, IndexMap<String, Opti
         let defined: Vec<(&String, &Option<ArtifactSpec>)> = layers.iter().filter_map(|(origin, tools)| Some((origin, tools.get(name)?))).collect();
         let spec = match overrides.get(name) {
             Some(spec) => {
-                // `compose` compared the requests without their artifacts: a layer that differs
-                // from the first only in its artifact was replaced too.
                 let differing: Vec<&String> = defined.iter().filter(|(_, s)| Some(*s) != defined.first().map(|(_, f)| *f)).map(|(o, _)| *o).collect();
                 if let Some(record) = stack.overrides.iter_mut().find(|r| r.kind == "tools" && r.key == *name).filter(|_| !differing.is_empty()) {
                     let mut replaced: Vec<String> = Vec::new();
@@ -572,8 +554,6 @@ fn preset_warnings(stack: &Composed) -> Vec<String> {
         .collect()
 }
 
-// ---- resolving ----
-
 fn resolve_failed(e: resolve::Error, stack: &Composed) -> StackError {
     let error = StackError::new("resolve_failed", format!("{e}; stack.lock was not changed"))
         .hint("fix the tool name or version, or check network access to the tool's release source");
@@ -597,8 +577,6 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
         if w.artifact.is_some() || local {
             continue;
         }
-        // Stack's own PostgreSQL and Valkey builds are not the releases an older lock pinned:
-        // those services are locked afresh (see `relocked_warnings`).
         if w.service.as_deref().is_some_and(relocks_on_migration) {
             continue;
         }
@@ -623,7 +601,6 @@ fn migrate(s: &mut Session, old: &Lockfile, wanted: &[Wanted], platforms: &[Stri
                 .with_detail(json!({ "name": w.name, "requested": w.requested, "resolved": prior.resolved, "lock_version": old.version, "error": why }))
         };
         let migrated = resolve::refresh(s, Some(&seeded), std::slice::from_ref(w), platforms, &Update::None).map_err(|e| failed(e.to_string()))?;
-        // A release with no build on any listed platform is not one the catalog supplies.
         if let Some(pin) = migrated.lock.tools.iter().chain(&migrated.lock.services).find(|p| p.targets.is_empty()) {
             let reasons: Vec<String> = migrated.unsupported.iter().map(|u| format!("{}: {}", u.platform, u.reason)).collect();
             let why = if reasons.is_empty() { format!("no build for {}", pin.platforms.join(", ")) } else { reasons.join("; ") };
@@ -700,7 +677,6 @@ impl ValkeyNotice {
             return None;
         }
         let path = Self::path(state, root);
-        // An unreadable record is not worth failing a compile over: the notice is given again.
         if crate::state::read_json::<Notices>(&path).is_ok_and(|n| n.valkey_redis) {
             return None;
         }
@@ -781,8 +757,6 @@ fn check_required(lock: &Lock, policy: &Policy) -> Result<()> {
         .details(missing))
 }
 
-// ---- locked ----
-
 /// A locked operation's checks of `lock` against the composed requests and the bundles this
 /// compile fetched at their pins, from the lock alone.
 fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &Composed, policy: &Policy, host: &Host) -> Result<()> {
@@ -797,7 +771,6 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &
     let mut stale = Vec::new();
     let mut not_locked = Vec::new();
     let mut unlocked = Vec::new();
-    // Pins this machine installs from; with no key to name for it, none can be checked.
     let mut on_host: Vec<Pin> = Vec::new();
     let undetermined = host.undetermined().is_some();
     for (w, step) in wanted.iter().zip(steps) {
@@ -811,7 +784,6 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &
                 not_locked.push(json!({ "name": w.name, "platforms": missing }));
                 continue;
             }
-            // Trimmed to the platforms the current policy locks.
             Step::Keep(kept) => kept,
         };
         if pin.is_local() {
@@ -859,8 +831,6 @@ fn check_locked(lock: &Lock, bundles: &[v4::Bundle], wanted: &[Wanted], stack: &
     }
     Ok(())
 }
-
-// ---- reporting ----
 
 /// Each request with the exact release the lock pins (its request, for `system` and `path:`),
 /// and the release it moved from when that changed.

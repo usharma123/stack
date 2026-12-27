@@ -103,8 +103,6 @@ while test $# -gt 0; do case "$1" in --dir) dir=$2; shift 2 ;; --port) port=$2; 
 exec "${REVIEW_PYTHON:-python3}" "$(dirname "$0")/listener.py" redis "$port" "$dir"
 "#,
     );
-    // `psql <url> -Atc <query>`: the data directory of the server on the URL's port, or its
-    // encoding when asked.
     script(
         bin,
         "psql",
@@ -116,7 +114,6 @@ test -f "$record" || { echo "psql: error: connection to server on port $port fai
 case "$*" in *server_encoding*) echo UTF8 ;; *) cat "$record"; echo ;; esac
 "#,
     );
-    // `redis-cli -u <url> --no-auth-warning config get dir`.
     script(
         bin,
         "redis-cli",

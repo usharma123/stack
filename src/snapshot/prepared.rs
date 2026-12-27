@@ -7,9 +7,6 @@ use std::io;
 
 const KEEP: usize = 4;
 
-// Init releases the project lock so its own commands can plan. Protect the
-// verified endpoints across that gap, the stopped copy and publication. A
-// dead builder cannot leave a checkout busy, even if killed between tasks.
 fn checkout_lock(state: &Path, root: &Path) -> PathBuf {
     state.join("init").join(format!("{}.preparing", crate::state::project_key(root)))
 }
@@ -41,8 +38,6 @@ pub(crate) fn check(report: &Report) -> Result<()> {
         if let Some(list) = init_tasks::declared(&report.stack, service) {
             for task in list {
                 let def = &report.stack.tasks[task].value;
-                // A secret may change the data or be written into it. Neither a
-                // secret hash in a key nor a shared copy of its value is safe.
                 if !def.secrets.is_empty() {
                     return Err(refuse(format!("init task '{task}' has a secret grant")));
                 }
@@ -70,8 +65,6 @@ fn key(report: &Report, digests: &Digests) -> String {
     let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.templates.env.get(k).unwrap_or(&e.value))).collect();
     let services: IndexMap<_, _> = stack.services.iter().map(|(k, e)| (k, stack.templates.services.get(k).unwrap_or(e))).collect();
     let bundles: Vec<_> = report.bundles.iter().map(|b| (&b.name, &b.content_hash)).collect();
-    // An override can hide a previously callable bundle helper without
-    // changing the bundle hash. Unrelated project tasks stay out of the key.
     let bundled_tasks: Vec<_> = stack.tasks.iter().filter(|(_, t)| t.origin.starts_with("bundle:")).map(|(name, _)| name).collect();
     let identity = json!({
         "format": 2, "stack": env!("CARGO_PKG_VERSION"), "provider": report.provider,
@@ -248,7 +241,6 @@ impl InitScope {
             return Err(StackError::new("init_invalid", format!("the prepared snapshot key does not cover nested task '{name}'"))
                 .hint(format!("add \"stack.toml\" to [tasks.{}] inputs or list '{name}' in init", self.caller)));
         }
-        // A manifest edited during startup cannot grant itself coverage.
         report.clean_env |= self.clean_env;
         if key(report, &inputs) != self.key {
             return Err(changed());
@@ -282,8 +274,6 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
         let missing = || StackError::new("snapshot_failed", format!("cannot determine the data directory of '{service}'"));
         let status = statuses.iter().find(|d| d.name == *service).ok_or_else(missing)?;
         let dir = status.data_dir.as_deref().ok_or_else(missing)?;
-        // Never promote a user's database, including a previous failed or
-        // partial build, into the shared store. Keep mixed sets together too.
         if session::may_run(status) {
             existing = true;
         }
@@ -298,7 +288,6 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
         if !replace_stale {
             return Err(init_tasks::stale_error(service));
         }
-        // Validate recorded ownership before a claim could update it.
         for service in &services {
             let dir = statuses.iter().find(|d| d.name == *service).and_then(|d| d.data_dir.as_deref()).unwrap();
             if fs::symlink_metadata(dir).is_ok() {
@@ -325,18 +314,11 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
             }
             compatible(&generation.meta, report)?;
             let image = generation.verify()?;
-            // A replacement can be cancelled by an edit during verification.
-            // Check before stopping a live service as well as after the claim.
             if existing && !still_matches(ctx, report, digests)? { return Ok(Decision::Restart); }
             return Ok(Decision::Hit { seed: Box::new(Seed { _store: reader, generation, image }), replace: existing });
         }
-        // Holding the reader makes the miss and nonblocking election atomic
-        // with respect to publication. Lock inodes cannot be safely unlinked,
-        // so unrelated keys sharing a byte may wait but never share a build.
         let path = ctx.state.join("snapshots").join(format!("{}-{}.lock", project.id, &key[..2]));
         if let Some(_lock) = FileLock::try_acquire(&path)? {
-            // An application can write rows even from its setup. A database
-            // requiring one before the copy cannot be isolated.
             for service in &services {
                 let definition = &report.stack.services[service].value;
                 let tasks = init_tasks::declared(&report.stack, service).into_iter().flatten();
@@ -393,8 +375,6 @@ impl Build {
         }
         let saved = save_as(ctx, &self.name, &self.services, false, false, Some((&self, up)))?;
         up.warnings.extend(saved.warnings);
-        // The stop, copy, restart and publication are startup time. Keep
-        // the checkout guard until both the record and the response agree.
         if up.session.lease.is_some() {
             up.session = session::renew_with(ctx, None)?;
         }

@@ -34,9 +34,6 @@ fn only_another_directory_on_the_same_mount_replaces_a_checkout() {
     assert_eq!(checkout_state(&at((dev, ino))), CheckoutState::Present);
     assert!(unavailable(&at((dev.wrapping_add(1), ino + 1))).contains("on another filesystem"));
     assert!(project_replaced(&at((dev, ino + 1)), &root));
-    // An earlier Stack's session, which recorded no mount: another directory on the same
-    // filesystem replaced it only where mounts cannot share a device; on Linux it may be what
-    // a same-filesystem bind mount at the path leaves while not mounted.
     if crate::mounts::BINDS {
         assert!(unavailable(&at((dev, ino + 1))).contains("recorded no mount"));
     } else {
@@ -45,39 +42,28 @@ fn only_another_directory_on_the_same_mount_replaces_a_checkout() {
     if let Some(born) = born {
         assert_eq!(checkout_state(&at((dev.wrapping_add(1), ino))), CheckoutState::Present, "renumbered: same inode and birth time");
         assert!(!project_replaced(&at((dev.wrapping_add(1), ino)), &root), "up adopts it too");
-        // Another birth time: on the same filesystem another directory given the inode, on
-        // another one another volume.
         let reborn = |dev| Session { project_dir_created: Some(born + std::time::Duration::from_secs(1)), ..at((dev, ino)) };
         if !crate::mounts::BINDS {
             assert_eq!(checkout_state(&reborn(dev)), CheckoutState::Gone("project directory replaced"), "same inode, another birth time");
         }
         assert!(unavailable(&reborn(dev.wrapping_add(1))).contains("on another filesystem"));
     }
-    // The same inode under another device, no birth time recorded: every volume's root has
-    // the same few inodes, so that may be another volume mounted there. Neither gone nor
-    // adopted.
     let legacy = Session { project_dir_created: None, ..at((dev.wrapping_add(1), ino)) };
     assert!(unavailable(&legacy).contains("no birth time was recorded"));
     assert!(project_replaced(&legacy, &root), "up does not adopt it");
     let legacy_here = Session { project_dir_created: None, ..at((dev, ino)) };
     assert_eq!(checkout_state(&legacy_here), CheckoutState::Present);
     assert_eq!(checkout_session_gone(&root, dev), None);
-    // Recorded on the mount it is on now: another directory there replaced it.
     let location = crate::checkout::location(&root).unwrap();
     let on = |location: crate::checkout::Location| Session { project_location: Some(location), ..at((dev, ino + 1)) };
     assert_eq!(checkout_state(&on(location.clone())), CheckoutState::Gone("project directory replaced"));
-    // Recorded as itself a mount's root (a bind mount of the same filesystem at the path,
-    // say): another directory there now, on another mount, is what that leaves behind while
-    // it is not mounted.
     let mounted = crate::checkout::Location { mount_root: root.canonicalize().unwrap(), root: [dev, ino], ..location.clone() };
     assert!(unavailable(&on(mounted)).contains("on another mount"));
-    // The mount root's birth time on one side only, or another one: not shown the same mount.
     if let Some(root_born) = location.root_born.clone() {
         assert!(unavailable(&on(crate::checkout::Location { root_born: None, ..location.clone() })).contains("where none was recorded"));
         let remade = crate::checkout::Location { root_born: Some(format!("{root_born}1")), ..location.clone() };
         assert!(unavailable(&on(remade)).contains("created at another time"));
     }
-    // On Linux, another mount id in the same boot and namespace: another mount.
     if let Some(mount) = location.mount.clone() {
         let other = crate::checkout::Location { mount: Some(crate::checkout::MountInstance { id: mount.id + 1, unique: mount.unique.map(|u| u + 1), ..mount }), ..location };
         assert!(unavailable(&on(other)).contains("another mount id"));
@@ -100,7 +86,6 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     fs::create_dir_all(&root).unwrap();
     fs::write(tmp.path().join("vol").join("sibling"), b"").unwrap();
     let (_, ino) = dir_id(&root).unwrap();
-    // Where the checkout was, as `up` records it while it is there.
     let here = crate::checkout::Recorded::of(&root);
     let location = here.location.clone().expect("a temporary directory's mount can be learned");
     crate::identity::assign(&state, &root, &["web".to_string()]).unwrap();
@@ -145,7 +130,6 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
         .unwrap();
     };
     fs::remove_dir_all(&root).unwrap();
-    // As recorded on another filesystem, its volume not mounted now.
     let device = here.device.unwrap().wrapping_add(1);
     let elsewhere = crate::checkout::Recorded { device: Some(device), location: Some(crate::checkout::Location { root: [device, location.root[1]], ..location.clone() }) };
     record(&elsewhere);
@@ -155,12 +139,10 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     assert_eq!(pass.skipped.iter().map(|s| (s.project.as_path(), s.skipped)).collect::<Vec<_>>(), [(root.as_path(), "unavailable")]);
     assert!(pass.skipped[0].reason.contains("may not be there"), "{}", pass.skipped[0].reason);
     assert!(index_path(&state, &root).exists(), "the session record is kept");
-    // Recorded for the checkout: released or removed only once it is shown gone.
     fs::remove_file(index_path(&state, &root)).unwrap();
     assert!(reclaim_deleted(&state, true).unwrap().is_empty());
     assert_eq!(ports::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(crate::datadirs::entries(&state).unwrap().len(), 1);
-    // Another checkout's `up` prunes only checkouts shown gone.
     let other = tmp.path().join("other");
     fs::create_dir_all(&other).unwrap();
     crate::identity::assign(&state, &other, &["web".to_string()]).unwrap();
@@ -169,21 +151,15 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     assert_eq!(ports::lookup(&state, &root).unwrap().len(), 1);
     let plan = gc_pass::gc_plan(&state, true).unwrap();
     assert!(plan.deleted_checkouts.is_empty() && plan.unavailable.iter().any(|u| u.project == root), "{:?}", plan.unavailable);
-    // `stack gc` reports it, left alone, without failing.
     let entries = gc_checked(&state, true, false).unwrap();
     assert!(entries.iter().all(|e| e.project != root || e.left_alone), "nothing reclaimed for it");
     assert!(entries.iter().filter(|e| e.left_alone).all(|e| !e.stopped), "nothing of it is claimed stopped");
-    // Recorded by an earlier Stack, with no location: never taken for deleted where a bind
-    // mount of the same filesystem would leave the same behind (Linux).
     if crate::mounts::BINDS {
         record(&crate::checkout::Recorded { device: here.device, location: None });
         let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
         assert!(pass.reclaimed.is_empty() && pass.skipped.iter().any(|s| s.project == root && s.reason.contains("only the device")), "{:?}", pass.skipped);
     }
 
-    // Deleted from its own filesystem: the session goes once nothing of it runs, then its
-    // ports and identities; its data, recorded before Stack could tell which directory it is,
-    // is reported and kept.
     record(&here);
     let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
     assert!(pass.skipped.is_empty(), "{:?}", pass.skipped);
@@ -229,8 +205,6 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
             write_json(&state.join(file), &registry).unwrap();
         }
         crate::datadirs::forget(&state, |_| true).unwrap();
-        // Even with the checkout token of the directory now at the path, observation does not
-        // let it stand in for the mount recorded.
         let checkout = crate::checkout::token(&root).unwrap_or_else(|| "t1".into());
         let entry = crate::datadirs::Entry { project: root.clone(), service: "web".into(), dir: tmp.path().join("data"), checkout, supervisor: None, location: None, identity: None, project_at: at.clone() };
         crate::datadirs::record(&state, entry).unwrap();
@@ -238,10 +212,8 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
     record(&mounted);
     let files = || ["ports.json", "data.json", "identities.json"].map(|f| fs::read(state.join(f)).unwrap());
     let before = files();
-    // The mount point is there: present, and nothing is completed from it.
     gc_checked(&state, true, false).unwrap();
     assert!(files() == before, "observation changed a record from the mount point");
-    // The mount point gone too: unavailable, nothing released or removed.
     fs::remove_dir(&root).unwrap();
     let plan = gc_pass::gc_plan(&state, true).unwrap();
     assert!(plan.deleted_checkouts.is_empty() && plan.unavailable.iter().any(|u| u.project == root && u.reason.contains("on another mount")), "{:?}", plan.unavailable);
@@ -255,7 +227,6 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
     assert_eq!(crate::identity::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(crate::datadirs::entries(&state).unwrap().len(), 1);
 
-    // An ordinary deletion from the very mount the checkout was on: reclaimed.
     fs::create_dir_all(&root).unwrap();
     record(&crate::checkout::Recorded::of(&root));
     fs::remove_dir(&root).unwrap();
@@ -291,7 +262,6 @@ fn reclaimed_data_holding_a_mount_is_kept_with_its_record() {
         identity,
         project_at: Default::default(),
     };
-    // As the kernel would answer with a bind mount at `mounted`.
     let mounted = fs::symlink_metadata(dir.join("mounted")).unwrap().ino();
     struct Bind(u64);
     impl crate::datadirs::imp_boundary::Boundary for Bind {
@@ -349,7 +319,6 @@ fn a_data_record_is_confirmed_stopped_from_the_supervisor_state() {
     fs::write(dir.path().join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
     let record = crate::datadirs::Supervisor { retired_binary: None, state_dir: dir.path().into(), id: "db".into() };
     assert!(service_stopped(&record).unwrap_err().contains("reports db running"));
-    // Nothing of the checkout still runs: confirmed stopped.
     let empty = tempfile::tempdir().unwrap();
     fs::write(empty.path().join("state.json"), serde_json::to_vec(&supervisor::State::default()).unwrap()).unwrap();
     let gone = crate::datadirs::Supervisor { state_dir: empty.path().into(), ..record };
@@ -383,20 +352,16 @@ fn a_start_failure_says_how_the_service_ended_once_its_supervisor_records_it() {
         let state = supervisor::State {
             unconfirmed_probe_groups: Vec::new(),
             probe_groups_boot: None,
-            // A live supervisor (this test), so a service without a process is a failure.
             supervisor: Some(supervisor::Proc { pid: me.pid, started: me.started, boot: crate::procinfo::boot_id() }),
             applied: 1,
             services: [("web".to_string(), instance)].into_iter().collect(),
             project: None,
             token: None,
         };
-        // Publish like the supervisor. Truncating the live record can make the
-        // concurrent reader see no service and stop waiting for its exit.
         let mut tmp = tempfile::NamedTempFile::new_in(dir).unwrap();
         serde_json::to_writer(&mut tmp, &state).unwrap();
         tmp.persist(dir.join("state.json")).unwrap();
     };
-    // Reaped, not recorded yet: still `starting`, with no exit.
     write(&dir, "starting", None);
     let statuses = supervisor::daemons(&dir, &[]);
     assert_eq!(statuses[0].status, "failed", "{statuses:?}");
@@ -499,7 +464,6 @@ fn a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_rea
         assert!(index_path(&state, &root).exists(), "{kind}");
         assert_eq!(fs::read(sup.join("state.json")).unwrap(), bytes, "{kind}: the record was written over or forgotten");
 
-        // As the release that wrote it would leave it: nothing runs, so it is reclaimed.
         fs::write(sup.join("state.json"), serde_json::to_vec(&supervisor::State::default()).unwrap()).unwrap();
         let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
         assert!(pass.reclaimed.iter().any(|e| e.project == root && e.stopped), "{kind}: {pass:?}");
@@ -532,12 +496,10 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
         reason: "cleanup budget elapsed".into(),
     };
 
-    // Pre-spawn capture error keeps `setup_failed` with no extra detail.
     let pre_spawn = setup_capture_error("web", std::io::Error::from_raw_os_error(libc::ENOENT));
     assert_eq!(pre_spawn.code, "setup_failed");
     assert!(pre_spawn.details.is_empty(), "{:?}", pre_spawn.details);
 
-    // Post-spawn WaitError keeps `setup_failed` and preserves unconfirmed cleanup + reap_error on details[0].
     let post_spawn = setup_capture_error(
         "web",
         std::io::Error::other(crate::process::WaitError {
@@ -555,7 +517,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(post_spawn.details[0]["signal"], json!(15));
     assert_eq!(post_spawn.details[0]["reap_error"], json!("waitpid failed (EINVAL)"));
 
-    // Post-spawn WaitError with confirmed cleanup omits `cleanup`.
     let confirmed_wait = setup_capture_error(
         "web",
         std::io::Error::other(crate::process::WaitError {
@@ -570,7 +531,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(confirmed_wait.details[0].get("cleanup"), None);
     assert_eq!(confirmed_wait.details[0]["exit_code"], json!(0));
 
-    // Forwarded signal keeps `cancelled`, leaves details[0] intact, and puts evidence on details[1].
     let sig_err = setup_outcome(
         "web",
         "sleep 30",
@@ -587,8 +547,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(sig_err.details[1]["cleanup"]["status"], "unverifiable");
     assert_eq!(sig_err.details[1]["reap_error"], json!("reap err"));
 
-    // Explicit cancellation / deadline keeps `timed_out` and preserves evidence on details[0],
-    // including when cancellation raced a zero exit during retirement.
     let cancelled_deadline = setup_outcome(
         "web",
         "sleep 30",
@@ -617,7 +575,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(raced_cancel.code, "timed_out");
     assert_eq!(raced_cancel.details[0]["cleanup"]["status"], "unverifiable");
 
-    // Confirmed deadline keeps empty details (unchanged).
     let confirmed_deadline = setup_outcome(
         "web",
         "sleep 30",
@@ -631,7 +588,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(confirmed_deadline.code, "timed_out");
     assert!(confirmed_deadline.details.is_empty(), "{:?}", confirmed_deadline.details);
 
-    // Non-cancelled `setup_failed` reports unchanged fields when confirmed, and adds evidence when unconfirmed.
     let plain_fail = setup_outcome(
         "web",
         "exit 2",
@@ -662,7 +618,6 @@ fn setup_error_paths_preserve_unconfirmed_cleanup_and_reap_evidence() {
     assert_eq!(unconfirmed_fail.details[0]["cleanup"]["status"], "unverifiable");
     assert_eq!(unconfirmed_fail.details[0]["reap_error"], json!("wait failed"));
 
-    // Normal exit 0 continues cleanly.
     assert!(
         setup_outcome(
             "web",

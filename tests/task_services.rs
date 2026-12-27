@@ -141,7 +141,6 @@ impl Fixture {
         let mut listeners = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(60);
         while listeners.len() < ports.len() {
-            // `up` failing (a port conflict, say) fails the test at once, with its error.
             if up.try_wait().unwrap().is_some_and(|status| !status.success()) {
                 let out = up.wait_with_output().unwrap();
                 panic!("stack up failed: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -182,7 +181,6 @@ impl Fixture {
         for (route, result) in [("cli", &cli), ("mcp", &mcp)] {
             assert_eq!(result["data"]["exit_code"], 0, "{route} {task}: {result}");
             let theirs = printed(result["data"]["stdout"].as_str().unwrap());
-            // A session id is the same; nothing else differs between routes.
             assert_eq!(theirs, seen, "{route} {task}");
         }
         (seen, vec![cli, mcp])
@@ -250,14 +248,11 @@ fn task_fixtures_reserve_unbound_ports_and_report_unrelated_listeners() {
     let first = Fixture::new(&bundle(), "");
     let db = first.port("db");
     let second = Fixture::checkout(&bundle(), "", Vec::new(), Default::default());
-    // Seed the second private registry with the same choice. The project itself
-    // has no pin, so setup can move it before publishing any endpoints.
     let request = stack::ports::Request { service: "db".into(), fixed: Some(db) };
     stack::ports::assign(&second.state(), &second.app(), &[request], false).unwrap();
     second.compile(&second.app());
     assert_ne!(second.port("db"), db);
 
-    // A real listener with no launch record still gets its own diagnostic.
     let _listener = TcpListener::bind(("127.0.0.1", db)).unwrap();
     let run = first.ok(&["run", "none"]);
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -273,8 +268,6 @@ fn task_fixtures_reserve_unbound_ports_and_report_unrelated_listeners() {
 fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
     let (fixture, api, db) = endpoints_fixture("");
 
-    // Nothing started. A task that requires nothing runs, every endpoint withheld; on the
-    // terminal it is told which, as `stack exec` tells it.
     let (seen, results) = fixture.run_everywhere("none", &[]);
     assert_eq!(seen["API_URL"], poisoned(&api));
     assert_eq!(seen["DB_URL"], poisoned(&db));
@@ -285,14 +278,12 @@ fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
     }
     let stderr = String::from_utf8_lossy(&fixture.command(&["run", "none"]).output().unwrap().stderr).into_owned();
     assert!(stderr.contains("stack: not verified: db, api ("), "{stderr}");
-    // The others are refused, each naming only what it requires.
     for (task, required) in [("every", vec!["db", "api"]), ("api", vec!["api"]), ("db", vec!["db"])] {
         for error in fixture.refused_everywhere(task) {
             assert_eq!(services_of(&error), required, "{task}: {error}");
         }
     }
 
-    // Both verified, then `db` is not: `api` is required alone, without its `depends_on`.
     let mut listeners = fixture.up(&["db", "api"]);
     let session: Value = serde_json::from_slice(&fs::read(fixture.app().join(".stack/session.json")).unwrap()).unwrap();
     let session = session["id"].as_str().unwrap().to_string();
@@ -307,7 +298,6 @@ fn a_task_runs_once_the_services_it_requires_verify_and_withholds_the_rest() {
     for result in &results {
         assert_eq!(result["data"]["unverified"], json!(["db"]), "{result}");
     }
-    // A verified service the task does not require keeps its endpoint.
     let (seen, _) = fixture.run_everywhere("none", &[]);
     assert_eq!((seen["API_URL"].as_str(), seen["DB_URL"].as_str()), (api.as_str(), poisoned(&db).as_str()));
     for task in ["every", "db"] {
@@ -334,7 +324,6 @@ fn a_task_refused_for_a_required_service_installs_no_pin_and_no_ref_tool() {
         assert_eq!(sandbox.served(), 0, "{task}: nothing is downloaded");
         assert!(sandbox.entries("jq", "1.7.1").is_empty() && sandbox.entries("demo", "1.0.0").is_empty(), "{task}: nothing is installed");
     }
-    // A task that requires nothing installs both before it runs.
     let out = fixture.command(&["--json", "run", "none"]).output().unwrap();
     assert_eq!(json_result(&out)["data"]["exit_code"], 0, "{}", json_result(&out));
     assert_eq!(sandbox.served(), 2);
@@ -456,7 +445,6 @@ fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() 
     fixture.ok(&["install"]);
 
     let caller = [("DATABASE_URL", "postgresql://u@127.0.0.1:5432/db")];
-    // The variable is the one Stack renders for the service, poisoned on the service's port.
     let port = json_result(&fixture.ok(&["inspect", "--json"]))["data"]["ports"]["db"].as_u64().unwrap();
     let database_url = format!("postgresql://postgres@{UNVERIFIED}:{port}/");
     let cli = json_result(&fixture.command(&["--json", "run", "t"]).envs(caller).output().unwrap());
@@ -468,7 +456,6 @@ fn a_secret_grant_never_replaces_a_withheld_endpoint_of_an_unrequired_service() 
         let stdout = data["stdout"].as_str().unwrap();
         assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n"), "{route}: {stdout}");
         assert!(stdout.contains(&format!("\nPGHOST={UNVERIFIED}\n")), "{route}: {stdout}");
-        // `env | sort` may print it first.
         assert!(format!("\n{stdout}").contains(&format!("\nDATABASE_URL={database_url}")), "{route}: {stdout}");
         assert!(stdout.contains("\nSTACK_UNVERIFIED=db\n"), "{route}: {stdout}");
         let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
@@ -495,7 +482,6 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
     let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
     let bus = inspect["data"]["ports"]["bus"].as_u64().unwrap();
     let monitor = inspect["data"]["secondary_ports"]["bus.monitor"].as_u64().unwrap_or_else(|| panic!("{inspect}"));
-    // A project override to a port that is not the service's.
     fixture.set_env(&[("API_V2_URL", "http://127.0.0.1:29999/".to_string())]);
     let cli = json_result(&fixture.command(&["--json", "run", "t"]).output().unwrap());
     let mcp = fixture.mcp(&[("stack_run", json!({ "task": "t" }))], &[]).remove(0);
@@ -514,8 +500,6 @@ fn an_unverified_service_keeps_no_endpoint_named_after_it_or_on_any_port_it_owns
 /// prefix (for example, 2416 and 24167). Both URLs are rendered by Stack.
 #[test]
 fn a_port_is_matched_only_as_a_whole_number() {
-    // A pinned port cannot be reassigned at compile time. Reserve a free pair
-    // before writing either pin, then keep the same guards through startup.
     let (db_port, api_port, ports, _pair) = (2416..3000)
         .find_map(|db| {
             let api = db * 10 + 7;
@@ -523,9 +507,6 @@ fn a_port_is_matched_only_as_a_whole_number() {
             if ports.hold([db, api]).is_err() {
                 return None;
             }
-            // Different Cargo output directories have separate fixture locks.
-            // The API number identifies the pair. Hold it on UDP through teardown
-            // so another copy of this test skips the pair without blocking TCP.
             let pair = UdpSocket::bind(("127.0.0.1", api)).ok()?;
             let _db = TcpListener::bind(("127.0.0.1", db)).ok()?;
             let _api = TcpListener::bind(("127.0.0.1", api)).ok()?;

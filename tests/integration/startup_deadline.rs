@@ -122,7 +122,6 @@ fn a_timeout_too_long_to_track_is_refused_before_any_work() {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(result["structuredContent"]["error"]["code"], "usage", "{result}");
     }
-    // No collection, lock, session or provider call happened.
     assert_eq!(project.written(), Vec::<PathBuf>::new());
 }
 

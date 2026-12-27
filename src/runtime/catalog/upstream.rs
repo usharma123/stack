@@ -6,8 +6,6 @@ use super::{python_releases, Arch, Digest, Download, Os, Plan, Planned, Platform
 use crate::runtime::lock::{Format, Role};
 use crate::runtime::resolve::{Error, Session};
 
-// ---- python ----
-
 const PBS: &str = "https://github.com/astral-sh/python-build-standalone/releases/download";
 pub(crate) const PBS_LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
 
@@ -22,7 +20,6 @@ pub(super) fn python_release(spec: &Spec, s: &mut Session) -> Result<Release, Er
             return Ok(release(v, tag));
         }
     }
-    // Newer than the map, or a prefix: the latest release may carry a newer patch.
     let latest = s.json(PBS_LATEST)?;
     let tag = latest
         .get("tag")
@@ -74,8 +71,6 @@ pub(super) fn python_plan(release: &Release, p: Platform) -> Result<Planned, Err
     Ok(Planned::Plan(Plan::new(&["bin"], vec![Download::archive(url, Format::TarGz, 1, digest)])))
 }
 
-// ---- node ----
-
 pub(crate) const NODE_INDEX: &str = "https://nodejs.org/dist/index.json";
 
 pub(super) fn node_release(spec: &Spec, s: &mut Session) -> Result<Release, Error> {
@@ -113,8 +108,6 @@ pub(super) fn node_plan(release: &Release, p: Platform) -> Result<Planned, Error
     let url = format!("https://nodejs.org/dist/v{v}/{name}");
     Ok(Planned::Plan(Plan::new(&["bin"], vec![Download::archive(url, Format::TarGz, 1, digest)])))
 }
-
-// ---- go ----
 
 pub(crate) const GO_INDEX: &str = "https://go.dev/dl/?mode=json&include=all";
 
@@ -171,8 +164,6 @@ pub(super) fn go_plan(release: &Release, p: Platform) -> Result<Planned, Error> 
     let url = format!("https://dl.google.com/go/{name}");
     Ok(Planned::Plan(Plan::new(&["bin"], vec![Download::archive(url, Format::TarGz, 1, digest)]).env("GOROOT", "{entry}")))
 }
-
-// ---- rust ----
 
 const RUST_DIST: &str = "https://static.rust-lang.org/dist";
 /// What a merged Rust toolchain keeps of each component (after strip 2): all
@@ -233,7 +224,6 @@ pub(super) fn rust_plan(release: &Release, p: Platform) -> Result<Planned, Error
     for component in RUST_COMPONENTS {
         let target = manifest.get("pkg").and_then(|p| p.get(component)).and_then(|c| c.get("target")).and_then(|t| t.get(triple));
         let Some(target) = target.filter(|t| t.get("available").and_then(|a| a.as_bool()) == Some(true)) else {
-            // The two developer tools are optional on older releases and niche targets.
             if component.ends_with("-preview") {
                 continue;
             }
@@ -259,8 +249,6 @@ pub(super) fn rust_plan(release: &Release, p: Platform) -> Result<Planned, Error
     }
     Ok(Planned::Plan(Plan::new(&["bin"], downloads).env("CARGO_HOME", "{state}")))
 }
-
-// ---- cockroach ----
 
 pub(crate) const COCKROACH_INDEX: &str = "https://raw.githubusercontent.com/cockroachdb/docs/main/src/current/_data/releases.yml";
 

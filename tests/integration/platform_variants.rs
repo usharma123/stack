@@ -17,7 +17,6 @@ fn native_removing_the_listed_platform_drops_its_variant_and_nothing_else() {
     std::fs::write(root.join("stack.toml"), project("bun = \"1.3.0\"", "\"linux-x64\", \"macos-x64\"")).unwrap();
     let locked = sb.lock_covering(&["linux-x64", "linux-x64-baseline", "macos-x64", "macos-x64-baseline"], &[]);
     std::fs::write(root.join("stack.lock"), &locked).unwrap();
-    // The lock covers both platforms and their baseline builds: nothing to change.
     sb.ok_at(&root, &["compile", "--json"]);
     assert_eq!(std::fs::read_to_string(root.join("stack.lock")).unwrap(), locked);
 

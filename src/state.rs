@@ -35,7 +35,6 @@ pub fn now() -> u64 {
 pub fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -107,8 +106,6 @@ impl LockMode {
                 Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
                     return Err(io_error(path.display(), e))
                 }
-                // A burst of checkouts serializes several short registry edits.
-                // Avoid exponential waits while those edits are handing off.
                 Err(_) if since.elapsed() < std::time::Duration::from_millis(20) => {
                     std::thread::sleep(crate::process::bounded(std::time::Duration::from_micros(350)));
                 }
@@ -136,7 +133,6 @@ impl FileLock {
     }
 
     pub(crate) fn with_mode(path: &Path, mode: LockMode) -> Result<Self> {
-        // Keep the inode: unlinking a lock file lets other processes lock a different inode.
         let file = open_lock(path)?;
         mode.acquire(&file, path).map_err(project_busy)?;
         Ok(Self { _file: file, _gate: None })
@@ -318,8 +314,6 @@ pub(crate) fn update_registry<T, R>(
 where
     T: DeserializeOwned + Default + Serialize,
 {
-    // One retry lets a batch of readers follow a write without queuing them
-    // all for the exclusive lock. Under repeated changes, take the lock.
     for _ in 0..2 {
         #[cfg(not(unix))]
         let _reader = SharedLock::shared(lock)?;
@@ -383,7 +377,6 @@ fn sync_file(file: &File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: a valid open descriptor.
         if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -398,7 +391,6 @@ fn sync_file(file: &File) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn pid_alive(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // Zombies still have a /proc entry; treat them as gone.
         Ok(stat) => !stat
             .rsplit_once(')')
             .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
@@ -409,11 +401,9 @@ pub fn pid_alive(pid: u32) -> bool {
 /// Same answer as `kill -0 <pid>`: the process exists and may be signalled by us.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub fn pid_alive(pid: u32) -> bool {
-    // 0 and values that wrap negative would address process groups, not one process.
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
-    // SAFETY: signal 0 performs only the existence and permission checks; nothing is delivered.
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
@@ -459,8 +449,6 @@ mod tests {
             }).unwrap();
         };
 
-        // First create the missing file, then replace it. Both an error and
-        // a successful assignment can become stale while the reader plans.
         for initial in [0, 1] {
             let read = update_registry(&file, &lock, |value: &mut u32| {
                 if *value == initial {
@@ -564,7 +552,6 @@ mod tests {
         assert!(SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().is_none(), "one holder still shares it");
         drop(second);
         let alone = SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().expect("nobody holds it");
-        // A sharer waits for the exclusive holder, and gets it once that one is done.
         let (sent, got) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn({
             let path = path.clone();
@@ -578,7 +565,6 @@ mod tests {
         drop(alone);
         got.recv_timeout(std::time::Duration::from_secs(5)).expect("shared once released");
         let _shared = waiter.join().unwrap();
-        // Under a deadline, a sharer gives up when it passes.
         let _alone = {
             drop(_shared);
             SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().unwrap()
@@ -594,7 +580,6 @@ mod tests {
         let path = dir.path().join("pf/stack-supervisor.lock");
         let alone = SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().unwrap();
         assert!(alone.intact());
-        // A sharer waits for it; meanwhile the file is replaced (its directory recreated, say).
         let (sent, got) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn({
             let path = path.clone();
@@ -610,13 +595,10 @@ mod tests {
         fs::create_dir(dir.path().join("pf")).unwrap();
         File::create(&path).unwrap();
         assert!(!alone.intact(), "its holder sees the file it locked is gone");
-        // The waiter is let in only by the holder of the file it opened: the new file is free,
-        // yet it keeps waiting for the old one rather than slipping past.
         assert!(got.recv_timeout(std::time::Duration::from_millis(300)).is_err());
         drop(alone);
         got.recv_timeout(std::time::Duration::from_secs(5)).expect("shared once released");
         let shared = waiter.join().unwrap();
-        // What it holds is the file now at the path, which shuts out anyone opening it next.
         assert!(shared.intact());
         assert!(SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().is_none());
     }

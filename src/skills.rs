@@ -107,10 +107,6 @@ pub(crate) fn discover_native(
     versions: &[VersionReport],
 ) -> Discovery {
     let mut found = Discovery::default();
-    // One row per store entry: a tool and a service of its preset naming one entry (the same
-    // request) are one, credited to the project when any of them is. Distinct entries of one
-    // release (other artifacts, say) are listed apart. A release whose entry cannot be named
-    // here is one row per release.
     #[derive(PartialEq)]
     enum Key {
         Entry(crate::runtime::store::Request),
@@ -188,7 +184,6 @@ pub(crate) fn discover_native(
                     break 'entry;
                 }
             };
-            // Canonical, so link targets are the same however the data directory is spelled.
             let entry_dir = match entry.dir.canonicalize() {
                 Ok(dir) => dir,
                 Err(e) => {
@@ -235,7 +230,6 @@ type EntrySkill = (String, PathBuf, std::result::Result<PathBuf, String>);
 /// cannot be read or is not inside the entry.
 fn entry_skills(entry_dir: &Path, rel: &str) -> std::result::Result<Vec<EntrySkill>, String> {
     let root = entry_dir.join(rel).canonicalize().map_err(|e| format!("the skills directory {rel:?} of the store entry cannot be read: {e}"))?;
-    // Strictly below the entry: the entry itself would make its every directory a skill.
     if !root.starts_with(entry_dir) || root == entry_dir || !root.is_dir() {
         return Err(format!("the skills directory {rel:?} is not a directory inside the store entry"));
     }
@@ -293,8 +287,6 @@ fn contained(install: &Path, name: &str, directory: &Path) -> std::result::Resul
     Ok(entry)
 }
 
-// ---- retrieval -----------------------------------------------------------------------------
-
 /// The text of one skill, as `stack_skill` returns it.
 #[derive(Debug, Serialize)]
 pub struct SkillText {
@@ -348,7 +340,6 @@ pub fn read(discovery: &Discovery, tool: &str, name: Option<&str>) -> Result<Ski
         StackError::new("skill_unreadable", format!("cannot read skill {name:?} of {tool}@{version}: {why}"))
             .with_detail(json!({ "tool": tool, "name": name, "version": version }))
     };
-    // Checked again now, against links that changed since discovery.
     let entry = contained(install, name, directory).map_err(unreadable)?;
     let mut file = open_nofollow(&entry).map_err(|e| unreadable(e.to_string()))?;
     let meta = file.metadata().map_err(|e| unreadable(e.to_string()))?;
@@ -410,8 +401,6 @@ fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     }
     options.open(path)
 }
-
-// ---- sync ----------------------------------------------------------------------------------
 
 /// `[skills] dir` as written: relative, inside the project, and not stack's own or git's
 /// directory. Links in the existing path are checked when syncing.
@@ -506,7 +495,6 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
         let message = w.strip_prefix("skills_unavailable: ").unwrap_or(w);
         report.warn("skills_unavailable", message);
     }
-    // Wanted links: one per available skill name that exactly one pinned release declares.
     let mut wanted: BTreeMap<String, Vec<&Skill>> = BTreeMap::new();
     for s in discovery.skills.iter().filter(|s| s.status == Status::Available && !s.provider()) {
         if let Some(name) = s.name.as_deref().filter(|n| valid_name(n)) {
@@ -528,7 +516,6 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
         }
     }
     let path = root.join(dir);
-    // A directory that does not exist yet holds nothing of stack's; create it only to link.
     let exists = std::fs::symlink_metadata(&path).is_ok();
     if !exists && targets.is_empty() {
         return report;
@@ -544,15 +531,8 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
             return report;
         }
     };
-    // Whether the link at `name`, currently pointing at `current`, is stack's: it points where
-    // stack recorded, or where an interrupted relink was taking it.
     let ours = |name: &str, current: Option<&PathBuf>| current.is_some() && (current == registry.links.get(name) || current == registry.pending.get(name));
-    // Recorded before anything is linked, so an interrupted sync never leaves a link it made
-    // unowned. A record whose link does not appear is dropped on the next sync. Each relink's
-    // new target is recorded as pending for the same reason.
     let mut planned = registry.links.clone();
-    // A link an interrupted relink left at its pending target is recorded as owned there
-    // before that pending record is replaced, so this sync can be interrupted too.
     for (name, target) in &registry.pending {
         if std::fs::read_link(path.join(name)).ok().as_ref() == Some(target) {
             planned.insert(name.clone(), target.clone());
@@ -635,14 +615,9 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
             }
         }
     }
-    // Stack's links that no wanted skill names any more. Unless discovery settled every pinned
-    // release, such a link may name a skill that is still there: it stays, and stays stack's.
-    // Which release a link came from is not recorded, so one unsettled release defers every
-    // removal until a sync that settles them all. A name two releases declare is settled.
     let unsettled = discovery.unsettled.join(", ");
     for name in registry.links.keys().filter(|n| !targets.contains_key(*n)) {
         let link = path.join(name);
-        // What the link points at when that is stack's (recorded, or an interrupted relink's).
         let current = std::fs::read_link(&link).ok().filter(|c| ours(name, Some(c)));
         let recorded = current.as_ref().unwrap_or(&registry.links[name]);
         match std::fs::symlink_metadata(&link) {
@@ -743,9 +718,6 @@ pub(crate) fn real_dir(root: &Path, dir: &Path, create: bool) -> std::result::Re
             return Err(("invalid_path", format!("{} is not a directory", at.display())));
         }
     }
-    // No component is a link, so the path cannot resolve outside the project. Where the file
-    // system ignores case, the stored spelling (`.config` for `.Config`) may differ from the one
-    // written: the directory is the same.
     match (at.canonicalize(), root.canonicalize()) {
         (Ok(real), Ok(real_root)) if real.starts_with(&real_root) => Ok(true),
         _ => Err(("invalid_path", format!("{} does not resolve inside the project", at.display()))),
@@ -827,7 +799,6 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 /// Point stack's link at `target`: a new link beside it, renamed over it once it is confirmed
 /// still to be the link stack recorded. A rename cannot replace a directory with a link.
 fn replace_link(dir: &Path, link: &Path, recorded: &Path, target: &Path) -> std::result::Result<(), String> {
-    // A fresh name: creating the link fails rather than replacing anything already there.
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let temp = dir.join(format!(".stack-skills-{}-{nanos}.tmp", std::process::id()));
     symlink(target, &temp).map_err(|e| e.to_string())?;
@@ -870,7 +841,6 @@ mod tests {
         assert_eq!(read(&d, "fnox", Some("big")).unwrap_err().code, "skill_too_large");
         std::fs::write(&entry, vec![b'a'; 64 * 1024]).unwrap();
         assert_eq!(read(&d, "fnox", Some("big")).unwrap().bytes, 64 * 1024);
-        // Swapped for a link after discovery: refused, never followed.
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret"), "s").unwrap();
         std::fs::remove_file(&entry).unwrap();
@@ -898,11 +868,9 @@ mod tests {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         assert_eq!(real_dir(&root, Path::new(".config/tool"), false), Ok(true));
-        // stack's own directory is a real one inside the project: only skills stay out of it.
         assert_eq!(real_dir(&root, Path::new(".stack"), false), Ok(true));
         assert!(reserved(&root, Path::new(".stack/skills")) && reserved(&root, Path::new(".git")));
         assert!(!reserved(&root, Path::new(".config/tool")) && !reserved(&root, Path::new("a/.stack")));
-        // Only where the file system ignores case do these name the directories above.
         if !root.join(".CONFIG").exists() {
             assert!(!reserved(&root, Path::new(".Stack/skills")));
             return;
@@ -912,7 +880,6 @@ mod tests {
             assert!(reserved(&root, Path::new(alias)), "{alias}");
             assert_eq!(prepare_dir(&root, Path::new(alias)).unwrap_err().0, "invalid_path", "{alias}");
         }
-        // Before `.stack` exists, its alias is refused as well, and not left behind.
         let fresh = tempfile::tempdir().unwrap();
         let fresh = fresh.path().canonicalize().unwrap();
         assert_eq!(prepare_dir(&fresh, Path::new(".Stack/skills")).unwrap_err().0, "invalid_path");
@@ -1017,7 +984,6 @@ mod tests {
             available("t", "c", &p.store.join("c"), "project"),
         ]);
         sync(&p.root, dir, &all);
-        // The user replaces a with a real directory, points b elsewhere, and links d themselves.
         std::fs::remove_file(skills.join("a")).unwrap();
         std::fs::create_dir(skills.join("a")).unwrap();
         std::fs::write(skills.join("a/mine"), "keep").unwrap();
@@ -1031,7 +997,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(skills.join("a/mine")).unwrap(), "keep");
         assert_eq!(std::fs::read_link(skills.join("b")).unwrap(), p.store.join("c"));
         assert_eq!(std::fs::read_link(skills.join("d")).unwrap(), PathBuf::from("/somewhere/else"));
-        // What the user took over is no longer stack's: a later prune leaves it alone.
         assert_eq!(registry(&p, "skills").keys().collect::<Vec<_>>(), ["c"]);
         let r = sync(&p.root, dir, &discovery(vec![]));
         assert_eq!(names(&r.pruned), ["c"]);
@@ -1046,7 +1011,6 @@ mod tests {
         let link = p.root.join("skills/a");
         let one = |target: &str| discovery(vec![available("t", "a", &p.store.join(target), "project")]);
         sync(&p.root, dir, &one("a"));
-        // A pin change relinks a to b, and the sync stops right after the rename.
         STOP_AFTER_RELINK.with(|s| s.set(true));
         let r = sync(&p.root, dir, &one("b"));
         STOP_AFTER_RELINK.with(|s| s.set(false));
@@ -1054,18 +1018,15 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("b"));
         let left = read_registry(&p.root.join(dir)).unwrap();
         assert_eq!((left.links.get("a"), left.pending.get("a")), (Some(&p.store.join("a")), Some(&p.store.join("b"))), "the new target was recorded first");
-        // The next sync finds the link at its pending target: still stack's, and recorded.
         let r = sync(&p.root, dir, &one("b"));
         assert_eq!(r.unchanged, ["a"], "{r:?}");
         assert!(r.kept.is_empty(), "{r:?}");
         let now = read_registry(&p.root.join(dir)).unwrap();
         assert_eq!((now.links.get("a"), now.pending.is_empty()), (Some(&p.store.join("b")), true));
-        // So a later pin change follows it rather than leaving it dangling.
         let r = sync(&p.root, dir, &one("c"));
         assert_eq!(names(&r.linked), ["a"], "{r:?}");
         assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("c"));
 
-        // Interrupted again, then the skill goes away with everything settled: pruned, not kept.
         STOP_AFTER_RELINK.with(|s| s.set(true));
         sync(&p.root, dir, &one("a"));
         STOP_AFTER_RELINK.with(|s| s.set(false));
@@ -1085,14 +1046,12 @@ mod tests {
         STOP_AFTER_RELINK.with(|s| s.set(true));
         sync(&p.root, dir, &one("b"));
         STOP_AFTER_RELINK.with(|s| s.set(false));
-        // The recovering sync stops right after it records its plan.
         STOP_AFTER_RECORD.with(|s| s.set(true));
         sync(&p.root, dir, &one("b"));
         STOP_AFTER_RECORD.with(|s| s.set(false));
         assert_eq!(std::fs::read_link(&link).unwrap(), p.store.join("b"));
         let left = read_registry(&p.root.join(dir)).unwrap();
         assert_eq!(left.links.get("a"), Some(&p.store.join("b")), "the link's own target stays recorded: {:?}", left.pending);
-        // Still stack's: it is pruned when the skill goes away.
         let r = sync(&p.root, dir, &discovery(vec![]));
         assert_eq!(names(&r.pruned), ["a"], "{r:?}");
         assert!(std::fs::symlink_metadata(&link).is_err());
@@ -1131,7 +1090,6 @@ mod tests {
         assert_eq!(r.warnings[0]["code"], "invalid_path", "{r:?}");
         assert!(r.linked.is_empty());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
-        // A link as the directory itself, even one into the project, is refused too.
         std::fs::remove_file(p.root.join(".claude")).unwrap();
         std::fs::create_dir(p.root.join("real")).unwrap();
         std::os::unix::fs::symlink(p.root.join("real"), p.root.join("skills")).unwrap();
@@ -1181,7 +1139,6 @@ mod tests {
         let b = available("t", "b", &p.store.join("b"), "project");
         sync(&p.root, dir, &discovery(vec![a.clone(), b.clone()]));
         let record = std::fs::read(skills.join(REGISTRY)).unwrap();
-        // The provider did not answer: nothing is wanted, and nothing is known to be gone.
         let mut failed = discovery(vec![]);
         failed.warnings.push("skills_unavailable: stack.lock pins no release for 1 tool(s) yet".into());
         failed.unsettled.push("t@1.0.0".into());
@@ -1195,8 +1152,6 @@ mod tests {
             assert_eq!(std::fs::read_link(skills.join("b")).unwrap(), p.store.join("b"));
             assert_eq!(std::fs::read(skills.join(REGISTRY)).unwrap(), record, "the record changed");
         }
-        // Partly answered: what is available is still linked, and a name two releases declare
-        // is settled and removed; the rest waits.
         let mut partial = discovery(vec![available("u", "c", &p.store.join("c"), "project"), available("u", "b", &p.store.join("c"), "project"), b.clone()]);
         partial.unsettled.push("t@1.0.0".into());
         let r = sync(&p.root, dir, &partial);
@@ -1205,13 +1160,11 @@ mod tests {
         assert_eq!(names(&r.pruned), ["b"]);
         assert_eq!(names(&r.preserved), ["a"]);
         assert_eq!(registry(&p, "skills").keys().collect::<Vec<_>>(), ["a", "c"]);
-        // A user's change is still theirs, settled or not.
         std::fs::remove_file(skills.join("a")).unwrap();
         std::fs::create_dir(skills.join("a")).unwrap();
         let r = sync(&p.root, dir, &failed);
         assert_eq!(names(&r.kept), ["a"]);
         assert!(skills.join("a").is_dir());
-        // Settled again: stack's stale link goes.
         let r = sync(&p.root, dir, &discovery(vec![]));
         assert_eq!(names(&r.pruned), ["c"]);
         assert!(r.preserved.is_empty());
@@ -1331,12 +1284,9 @@ skills_dir = "skills"
             [("go", Some("1.25.1"), Status::Unavailable), ("jq", Some("1.8.1"), Status::NotInstalled), ("sh", None, Status::NoSkill), ("uv", None, Status::Unavailable)],
             "{d:?}"
         );
-        // One release named by a tool and a service is one row, the project's (or a bundle's)
-        // when any entry is.
         assert_eq!((d.skills[1].services.clone(), d.skills[1].origin.as_str()), (vec!["cache".to_string()], "bundle:base"));
         assert_eq!(d.skills[0].reason.as_deref(), Some("stack.lock has no build of this release for this machine"));
         assert_eq!(d.skills[2].reason.as_deref(), Some("`system` names no release, so no skill can be matched to one"));
-        // A local pin is settled; everything else is not, so sync prunes nothing.
         assert_eq!(d.unsettled, ["go@1.25.1", "jq@1.8.1", "uv"]);
         assert_eq!(d.warnings.len(), 2, "{:?}", d.warnings);
         assert!(d.warnings[0].starts_with("skills_unavailable: stack.lock pins no release for 1 tool(s) yet"), "{:?}", d.warnings);
@@ -1344,11 +1294,9 @@ skills_dir = "skills"
         assert!(d.provider_skills.is_empty());
         assert!(!dir.path().join("store").exists(), "discovery writes nothing");
 
-        // No lock: nothing is pinned yet.
         let d = discover_native(&store, None, &mac, &versions[1..2]);
         assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq".to_string()]));
 
-        // A Linux machine whose C library cannot be told names no build.
         let unknown = crate::runtime::platform::Host { os: "linux".into(), arch: "x64".into(), libc: Some(crate::runtime::platform::Libc::Undetected), avx2: true };
         let d = discover_native(&store, Some(&lock), &unknown, &versions[1..2]);
         assert_eq!((d.skills[0].status, d.unsettled.clone()), (Status::Unavailable, vec!["jq@1.8.1".to_string()]));
@@ -1359,7 +1307,6 @@ skills_dir = "skills"
     fn distinct_store_entries_of_one_release_are_listed_apart() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::runtime::store::Store::open(dir.path().join("store"));
-        // The cache service runs jq 1.8.1 from another artifact than the jq tool's: two entries.
         let service_at = NATIVE_LOCK.rfind("sha256 = ").unwrap();
         let text = format!("{}sha256 = \"{}\"{}", &NATIVE_LOCK[..service_at], "1".repeat(64), &NATIVE_LOCK[service_at + "sha256 = ".len() + 66..]);
         assert_ne!(text, NATIVE_LOCK);
@@ -1374,7 +1321,6 @@ skills_dir = "skills"
             "{d:?}"
         );
         assert_eq!(d.unsettled, ["jq@1.8.1", "jq@1.8.1"], "each entry's own status is kept");
-        // The same entry named by both is still one row.
         let lock = crate::runtime::lock::parse(NATIVE_LOCK).unwrap();
         assert_eq!(discover_native(&store, Some(&lock), &mac, &versions).skills.len(), 1);
     }
@@ -1415,16 +1361,12 @@ skills_dir = "skills"
         skill("b");
         skill("a");
         skill("Bad");
-        // Not skills: a plain file, and a directory with a valid name and no SKILL.md.
         std::fs::write(skills.join("README.md"), "readme").unwrap();
         std::fs::create_dir(skills.join("notes")).unwrap();
-        // Looked at, and refused: an invalid name with no SKILL.md, a link leading out of the
-        // entry, and a SKILL.md that links out of its directory.
         std::fs::create_dir(skills.join("__cache")).unwrap();
         symlink(&outside, skills.join("escape")).unwrap();
         std::fs::create_dir(skills.join("leaky")).unwrap();
         symlink(outside.join(ENTRYPOINT), skills.join("leaky").join(ENTRYPOINT)).unwrap();
-        // A link to a skill inside the entry is a skill.
         symlink(skills.join("a"), skills.join("alias")).unwrap();
 
         let rows = entry_skills(&entry, "skills").unwrap();
@@ -1439,13 +1381,11 @@ skills_dir = "skills"
         assert!(why("escape").contains("not inside"), "{}", why("escape"));
         assert!(why("leaky").contains("links outside"), "{}", why("leaky"));
 
-        // A skills directory that is missing, a file, or leads out of the entry is unreadable.
         std::fs::write(entry.join("file"), "x").unwrap();
         symlink(&outside, entry.join("out")).unwrap();
         for rel in ["missing", "file", "out"] {
             assert!(entry_skills(&entry, rel).is_err(), "{rel}");
         }
-        // An empty one has no skill.
         std::fs::create_dir(entry.join("empty")).unwrap();
         assert!(entry_skills(&entry, "empty").unwrap().is_empty());
     }

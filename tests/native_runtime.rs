@@ -193,8 +193,6 @@ impl Fixture {
             .env("NATIVE_SENTINEL_LOG", work.join("sentinel.log"))
             .env("NATIVE_WORK", &work)
             .env("REVIEW_FIXTURE", &work)
-            // A variable of the caller's named like the retired provider's: Stack's own runtime
-            // neither strips nor reads it.
             .env(caller_mark(), "kept");
         command
     }
@@ -239,8 +237,6 @@ impl Fixture {
     }
 
     fn port(&self, service: &str) -> u16 {
-        // Reserve before starting the supervisor. The fake listener can
-        // only bind after the child writes its start marker.
         let data = self.ports.compile(&self.work().join("state"), || self.ok(&["--json", "compile", "--locked"])["data"].take());
         u16::try_from(data["ports"][service].as_u64().expect("port assigned")).unwrap()
     }
@@ -350,7 +346,6 @@ fn compile_and_inspect_use_the_version_4_lock_alone() {
     assert_eq!(inspected["data"]["versions"][0]["resolved"], "1.0.0", "{inspected}");
     assert_eq!(f.server.served(), 0, "compile and inspect download nothing");
 
-    // A stack of local tools only compiles a fresh version 4 lock without the network.
     fs::write(f.app().join("stack.toml"), "[tools]\nsh = \"system\"\n").unwrap();
     fs::remove_file(f.app().join("stack.lock")).unwrap();
     f.ok(&["--json", "compile"]);
@@ -429,7 +424,6 @@ fn every_locked_command_refuses_an_older_lock_with_lock_outdated_on_both_routes(
     assert_eq!(f.server.served(), 0, "nothing was downloaded");
     f.assert_untouched();
 
-    // With a session, `restart` and `logs` too, before anything is stopped or read.
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "compile"]);
     let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
@@ -468,7 +462,6 @@ fn install_downloads_once_and_leases_on_every_run() {
     let lease = f.lease_file();
     assert!(lease.is_file(), "the cold install leased its entry");
 
-    // Warm: verified, not downloaded, and leased again (the lease file touched).
     let long_ago = SystemTime::now() - Duration::from_secs(3 * 3600);
     fs::OpenOptions::new().write(true).open(&lease).unwrap().set_modified(long_ago).unwrap();
     let [warm]: [Value; 1] = f.mcp(&[("stack_install", json!({}))]).try_into().unwrap();
@@ -529,7 +522,6 @@ fn a_running_command_holds_its_lease_until_it_ends() {
         assert!(Instant::now() < deadline, "the command never started");
         thread::sleep(Duration::from_millis(10));
     }
-    // `stack gc` removes an entry only once it takes its lease exclusively.
     let file = fs::File::open(&lease).unwrap();
     assert!(file.try_lock_exclusive().is_err(), "the lease is held while the command runs");
     let gc = f.ok(&["--json", "gc"]);
@@ -542,11 +534,9 @@ fn a_running_command_holds_its_lease_until_it_ends() {
 #[test]
 fn run_uses_the_store_warm_and_cold() {
     let f = Fixture::new(TASKS);
-    // Cold: installed before it runs.
     let cold = f.ok(&["--json", "run", "hello"]);
     assert!(cold["data"]["stdout"].as_str().unwrap().contains("demo-ran hello"), "{cold}");
     assert_eq!(f.server.served(), 1);
-    // Warm, on both routes.
     let [warm]: [Value; 1] = f.mcp(&[("stack_run", json!({ "task": "hello" }))]).try_into().unwrap();
     assert!(warm["data"]["stdout"].as_str().unwrap().contains("demo-ran hello"), "{warm}");
     assert_eq!(f.server.served(), 1);
@@ -572,7 +562,6 @@ fn a_cold_task_with_its_services_up_installs_then_runs_with_their_endpoints() {
     let port = f.port("web");
     let _listeners = f.up(&["web"]);
     assert_eq!(f.server.served(), 1, "up installed the tool");
-    // A store of its own: the task starts cold.
     *f.data.borrow_mut() = f.work().join("data-cold");
     let ran = f.ok(&["--json", "run", "web"]);
     let stdout = ran["data"]["stdout"].as_str().unwrap();
@@ -589,17 +578,14 @@ fn a_session_matches_a_version_4_lock_by_its_content() {
     let listeners = f.up(&["web"]);
     let status = f.ok(&["--json", "status"]);
     assert_eq!(status["data"]["checks"][0]["ready"], true, "{status}");
-    // Who last wrote the lock is no part of the configuration.
     let lock = fs::read_to_string(f.app().join("stack.lock")).unwrap();
     fs::write(f.app().join("stack.lock"), lock.replacen("version = 4\n", "version = 4\nwritten_by = \"stack 0.0.1\"\n", 1)).unwrap();
     let status = f.ok(&["--json", "status"]);
     assert_eq!(status["data"]["checks"][0]["ready"], true, "{status}");
-    // Another artifact is another configuration.
     fs::write(f.app().join("stack.lock"), f.lock(Some(&"0".repeat(64)))).unwrap();
     let out = f.output(&["--json", "status"]);
     let status = json_of(&out);
     assert_eq!(status["data"]["stale"], true, "{status}");
-    // The test's listener stands for the service's port: closed first, as the service's own.
     drop(listeners);
     f.ok(&["--json", "down"]);
     f.assert_untouched();
@@ -621,8 +607,6 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "compile"]);
     let listeners = f.up(&["web"]);
-    // The record is what 0.1.24 to 0.1.28 wrote and read: Stack's supervisor, with the
-    // retired supervisor's field they require present and empty.
     for record in session_records(&f) {
         let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
         assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
@@ -643,7 +627,6 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     assert!(!f.app().join(".stack/session.json").exists(), "{down}");
     assert!(fs::read_dir(f.work().join("state/sessions")).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "json")));
     assert_eq!(fs::read(f.app().join("stack.lock")).unwrap(), lock, "down left the lock as it was");
-    // Without a session there is nothing to stop: the hint is only about migrating.
     let after = f.error(&["--json", "status"]);
     assert_eq!(after["code"], "lock_outdated", "{after}");
     assert!(!after["hint"].as_str().unwrap().contains("stack down"), "{after}");
@@ -674,8 +657,6 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
         (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
         (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
     ];
-    // Refused first, before the lock is read: with a version 4 lock and with the version 3
-    // lock the Stack that started it may have left.
     let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
     let [.., (_, v3)] = older_locks();
     let v3 = v3.as_str();
@@ -695,13 +676,11 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
         }
     }
     fs::write(f.app().join("stack.lock"), &current).unwrap();
-    // Once the checkout is gone, gc keeps the record it cannot confirm stopped.
     let moved = f.work().join("app-moved");
     fs::rename(f.app(), &moved).unwrap();
     let gc = f.command_at(&f.work(), &["--json", "gc"]).output().unwrap();
     assert!(records[0].exists(), "gc dropped the record: {}", String::from_utf8_lossy(&gc.stdout));
     fs::rename(&moved, f.app()).unwrap();
-    // Stopped through the records 0.2.0 wrote, so the test leaves nothing running.
     for (record, text) in records.iter().zip(&originals) {
         fs::write(record, text).unwrap();
     }
@@ -748,7 +727,6 @@ fn a_recorded_miss_is_artifact_unlocked_with_no_download() {
     let f = Fixture::new(TASKS);
     let (platform, _, _) = host();
     let lock = f.lock(None);
-    // Resolved for this machine, and the upstream had no build.
     let start = lock.find("\n[[tool.target]]").unwrap();
     fs::write(f.app().join("stack.lock"), &lock[..start + 1]).unwrap();
     assert!(fs::read_to_string(f.app().join("stack.lock")).unwrap().contains(&format!("platforms = [\"{platform}\"]")));
@@ -791,7 +769,6 @@ fn gc_reads_every_known_checkouts_lock_and_holds_back_when_one_cannot_be_read() 
     assert_eq!(mcp["data"]["store"], planned["data"]["store"]);
     assert_eq!(f.entries().len(), 1, "an entry used today is kept");
 
-    // A known checkout (it reserved ports) whose lock cannot be read: nothing is removed.
     let other = f.work().join("other");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("stack.toml"), "[services.api]\nrun = 'sleep 1'\n").unwrap();
@@ -807,8 +784,6 @@ fn gc_reads_every_known_checkouts_lock_and_holds_back_when_one_cannot_be_read() 
 #[test]
 fn native_services_reserve_their_ports_before_waiting_for_the_start_marker() {
     let f = Fixture::new(&sleeper("web"));
-    // Model a sibling nextest process that has picked a port but has yet
-    // to bind its listener. Both checkouts can see a free TCP port.
     let other = FixturePorts::default();
     let assigned = other.compile(&f.work().join("state"), || f.ok(&["--json", "compile"])["data"].take());
     let occupied = u16::try_from(assigned["ports"]["web"].as_u64().unwrap()).unwrap();
@@ -825,7 +800,6 @@ fn native_services_reserve_their_ports_before_waiting_for_the_start_marker() {
 fn a_warm_up_uses_entries_as_sealed_and_install_checks_them_in_full() {
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "install"]);
-    // The entry's file changed after it was sealed, by the user who owns the store.
     let demo = f.entries()[0].join("bin/demo");
     let mode = fs::metadata(&demo).unwrap().permissions().mode();
     fs::set_permissions(&demo, fs::Permissions::from_mode(0o755)).unwrap();
@@ -853,8 +827,6 @@ fn a_long_sleep() {
 /// and the port stay, and the entry says why; once the child is gone, `gc` reclaims them.
 #[test]
 fn gc_keeps_a_gone_checkouts_records_while_a_process_carrying_its_token_runs() {
-    // The child leaves the service's session, then becomes this test binary (a long sleep):
-    // macOS shows no environment for its own platform binaries, perl among them.
     let exe = std::env::current_exe().unwrap();
     let child_run = format!(
         r#"perl -MPOSIX -e 'setsid(); open my $f, ">", "$ENV{{NATIVE_WORK}}/child.tmp" or die; print $f $$; close $f; rename "$ENV{{NATIVE_WORK}}/child.tmp", "$ENV{{NATIVE_WORK}}/child.pid"; exec @ARGV' '{}' --exact a_long_sleep --ignored </dev/null >/dev/null 2>&1 &"#,
@@ -878,14 +850,11 @@ fn gc_keeps_a_gone_checkouts_records_while_a_process_carrying_its_token_runs() {
     struct Reap(i32);
     impl Drop for Reap {
         fn drop(&mut self) {
-            // SAFETY: a plain signal to the fixture's own child.
             unsafe { libc::kill(self.0, libc::SIGKILL) };
         }
     }
-    // SAFETY: signal 0 only checks that the process exists.
     let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
     let reap = Reap(child);
-    // Its environment is readable once it has become the test binary.
     let deadline = Instant::now() + Duration::from_secs(10);
     while stack::procinfo::environ_value(child as u32, "STACK_CHECKOUT_TOKEN").flatten().is_none() {
         assert!(Instant::now() < deadline, "the child's environment never showed the token");
@@ -898,7 +867,6 @@ fn gc_keeps_a_gone_checkouts_records_while_a_process_carrying_its_token_runs() {
     let cli = json_of(&f.command_at(&f.work(), &["--json", "gc"]).output().unwrap());
     let [mcp]: [Value; 1] = f.mcp_at(&f.work(), &[("stack_gc", json!({}))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
-        // Refused (`gc_incomplete`), the entry in its details; reclaimed, in the data.
         let entries: Vec<Value> = [&report["error"]["details"], &report["data"]["reclaimed"]].iter().filter_map(|v| v.as_array()).flatten().cloned().collect();
         let entry = entries.iter().find(|e| e["project"] == json!(root)).unwrap_or_else(|| panic!("{route}: {report}"));
         assert_eq!((report["error"]["code"].as_str(), &entry["stopped"]), (Some("gc_incomplete"), &json!(false)), "{route}: {report}");
@@ -953,20 +921,16 @@ fn gc_holds_back_for_any_lock_or_record_it_cannot_read() {
     let compiled = f.command_at(&other, &["--json", "compile"]).output().unwrap();
     assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stdout));
     let held_back = || f.ok(&["--json", "gc", "--dry-run"])["data"]["store"]["held_back"].as_str().map(String::from);
-    // What a valid lock of version 1 to 3 references is known: nothing in the store.
     fs::write(other.join("stack.lock"), "version = 2\n").unwrap();
     assert_eq!(held_back(), None);
-    // So is what no lock references.
     fs::remove_file(other.join("stack.lock")).unwrap();
     assert_eq!(held_back(), None);
-    // A lock that is not a valid version 1 to 4 lock: not known.
     for text in ["version = \"4\"\n", "version = 5\n", "[tools]\n", "version = 1\n\n[[tool]]\nname = \"x\"\nrequested = \"1\"\nresolved = \"1.0.0\"\n", "version = 2\n\n[[tool]]\nname = 1\n"] {
         fs::write(other.join("stack.lock"), text).unwrap();
         let held = held_back().unwrap_or_else(|| panic!("{text:?} was read as no references"));
         assert!(held.contains("other"), "{text:?}: {held}");
     }
     fs::remove_file(other.join("stack.lock")).unwrap();
-    // A record of which checkouts there are that cannot be read.
     let state = f.work().join("state");
     fs::create_dir_all(state.join("sessions")).unwrap();
     for record in ["sessions", "ports.json", "data.json"] {
@@ -1022,12 +986,10 @@ fn a_caller_path_with_nothing_kept_adds_no_component() {
 
 #[test]
 fn gc_dry_run_says_nothing_to_reclaim_only_when_the_store_has_nothing_either() {
-    // A service: compiling reserves its port, so Stack knows this checkout.
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "install"]);
     let quiet = f.output(&["gc", "--dry-run"]);
     assert_eq!(String::from_utf8_lossy(&quiet.stdout), "nothing to reclaim\n");
-    // The store's plan is something to say: here, that nothing would be removed and why.
     fs::write(f.app().join("stack.lock"), "version = \"4\"\n").unwrap();
     for args in [&["gc", "--dry-run"][..], &["gc"][..]] {
         let out = f.output(args);

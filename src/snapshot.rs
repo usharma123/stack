@@ -47,8 +47,6 @@ const RUN_FILES: &[&str] = &["postmaster.pid", "postmaster.opts"];
 
 const META: &str = "meta.json";
 
-// ---- project identity ---------------------------------------------------------------------
-
 /// Which checkouts share snapshots.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectId {
@@ -67,8 +65,6 @@ pub struct ProjectId {
 /// The Git common directory (shared by a repository and all its worktrees) and the project's
 /// path inside its worktree; the checkout itself outside Git.
 pub fn project_id(root: &Path) -> ProjectId {
-    // For a linked worktree root we already know both canonical paths.
-    // repository checks HEAD, the object/reference stores and Git's backlink.
     if let Some(dirs) = crate::gitdir::repository(root).filter(|d| d.git_dir != d.common_dir && d.toplevel == root) {
         return project_id_of(root, Some(&dirs));
     }
@@ -93,8 +89,6 @@ pub fn project_id(root: &Path) -> ProjectId {
     };
     match git() {
         Some((common, sub)) => ProjectId::git(common, sub),
-        // A failed or timed-out Git command must not split a repository's
-        // snapshots between its shared store and a checkout-only one.
         None => project_id_of(root, crate::gitdir::repository(root).as_ref()),
     }
 }
@@ -166,31 +160,6 @@ fn seed_lock(state: &Path, project: &ProjectId) -> Result<FileLock> {
     Ok(writer)
 }
 
-// ---- the store's generations ----------------------------------------------------------------
-//
-// A snapshot is the directory `<store>/<name>` holding `meta.json` (written last, so its presence
-// means the data beside it is complete), `manifest.json` (new saves) and `data/`. Every write
-// happens under the store lock in a staging directory of the store, then is published by renames:
-//
-// - `.tmp-<name>-<pid>-<ns>`: a snapshot being built by `save`;
-// - `.old-<name>-<pid>-<ns>`: a published generation set aside by `save --force` where the
-//   filesystem has no exchange, until the new one is in place;
-// - `.rm-<name>-<pid>-<ns>`: a snapshot `rm` took out of the listing, being deleted.
-//
-// `save --force` exchanges the new generation with the published one in one step
-// (`renameatx_np(RENAME_SWAP)`, `renameat2(RENAME_EXCHANGE)`), so the name always holds a
-// complete snapshot. Without an exchange it renames the published one aside first: a crash
-// between the two renames leaves the name empty and the old generation in `.old-*`. Readers
-// that take no lock (such as `list`) then read that old generation
-// in place, and the next operation under the exclusive lock moves it back ([`recover_store`]) before it
-// removes any staging directory. A save that is not interrupted moves the published one aside,
-// publishes the new one and removes the old one between any two reads of a reader that takes
-// no lock, so a reader that found neither looks again (see [`lookup`]) and keeps what it read
-// rather than reading a directory twice. A generation counts only when its `meta.json` parses and
-// names it: one at the name that does not is no generation, and never hides, or has removed,
-// a valid one set aside. A read or rename that fails stops the operation with what was set
-// aside left in place.
-
 /// A staging directory of the store, by its name.
 #[derive(Debug, PartialEq, Eq)]
 struct Staging {
@@ -247,13 +216,10 @@ fn meta_at(dir: &Path, name: &str) -> Result<Option<(Meta, fs::File)>> {
     let path = dir.join(META);
     let text = (|| {
         let file = std::ffi::CString::new(META).expect("META has no NUL");
-        // SAFETY: openat on a descriptor held here, with a NUL-terminated name; the descriptor
-        // returned is owned here.
         let fd = unsafe { libc::openat(held.as_raw_fd(), file.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: a descriptor openat just returned, owned by nothing else.
         let mut file = unsafe { fs::File::from_raw_fd(fd) };
         let mut text = String::new();
         file.read_to_string(&mut text).map(|_| text)
@@ -386,8 +352,6 @@ fn recover_store(base: &Path) -> Result<Vec<Value>> {
             StackError::new("snapshot_failed", format!("snapshot '{name}' cannot be put back: {}; its last complete generation is kept at {}", e.message, old.display()))
                 .hint("retry; the next snapshot command puts it back")
         };
-        // What is at the name is no valid generation (a crash before its meta.json, or metadata
-        // that does not parse or names another snapshot): staging too.
         match fs::symlink_metadata(&published) {
             Ok(_) => {
                 let stray = unique(base, &format!(".rm-{name}"));
@@ -421,7 +385,6 @@ fn publish(base: &Path, name: &str, tmp: &Path, published: &Path) -> Result<&'st
         return Ok("rename");
     }
     if exchange(tmp, published).map_err(|e| io_error(published.display(), e))? {
-        // `tmp` now holds the old generation.
         remove_tree(tmp);
         return Ok("exchange");
     }
@@ -456,8 +419,6 @@ pub fn valid_name(name: &str) -> Result<()> {
             .hint("use 1-64 letters, digits, '.', '_' or '-', starting with a letter or digit"))
     }
 }
-
-// ---- metadata -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapService {
@@ -570,7 +531,6 @@ fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Gene
     if let Some(found) = lookup(&store(state, project), name)? {
         return Generation::new(found);
     }
-    // No generation: why, from what is at the name.
     let dir = store(state, project).join(name);
     let path = dir.join(META);
     let invalid = |why: String| StackError::new("snapshot_invalid", format!("{}: {why}", path.display())).hint(format!("remove it with `stack snapshot rm {name}`"));
@@ -580,7 +540,6 @@ fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Gene
             if meta.name != name {
                 return Err(invalid(format!("it describes snapshot '{}'", shown_archive_text(&meta.name))));
             }
-            // Published since the lookup: read again, through the directory held.
             match meta_at(&dir, name)? {
                 Some((meta, held)) => Generation::new((dir, meta, held)),
                 None => Err(invalid("it is reached through a link, or changed while it was read".into())),
@@ -712,8 +671,6 @@ fn same_redis_server(name: &str, service: &str, snap: &SnapService, tool: Option
         return Ok(());
     }
     let valkey_here = tool == Some("valkey");
-    // Valkey's marker exactly as startup writes it, `redis:valkey-<major>`, with the snapshot's
-    // major; any other `redis:valkey-` marker is no marker Stack writes.
     let valkey_snap = match snap.marker.as_deref() {
         Some(m) if m.starts_with("redis:valkey-") => {
             let major = &m["redis:valkey-".len()..];
@@ -796,7 +753,6 @@ fn data_dir(ctx: &Ctx, statuses: &[DaemonStatus], service: &str) -> Result<DataD
             let location = entry.location.clone().expect("a held record has a location");
             Ok(DataDir { dir, location, exists: true, token, held: Some(held) })
         }
-        // Nothing there yet: it may be created, at the place the record says.
         Found::Gone | Found::Unbound(_) if absent => {
             let location = datadirs::locate(&dir).0.filter(|l| entry.location.as_ref().is_none_or(|r| r == l)).ok_or_else(|| {
                 failed(format!("{} no longer resolves where Stack recorded it", dir.display())).hint(rerun)
@@ -810,8 +766,6 @@ fn data_dir(ctx: &Ctx, statuses: &[DaemonStatus], service: &str) -> Result<DataD
         Found::Other(why) => Err(StackError::new("snapshot_unsupported", format!("{service}'s data directory: {why}")).hint("Stack copies only the data directory it recorded, reached with no link followed")),
     }
 }
-
-// ---- copying ------------------------------------------------------------------------------
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Tally {
@@ -865,13 +819,11 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
         for name in RUN_FILES {
             let _ = fs::remove_file(dst.join(name));
         }
-        // A clone is of what was there; check it again, as a plain copy would.
         check_tree(dst)?;
         return Ok(Copied { how: "clonefile", bytes: 0 });
     }
     let mut tally = CopyTally::default();
     copy_dir(src, dst, true, &mut tally)?;
-    // An empty tree shares nothing: only a tree whose every file was cloned is one.
     Ok(match tally {
         CopyTally { shared: 1.., copied: 0, .. } => Copied { how: crate::cow::FILE_CLONE, bytes: 0 },
         CopyTally { bytes, .. } => Copied { how: "copy", bytes },
@@ -970,9 +922,6 @@ fn copy_one_mount(tree: Tree, dst: &Path) -> Result<Copied> {
             });
         }
     };
-    // The copy is made by path: a directory put at the location in place of the held one is
-    // caught here. Not caught: one put there and moved back away while copying; anchoring the
-    // copy itself on the held directory is the follow-up (#72).
     if let Tree::Held(location, held) = tree {
         if !held.still_at(location) {
             remove_tree(dst);
@@ -1143,35 +1092,6 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<bool> {
     datadirs::exchange(a, b)
 }
 
-// ---- restoring ----------------------------------------------------------------------------
-//
-// A restore of several services is one change: every service's data is replaced, or none is.
-//
-// 1. Every service's snapshot data is copied beside its data directory
-//    (`.<dir>.stack-restore-…`) before anything is replaced. A failure removes the copies.
-// 2. A journal (`<state>/init/<checkout>.restore.json`) records each swap: the data
-//    directory, its copy, where its old data goes, and which directories they are (device,
-//    inode), and the init markers to write once every copy is in place.
-// 3. Each data directory, held open and checked as `up` recorded it (see [`datadirs::hold`]),
-//    on its parent's mount, is swapped with its copy through the held parent: one exchange
-//    where the filesystem has it, else two renames (`.<dir>.stack-old-…`). The old data is
-//    kept until step 4.
-// 4. The journal is marked `committed` (the restore has happened). Once the checkout is shown
-//    to be the one that restored (its token), each copy to be at its place as the directory
-//    the restore made, and each record to still name this checkout's directory there, the init
-//    markers are written in one write, each record is bound to its copy by the identity
-//    journaled, the old data is removed as `gc --reclaim-data` removes data, and the journal
-//    goes. Anything else keeps the journal and the old data (`restore_incomplete`).
-//
-// A failure in step 3 swaps every service back, judged by which directory is where, never by
-// what the steps meant to do: services not reached are `unchanged`, those swapped are
-// `rolled_back`. One that cannot be put back keeps its old data where it is, the journal stays,
-// nothing is recorded as restored, and the error (`restore_incomplete`) says where each
-// service's data is. An interrupted restore (a crash) is finished the same way by the next
-// snapshot operation or `up` of the checkout, before anything else touches the data: rolled
-// back before step 4, completed after it, and only with every service the journal names
-// confirmed stopped. `restart` refuses while a journal is there (see [`refuse_pending`]).
-
 /// One service's part of a restore, as the journal records it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Swap {
@@ -1240,8 +1160,6 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
         )
     };
     let Some(old) = swap.old else {
-        // Nothing was there: the copy was renamed in, or not (whatever is there now, if the
-        // copy never moved, is not the restore's).
         return match target {
             _ if fresh == Some(swap.new) => {
                 discard(&swap.fresh, swap.new);
@@ -1261,15 +1179,11 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
         return Ok("unchanged");
     }
     if target.is_none() && aside == Some(old) {
-        // Renamed aside, the copy not in place yet.
         rename(&swap.aside, &swap.target)?;
     } else if fresh == Some(swap.new) && aside != Some(old) {
-        // The copy never moved, so neither did anything else this restore touches: whatever
-        // is at the place now (another directory put there since the check) is left alone.
         discard(&swap.fresh, swap.new);
         return Ok("unchanged");
     } else if target == Some(swap.new) && fresh == Some(old) {
-        // Exchanged: exchange back (two renames through `aside` without an exchange now).
         if !exchange(&swap.fresh, &swap.target).map_err(|e| format!("exchanging {} back: {e}", swap.target.display()))? {
             rename(&swap.target, &swap.aside)?;
             if let Err(e) = rename(&swap.fresh, &swap.target) {
@@ -1279,7 +1193,6 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
             discard(&swap.aside, swap.new);
         }
     } else if target == Some(swap.new) && aside == Some(old) && fresh.is_none() {
-        // Renamed aside, then the copy renamed in.
         rename(&swap.target, &swap.fresh)?;
         if let Err(e) = rename(&swap.aside, &swap.target) {
             let _ = fs::rename(&swap.fresh, &swap.target);
@@ -1527,8 +1440,6 @@ pub fn recover_restore(state: &Path, root: &Path, stopped: &[String]) -> Result<
         )
         .hint("run `stack down`, then `stack up`"));
     }
-    // Finishing or undoing it writes and removes beside each data directory: never inside the
-    // old provider's state directory, refused as every other writer refuses it.
     let outcome = format!("the interrupted restore of snapshot '{}' was neither finished nor undone, and nothing was restored", journal.snapshot);
     for swap in &journal.swaps {
         for at in [&swap.dir, &swap.target, &swap.fresh, &swap.aside] {
@@ -1596,15 +1507,12 @@ fn restore_checked(
     let token = first.token.clone();
     let path = journal_path(&ctx.state, &ctx.root);
     let untouched = || plan.iter().map(|(s, _, d)| json!({ "service": s, "outcome": "unchanged", "data_dir": d.dir })).collect::<Vec<_>>();
-    // Every data directory may be replaced, and every snapshot copy is of one filesystem,
-    // before anything is copied.
     if let Err(e) = all_replaceable(plan).and_then(|()| match image {
         Some(image) => image.check(),
         None => plan.iter().try_for_each(|(service, _, _)| one_mount(Tree::Stored(snapshot, service))),
     }) {
         return Err(refused_unchanged(e, untouched()));
     }
-    // 1. Every copy, before anything is replaced.
     let mut swaps: Vec<Swap> = Vec::new();
     let mut copies = Vec::new();
     for (service, _, data) in plan {
@@ -1621,8 +1529,6 @@ fn restore_checked(
         let (how, new) = match copied {
             Ok(v) => v,
             Err(e) => {
-                // A packed restore owns its staging directory by identity. Its
-                // name may now refer to somebody else's directory.
                 if image.is_none() { remove_tree(&fresh); }
                 swaps.iter().for_each(|s| discard(&s.fresh, s.new));
                 return Err(refused_unchanged(e, untouched()));
@@ -1632,13 +1538,10 @@ fn restore_checked(
         swaps.push(Swap { service: service.clone(), dir: data.dir.clone(), target: data.location.clone(), fresh, aside: unique(parent, &format!(".{label}.stack-old")), old, new });
         copies.push(how);
     }
-    // Checked again once copied: a mount put in a data directory meanwhile refuses it before
-    // anything is journaled (one put there later still meets `swap_in`'s check of the root).
     if let Err(e) = all_replaceable(plan).and_then(|()| swaps.iter().try_for_each(check_copy)).and_then(|()| before_swap()) {
         swaps.iter().for_each(|s| discard(&s.fresh, s.new));
         return Err(refused_unchanged(e, untouched()));
     }
-    // 2. The journal.
     let markers = plan
         .iter()
         .zip(&swaps)
@@ -1652,7 +1555,6 @@ fn restore_checked(
         journal.swaps.iter().for_each(|s| discard(&s.fresh, s.new));
         return Err(unchanged(e, untouched()));
     }
-    // 3. The swaps.
     let mut how = Vec::new();
     for (i, (swap, (_, _, data))) in journal.swaps.iter().zip(plan).enumerate() {
         let _ = i;
@@ -1669,7 +1571,6 @@ fn restore_checked(
             Err(e) => return Err(roll_back(&journal, &path, e, &swap.service)),
         }
     }
-    // 4. Committed: the restore has happened.
     journal.phase = "committed".into();
     if let Err(e) = write_json(&path, &journal) {
         journal.phase = "swapping".into();
@@ -1702,8 +1603,6 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
     incomplete(format!("{}; restoring snapshot '{}' failed and not every service could be put back as it was", cause.message, journal.snapshot), services, path)
         .with_detail(json!({ "failed": failed, "cause": cause.code }))
 }
-
-// ---- operations ---------------------------------------------------------------------------
 
 /// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
 /// The project as compiled, without writing: refused first, before the lock is read, when the
@@ -1784,14 +1683,11 @@ fn save_as(
         return Err(StackError::new("snapshot_exists", format!("snapshot '{name}' already exists for this project"))
             .hint(format!("pick another name, `stack snapshot rm {name}`, or `stack snapshot save {name} --force` to replace it")));
     }
-    // A prepared build already holds the init lock. Publish its staging
-    // directory only once the builder has successfully restarted and verified.
     let _run = build.is_none().then(|| init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     let mut warnings = Vec::new();
     let mut staged = None;
     let startup = startup.zip(build);
     let stopped = session::with_stopped_for(ctx, &services, startup, |report, statuses, confirmed| {
-        // Never a copy of data a restore left half done.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
         let base = store(&ctx.state, &project);
@@ -1804,7 +1700,6 @@ fn save_as(
             let source = build.and_then(|b| b.stage.as_ref()).map_or(ctx, |s| &s.data);
             let markers = init_tasks::read_markers(&source.state, &source.root)?;
             let digests = init_tasks::Digests::read(&ctx.root, &report.stack, &services)?;
-            // Every service's data directory is checked before any is copied.
             let dirs = services.iter().map(|service| data_dir(source, statuses, service)).collect::<Result<Vec<_>>>()?;
             sources_on_one_mount(&services, &dirs)?;
             let mut copies = Vec::new();
@@ -1813,8 +1708,6 @@ fn save_as(
                 let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
                 copies.push(copy);
             }
-            // Keep native clones cheap. On a non-cloning filesystem prepare
-            // one indexed image for the many checkouts that will restore it.
             let packed = packed || (build.is_some() && copies.iter().any(|copy| copy.how == "copy"));
             let (digest, tallies) = manifest::save(&tmp, &services)?;
             let mut meta = Meta {
@@ -1825,7 +1718,6 @@ fn save_as(
             let mut copied = Vec::new();
             for ((service, data), copy) in services.iter().zip(&dirs).zip(copies) {
                 let tally = tallies[service];
-                // Even if the staging tree was cloned, packing writes an independent image.
                 let copy = if packed {
                     Copied { how: "copy", bytes: tally.bytes }
                 } else {
@@ -1862,8 +1754,6 @@ fn save_as(
             }
             write_json(&tmp.join(META), &meta)?;
             if let Some((build, stage)) = build.and_then(|b| b.stage.as_ref().map(|s| (b, s))) {
-                // Restore exactly the verified image a waiting checkout will
-                // consume. All covered services are still confirmed stopped.
                 let held = open_generation(&tmp).map_err(|e| io_error(tmp.display(), e))?;
                 let generation = Generation::new((tmp.clone(), meta.clone(), held))?;
                 let image = generation.verify()?;
@@ -1930,16 +1820,11 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
     let stopped = session::with_stopped(ctx, &services, |report, statuses, confirmed| {
         let _store = store_lock(&ctx.state, &project, LockMode::Exclusive)?;
         recover_store(&store(&ctx.state, &project))?;
-        // Read again under the lock: it may have been replaced or removed meanwhile, by a
-        // `save --force` of another checkout. Only the generation whose services were stopped
-        // is restored; another is refused before anything is replaced.
         let now = read_generation(&ctx.state, &project, name)?;
         check_same(&chosen, &now, confirmed)?;
         compatible(&now.meta, report)?;
         let image = now.verify()?;
-        // Even undoing a previous restore can move checkout data.
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
-        // Every directory is checked, and held, before any is replaced.
         let plan: Vec<(String, SnapService, DataDir)> =
             now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), restore_target(ctx, statuses, service)?))).collect::<Result<_>>()?;
         let restored = restore_services(ctx, name, &now.dir, image.as_ref(), &plan, &mut warnings)?;
@@ -2054,7 +1939,6 @@ fn restore_verified(
             skipped.push(json!({ "service": service, "data_dir": data.dir, "reason": "data directory exists" }));
             continue;
         }
-        // Never copy under a running daemon, even for a missing directory.
         if statuses.iter().any(|d| d.name == *service && session::may_run(d)) {
             return Err(StackError::new("snapshot_failed", format!("'{service}' is running; nothing was restored")).hint("run `stack down`, then retry"));
         }

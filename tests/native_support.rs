@@ -40,7 +40,6 @@ fn every_format_and_kind_of_pin_installs_and_runs_without_a_provider() {
     fs::write(app.join("stack.toml"), format!("{}[tools]\n{}\n[services.bus]\npreset = 'nats'\n", native::lock_table(), sandbox.declarations())).unwrap();
     sandbox.write_lock(&app);
 
-    // A compile on the hand-written pins keeps them and reaches no network.
     let compiled = sandbox.ok_at(&app, &["--json", "compile"]);
     assert_eq!(compiled["data"]["provider"], "native", "{compiled}");
     sandbox.ok_at(&app, &["--json", "compile", "--locked"]);
@@ -56,7 +55,6 @@ fn every_format_and_kind_of_pin_installs_and_runs_without_a_provider() {
         assert_eq!(sandbox.entries(tool, version).len(), 1, "{tool}");
     }
 
-    // The MCP route sees the same store, warm.
     let [env]: [Value; 1] = sandbox.mcp(&app, &[("stack_env", json!({}))]).try_into().unwrap();
     assert!(env["data"]["env"]["PATH"].as_str().unwrap().contains("/store/zipped/2.0.0/"), "{env}");
     assert_eq!(sandbox.served(), 5);
@@ -75,7 +73,6 @@ fn a_stack_without_pinned_tools_compiles_offline_and_the_tripwire_notices_a_prov
     assert_eq!(ran["data"]["stdout"], "ok\n", "{ran}");
     sandbox.assert_untouched();
 
-    // A provider run, as the default path would make one, trips it.
     let program = native::retired::PROGRAMS[0];
     let out = sandbox.command_at(&app, &["exec", "--", program, "--version"]).output().unwrap();
     assert!(!out.status.success());

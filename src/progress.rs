@@ -70,7 +70,6 @@ pub fn observe(observer: impl Observer + 'static) -> Scope {
 
 /// Tell this thread's observer, if any, about `event`.
 pub fn notify(event: Event<'_>) {
-    // Cloned out first, so an observer may itself notify without a re-entrant borrow.
     let observer = CURRENT.with(|c| c.borrow().clone());
     if let Some(observer) = observer {
         observer.step(&event);

@@ -128,8 +128,6 @@ impl Access {
             }
         }
         access.removed = super::inherited_env(report.clean_env).into_iter().filter(|(k, v)| restricted(report, k, v)).map(|(k, _)| k).collect();
-        // Native composition renders the legacy client variables even if
-        // absent in the caller. Remove those before overlaying any grants.
         for e in report.stack.services.values() {
             if let Some(m) = report.security.endpoint(&e.value) {
                 access.removed.extend(keys(m.kind).iter().map(|k| k.to_string()));
@@ -184,8 +182,6 @@ pub(super) fn plan(
         }
     }
     env.retain(|_, value| !auth::contains_password(value));
-    // Keep generated, password-free legacy URLs for the normal poisoning
-    // pass. All live endpoints below come from an authenticated check.
     for c in checks.iter().filter(|c| c.ready) {
         if let Some(b) = &c.binding {
             env.retain(|k, _| !b.creds.endpoint.kind.owns(k));

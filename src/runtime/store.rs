@@ -165,7 +165,6 @@ const RANDOM_LEN: usize = 8;
 /// and verify checks it, on both.
 #[cfg(target_os = "macos")]
 const LINK_MODE: u32 = 0o755;
-// Nothing sets it here (see `seal_link`); it is what the tests expect a sealed link to have.
 #[cfg(not(target_os = "macos"))]
 #[cfg_attr(not(test), allow(dead_code))]
 const LINK_MODE: u32 = 0o777;
@@ -463,8 +462,6 @@ impl Store {
     /// The store at `root` (Stack's is `runtime::data_dir()/store`), downloading over HTTPS only.
     pub(crate) fn open(root: PathBuf) -> Store {
         Store {
-            // Without trailing separators or `.` components: `store/` or `store/.` would make
-            // the system resolve a link at `store` before `symlink_metadata` saw it.
             root: root.components().collect(),
             download: fetch::config(DOWNLOAD_TIMEOUT).build(),
             download_origin: None,
@@ -729,7 +726,6 @@ impl Store {
             return Ok(None);
         }
         let Some(mut meta) = entry_metadata(plan)? else { return Ok(None) };
-        // Kept until the entry has been looked at again.
         let mut _shared = None;
         if meta.mode() & 0o7777 != 0o555 && !held {
             match probe_lock(&plan.lock)? {
@@ -746,7 +742,6 @@ impl Store {
         self.at(tests::Point::Looked);
         let receipt = match read_receipt(&plan.dir.join(RECEIPT)) {
             Ok(receipt) => receipt,
-            // Renamed away since it was found (a collection removing it): not there, not broken.
             Err(_) if gone(plan) => return Ok(None),
             Err(why) => return Err(corrupted(plan, &format!("its receipt {why}"))),
         };
@@ -775,7 +770,6 @@ impl Store {
         if let Some(entry) = self.check(&plan, check, true)? {
             return Ok(entry);
         }
-        // Best effort: a sweep that fails leaves what it could not remove for the next one.
         if let Err(e) = self.sweep(&plan.parent) {
             if e.code == "lock_busy" {
                 return Err(e);
@@ -793,8 +787,6 @@ impl Store {
     /// and receipt, and renames it to the entry's name.
     fn build(&self, plan: &Plan, stage: &Path) -> Result<Receipt> {
         let req = plan.req;
-        // What the artifacts unpack to breaks a store rule: the same lock entry fails the same
-        // way every time.
         let refused = |why: String| StackError::new("store_refused", format!("cannot install {} {}: {why}", req.tool, req.version));
         let tmp = self.root.join(TMP);
         let mut extractor = Extractor::new(stage, self.limits);
@@ -804,8 +796,6 @@ impl Store {
             let unpack = Unpack { format: a.format, strip: a.strip as usize, include: &a.include, name: a.name.as_deref() };
             extractor.add(std::io::BufReader::new(file), &unpack).map_err(|e| unpack_error(req, Some(a), e))?;
         }
-        // Apple's rust-objcopy loads libLLVM next to the target libraries. The
-        // compiler ships it at the top level. Keep one copy inside the sealed entry.
         if req.tool == "rust" && req.artifacts.iter().all(|a| a.role == Role::Component) {
             if let Ok(platform @ Platform { os: Os::Macos, .. }) = Platform::parse(&req.platform) {
                 let name = format!("lib/rustlib/{}/lib/libLLVM.dylib", platform.triple());
@@ -822,7 +812,6 @@ impl Store {
             let Ok(found) = archive::resolve(stage, Path::new(b)) else {
                 return Err(refused(format!("bin {b:?} is not in what its artifacts unpack")));
             };
-            // `resolve` checked every step: what it reached is no link.
             if !fs::symlink_metadata(stage.join(&found)).is_ok_and(|m| m.is_dir()) {
                 let parent = Path::new(b).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| ".".to_string(), |p| p.display().to_string());
                 return Err(refused(format!("bin {b:?} is a file, and a PATH entry must be a directory"))
@@ -830,8 +819,6 @@ impl Store {
             }
         }
         if let Some(sd) = &req.skills_dir {
-            // `resolve` checked every step: what it reached is no link. An empty path is the
-            // stage itself (`skills -> .`): the entry's root is never its skills directory.
             let found = archive::resolve(stage, Path::new(sd))
                 .ok()
                 .filter(|found| !found.as_os_str().is_empty() && fs::symlink_metadata(stage.join(found)).is_ok_and(|m| m.is_dir()));
@@ -858,14 +845,10 @@ impl Store {
         if text.len() as u64 > MAX_RECEIPT {
             return Err(refused(format!("its receipt would be {} bytes, more than the {MAX_RECEIPT} a store entry may have", text.len())));
         }
-        // Flushed to stable storage, and with it everything written before.
         write_sealed(&stage.join(RECEIPT), &text).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
         sync_dir(stage).map_err(|e| io_error(stage.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Sealed);
-        // Within one directory, its top still writable (see the module documentation), then
-        // sealed under the lock: readers take an unsealed entry whose lock is held for one not
-        // there yet.
         fs::rename(stage, &plan.dir).map_err(|e| io_error(plan.dir.display(), e))?;
         sync_dir(&plan.parent).map_err(|e| io_error(plan.parent.display(), e))?;
         #[cfg(test)]
@@ -895,9 +878,6 @@ impl Store {
         };
         self.ensure_dirs(&[LOCKS])?;
         let locks = self.root.join(LOCKS);
-        // No install or removal is between creating its lock file and creating (or renaming
-        // into) its directory while this is held, so every directory listed has its lock file,
-        // held while its owner lives.
         let _order = locked_file(&locks.join(STAGING_LOCK), LockMode::Exclusive)?;
         let mut swept = std::collections::BTreeSet::new();
         for found in listed.flatten() {
@@ -909,15 +889,10 @@ impl Store {
             }
             let dir = parent.join(OsStr::from_bytes(base));
             let lock_path = parent.join(OsStr::from_bytes(&[base, b".lock"].concat()));
-            // Kept open, and locked, while its directory is removed.
             let _held = match fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&lock_path) {
                 Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) && file.try_lock_exclusive().is_ok() => Some(file),
                 Ok(_) => continue,
-                // An owner makes its lock file before its directory and removes it after, so a
-                // directory without one is no one's.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                // Anything else (a lock file that is not a file, one that cannot be opened):
-                // left alone.
                 Err(_) => continue,
             };
             remove_forcibly(&dir).map_err(|e| io_error(dir.display(), e))?;
@@ -1035,11 +1010,6 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_error(parent.display(), e)),
         };
-        // A sealed top directory is made writable for the rename (macOS before 26 asks for write
-        // access to a directory renamed, see the module documentation) through a handle that
-        // follows no link, and sealed again if the rename fails. While the lock is held, readers
-        // take the unsealed entry for one not there; a removal killed before its rename leaves it
-        // unsealed, which every look refuses and another removal takes.
         let top = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK).open(&entry.dir) {
             Ok(top) => {
                 let mode = top.metadata().map_err(|e| io_error(entry.dir.display(), e))?.mode() & 0o7777;
@@ -1049,9 +1019,6 @@ impl Store {
                 Some((top, mode))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            // A link or a file at its path: renamed itself, and nothing it points to is changed.
-            // A directory its owner cannot read (0300, say) is renamed as it is: only the
-            // rename's own refusal is an error.
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::EACCES)) => None,
             Err(e) => return Err(io_error(entry.dir.display(), e)),
         };
@@ -1068,9 +1035,6 @@ impl Store {
         }
         #[cfg(test)]
         self.at(tests::Point::Trashed);
-        // Removed for everyone once renamed. Deleting the trash is best effort: what is left (the
-        // trash, without a lock file once `trash` is dropped, or with one no one holds) is swept
-        // by a later install or collection.
         let _ = remove_forcibly(&trash.dir);
         drop(trash);
         Ok(())
@@ -1240,7 +1204,6 @@ impl Store {
         })();
         match made {
             Ok(()) => {}
-            // Made by another process (a command leasing the entry) since it was looked for.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&temp);
             }
@@ -1264,10 +1227,8 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
     let (cfrom, cto) = (c(from)?, c(to)?);
     #[cfg(target_os = "macos")]
-    // SAFETY: two valid NUL-terminated paths.
     let done = unsafe { libc::renamex_np(cfrom.as_ptr(), cto.as_ptr(), libc::RENAME_EXCL) } == 0;
     #[cfg(target_os = "linux")]
-    // SAFETY: two valid NUL-terminated paths, relative to the working directory.
     let done = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, cfrom.as_ptr(), libc::AT_FDCWD, cto.as_ptr(), libc::RENAME_NOREPLACE) } == 0;
     if done {
         return Ok(());
@@ -1330,7 +1291,6 @@ impl Scratch {
             .suffix(".lock")
             .rand_bytes(RANDOM_LEN)
             .tempfile_in(parent)?;
-        // This file is new and the shared ordering lock keeps sweepers out.
         scratch.as_file().try_lock_exclusive()?;
         let (lock, lock_path) = scratch.keep().map_err(|e| e.error)?;
         let name = lock_path.file_name().unwrap_or_default().as_bytes();
@@ -1348,8 +1308,6 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // The directory first: a lock file with no directory is harmless, a directory with no
-        // lock file is swept.
         let _ = remove_forcibly(&self.dir);
         let _ = fs::remove_file(&self.lock_path);
     }
@@ -1568,7 +1526,6 @@ pub(crate) fn sealed_entry(dir: &Path, tool: &str) -> Option<fs::Metadata> {
         return None;
     }
     let receipt = read_receipt(&dir.join(RECEIPT)).ok()?;
-    // Store layout: <store>/<tool>/<version>/<platform>-<key prefix>.
     let store = Store::open(dir.ancestors().nth(3)?.to_owned());
     let request = store.receipt_request(dir, receipt)?;
     (request.tool == tool).then_some(meta)
@@ -1674,9 +1631,6 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
     let mut bytes = 0u64;
     let mut hashed: std::collections::HashMap<(u64, u64), (u64, String)> = std::collections::HashMap::new();
     let mut pending: Vec<PathBuf> = Vec::new();
-    // Every path queued is charged its line's least cost (`<path> o 0` and the newline) before it
-    // is pushed, so a directory too wide for the limit is refused while it is being listed, not
-    // after: `pending` never holds more than the limit allows.
     let least = |rel: &Path| rel.as_os_str().len() as u64 + MIN_LINE;
     let queue = |rel: PathBuf, pending: &mut Vec<PathBuf>, bytes: &mut u64| {
         *bytes += least(&rel);
@@ -1724,7 +1678,6 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
         } else {
             line.extend_from_slice(format!(" o {mode:o}").as_bytes());
         }
-        // The rest of its line: it was charged `least` when queued.
         bytes += line.len() as u64 + 1 - least(&rel);
         if bytes > limit {
             return Err(ManifestError::TooLarge);
@@ -1789,12 +1742,10 @@ fn full_flush(file: &fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: a valid open descriptor.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
             return Ok(());
         }
     }
-    // SAFETY: a valid open descriptor.
     if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1835,7 +1786,6 @@ fn seal(dir: &Path) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 fn seal_link(path: &Path) -> std::io::Result<()> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
-    // SAFETY: a valid NUL-terminated path; AT_SYMLINK_NOFOLLOW changes the link, not its target.
     if unsafe { libc::fchmodat(libc::AT_FDCWD, c_path.as_ptr(), LINK_MODE as libc::mode_t, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(std::io::Error::last_os_error());
     }

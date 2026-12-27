@@ -40,8 +40,6 @@ pub(super) fn prepare(dir: &Path, name: &str, s: &ServiceSpec, live: &IndexMap<S
         let binding = auth::for_process(dir, dependency, generation, &service.process)?;
         binding.redact(&mut redactor);
         probe_env.extend(binding.bindings(true));
-        // A preset server needs no client credentials. Its declared check
-        // can use its verified dependencies and the preset's own binding.
         if s.managed.is_none() {
             spec.env.extend(binding.bindings(true));
         }
@@ -163,7 +161,6 @@ mod tests {
             let error = verify(script).unwrap_err();
             assert!(!error.contains("fixture-only"));
         }
-        // Verify that the query and verifier arrived on stdin, never argv.
         verify(
             r#"case "$*" in *fixture-only*|*current-generation*) exit 3 ;; esac
 input=$(cat)

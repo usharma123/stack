@@ -75,8 +75,6 @@ const READY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of log `stack logs` reads at most.
 pub const LOGS_LIMIT: u64 = 1024 * 1024;
-// Not temporary: read-only data compatibility, kept as long as data directories Stack 0.1.x
-// initialised can be opened (a reader of old on-disk data).
 /// The file data directories of Stack 0.1.x (and the presets it took over) record their preset
 /// and major version in: read (see [`read_version_marker`]), never written.
 pub const VERSION_FILE: &str = ".mise-daemon-version";
@@ -211,14 +209,11 @@ fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_i
     use std::os::unix::ffi::OsStrExt;
     let shown = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
     let mode = if private { 0o600 } else { 0o666 };
-    // SAFETY: openat on a descriptor this function borrows, with a NUL-terminated name; the
-    // mode is read only with O_CREAT.
     let opening = if private { flags & !libc::O_TRUNC } else { flags };
     let fd = unsafe { libc::openat(logs.as_raw_fd(), name.as_ptr(), opening | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, mode as libc::c_uint) };
     if fd < 0 {
         return Err(unfollowed(shown, std::io::Error::last_os_error()));
     }
-    // SAFETY: a descriptor just opened, owned by nothing else.
     let file = unsafe { fs::File::from_raw_fd(fd) };
     if !file.metadata()?.file_type().is_file() {
         return Err(std::io::Error::other(format!("{} is not a regular file", shown.display())));
@@ -244,8 +239,6 @@ fn unfollowed(path: &Path, e: std::io::Error) -> std::io::Error {
     }
     e
 }
-
-// ---- records -------------------------------------------------------------------------------
 
 /// What should run. Written by commands under the project lock.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -677,8 +670,6 @@ pub fn daemons(dir: &Path, configured: &[(String, u16, Option<PathBuf>)]) -> Vec
     out
 }
 
-// ---- commands ------------------------------------------------------------------------------
-
 fn failed(code: &'static str, message: String, dir: &Path) -> StackError {
     let log = read_regular(&dir.join("supervisor.log")).ok().flatten().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let tail: Vec<&str> = log.lines().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect();
@@ -705,8 +696,6 @@ fn unconfirmed(left: Vec<serde_json::Value>) -> StackError {
 /// Send `signal` to the supervisor `state` names, when it still runs. Whether it was sent.
 fn signal_supervisor(state: &State, signal: i32) -> bool {
     let Some(p) = state.supervisor.as_ref().filter(|p| p.alive()) else { return false };
-    // SAFETY: kill only sends a signal, to the process just confirmed to be the supervisor (a
-    // pid observed again right before; see `crate::stopping` on the gap this leaves).
     unsafe { libc::kill(p.pid as libc::pid_t, signal) == 0 }
 }
 
@@ -736,12 +725,10 @@ fn cap_log(path: &Path) {
 fn cap_own_log(dir: &Path) {
     use std::os::unix::fs::MetadataExt;
     let path = dir.join("supervisor.log");
-    // SAFETY: fstat writes into the zeroed struct.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(2, &mut st) } != 0 || st.st_size as u64 <= SUPERVISOR_LOG_MAX {
         return;
     }
-    // Only when stderr is that file (not when started some other way).
     let Ok(meta) = fs::metadata(&path) else { return };
     #[allow(clippy::unnecessary_cast)]
     if meta.ino() != st.st_ino as u64 || meta.dev() != st.st_dev as u64 {
@@ -754,7 +741,6 @@ fn cap_own_log(dir: &Path) {
     }
     let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
     let tail = &tail[start..];
-    // SAFETY: ftruncate and write on this process's own stderr, with a buffer it owns.
     unsafe {
         if libc::ftruncate(2, 0) == 0 {
             let _ = libc::write(2, tail.as_ptr().cast(), tail.len());
@@ -781,7 +767,6 @@ fn spawn(dir: &Path) -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| io_error(dir.display(), e))?)
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -826,8 +811,6 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
     spec.revision = spec.revision.max(state.applied) + 1;
     let path = spec_path(dir);
     let staged = stage(&path, &record_bytes(&spec)).map_err(|e| io_error(path.display(), e))?;
-    // Staging itself may have spent the remaining budget. Leave only the rename after
-    // this check. Stops and shutdowns still need to reach the supervisor on expiry.
     if start {
         seam("start_staged");
         if crate::process::expired() {
@@ -847,7 +830,6 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
             return Err(unconfirmed(left));
         }
         if spec.shutdown {
-            // Nothing to start: record that the dead supervisor's services are gone.
             let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
             replace_state(dir, &done)?;
             return Ok(done);
@@ -862,13 +844,10 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
     loop {
         seam("apply_poll");
         delivery.send_ready()?;
-        // A state that exists but cannot be read (damaged, a newer Stack's, not a file) says
-        // nothing of what runs: never a dead supervisor to replace, nor one to settle.
         let now = read_state(dir)?.unwrap_or_default();
         if now.applied >= spec.revision && (alive(&now) || spec.shutdown) {
             return Ok(now);
         }
-        // A supervisor exiting as the change was written never sees it: start another once.
         if !alive(&now) && !respawned && spawned_at.is_none_or(|at| at.elapsed() > Duration::from_millis(500)) {
             if now.applied >= spec.revision {
                 return Ok(now);
@@ -965,16 +944,12 @@ pub(crate) fn publish_start<'a>(
     publish(dir, true, delivery, |spec| {
         spec.shutdown = false;
         spec.project = Some(project.to_path_buf());
-        // Started for the checkout at `project`, which adopts the record (see
-        // [`crate::checkout::Recorded`]).
         spec.project_at = crate::checkout::Recorded::adopted(project, &spec.project_at);
         spec.token = specs.values().find_map(|s| s.env.get(crate::checkout::TOKEN_VAR).cloned()).or(spec.token.take());
         let previous = std::mem::take(&mut spec.services);
         for (name, mut def) in specs {
             let before = previous.get(&name);
             if let Some(previous) = before.filter(|_| !names.contains(&name)) {
-                // A later wave must not erase the verified generation pins
-                // of a service that has already started.
                 def.endpoint_grants.clone_from(&previous.endpoint_grants);
             }
             def.want = names.contains(&name) || before.is_some_and(|p| p.want);
@@ -1046,28 +1021,16 @@ pub struct Expected<'a> {
 /// checkout or stops being that evidence is `state_invalid`: an empty list of live processes
 /// then proves nothing.
 pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
-    // Neither a check and the write after it nor a check and the signal after it can be made
-    // atomic against a program that replaces files in Stack's own state directory. What this
-    // does instead: every state it acts on identifies itself (its own `project` and `token`)
-    // in the same read that is acted on; every write is staged completely, mode included, in a
-    // temporary file, and only then is the file it replaces read again (the spec must still be
-    // the very file checked, the state must name this checkout), with nothing but the rename
-    // after that check; nothing is chmod'ed by name after publishing; and nothing is ever
-    // signalled or written on the strength of a state that does not name this checkout. The
-    // window left is exactly the instant between that check and the rename.
     seam("evidence");
     evidence(dir, expected)?;
     let (mut spec, checked) = read_spec_identified(dir)?;
     ours(dir, &spec, expected).map_err(|why| not_evidence(dir, why))?;
     seam("after_spec_check");
-    // The state the shutdown and the signal are decided from, read once and checked.
     let state = identified_state(dir, expected)?;
     accounts_for(&spec, &state, expected.asked).map_err(|why| not_evidence(dir, why))?;
     spec.shutdown = true;
     spec.services.values_mut().for_each(|s| s.want = false);
     spec.revision = spec.revision.max(state.applied) + 1;
-    // Staged completely first (mode included); then the spec about to be replaced is read
-    // again, and must be the same file and still this checkout's; then only the rename.
     let path = spec_path(dir);
     let bytes = record_bytes(&spec);
     let staged = stage(&path, &bytes).map_err(|e| io_error(path.display(), e))?;
@@ -1078,7 +1041,6 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     }
     ours(dir, &again, expected).map_err(|why| not_evidence(dir, why))?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
-    // The pid signalled is the one the checked state names.
     if !signal_supervisor(&state, libc::SIGHUP) {
         settle_dead(dir, expected, &state, spec.revision)?;
     } else {
@@ -1223,7 +1185,6 @@ fn lock_held(dir: &Path) -> Lock {
         Err(_) => return Lock::Unknown,
     };
     loop {
-        // SAFETY: flock on a descriptor this function owns; closing it releases what it took.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
             return Lock::Free;
         }
@@ -1250,12 +1211,9 @@ fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
 fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expected>) -> Result<()> {
     let deadline = Instant::now() + crate::process::bounded(STOP_WAIT);
     let mut pause = Duration::from_millis(2);
-    // The last supervisor pid a look of this wait found (none from before it), named if the
-    // supervisor outlives the deadline.
     let mut last_supervisor = None;
     loop {
         seam("wait_poll");
-        // One that cannot be read is no evidence that anything stopped.
         let state = match accounted {
             Some(expected) => evidence(dir, expected)?,
             None => read_state(dir)?.unwrap_or_default(),
@@ -1267,22 +1225,15 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
             .filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid })))
             .collect();
         last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
-        // One look at the supervisor per poll decides everything below: a second could see it
-        // gone where the first saw it alive, and recover without any probe of the lock.
         let gone = !alive(&state);
         let supervisor = names.is_none() && !gone;
         let exiting = names.is_none() && gone && lock_held(dir) != Lock::Free;
-        // Recovery also rechecks any groups the supervisor could not verify, and clears
-        // their numbers from the record only once it can show them gone.
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
-        // The supervisor retires a generation after it reaps the child
-        // and its output. A selective stop must not race that cleanup.
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
         if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
             return cleanup_stopped(dir, names);
         }
         if gone && !exiting {
-            // Recovering: the expected token, never what the spec says now.
             let token = match accounted {
                 Some(expected) => Some(expected.token.to_string()),
                 None => read_spec(dir)?.and_then(|s| s.token),
@@ -1328,7 +1279,6 @@ fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
 /// Remove the supervisor directory `dir` (its spec, state and the services' logs) once nothing
 /// it recorded runs. Whether it was removed (or was not there).
 pub fn forget(dir: &Path) -> bool {
-    // A record that cannot be read (damaged, or of a newer Stack) is no evidence nothing runs.
     let Ok(state) = read_state(dir).map(Option::unwrap_or_default) else { return false };
     if read_spec(dir).is_err() || alive(&state) || !unresolved(dir).is_empty() || auth::clear_all(dir).is_err() {
         return false;
@@ -1352,8 +1302,6 @@ pub fn orphaned_dirs(state: &Path) -> Vec<(PathBuf, PathBuf, crate::checkout::Re
         })
         .collect()
 }
-
-// ---- recovery ------------------------------------------------------------------------------
 
 /// How long before a service's recorded start one of its processes may appear to have started:
 /// Linux reports start times from a boot time in whole seconds.
@@ -1393,8 +1341,6 @@ fn scan(state: &State, token: Option<&str>, exempt: &crate::commands::Exempt) ->
         let group = i.group.unwrap_or(record.pid);
         match procinfo::process(record.pid) {
             Some(leader) if leader.started == record.started => {
-                // A group with a command in it (see `owned`) is not signalled as a group: its
-                // leader is, and what stays is looked at member by member once it is gone.
                 let leads = leader.group == group && group == leader.pid && !procinfo::in_group(group).iter().any(|m| exempt.covers(m));
                 strays.push(crate::stopping::Stray {
                     service: name.clone(),
@@ -1422,7 +1368,6 @@ fn scan(state: &State, token: Option<&str>, exempt: &crate::commands::Exempt) ->
             }
         }
     }
-    // Beyond the recorded groups only while it is known what is a command.
     if let (true, Some(token), None) = (any, token, &exempt.blind) {
         let covered = |p: &procinfo::Process, strays: &[crate::stopping::Stray], others: &[procinfo::Process]| {
             strays.iter().any(|s| s.chain.iter().any(|c| c.same(p)) || s.group == Some(p.group)) || others.iter().any(|o| o.same(p))
@@ -1455,8 +1400,6 @@ pub fn recover(dir: &Path, state: &State, token: Option<&str>) -> Vec<serde_json
     };
     let rescan_token = token.map(|t| move || rescan(t));
     let rescan_ref: Option<&dyn Fn() -> Vec<crate::stopping::Found>> = rescan_token.as_ref().map(|r| r as &dyn Fn() -> Vec<crate::stopping::Found>);
-    // Once a leader is gone its group is looked at member by member, so a second pass stops
-    // what stayed in a group whose leader exited during the first; a third finds nothing new.
     for _ in 0..3 {
         let (strays, others, unverified) = scan(state, token, &exempt);
         if strays.is_empty() && others.is_empty() {
@@ -1476,7 +1419,6 @@ pub fn recover(dir: &Path, state: &State, token: Option<&str>) -> Vec<serde_json
 /// to be the checkout's. Empty while the supervisor runs (it accounts for its services) and
 /// once nothing recorded remains. Data operations refuse while this is not empty.
 pub fn unresolved(dir: &Path) -> Vec<serde_json::Value> {
-    // One that cannot be read says nothing of what runs: that is not "nothing".
     let state = match read_state(dir) {
         Ok(state) => state.unwrap_or_default(),
         Err(e) => return vec![serde_json::json!({ "record": state_path(dir), "reason": format!("cannot be read: {}", e.message) })],
@@ -1484,7 +1426,6 @@ pub fn unresolved(dir: &Path) -> Vec<serde_json::Value> {
     if alive(&state) {
         return Vec::new();
     }
-    // Nor one whose spec cannot be read: its token is how the services' processes are found.
     let token = match read_spec(dir) {
         Ok(spec) => spec.and_then(|s| s.token),
         Err(e) => return vec![serde_json::json!({ "record": spec_path(dir), "reason": format!("cannot be read: {}", e.message) })],
@@ -1495,21 +1436,6 @@ pub fn unresolved(dir: &Path) -> Vec<serde_json::Value> {
     found.append(&mut unverified);
     found
 }
-
-// ---- reading logs ----------------------------------------------------------------------------
-//
-// A log is a sequence of records, each `<unix ms> <line>\n`, written whole by the service's one
-// writer (see [`write_log`]), which renames the file to `<service>.log.1` (replacing the one
-// before) once it passes [`LOG_ROTATE_BYTES`]. Every file that writer makes begins with a header
-// line naming its generation, a number drawn at random when the file is made (see
-// [`log_header`]); files an older Stack's writer made have none. A reader names where it got to
-// by a cursor ([`LogPos`]): which file (device and inode, its generation, and a check of the
-// record before the offset, so a rotation, a recreated file or a recycled inode is told apart
-// from more output) and the byte offset after the last whole record it read. Reading from a
-// cursor reads only what was written since: the rest of the rotated file if the cursor is in
-// it, then the current one, and says what it could not return ([`Gap`]). Only whole records are
-// returned: one still being written (no newline yet) is left for the next read, except at the
-// end of a rotated file, which no one writes again, where it is returned as it is.
 
 /// What a log file this Stack's writer makes begins with, before the generation (32 lowercase
 /// hex digits) and a newline. Every record the writer stores begins with a digit, so no record
@@ -1535,13 +1461,10 @@ fn header_generation(bytes: &[u8]) -> Option<u128> {
 /// A new file's generation: 128 random bits, so no two files of a log (nor a file and the one a
 /// recycled inode held before) share one, whatever crashes, restarts or clocks did between them.
 fn new_generation() -> u128 {
-    // `/dev/urandom` on every platform Stack builds for (glibc, musl, macOS), where libc's
-    // `getentropy` is not declared for all of them.
     let mut bytes = [0u8; 16];
     if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() {
         return u128::from_le_bytes(bytes);
     }
-    // No entropy to be had (never seen): what this process has made distinct, hashed.
     static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let seed = format!("{} {nanos} {}", std::process::id(), MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -1693,7 +1616,6 @@ fn kept(log: &Opened, pos: &LogPos) -> std::io::Result<Kept> {
                 Kept::Same
             }
         }
-        // The header is gone: only a cut by hand takes it.
         (Some(_), None) => Kept::Cut,
         (None, None) if log.len < pos.offset => Kept::Cut,
         (None, None) if check_at(log, pos.offset)? == check => Kept::Same,
@@ -1777,9 +1699,6 @@ fn records_from(log: &mut Opened, offset: u64, max_records: usize, max_bytes: u6
     (&mut log.file).take(want).read_to_end(&mut bytes)?;
     let mut records = Vec::new();
     let mut consumed = 0;
-    // The check of the position after the record `bytes[begin..end]`: the first record's from
-    // the file (it may begin before `offset`, in the middle of a record cut by an earlier read),
-    // each later one's from what was read (it begins where the one before ended).
     let check = |begin: usize, end: usize| -> std::io::Result<u64> {
         let len = (end - begin) as u64;
         if begin == 0 || len > LOGS_LIMIT {
@@ -1790,8 +1709,6 @@ fn records_from(log: &mut Opened, offset: u64, max_records: usize, max_bytes: u6
     while records.len() < max_records {
         let rest = &bytes[consumed..];
         let Some(end) = rest.iter().position(|b| *b == b'\n') else {
-            // A record still being written waits for its newline; at the end of a finished file,
-            // or one longer than any read allows (never written by Stack), it is taken as it is.
             let complete = !rest.is_empty() && ((finished && want == available) || (whole && consumed == 0 && want == max_bytes && want < available));
             if complete {
                 let begin = consumed;
@@ -1805,8 +1722,6 @@ fn records_from(log: &mut Opened, offset: u64, max_records: usize, max_bytes: u6
         records.push((Record::parse(&String::from_utf8_lossy(&rest[..end])), offset + consumed as u64, check(begin, consumed)?));
     }
     let next = offset + consumed as u64;
-    // Stopped by a limit with a whole record beyond it (a partial one at the end is not "more"):
-    // one already read, or else, past what was read, one the next read would return.
     let stopped = records.len() == max_records || want < available;
     let more = stopped
         && log.len > next
@@ -1821,9 +1736,6 @@ pub fn read_after(dir: &Path, service: &str, pos: LogPos, max_records: usize, ma
     if current.is_none() && older.is_none() {
         return Ok(LogRead { pos: Some(pos), ..LogRead::default() });
     }
-    // The files to read, oldest first, with whether each is finished, where to begin, and what
-    // was lost: the cursor's file read on (or again, cut) and those after it, or, the cursor's
-    // file not shown to be kept, every file kept from its start.
     let current_is = current.as_ref().map(|c| kept(c, &pos)).transpose()?.unwrap_or(Kept::Other);
     let older_is = match current_is {
         Kept::Other => older.as_ref().map(|o| kept(o, &pos)).transpose()?.unwrap_or(Kept::Other),
@@ -1858,13 +1770,9 @@ pub fn read_after(dir: &Path, service: &str, pos: LogPos, max_records: usize, ma
             None if is == Kept::Same && i == 0 => pos,
             None => log.pos(next)?,
         });
-        // On to the newer file only once this one is read to its end; stopped there, the newer
-        // one is what the next read returns, if it holds a record yet.
         if more || next < log.len || budget == 0 || read.records.len() == max_records {
             let newer = files.get(i + 1).map(|(newer, _)| newer).filter(|_| next == log.len);
             read.more = more || newer.map(|newer| record_at(newer, newer.head, max_bytes, false)).transpose()?.unwrap_or(false);
-            // At the end of the rotated file is at the start of the newer one: named by that file,
-            // which the next rotation keeps, so a read after it loses (and reports) nothing.
             if let Some(newer) = newer {
                 read.pos = Some(newer.pos(newer.head)?);
             }
@@ -1889,21 +1797,17 @@ fn tail_within(dir: &Path, service: &str, tail: usize, since: Option<u64>, limit
     let mut pos = None;
     for (n, older) in [false, true].into_iter().enumerate() {
         let Some(mut log) = open_log(dir, service, older)? else { continue };
-        // The window of its records (its header is none): the last `budget` bytes of them.
         let start = log.len.saturating_sub(budget).max(log.head);
         log.file.seek(std::io::SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
         (&mut log.file).take(budget).read_to_end(&mut bytes)?;
         budget -= bytes.len() as u64;
         if n == 0 {
-            // The current file: a record still being written is left for the next read.
             let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
             bytes.truncate(whole);
             pos = Some(log.pos(start + whole as u64)?);
         }
         let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        // Begin at a whole record: one the window begins with (the byte before it ends the one
-        // before, or the header) is kept; only the part of one the window cuts is dropped.
         let partial = start > log.head && {
             let mut before = [0u8; 1];
             log.file.read_exact_at(&mut before, start - 1)?;
@@ -1933,8 +1837,6 @@ pub fn logs(dir: &Path, service: &str, lines: usize, since: Option<u64>) -> std:
     Ok((records.into_iter().map(|r| r.line).collect(), truncated))
 }
 
-// ---- the supervisor ------------------------------------------------------------------------
-
 static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1944,7 +1846,6 @@ extern "C" fn on_signal(signal: libc::c_int) {
     }
     let fd = WAKE.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
-        // SAFETY: write is async-signal-safe; a full pipe already holds a wake-up.
         unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) };
     }
 }
@@ -2066,9 +1967,6 @@ impl Live {
 
 /// `stack __supervise <dir>`: run the supervisor of `dir` until it is told to shut down.
 pub fn main_supervise(dir: &Path) -> i32 {
-    // Forked once more, so the command that started this has nothing to wait for. Nothing else
-    // runs in this process yet, so forking is safe.
-    // SAFETY: fork in a single-threaded process.
     match unsafe { libc::fork() } {
         -1 => return 1,
         0 => {}
@@ -2098,10 +1996,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("lock"))?;
     {
         use std::os::fd::AsRawFd;
-        // Another supervisor of this checkout holds it for life; a reader probing it holds it
-        // for an instant, so try for a while before concluding the former.
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: flock on a descriptor this function owns.
         while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             if Instant::now() >= until {
                 return Ok(());
@@ -2109,14 +2004,10 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    // Held until the kernel tears this process down, never dropped on a return from here:
-    // commands take the lock's release as this process having exited (see [`lock_held`]), and
-    // after this function returns `main_supervise` and `main` still have to.
     let _ = std::os::fd::IntoRawFd::into_raw_fd(lock);
     let store = told_store(std::env::var_os(STORE_VAR));
     let (wake_read, wake_write) = wake_pipe()?;
     WAKE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
-    // SAFETY: plain signal disposition changes at startup, before any thread exists.
     unsafe {
         for sig in [libc::SIGCHLD, libc::SIGHUP, libc::SIGTERM] {
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -2129,11 +2020,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         }
     }
     let me = Proc::observe(std::process::id());
-    // What a supervisor before this one left running is stopped first: this one cannot wait
-    // for processes it did not start. What cannot be shown stopped keeps everything as it is.
-    // Only a record that is missing is a fresh start. One that is there but cannot be made sense
-    // of (damaged, a newer Stack's, not a regular file, or unreadable) may name what runs, which
-    // this supervisor would write over: it starts, stops and writes nothing, and exits.
     let refused = |e: StackError| std::io::Error::other(format!("{}; nothing was started", e.message));
     let previous = read_state(dir).map_err(refused)?.unwrap_or_default();
     let mut spec = read_spec(dir).map_err(refused)?.unwrap_or_default();
@@ -2146,7 +2032,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut live: IndexMap<String, Live> = IndexMap::new();
     let mut retry_at: IndexMap<String, Instant> = IndexMap::new();
     let mut started_seq: IndexMap<String, u64> = IndexMap::new();
-    // Readiness probes of services that stopped or exited, killed with their groups until reaped.
     let mut orphan_probes: Vec<u32> = Vec::new();
     let mut probe_groups = ProbeGroups::default();
     let mut writers = LogWriters { private: spec.services.values().any(|s| s.managed.is_some()), ..LogWriters::default() };
@@ -2156,13 +2041,11 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
     let mut unpublished: Option<Instant> = None;
     let mut forced = false;
     let mut first = true;
-    // The deadline for the output of what a stop in progress reaps (see the exits below).
     let mut stop_output_until: Option<Instant> = None;
     loop {
         let woken = drain(wake_read) || first;
         first = false;
         cap_own_log(dir);
-        // The spec is read again only when a command asked (a wake-up) or the file changed.
         let now_stamp = spec_stamp(dir);
         if woken || now_stamp != stamp {
             stamp = now_stamp;
@@ -2174,17 +2057,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         }
         let shutting = spec.shutdown || forced || TERM.load(std::sync::atomic::Ordering::SeqCst);
         let now = Instant::now();
-        // Exits first, so a stop or start below sees them. A leader that exited is killed with
-        // its group while it is still unreaped, and only then reaped.
         let exited: Vec<String> = live.iter().filter(|(_, l)| has_exited(l.process.pid)).map(|(n, _)| n.clone()).collect();
-        // A service's output is in its log before its exit is in the state, so whoever reads the
-        // exit reads why with it (why it failed to start, what it said when asked to stop).
-        // Reaping kills its group, so its output is closed unless a process of another session
-        // holds it. Every exit of this pass is reaped first, then all their output is waited for
-        // against one deadline: each whose output ended by then is complete, and one held open
-        // costs the others nothing. While anything is being stopped (a shutdown included) that
-        // deadline is the stop's own, set at its first exit, so a stop is held up by at most
-        // [`OUTPUT_WRITTEN_WAIT`] in all, however many services it stops.
         let stopping = shutting || live.values().any(|l| l.stopping.is_some());
         if !stopping {
             stop_output_until = None;
@@ -2234,7 +2107,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 },
             );
         }
-        // Probes nobody waits for any more: their groups are killed while they are unreaped.
         orphan_probes.retain(|pid| {
             if has_exited(*pid) {
                 probe_groups.finish(*pid);
@@ -2243,7 +2115,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             signal_group(*pid, libc::SIGKILL);
             true
         });
-        // Stops, and escalation, while each leader is still unreaped.
         for (name, l) in live.iter_mut() {
             let wanted = !shutting && spec.services.get(name).is_some_and(|s| s.want);
             match l.stopping {
@@ -2263,16 +2134,12 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 _ => {}
             }
         }
-        // Starts.
         if !shutting {
             for (name, s) in &spec.services {
                 if !s.want {
                     retry_at.shift_remove(name);
                     continue;
                 }
-                // A request a running instance satisfies is consumed by it: when it later ends
-                // on its own, nothing asked for another. One that is stopping satisfies nothing:
-                // the request stays, and starts the service once the stop completed.
                 if let Some(l) = live.get(name) {
                     if l.stopping.is_none() {
                         started_seq.insert(name.clone(), s.start_seq);
@@ -2282,8 +2149,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 if retry_at.get(name).is_some_and(|at| now < *at) {
                     continue;
                 }
-                // A service that ended on its own starts again only on a retry that is due, or
-                // when a command asks for it again (see `ServiceSpec::start_seq`).
                 let restarts = match retry_at.shift_remove(name) {
                     Some(_) => stopped.get(name).map_or(0, |i| i.restarts + 1),
                     None if started_seq.get(name).is_some_and(|n| *n >= s.start_seq) => continue,
@@ -2348,7 +2213,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 }
             }
         }
-        // Readiness, each service at its own pace.
         let now = Instant::now();
         for l in live.values_mut().filter(|l| l.status == "starting") {
             match l.ready.clone() {
@@ -2423,7 +2287,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 },
             );
         }
-        // Manifest order, as commands list them.
         let order: Vec<&String> = spec.services.keys().collect();
         services.sort_by_key(|name, _| order.iter().position(|n| *n == name).unwrap_or(usize::MAX));
         let state = State {
@@ -2446,7 +2309,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                         crate::diagnostic!("stack supervisor: cannot write {}: {e}", state_path(dir).display());
                     }
                     let since = *unpublished.get_or_insert(now);
-                    // Running what no record names is not allowed for long: stop everything.
                     if !forced && !live.is_empty() && since.elapsed() >= PUBLISH_BOUND {
                         crate::diagnostic!("stack supervisor: {} is still not written after {}s; stopping every service", state_path(dir).display(), PUBLISH_BOUND.as_secs());
                         forced = true;
@@ -2461,8 +2323,6 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 None => Ok(()),
             };
         }
-        // Sleep until the next thing due, at most a second: readiness checks, probes, retries,
-        // escalations, an unpublished record.
         let mut due = Duration::from_secs(1);
         let at = |t: Instant| t.saturating_duration_since(Instant::now());
         for l in live.values() {
@@ -2491,12 +2351,10 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
 
 fn wake_pipe() -> std::io::Result<(i32, i32)> {
     let mut fds = [0; 2];
-    // SAFETY: pipe writes two descriptors into the array.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     for fd in fds {
-        // SAFETY: fcntl on descriptors just created.
         unsafe {
             libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -2509,7 +2367,6 @@ fn wake_pipe() -> std::io::Result<(i32, i32)> {
 fn drain(fd: i32) -> bool {
     let mut buf = [0u8; 64];
     let mut any = false;
-    // SAFETY: reads into a local buffer from a nonblocking descriptor.
     while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {
         any = true;
     }
@@ -2518,7 +2375,6 @@ fn drain(fd: i32) -> bool {
 
 fn wait(fd: i32, timeout_ms: i32) {
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: poll on one valid descriptor.
     unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
@@ -2538,7 +2394,6 @@ enum ChildState {
 }
 
 fn child_state(pid: u32) -> ChildState {
-    // SAFETY: waitid writes only the provided struct.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let r = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
@@ -2558,7 +2413,6 @@ fn finish(pid: u32) -> String {
     }
     signal_group(pid, libc::SIGKILL);
     let mut status = 0;
-    // SAFETY: waitpid on a child of this process that has exited.
     let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
     if r < 0 {
         return "gone".into();
@@ -2593,7 +2447,6 @@ impl ProbeGroups {
         signal(pid, libc::SIGKILL);
         let mut status = 0;
         loop {
-            // SAFETY: waitpid on an exited child of this supervisor.
             if unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } > 0 {
                 break;
             }
@@ -2636,7 +2489,6 @@ fn check_probe_groups(groups: &mut Vec<u32>) -> std::result::Result<(), String> 
         if pid <= 1 {
             return true;
         }
-        // SAFETY: signal zero only asks the kernel about existence and permissions.
         unsafe {
             if libc::kill(-pid, 0) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 return false;
@@ -2653,8 +2505,6 @@ impl State {
         if self.unconfirmed_probe_groups.is_empty() {
             return Vec::new();
         }
-        // A reboot proves the entire old group is gone. Without both boot IDs,
-        // keep checking the process table before confirming shutdown.
         if let (Some(recorded), Some(current)) = (&self.probe_groups_boot, procinfo::boot_id()) {
             if !recorded.is_empty() && *recorded != current {
                 return Vec::new();
@@ -2670,7 +2520,6 @@ impl State {
 /// of this process (running, or exited and not yet reaped), so the group's number cannot be
 /// another's.
 fn signal_group(leader: u32, signal: i32) {
-    // SAFETY: kill only sends a signal.
     unsafe { libc::kill(-(leader as libc::pid_t), signal) };
 }
 
@@ -2678,7 +2527,6 @@ fn signal_group(leader: u32, signal: i32) {
 /// not be ignored by a service. On Linux the child gets `stop_signal` when the supervisor
 /// (`parent`) dies; a supervisor that died before that was registered is noticed at once.
 fn child_setup(stop_signal: i32, parent: libc::pid_t) -> std::io::Result<()> {
-    // SAFETY: only async-signal-safe calls, in a forked child before exec.
     unsafe {
         if libc::setsid() < 0 {
             return Err(std::io::Error::last_os_error());
@@ -2711,15 +2559,12 @@ fn child_setup(stop_signal: i32, parent: libc::pid_t) -> std::io::Result<()> {
 fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
     use std::os::fd::FromRawFd;
     let mut fds = [0; 2];
-    // SAFETY: pipe writes two descriptors into the array.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     for fd in fds {
-        // SAFETY: fcntl on descriptors just created.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
-    // SAFETY: both descriptors were just created and are owned by nothing else.
     Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
 }
 
@@ -2728,7 +2573,6 @@ fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
 fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender, redactor: crate::process::Redactor) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
     use std::os::unix::process::CommandExt;
     let (program, args) = s.argv.split_first().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no command"))?;
-    // Looked up on the service's PATH, not the supervisor's (which is empty).
     let program = match program.contains('/') {
         true => PathBuf::from(program),
         false => s
@@ -2746,15 +2590,11 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender, redactor: crate::p
         .stdin(std::process::Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer);
-    // Resolve only into this command, never into the reusable spec or the probe environment.
     let redactor = grants::receive(s, &mut command, redactor)?;
-    // SAFETY: child_setup makes only async-signal-safe calls.
     unsafe { command.pre_exec(move || child_setup(stop_signal, parent)) };
     let child = command.spawn()?;
-    // The write ends are the child's now.
     drop(command);
     let pid = child.id();
-    // Reaped by pid in the loop; the handle has nothing more to do.
     drop(child);
     let process = Proc::observe(pid).unwrap_or(Proc { pid, started: 0, boot: procinfo::boot_id() });
     let _ = name;
@@ -2852,7 +2692,6 @@ impl LogQueue {
     fn push(&self, record: Vec<u8>, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut state = self.lock();
-        // A record larger than the queue (never one of ours) is taken once the queue is empty.
         while state.bytes > 0 && state.bytes + record.len() > self.capacity {
             let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
                 let bytes = record.len() as u64;
@@ -3027,9 +2866,6 @@ fn pump(reader: impl Read, log: LogSender, written: Option<std::sync::mpsc::Sync
         }
         let mut out = format!("{} ", now_ms()).into_bytes();
         out.extend_from_slice(&line);
-        // A record that finds no room is counted by the queue. Once one is dropped the pump
-        // stops waiting until a record fits again, so a stalled writer blocks the service's
-        // output once, for the wait, not for every line.
         dropping = !log.send(out, if dropping { Duration::ZERO } else { LOG_PUMP_WAIT });
     }
 }
@@ -3067,7 +2903,6 @@ impl LogOut {
                 let fresh = std::ffi::CString::new(format!("{service}.log.new")).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 let mut file = log_file(&logs, &fresh, libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_TRUNC, private)?;
                 file.write_all(&log_header(new_generation()))?;
-                // SAFETY: renameat within a directory descriptor this function owns, NUL-terminated names.
                 if unsafe { libc::renameat(logs.as_raw_fd(), fresh.as_ptr(), logs.as_raw_fd(), name.as_ptr()) } != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -3097,8 +2932,6 @@ impl LogOut {
         bytes.extend_from_slice(chunk);
         let before = self.len;
         if let Err(e) = self.file.write_all(&bytes) {
-            // What part of it went in is cut back off, where the file allows; what stays is
-            // found by the next open (see `cut`).
             if self.file.metadata().is_ok_and(|m| m.len() > before) {
                 let _ = self.file.set_len(before);
             }
@@ -3114,7 +2947,6 @@ impl LogOut {
     fn rotate(self, dir: &Path, service: &str) -> std::io::Result<LogOut> {
         use std::os::fd::AsRawFd;
         let (from, to) = (log_name(service, false)?, log_name(service, true)?);
-        // SAFETY: renameat within a directory descriptor this function owns, NUL-terminated names.
         if unsafe { libc::renameat(self.logs.as_raw_fd(), from.as_ptr(), self.logs.as_raw_fd(), to.as_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -3148,7 +2980,6 @@ fn test_write_delay() {
 fn write_log(queue: &LogQueue, dir: &Path, service: &str, private: bool) {
     let open = || LogOut::open(dir, service, private).ok();
     let mut log = open();
-    // Records (and bytes) dropped by the queue or lost to a failed write, not yet noted.
     let mut lost = (0u64, 0u64);
     while let Some(item) = queue.pop() {
         let chunk = match item {
@@ -3158,8 +2989,6 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str, private: bool) {
                 continue;
             }
             Queued::Written(Written(done)) => {
-                // Everything before it was appended above (or counted lost, and noted with the
-                // next record).
                 let _ = done.try_send(());
                 continue;
             }
@@ -3181,8 +3010,6 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str, private: bool) {
             continue;
         };
         if out.append(&chunk).is_err() {
-            // Opened again for the next record (a file replaced meanwhile is written fresh), and
-            // whether it ends inside a record found again then.
             log = None;
             lost = (lost.0 + 1, lost.1 + record_len);
             continue;
@@ -3192,7 +3019,6 @@ fn write_log(queue: &LogQueue, dir: &Path, service: &str, private: bool) {
             log = log.take().and_then(|out| out.rotate(dir, service).ok()).or_else(open);
         }
     }
-    // Drops after the last record: noted before the writer ends.
     if lost.0 > 0 {
         if log.is_none() {
             log = open();
@@ -3220,13 +3046,10 @@ fn spawn_probe(command: &str, env: &IndexMap<String, String>, cwd: &Path) -> std
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: child_setup makes only async-signal-safe calls.
     unsafe { sh.pre_exec(move || child_setup(libc::SIGKILL, parent)) };
     let child = sh.spawn()?;
     Ok(child.id())
 }
-
-// ---- presets -------------------------------------------------------------------------------
 
 /// HTTP checks use this executable's [`HTTP_PROBE`] mode on the reserved listener. They
 /// need no curl, ignore proxies and run under the same deadline as other command probes.
@@ -3275,7 +3098,6 @@ fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(
     }
     let url = format!("http://127.0.0.1:{port}{path}");
     let timed_out = || format!("{url}: no complete answer within {}ms", timeout.as_millis());
-    // As for registry requests (see `oci::Client`): no proxy, no redirects, statuses read here.
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -3310,7 +3132,6 @@ pub fn main_http_probe(args: &[std::ffi::OsString]) -> i32 {
         crate::diagnostic!("usage: stack {HTTP_PROBE} <port> <path>");
         return 2;
     };
-    // The bound the supervisor gives the check (it kills the probe then), as curl had.
     match http_ready(port, path, READY_CMD_TIMEOUT) {
         Ok(()) => 0,
         Err(e) => {
@@ -3326,7 +3147,6 @@ fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary)
     let r = |name: &str| preset.port(secondary, name);
     let port_s = port.to_string();
     match preset {
-        // `-k ""`: no Unix socket, only TCP on loopback.
         Preset::Postgres => s(&["-D", data_dir, "-p", &port_s, "-h", "127.0.0.1", "-k", ""]),
         Preset::Redis => s(&["--bind", "127.0.0.1", "--port", &port_s, "--dir", data_dir, "--appendonly", "yes"]),
         Preset::CockroachDb => vec![
@@ -3348,7 +3168,6 @@ fn server_args(preset: Preset, data_dir: &str, port: u16, secondary: &Secondary)
             "--no-analytics",
         ]),
         Preset::Nats => s(&["--addr", "127.0.0.1", "--port", &port_s, "--http_port", &r("monitor").to_string(), "--jetstream", "--store_dir", data_dir]),
-        // Qdrant takes its addresses through configuration, not flags (see server_command).
         Preset::Qdrant => s(&["--disable-telemetry"]),
         Preset::SpiceDb => vec![
             "serve".into(),
@@ -3403,8 +3222,6 @@ impl Server {
         if self.preset == Preset::Qdrant {
             cmd.env_remove("RUN_MODE");
         }
-        // The version check precedes data initialization. Run it away from the
-        // checkout's config.toml, config/ and .env, in the sealed release.
         if let Some(bin) = self.binary.parent().filter(|dir| dir.is_absolute()) {
             cmd.current_dir(bin);
         }
@@ -3415,7 +3232,6 @@ impl Server {
         let mut cmd = self.command();
         cmd.args(server_args(self.preset, &dir.to_string_lossy(), port, secondary));
         if self.preset.config_prefix().is_some() {
-            // Includes relative dumps, snapshots, SQLite sidecars and .qdrant-initialized.
             cmd.current_dir(dir);
         }
         if self.preset == Preset::Qdrant {
@@ -3424,8 +3240,6 @@ impl Server {
                 .env("QDRANT__SERVICE__GRPC_PORT", self.preset.port(secondary, "grpc").to_string())
                 .env("QDRANT__SERVICE__ENABLE_STATIC_CONTENT", "false");
         }
-        // A static Temporal dev server calls Go's user.Current at startup. A container
-        // can run as a numeric uid with neither a passwd entry nor a USER variable.
         if self.preset == Preset::Temporal && std::env::var_os("USER").is_none_or(|u| u.is_empty()) {
             cmd.env("USER", unsafe { libc::geteuid() }.to_string());
         }
@@ -3436,11 +3250,8 @@ impl Server {
 fn server_release(preset: Preset, text: &str) -> Option<String> {
     let first = text.lines().next()?.trim();
     let version = match preset {
-        // Mailpit prints "<argv0> v1.34.1 compiled with go1.27.4 on darwin/arm64".
-        // The executable's path may itself contain a version or "compiled with".
         Preset::Mailpit => first.rsplit_once(" compiled with ")?.0.split_whitespace().next_back()?.strip_prefix('v')?,
         Preset::Meilisearch | Preset::Qdrant => first.strip_prefix(preset.server())?.strip_prefix(' ')?,
-        // The other two versions on this line identify the embedded server and UI.
         Preset::Temporal => first.strip_prefix("temporal version ")?.split_whitespace().next()?,
         _ => return parse_version(text),
     };
@@ -3477,7 +3288,6 @@ pub(crate) const WARM_OUTPUT: usize = 64 * 1024;
 /// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
 /// (see [`init_data`]).
 fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
-    // Bounded by this thread's deadline and cancellation, which only a warm has (see `WARM_ARG`).
     let out = crate::process::output(p.command().args(p.version_args()))
         .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
     if p.preset == Preset::Postgres {
@@ -3581,7 +3391,6 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
         crate::diagnostic!("stack: {note}");
     }
     if data_dir.exists() {
-        // Empty, as checked above.
         fs::remove_dir(data_dir).map_err(|e| format!("cannot replace {}: {e}", data_dir.display()))?;
     }
     fs::rename(&target, data_dir).map_err(|e| format!("cannot move the new cluster to {}: {e}", data_dir.display()))
@@ -3597,8 +3406,6 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
-    // The warm argument never stands where a pin may: one there would be dropped, and the
-    // service started.
     if rest.first().is_some_and(|p| {
         let bytes = std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str());
         bytes.starts_with(WARM_ARG.as_bytes()) || bytes.starts_with(managed::ARG.as_bytes())
@@ -3612,7 +3419,6 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut record = None;
     let mut bin = None;
     for arg in rest.iter().skip(1) {
-        // TEMPORARY: accepted and ignored until 0.3.0, for a supervisor spec Stack 0.1.x wrote.
         if arg == MARKER_ARG {
             continue;
         }
@@ -3718,8 +3524,6 @@ pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsS
                 preset.name()
             ));
         }
-        // A file without an execute bit is not found by a lookup on `path`, which would go on
-        // to the next directory: refuse it here, so another install's program is never run.
         if !crate::hash::is_executable(&file) {
             return Err(format!(
                 "bin/{program} in the store entry {} is not executable, so the {} preset cannot run it and the service was not started; run `stack install` (an entry that still has it so is not a build Stack can run)",
@@ -3735,7 +3539,6 @@ pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsS
     Ok(bin.join(preset.server()))
 }
 
-// TEMPORARY: removed in 0.3.0, once no supervisor spec Stack 0.1.x wrote can still be run.
 /// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
 /// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
 /// one written: the argument is accepted and ignored, and never written.
@@ -3779,7 +3582,6 @@ fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, bud
         crate::diagnostic!("stack: {WARM_ARG} builds a Postgres template and needs {TEMPLATES_ARG}<dir>");
         return 2;
     };
-    // SAFETY: getppid has no preconditions.
     if unsafe { libc::getppid() } != parent {
         crate::diagnostic!("stack: the install that started this warm (pid {parent}) has ended; nothing was built");
         return 1;
@@ -3788,7 +3590,6 @@ fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, bud
     let orphaned = cancel.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(WARM_PARENT_CHECK);
-        // SAFETY: as above.
         if unsafe { libc::getppid() } != parent {
             orphaned.cancel();
             return;
@@ -3797,13 +3598,10 @@ fn warm_template(p: &Server, pinned: Option<&str>, templates: Option<&Path>, bud
     let _deadline = crate::process::deadline_scope(Some(Instant::now() + budget));
     let _cancel = crate::process::cancellation_scope(Some(cancel));
     let env = crate::pgtemplate::process_env();
-    // A version probe its deadline or its parent's exit killed is said as stopped, whatever it
-    // wrote first: a version it printed before it hung is no reason to go on past the budget.
     let marker = preset_marker(p, pinned);
     let marker = crate::pgtemplate::stopped().map_or(marker, Err);
     match marker.and_then(|marker| crate::pgtemplate::warm(templates, &marker, &env)) {
         Ok(warmed) => {
-            // This is a private one-line reply to the installer, never human output.
             let line = serde_json::to_string(&warmed).expect("the outcome serializes") + "\n";
             i32::from(crate::out::write_fd(libc::STDOUT_FILENO, line.as_bytes()).is_err())
         }
@@ -3830,8 +3628,6 @@ pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str
     }
     Ok(argv)
 }
-
-// ---- data directories ----------------------------------------------------------------------
 
 /// Where a preset service of the checkout at `root` keeps its data when nothing recorded one:
 /// `<state>/data/<checkout key>/<service>`, keyed by the path as 0.1.x's were, so a checkout

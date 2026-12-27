@@ -105,7 +105,6 @@ fn refused(text: &str, why: &str) {
 
 #[test]
 fn other_versions_are_refused_before_their_fields_are_read() {
-    // A table only version 3 had is never read.
     refused(&golden().replacen("version = 4", "version = 3\n[artifact_table]\nprovider = \"x\"", 1), "version 3, not 4");
     refused(&golden().replacen("version = 4", "version = \"4\"", 1), "integer");
     refused(&golden().replacen("version = 4\n", "", 1), "no version");
@@ -193,7 +192,6 @@ fn a_recorded_tag_must_be_the_one_every_target_was_resolved_under() {
     refused(&minimal("tag = \"v1.22.4\"\n"), "is not 1.22.3 or v1.22.3");
     refused(&minimal("tag = \"1.22.3\"\n"), "target linux-x64 is not https://github.com/axllent/mailpit/releases/download/1.22.3/");
     refused(&minimal(""), "needs its release tag");
-    // Python's standalone build: recorded, and matching every target.
     let text = golden();
     assert!(text.contains("tag = \"20261201\"\n"));
     refused(&text.replacen("tag = \"20261201\"\n", "tag = \"20261207\"\n", 1), "is not python 3.13.18 from build 20261207");
@@ -271,7 +269,6 @@ fn strings_are_quoted_as_toml_basic_strings() {
 #[test]
 fn the_lock_orders_artifacts_as_the_store_identity_does() {
     use crate::runtime::store;
-    // Every variant pair: the derived order is the order of the names written.
     let formats = [Format::Bin, Format::TarGz, Format::Zip];
     let roles = [Role::Component, Role::Main, Role::Skills];
     for a in formats {
@@ -284,7 +281,6 @@ fn the_lock_orders_artifacts_as_the_store_identity_does() {
             assert_eq!(a.cmp(&b), a.as_str().cmp(b.as_str()), "{a:?} {b:?}");
         }
     }
-    // Artifacts that tie on every field before `format` or `role`, so those decide.
     let mut artifacts = Vec::new();
     for format in formats {
         for role in roles {
@@ -313,8 +309,6 @@ fn the_lock_orders_artifacts_as_the_store_identity_does() {
 
 #[test]
 fn a_resolved_release_must_be_a_plain_store_name() {
-    // `resolved` names the release's store directory: a hand-edited lock that makes it a path or
-    // a template is refused when it is read, not later by the store.
     for bad in ["{{ exec(command='id') }}", "../1.4.5", "1.4/5", ".1.4.5", "1.4.5 ", "1.4.5\\u0007"] {
         refused(&edited("resolved = \"1.4.5\"", &format!("resolved = \"{bad}\"")), "is not a plain release name");
     }

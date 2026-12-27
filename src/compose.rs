@@ -123,7 +123,6 @@ impl LoadedBundle {
 /// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as
 /// it is, so neither spelling nor a link can put a directory outside the bundle on PATH.
 fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
-    // `why` may show `shown` characters of bundle text too: both share the one limit.
     let escapes_showing = |why: &str, shown: usize| {
         let bin = shown_archive_text_within(bin, MAX_SHOWN_ARCHIVE_TEXT - shown);
         StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{bin}', which {why}"))
@@ -146,8 +145,6 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         named = true;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // A leading part of `bin`, so given half the limit, cut at its start: it ends
-                // in the link's own name.
                 let link = shown_tail_within(&path.strip_prefix(dir).unwrap_or(&path).to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 2);
                 return Err(escapes_showing(
                     &format!("passes through the symbolic link {}/{link}", dir.display()),
@@ -175,7 +172,6 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
 /// many were left out.
 fn shown_excluded_name(name: &str) -> String {
     let shown = shown_archive_text_within(name, MAX_SHOWN_ARCHIVE_TEXT / 4);
-    // An excluded name never ends in `...` itself.
     if !shown.ends_with("...") {
         return shown;
     }
@@ -221,7 +217,6 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         merge("init", &mut out.init, &init, &origin, &mut conflicts);
         merge("tasks", &mut out.tasks, &b.manifest.tasks, &origin, &mut conflicts);
         for bin in &b.manifest.paths.bin {
-            // Checked again here: compose may run long after the bundle was loaded.
             bin_dir(&b.dir, bin, &origin)?;
             out.bin_paths.push(b.dir.join(bin));
         }
@@ -264,8 +259,6 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         .details(details));
     }
 
-    // Select the template of the layer that actually won composition. Never
-    // infer a template by replacing substrings in expanded or overridden values.
     for b in bundles {
         let origin = format!("bundle:{}", b.manifest.bundle.name);
         let t = &b.templates;
@@ -394,8 +387,6 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
             }
         }
     }
-    // Depth-first, in declaration order: a service met again while its own dependencies are
-    // being walked closes a cycle.
     fn walk<'a>(out: &'a Composed, name: &'a str, path: &mut Vec<&'a str>, done: &mut Vec<&'a str>) -> Result<()> {
         if done.contains(&name) {
             return Ok(());
@@ -427,7 +418,6 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
 pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
     let root = root.to_string_lossy();
     for (name, e) in out.env.iter_mut() {
-        // Checked before expanding, so that a root spelled with braces is not refused.
         let rest = e.value.replace(PROJECT_ROOT_VAR, "");
         if let Some(syntax) = ["{{", "{%", "{#"].into_iter().find(|s| rest.contains(s)) {
             return Err(StackError::new(
@@ -555,7 +545,6 @@ mod tests {
         let hostile = format!("\x1b[2J\n{}after-the-limit", "a".repeat(300));
         symlink(&outside, bundle.join(&hostile[..10])).unwrap();
         for bin in [format!("../{hostile}"), format!(".git/{hostile}"), format!("missing/{hostile}"), hostile[..10].to_string()] {
-            // As a TOML string can carry it: escaped in the file, raw once parsed.
             let toml_bin = toml::Value::String(bin.clone()).to_string();
             let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
             let err = LoadedBundle::new(parsed, bundle.clone()).err().unwrap_or_else(|| panic!("{bin:?} was accepted"));
@@ -574,26 +563,21 @@ mod tests {
             let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
             LoadedBundle::new(parsed, bundle.clone()).err().unwrap().message
         };
-        // An excluded directory padded with characters `excluded` ignores, each shown escaped.
         let padded = format!(".g{}it", "\u{200c}".repeat(60));
         let message = error(&format!("{padded}/{}", "a".repeat(300)));
         let fixed = "bundle:b declares paths.bin '', which is inside , which is not bundle content".chars().count();
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
         assert!(message.contains("...', which is inside .git (padded with 60 invisible characters), which"), "{message}");
-        // However long the padding, the directory's name stays visible.
         let message = error(&format!(".{}STACK/bin", "\u{feff}".repeat(500)));
         assert!(message.contains("which is inside .STACK (padded with 500 invisible characters), which"), "{message}");
         assert!(message.chars().count() <= fixed + cap, "{message}");
-        // A symbolic link whose name escapes to more than the limit, inside a long path.
         let link = "\x1b".repeat(40);
         symlink(bundle.join("bin"), bundle.join(&link)).unwrap();
         let message = error(&format!("{link}/{}", "a".repeat(300)));
         let fixed = format!("bundle:b declares paths.bin '', which passes through the symbolic link {}/", bundle.display()).chars().count();
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
-        // Cut at its start: the end of the link's name is what shows.
         assert!(message.ends_with(&format!("symbolic link {}/...{}", bundle.display(), "\\u{1b}".repeat(16))), "{message}");
         assert!(!message.chars().any(char::is_control), "{message:?}");
-        // A long parent before the link: the link's own name is still shown, at the end.
         let parent = "p".repeat(120);
         fs::create_dir(bundle.join(&parent)).unwrap();
         symlink(bundle.join("bin"), bundle.join(&parent).join("link")).unwrap();
@@ -601,7 +585,6 @@ mod tests {
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
         assert!(message.ends_with("ppp/link"), "{message}");
         assert!(message.contains("which passes through the symbolic link"), "{message}");
-        // Ordinary paths read as before.
         assert_eq!(
             error(".git/hooks"),
             "bundle:b declares paths.bin '.git/hooks', which is inside .git, which is not bundle content"

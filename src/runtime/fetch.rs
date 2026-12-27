@@ -87,8 +87,6 @@ fn bytes(n: u64) -> String {
 /// signed download location never crosses the network in the clear. `timeout` covers the whole
 /// download, every redirect included.
 pub fn config(timeout: Duration) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    // As for registry requests (see `oci::Client`): `ureq` and `ureq_proto` must stay below
-    // trace under any logger, or signed redirect locations reach the log.
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -177,7 +175,6 @@ pub fn stream_via(
     expect: &Expect,
 ) -> Result<Fetched, Error> {
     let limit = expect.size.map_or(expect.limit, |size| size.min(expect.limit));
-    // Refused before anything is asked for.
     if expect.size.is_some_and(|size| size > expect.limit) {
         return Err(Error::TooLarge { limit: expect.limit });
     }
@@ -209,10 +206,8 @@ pub fn stream_via(
         };
         target = redirect_target(&target, location.as_bytes()).ok_or_else(|| Error::Download(BAD_REDIRECT.into()))?;
         redirects += 1;
-        // Dropped unread: the connection closes instead of downloading a body nobody uses.
         drop(resp);
     };
-    // Only 200 is the whole archive: no `Range` was sent, so a 206 is part of one and a 204 none.
     if resp.status() != 200 {
         return Err(Error::Status(resp.status().as_u16()));
     }

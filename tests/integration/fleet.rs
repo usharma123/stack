@@ -54,8 +54,6 @@ impl Fixture {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_of(env!("CARGO_BIN_EXE_stack"), args);
-        // Git, and `lsof` (which names a port's listener, in /usr/sbin on macOS), as a caller's
-        // PATH has them.
         command
             .current_dir(self.path("repo"))
             .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display()))
@@ -149,7 +147,6 @@ fn labels_are_checked_recorded_merged_and_kept_by_up() {
     let repo = fixture.path("repo");
     let repo_dir = repo.to_str().unwrap();
 
-    // A malformed label is a usage error, with a hint, before anything starts.
     for bad in ["nope", "bad key=v", "=v"] {
         let out = fixture.run(&["-C", repo_dir, "up", "--label", bad, "--json"]);
         let result = json_result(&out);
@@ -162,23 +159,19 @@ fn labels_are_checked_recorded_merged_and_kept_by_up() {
     let up = fixture.data(&["-C", repo_dir, "up", "--label", "agent=claude", "--label", "task=a"]);
     assert_eq!(up["session"]["labels"], json!({ "agent": "claude", "task": "a" }), "{up}");
     let id = up["session"]["id"].clone();
-    // Kept running: a new label is added, a given key replaced, the session the same.
     let up = fixture.data(&["-C", repo_dir, "up", "--label", "task=b", "--label", "owner=team/x"]);
     assert_eq!(up["session"]["labels"], json!({ "agent": "claude", "owner": "team/x", "task": "b" }), "{up}");
     assert_eq!(up["session"]["id"], id, "the running session is kept");
-    // No label given: the labels stay.
     let up = fixture.data(&["-C", repo_dir, "up"]);
     assert_eq!(up["session"]["labels"], json!({ "agent": "claude", "owner": "team/x", "task": "b" }), "{up}");
     let status = fixture.data(&["-C", repo_dir, "status"]);
     assert_eq!(status["session"]["labels"]["agent"], "claude", "{status}");
 
-    // MCP: labels as an object, merged the same way.
     let answers = fixture.mcp(&[("stack_up", json!({ "dir": repo, "labels": { "task": "c" } }))]);
     assert_eq!(answers[0]["data"]["session"]["labels"], json!({ "agent": "claude", "owner": "team/x", "task": "c" }), "{}", answers[0]);
     let answers = fixture.mcp(&[("stack_up", json!({ "dir": repo, "labels": { "task": 5 } }))]);
     assert_eq!(answers[0]["error"]["code"], "usage", "{}", answers[0]);
 
-    // `down` ends the session, and its labels with it.
     fixture.ok(&["-C", repo_dir, "down"]);
     let up = fixture.data(&["-C", repo_dir, "up"]);
     assert!(up["session"].get("labels").is_none(), "{up}");
@@ -192,7 +185,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     fixture.ok(&["-C", repo_dir, "up", "--label", "agent=claude", "--label", "task=api"]);
     fixture.ok(&["-C", wt_dir, "up", "--label", "agent=codex"]);
 
-    // ---- ps ----
     let ps = fixture.data(&["ps", "--no-size"]);
     let r = row(&ps, &repo);
     assert_eq!((r["state"].as_str(), r["branch"].as_str()), (Some("running"), Some("main")), "{r}");
@@ -204,7 +196,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert_eq!((w["branch"].as_str(), w["project_id"].clone()), (Some("feature"), r["project_id"].clone()), "one project: {w}");
     assert!(r["project_id"].is_string(), "{r}");
 
-    // From the repository's main checkout, --project is its own project: both worktrees.
     assert_eq!(paths(&fixture.data(&["ps", "--no-size", "--project"])), vec![repo.clone(), wt.clone()]);
     assert_eq!(paths(&fixture.data(&["ps", "--no-size", &format!("--project={wt_dir}")])), vec![repo.clone(), wt.clone()]);
     assert_eq!(paths(&fixture.data(&["ps", "--no-size", "--label", "agent=codex"])), vec![wt.clone()]);
@@ -212,7 +203,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert!(paths(&fixture.data(&["ps", "--no-size", "--state", "stopped", "--project"])).is_empty());
     let out = fixture.run(&["ps", "--state", "nope", "--json"]);
     assert_eq!((out.status.code(), json_result(&out)["error"]["code"].clone()), (Some(2), json!("usage")));
-    // --worktrees adds the worktree with a stack.toml and nothing recorded.
     let ps = fixture.data(&["ps", "--no-size", "--project", "--worktrees"]);
     assert_eq!(paths(&ps), vec![extra.clone(), repo.clone(), wt.clone()]);
     let e = row(&ps, &extra);
@@ -220,7 +210,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert_eq!(paths(&fixture.data(&["ps", "--no-size", "--worktrees", "--state", "unstarted"])), vec![extra.clone()]);
     let human = stdout(&fixture.ok(&["ps", "--no-size", "--project"]));
     assert!(human.contains("branch main @ ") && human.contains("labels agent=claude,task=api") && human.contains(&format!("http://127.0.0.1:{port}")), "{human}");
-    // MCP: the same selections.
     let answers = fixture.mcp(&[
         ("stack_ps", json!({ "dir": repo, "project": true, "no_size": true })),
         ("stack_ps", json!({ "labels": { "agent": "codex" }, "no_size": true })),
@@ -230,7 +219,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert_eq!(paths(&answers[1]["data"]), vec![wt.clone()], "{}", answers[1]);
     assert_eq!(paths(&answers[2]["data"]), vec![extra.clone()], "{}", answers[2]);
 
-    // ---- status ----
     let out = fixture.run(&["status", "--project", "--json"]);
     let result = json_result(&out);
     assert_eq!(out.status.code(), Some(0), "{result}");
@@ -246,11 +234,9 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert!(human.contains("[main]  healthy") && human.contains("[feature]  healthy") && human.contains("2 checkout(s): 2 started, 2 healthy"), "{human}");
     let out = fixture.run(&["status", "--all", "--project"]);
     assert_eq!(out.status.code(), Some(2), "--all and --project conflict");
-    // Without a selection, status is the one checkout's, as before.
     let one = fixture.data(&["-C", wt_dir, "status"]);
     assert!(one["healthy"] == true && one.get("checkouts").is_none(), "{one}");
 
-    // ---- logs ----
     let logs = fixture.data(&["logs", "--project", "--since-start"]);
     assert_eq!(paths(&logs), vec![repo.clone(), wt.clone()]);
     for c in logs["checkouts"].as_array().unwrap() {
@@ -262,8 +248,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert!(!human.contains("[main:"), "{human}");
     let out = fixture.run(&["logs", "--project", "--follow"]);
     assert_eq!(out.status.code(), Some(2), "--follow cannot follow several checkouts");
-    // A path after a space is not taken for a service: the call is refused with the spelling
-    // that works, and `--project=PATH` selects that project.
     let out = fixture.run(&["--json", "logs", "--project", wt_dir, "--since-start"]);
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
     let refused: Value = serde_json::from_str(&stdout(&out)).unwrap();
@@ -272,7 +256,6 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     let logs = fixture.data(&["logs", &format!("--project={wt_dir}"), "--since-start"]);
     assert_eq!(paths(&logs), vec![repo.clone(), wt.clone()]);
 
-    // ---- MCP status and logs by label, without a dir ----
     let answers = fixture.mcp(&[
         ("stack_status", json!({ "labels": { "agent": "claude" } })),
         ("stack_logs", json!({ "labels": { "agent": "claude" }, "service": "web" })),
@@ -283,13 +266,10 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     let lines = &answers[1]["data"]["checkouts"][0]["logs"]["lines"];
     assert!(lines.as_array().unwrap().iter().any(|l| l == "web listening"), "{}", answers[1]);
     assert_eq!(paths(&answers[2]["data"]), vec![repo.clone(), wt.clone()], "{}", answers[2]);
-    // A purge of checkouts selected by label anywhere on the machine needs the server's consent:
-    // refused, and nothing stopped.
     let answers = fixture.mcp(&[("stack_down", json!({ "labels": { "agent": "codex" }, "purge": true }))]);
     assert_eq!(answers[0]["error"]["code"], "host_purge_disabled", "{}", answers[0]);
     assert_eq!(row(&fixture.data(&["ps", "--no-size"]), &wt)["state"], "running");
 
-    // ---- one checkout's service dies: the project's status fails ----
     let pid = row(&fixture.data(&["ps", "--no-size"]), &wt)["services"][0]["pid"].as_u64().unwrap();
     assert!(Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -308,10 +288,8 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     assert_eq!(out.status.code(), Some(1));
     let human = stdout(&out);
     assert!(human.contains("[feature]  NOT HEALTHY") && human.contains("web          NOT READY") && human.contains("[main]  healthy"), "{human}");
-    // The healthy checkout alone, by its label, still passes.
     assert_eq!(fixture.run(&["status", "--label", "agent=claude"]).status.code(), Some(0));
 
-    // ---- down ----
     let down = fixture.data(&["down", "--label", "agent=codex"]);
     assert_eq!((down["confirmed"].as_u64(), down["failed"].as_u64()), (Some(1), Some(0)), "{down}");
     assert_eq!(paths(&down), vec![wt.clone()]);
@@ -319,10 +297,8 @@ fn ps_status_logs_and_down_act_on_a_projects_worktrees_or_a_label() {
     let ps = fixture.data(&["ps", "--no-size", "--project"]);
     assert_eq!(row(&ps, &repo)["state"], "running", "the other checkout keeps running: {ps}");
     assert!(row(&ps, &wt).get("labels").is_none(), "its session, and labels, are gone: {ps}");
-    // Status of the project now: one started and healthy, one stopped; it still passes.
     let status = fixture.data(&["status", "--project"]);
     assert_eq!((status["running"].as_u64(), status["healthy"].as_u64(), status["passed"].as_bool()), (Some(1), Some(1), Some(true)), "{status}");
-    // MCP: the project's down from one of its worktrees.
     let answers = fixture.mcp(&[("stack_down", json!({ "dir": wt, "project": true }))]);
     assert_eq!((answers[0]["passed"].clone(), answers[0]["data"]["confirmed"].clone()), (json!(true), json!(2)), "{}", answers[0]);
     assert!(paths(&fixture.data(&["ps", "--no-size", "--state", "running"])).is_empty());

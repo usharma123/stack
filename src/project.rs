@@ -200,8 +200,6 @@ impl Report {
         crate::skills::discover_native(&store, self.native_lock.as_ref(), &self.host, &self.versions)
     }
 
-    // TEMPORARY: `all` (`inspect --all-skills`) is accepted until 0.3.0; Stack adds no tool of
-    // its own, so `provider_skills` is always empty.
     /// Add the skills of the releases this report pins. `all` also lists `provider_skills`,
     /// which is empty.
     fn attach_skills(&mut self, all: bool) {
@@ -363,10 +361,8 @@ pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
     }
-    // Replaced in one step: a command planning under the shared project lock may be reading it.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_error(parent.display(), e))?;
-    // The mode a plain write would have given it (the temporary file is private).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

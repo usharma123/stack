@@ -51,7 +51,6 @@ pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
                     return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"));
                 }
             }
-            // With every placeholder filled, it must be an https URL with a host and no user.
             let probe = url.replace("{version}", "1.0.0").replace("{os}", "linux").replace("{arch}", "amd64").replace("{triple}", "x86_64-unknown-linux-gnu");
             match url::Url::parse(&probe) {
                 Ok(u) if u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() => {}
@@ -133,7 +132,6 @@ fn artifact_url(spec: &ArtifactSpec, version: &str, tag: Option<&str>, p: Platfo
         (None, Some(url), None) => {
             let filled = fill(url, version, p);
             match &spec.asset {
-                // The URL names a directory; the asset is its file, encoded as one segment.
                 Some(_) => {
                     let mut u = url::Url::parse(&filled).map_err(|e| e.to_string())?;
                     u.path_segments_mut().map_err(|_| "url has no path".to_string())?.pop_if_empty().push(&file);

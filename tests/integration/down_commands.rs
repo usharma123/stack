@@ -85,8 +85,6 @@ impl Fixture {
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_of(bin(), &["-C", dir.to_str().unwrap()]);
-        // `down` names a port's listener with `lsof`, which macOS keeps in /usr/sbin: a caller's
-        // PATH has it.
         command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).stdin(Stdio::null());
         command
     }
@@ -116,7 +114,6 @@ impl Fixture {
     /// process(es) it starts writing their PID to `pidfile`.
     fn hold_at(&self, dir: &Path, mode: &str, secs: u64, pidfile: &Path) -> Child {
         let holder = std::env::current_exe().unwrap();
-        // The last argument stands for a secret given on the command line: never reported.
         self.command_at(dir, &["exec", "--", holder.to_str().unwrap(), "--exact", HOLDER, "--ignored", "--test-threads", "1", SECRET_ARG])
             .env("HOLD_MODE", mode)
             .env("HOLD_SECS", secs.to_string())
@@ -149,13 +146,11 @@ extern "C" fn on_term(_: libc::c_int) {
 }
 
 extern "C" fn leave_group(_: libc::c_int) {
-    // SAFETY: setpgid is async-signal-safe.
     unsafe { libc::setpgid(0, 0) };
 }
 
 /// Block (or unblock) SIGTERM for the calling thread; async-signal-safe.
 fn block_term(how: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: a signal set on the stack, filled and passed to sigprocmask.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -183,7 +178,6 @@ fn holder() {
     use std::os::unix::process::CommandExt;
     let mode = std::env::var("HOLD_MODE").unwrap_or_default();
     if mode == "leave" {
-        // SAFETY: installs a handler that only calls setpgid.
         unsafe { libc::signal(libc::SIGTERM, leave_group as *const () as libc::sighandler_t) };
     }
     if mode == "group" || mode == "session" {
@@ -193,28 +187,22 @@ fn holder() {
         if mode == "group" {
             child.process_group(0);
         } else {
-            // SAFETY: setsid is async-signal-safe, as pre_exec requires.
             unsafe {
                 child.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
             }
         }
-        // Left running on purpose: it outlives this process, as a daemonized child does.
         #[allow(clippy::zombie_processes)]
         child.spawn().unwrap();
         return;
     }
-    // `listen`: hold `HOLD_PORT` open, as a service would.
     let _listener = (mode == "listen").then(|| std::net::TcpListener::bind(("127.0.0.1", std::env::var("HOLD_PORT").unwrap().parse::<u16>().unwrap())).unwrap());
     let worker = std::env::var("HOLD_WORKER").ok().filter(|_| mode == "listen");
     if worker.is_some() {
-        // SAFETY: installs a handler that only stores to an atomic.
         unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t) };
     }
     let pidfile = std::env::var("HOLD_PIDFILE").unwrap();
     fs::write(format!("{pidfile}.tmp"), std::process::id().to_string()).unwrap();
     fs::rename(format!("{pidfile}.tmp"), &pidfile).unwrap();
-    // A worker started with SIGTERM blocked gets one sent meanwhile only now, with its handler set
-    // and its PID published.
     block_term(libc::SIG_UNBLOCK).unwrap();
     if mode == "exec" {
         let trigger = std::env::var("HOLD_TRIGGER").unwrap();
@@ -249,10 +237,7 @@ fn holder() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: sigprocmask is async-signal-safe. Blocked, a SIGTERM sent before the worker set
-    // its handler waits for it.
     unsafe { child.pre_exec(|| block_term(libc::SIG_BLOCK)) };
-    // Left running on purpose: it outlives this process.
     #[allow(clippy::zombie_processes)]
     child.spawn().unwrap();
     pid_in(Path::new(&worker_file));
@@ -276,7 +261,6 @@ fn alive(pid: u32) -> bool {
 
 /// Kill `pid` and wait (up to 5 seconds) until it is gone; it is not this test's child.
 fn end(pid: u32) {
-    // SAFETY: kill only sends a signal, to a process this test started through Stack.
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(pid) {
@@ -325,8 +309,6 @@ impl Reaper {
 impl Drop for Reaper {
     fn drop(&mut self) {
         for p in self.pids.borrow().iter().filter(|p| p.current().is_some()) {
-            // SAFETY: kill only sends a signal, to a process this test started, just checked to
-            // be still that process.
             unsafe { libc::kill(p.pid as i32, libc::SIGKILL) };
         }
         for child in self.children.borrow_mut().iter_mut() {
@@ -345,7 +327,6 @@ fn assert_unconfirmed(code: Option<i32>, down: &Value) {
     assert_eq!(down["ok"], false, "{down}");
     assert_eq!(down["error"]["code"], "stop_unconfirmed", "{down}");
     assert_eq!(down["error"]["retryable"], true, "{down}");
-    // The same exit as any other refusal to confirm.
     assert_eq!(code, Some(70), "{down}");
     assert!(!down.to_string().contains(SECRET_ARG), "arguments reported: {down}");
 }
@@ -421,7 +402,6 @@ fn down_is_not_confirmed_while_an_exec_command_runs_and_never_signals_it() {
     let (_, status) = fixture.json(&["status"]);
     assert!(status["data"]["session"].is_null(), "{status}");
     naming(&status["data"]["commands"], holder);
-    // The registered command makes it started; the unconfirmed `down` is said all the same.
     assert!(status["data"]["found"][0].as_str().unwrap_or_default().contains("the last `stack down` here"), "{status}");
     let text = String::from_utf8_lossy(&fixture.command(&["status"]).output().unwrap().stdout).into_owned();
     assert!(text.contains(&format!("pid {holder}")) && text.contains("found        the last `stack down` here"), "{text}");
@@ -478,8 +458,6 @@ fn a_command_running_without_a_session_is_not_reported_as_not_started() {
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
 
-    // Registered before it was spawned, the command counts whether or not its PID is recorded
-    // yet (until then it is listed as starting).
     let (code, status) = fixture.json(&["status"]);
     assert!(status["data"]["session"].is_null(), "{status}");
     assert_eq!(status["data"]["commands"].as_array().map(Vec::len), Some(1), "{status}");
@@ -488,7 +466,6 @@ fn a_command_running_without_a_session_is_not_reported_as_not_started() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(!text.contains("not started") && text.contains("NOT READY") && text.contains("command"), "{text}");
-    // Once the registry records its PID, it is named by it.
     let deadline = Instant::now() + Duration::from_secs(10);
     while fixture.json(&["status"]).1["data"]["commands"][0]["pid"] != holder {
         assert!(Instant::now() < deadline, "the registry never recorded pid {holder}");
@@ -552,7 +529,6 @@ fn status_is_not_not_started_while_a_detached_helper_of_a_command_runs() {
     assert!(text.starts_with("no session") && text.contains(&format!("found        process {child} ")), "{text}");
 
     end(child);
-    // Gone, but no `down` has confirmed that yet.
     assert_marked_unconfirmed(&fixture);
     assert_confirmed_then_not_started(&fixture);
 }
@@ -656,13 +632,11 @@ fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
     assert_unconfirmed(code, &down);
     naming(&down["error"]["details"], task);
     assert!(reaper.running(run), "down signalled the task");
-    // SAFETY: kill only sends a signal, to this test's own child; `stack run` passes it on.
     unsafe { libc::kill(run as i32, libc::SIGTERM) };
     reaper.wait(run);
     let (code, down) = fixture.json(&["down"]);
     assert_confirmed(code, &down);
 
-    // One server, one call in flight for each checkout in turn.
     let holder = std::env::current_exe().unwrap();
     let pidfile = fixture.path("mcp.pid");
     let mut server = fixture.command(&["mcp"]).env("HOLD_SECS", "4").env("HOLD_PIDFILE", &pidfile).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
@@ -678,11 +652,9 @@ fn run_tasks_and_mcp_calls_are_reported_per_command_and_per_checkout() {
         writeln!(input, "{call}").unwrap();
         let held = reaper.pid(pid_in(&pidfile));
         recorded(&fixture, &dir, held);
-        // The idle checkout sees nothing of it.
         let (code, down) = fixture.json_at(&idle, &["down"]);
         assert_confirmed(code, &down);
         assert!(alive(held), "a down in another checkout touched the call's command");
-        // Its own checkout reports the command, by its own PID and age, as an MCP call.
         let (code, down) = fixture.json_at(&dir, &["down"]);
         assert_unconfirmed(code, &down);
         let details = down["error"]["details"].as_array().unwrap();
@@ -747,7 +719,6 @@ fn commands_follow_the_checkout_directory_not_its_path() {
     assert_confirmed(code, &down);
     assert!(alive(held) && reaper.running(exec), "down in one checkout touched another's command");
 
-    // Moved by hand and told with `stack mv`: still the moved checkout's.
     let moved = fixture.path("moved");
     fs::rename(&other, &moved).unwrap();
     fixture.ok_at(&fixture.path("app"), &["mv", other.to_str().unwrap(), moved.to_str().unwrap()]);
@@ -755,7 +726,6 @@ fn commands_follow_the_checkout_directory_not_its_path() {
     assert_unconfirmed(code, &down);
     naming(&down["error"]["details"], held);
 
-    // A new directory at the old path is another checkout.
     fs::create_dir(&other).unwrap();
     fs::write(other.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
     fixture.ok_at(&other, &["compile"]);
@@ -779,7 +749,6 @@ fn a_registry_that_cannot_be_read_or_written_never_confirms_and_never_runs_unreg
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
-    // Recorded first: a record still being written would replace what is written here.
     recorded(&fixture, &fixture.path("app"), holder);
     let file = registry(&fixture, &fixture.path("app"));
     fs::write(&file, "{ not json").unwrap();
@@ -835,7 +804,6 @@ fn commands_carry_their_checkouts_mark_and_env_does_not() {
 /// signalling it.
 #[test]
 fn an_unreadable_orphan_is_not_seen_and_never_signalled() {
-    // macOS only: elsewhere a process's environment is readable, which this test is not about.
     if !cfg!(target_os = "macos") {
         return;
     }
@@ -846,7 +814,6 @@ fn an_unreadable_orphan_is_not_seen_and_never_signalled() {
     let script = format!("/bin/sleep 60 >/dev/null 2>&1 & echo $! > '{}'", pidfile.display());
     fixture.ok(&["exec", "--", "/bin/sh", "-c", &script]);
     let orphan = reaper.pid(pid_in(&pidfile));
-    // The shell can report its background child's PID before that child execs sleep.
     let deadline = Instant::now() + Duration::from_secs(10);
     while stack::procinfo::named(orphan).is_none_or(|process| process.comm != "sleep") {
         assert!(Instant::now() < deadline, "{orphan} never became /bin/sleep");
@@ -893,7 +860,6 @@ fn a_leftover_group_holding_another_checkouts_command_is_not_signalled_as_a_grou
             .unwrap(),
     );
     pid_in(&leftover_file);
-    // The service's worker, in its group, without the token.
     let worker_file = fixture.path("worker.pid");
     let worker = reaper.child(
         Command::new(&holder)
@@ -981,8 +947,6 @@ fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() 
             assert!(down["error"]["hint"].as_str().unwrap().contains("check what it is before stopping it"), "{down}");
             assert!(alive(worker), "the worker that left the group was signalled");
             assert_ne!(stack::procinfo::process(worker).unwrap().group, leftover, "it left the group");
-            // Nothing else shows it now, but `down` was not confirmed: `status` says so until a
-            // `down` confirms.
             assert_marked_unconfirmed(&fixture);
             end(worker);
             assert_confirmed_then_not_started(&fixture);
@@ -1157,7 +1121,6 @@ fn a_down_recognises_itself_before_its_pid_is_recorded() {
     assert_confirmed(code, &down);
 
     fs::write(&registry, entry.to_string()).unwrap();
-    // `; true` keeps the shell from replacing itself with its last command.
     let script = format!("'{}' -C '{}' --json down; true", bin(), app.display());
     let out = fixture.shell(&script).output().unwrap();
     let down: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1211,7 +1174,6 @@ fn a_detached_helper_of_a_command_a_service_ran_is_never_signalled() {
         assert_unconfirmed(code, &down);
         assert_eq!(naming(&down["error"]["details"], helper)["found_by"], "mark", "{down}");
         assert!(alive(helper), "down signalled the helper");
-        // The checkout's own mark needs no registry.
         let _ = fs::remove_file(registry(&fixture, &fixture.path("app")));
     }
     end(helper);
@@ -1264,7 +1226,6 @@ fn with_an_unreadable_registry_down_signals_nothing_beyond_the_services() {
         reaper.child(command.spawn().unwrap())
     };
     let holder = reaper.pid(pid_in(&pidfile));
-    // Recorded first: a record still being written would replace what is written here.
     recorded(&fixture, &fixture.path("app"), holder);
     fs::write(registry(&fixture, &fixture.path("app")), "{ not json").unwrap();
     let (code, down) = fixture.json(&["down"]);
@@ -1286,8 +1247,6 @@ fn forget_unrecorded_removes_only_unrecorded_entries() {
     let pidfile = fixture.path("holder.pid");
     let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
     let holder = reaper.pid(pid_in(&pidfile));
-    // Recorded before the registry is rewritten below: rewriting it earlier could put back
-    // the entry as it was before its process was recorded, for good.
     recorded(&fixture, &fixture.path("app"), holder);
     let file = registry(&fixture, &fixture.path("app"));
     let mut entries: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -1306,7 +1265,6 @@ fn forget_unrecorded_removes_only_unrecorded_entries() {
     assert!(down["error"]["hint"].as_str().unwrap().contains("--forget-unrecorded"), "{down}");
     let (code, down) = fixture.json(&["down", "--purge", "--forget-unrecorded"]);
     assert_unconfirmed(code, &down);
-    // Still by its entry: a command whose entry was removed too would be found by its mark.
     assert_eq!(naming(&down["error"]["details"], holder)["found_by"], "registry", "{down}");
     end(holder);
     reaper.wait(exec);

@@ -291,10 +291,6 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
     }
     let install = step(&cli[1], "install");
     assert_eq!(install["detail"]["installed"], json!(["valkey@8.1.12", "postgres@17.12"]), "{}", cli[1]);
-    // Native install runs the template warm as the default path does. These stand-ins make no
-    // cluster, so the build is discarded where it would give copies their own identity (its
-    // `pg_control` missing) and the warm is skipped; a real template build and its reuse are
-    // covered only with real PostgreSQL binaries (later, against the published tarballs).
     let warm = &install["detail"]["postgres_template"]["db"];
     assert_eq!(warm["status"], "skipped", "{}", cli[1]);
     let reason = warm["reason"].as_str().unwrap();
@@ -342,8 +338,6 @@ if test -f fail; then exit 9; fi
     let f = Fixture::new(vec![tool], "[env]\nLANG = 'C'\nTZ = 'Pacific/Honolulu'\n[services.db]\npreset = 'postgres'\nversion = '17'\n");
     let version = f.repo.join("version");
     fs::write(&version, "postgres (PostgreSQL) 17.12\n").unwrap();
-    // Install the synthetic release. Its initdb cannot make a real cluster, so provide
-    // just the matching record a warm checks. A clone would also check the tree digest.
     f.ok(&["--json", "install"]);
     assert_eq!(fs::read_to_string(f.sandbox.work().join("probes")).unwrap().lines().count(), 1, "a cold install probes only in the helper");
     let bin = f.sandbox.entries("postgres", "17.12")[0].join("bin");
@@ -381,8 +375,6 @@ fn a_cached_install_probes_the_pinned_server_in_the_service_environment() {
     let seen = fs::read_to_string(&probes).unwrap();
     let (parent, settings) = seen.split_once('|').unwrap();
     assert_eq!(settings, format!("{}|{}|C.UTF-8|C|Pacific/Honolulu|unset\n", f.repo.display(), bin.display()));
-    // macOS can stop the whole group if install dies. A script on Linux must
-    // keep the helper for that. The real server takes the direct path on both.
     assert_eq!(parent == pid.to_string(), cfg!(target_os = "macos"), "{seen}");
 
     #[cfg(target_os = "linux")]
@@ -449,8 +441,6 @@ fn a_running_service_holds_its_store_entry_until_it_stops() {
     f.ok(&["--json", "up"]);
     let spec = f.spec(&f.repo);
     let store = f.sandbox.data().join("store");
-    // Both entries are on both services' PATH (each preset's tools reach the stack's commands
-    // and services alike), so each service leases both: every entry left on its PATH.
     let expected: Vec<Value> = [("postgres", "17.12"), ("valkey", "8.1.12")]
         .iter()
         .map(|(tool, version)| {
@@ -470,7 +460,6 @@ fn a_running_service_holds_its_store_entry_until_it_stops() {
         let file = fs::File::open(f.lease_file(tool, version)).unwrap();
         assert!(file.try_lock_exclusive().is_err(), "{tool}: the supervisor holds the lease while the services run");
     }
-    // A restart hands the entries over again: the new processes' supervisor holds them.
     let cli = f.ok(&["--json", "restart", "cache"]);
     let [mcp]: [Value; 1] = f.mcp(&[("stack_restart", json!({ "services": ["cache"] }))]).try_into().unwrap();
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
@@ -523,7 +512,6 @@ fn redis_data_is_refused_untouched_until_purged() {
     f.ok(&["--json", "up"]);
     f.ok(&["--json", "down"]);
     let data = f.data_dir(&f.repo, "cache");
-    // What Stack 0.1.28's default path left: Redis 7's marker and an append-only file.
     fs::remove_file(data.join(".stack-daemon-version")).unwrap();
     fs::write(data.join(native::retired::DATA_MARKER), "redis:7").unwrap();
     fs::create_dir_all(data.join("appendonlydir")).unwrap();
@@ -535,7 +523,6 @@ fn redis_data_is_refused_untouched_until_purged() {
     for (route, report) in [("cli", &cli), ("mcp", &mcp)] {
         let e = &report["error"];
         assert_eq!(e["code"], "start_failed", "{route}: {report}");
-        // The preset's own refusal, as its log has it.
         assert_eq!(e["message"], "cache exited while starting (exit code 1)", "{route}: {report}");
         let said = e["details"][0]["output"].as_str().unwrap();
         assert!(said.contains("written by Redis 7") && said.contains("stack down --purge") && said.contains("Your data has not been changed"), "{route}: {report}");
@@ -569,8 +556,6 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
 
     let up = |command: &mut std::process::Command| command.env(native::retired::STATE_DIR_VAR, &old_state).output().unwrap();
     let cli = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
-    // The rule holds unconditionally: with the switch set as Stack 0.1.x read its default path,
-    // under which this data was writable, the refusal is the same.
     let switched = json_of(&up(f.sandbox.command_at(&f.repo, &["--json", "up"]).env("STACK_RUNTIME", "")));
     for field in ["code", "message", "hint"] {
         assert_eq!(switched["error"][field], cli["error"][field], "{field}: {switched}");
@@ -595,20 +580,15 @@ fn data_only_in_the_old_state_directory_is_refused_and_left_alone() {
     }
     assert_eq!(cli["error"]["details"][0], mcp["error"]["details"][0]);
 
-    // With an empty directory where Stack keeps it, the move replaces it rather than nesting
-    // the data inside it.
     fs::create_dir_all(&new).unwrap();
     let report = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
     let hint = format!("`rmdir '{}' && mv '{}' '{}'`", new.display(), old.join("data/bus").display(), new.display());
     assert!(report["error"]["hint"].as_str().unwrap().contains(&hint), "{report}");
     assert_eq!(tree(&old_state), before);
 
-    // Moved where Stack keeps it, as the hint says, the data is Stack's.
     fs::remove_dir(&new).unwrap();
     fs::rename(old.join("data/bus"), &new).unwrap();
     let after = json_of(&up(&mut f.sandbox.command_at(&f.repo, &["--json", "up"])));
-    // Past the guard: the stand-in has no server, so the preset's own version probe of the
-    // entry's server, by absolute path, fails.
     assert_eq!(after["error"]["message"], "bus exited while starting (exit code 1)", "{after}");
     let server = f.sandbox.entries("nats-server", "2.11.0")[0].join("bin/nats-server");
     assert!(after["error"]["details"][0]["output"].as_str().unwrap().contains(&format!("cannot read a version from `{} --version`", server.display())), "{after}");
@@ -706,7 +686,6 @@ fn snapshots_of_a_native_checkout_save_and_restore() {
     assert!(restored["ok"] == true, "{restored}");
     assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"seeded");
 
-    // Through MCP the same, from data changed again since.
     fs::write(data.join("dump.rdb"), b"changed again").unwrap();
     let [saved, restored]: [Value; 2] =
         f.mcp(&[("stack_snapshot_save", json!({ "name": "again", "force": true, "packed": true })), ("stack_snapshot_restore", json!({ "name": "seeded" }))]).try_into().unwrap();
@@ -715,8 +694,6 @@ fn snapshots_of_a_native_checkout_save_and_restore() {
     assert_eq!(fs::read(data.join("dump.rdb")).unwrap(), b"seeded");
     assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
 
-    // `up --from-snapshot` restores a data directory that is gone (its marker kept) before the
-    // service starts, through the CLI and MCP, and leaves one that exists alone.
     for (route, name) in [("cli", "seeded"), ("mcp", "again")] {
         f.ok(&["--json", "down"]);
         fs::remove_dir_all(&data).unwrap();
@@ -810,7 +787,6 @@ fn a_preset_runs_only_programs_from_its_own_store_entry() {
     for (tool, stack_toml, missing) in cases {
         let service = if missing == "bin/initdb" { "db" } else { "cache" };
         let f = Fixture::new(vec![tool], stack_toml);
-        // The same programs, reporting the pinned versions, first on the caller's PATH.
         let caller = f.sandbox.bin();
         native::write_exe(&caller.join("redis-server"), &server("redis", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0"));
         native::write_exe(&caller.join("initdb"), "#!/bin/sh\necho ran >\"$NATIVE_WORK/caller-initdb\"\nexit 1\n");
@@ -837,7 +813,6 @@ fn a_presets_identity_client_comes_from_its_own_store_entry() {
     let url = format!("{STACK_BINARIES}/valkey-8.1.12/valkey-8.1.12-{}.tar.gz", native::platform());
     let tool = Tool::service("cache", "valkey", "8.1.12", valkey_payload_without("8.1.12", &["bin/redis-cli", "bin/valkey-cli"])).requested("8").published(&url, 1);
     let f = Fixture::new(vec![tool], &format!("{CACHE}\n[env]\nREDISCLI_AUTH = \"secret\"\n"));
-    // A redis-cli that would answer with the service's data directory, first on the caller's PATH.
     servers::install(&f.sandbox.bin());
     for program in ["postgres", "initdb", "psql", "redis-server"] {
         fs::remove_file(f.sandbox.bin().join(program)).unwrap();
@@ -907,8 +882,6 @@ fn restore_recovery_leaves_data_in_the_old_state_directory_alone() {
     let (f, data, old) = recorded_in_old_state();
     f.ok(&["--json", "snapshot", "save", "seeded"]);
     f.ok(&["--json", "down"]);
-    // As a restore that committed and then crashed leaves it: the restored copy at the data
-    // directory, the prior data beside it, and the journal.
     let id = |p: &Path| {
         let m = fs::symlink_metadata(p).unwrap();
         [m.dev(), m.ino()]
@@ -984,7 +957,6 @@ fn mv_leaves_data_in_the_old_state_directory_alone() {
         assert_eq!(tree(&data), before, "{route}: the data was moved");
         assert!(!expected.exists(), "{route}: {report}");
     }
-    // Nothing was carried over: the old path still has its records.
     let ps = json_of(&f.sandbox.command_at(f.sandbox.work(), &["--json", "ps"]).output().unwrap());
     assert!(ps.to_string().contains(f.repo.to_str().unwrap()), "{ps}");
     f.sandbox.assert_untouched();

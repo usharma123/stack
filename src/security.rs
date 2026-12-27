@@ -7,8 +7,6 @@ pub(crate) mod socket;
 use std::ffi::OsStr;
 use std::process::Command;
 
-// PATH is composed by the native runtime from project tools and the caller's
-// search path. It is always supplied by the plan, never inherited implicitly.
 const CLEAN_KEYS: &[&str] = &[
     "HOME",
     "TMPDIR",
@@ -44,8 +42,6 @@ pub(crate) fn base(command: &mut Command, clean: bool) {
         command.env_clear();
     }
     for (key, value) in std::env::vars_os() {
-        // An earlier shell export is never an implicit grant, including
-        // in a checkout with legacy endpoints. Keep raw Unix bytes.
         if auth::contains_password(&value.to_string_lossy()) {
             command.env_remove(&key);
         } else if clean && inherit(&key, true) {
@@ -126,8 +122,6 @@ impl Kind {
     }
 
     fn version(self, name: &str, v: &str, resolved: bool) -> Result<()> {
-        // The native "7" request also resolves to Valkey 8.1. Check
-        // the actual pin independently, including on frozen operations.
         let ok = !resolved && v == "latest"
             || match self {
                 Self::Postgres => v.split('.').next().is_some_and(|n| matches!(n, "17" | "18")),

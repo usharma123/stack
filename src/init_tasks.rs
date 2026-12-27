@@ -100,7 +100,6 @@ pub fn validate(stack: &Composed) -> Result<()> {
                     detail,
                 ));
             };
-            // Omitted, the task requires every service, this one included.
             if def.value.services.as_ref().is_some_and(|services| !services.contains(service)) {
                 return Err(invalid(
                     format!(
@@ -161,7 +160,6 @@ impl Digests {
                         digests.files.insert(task.clone(), files);
                     }
                     let digest = sha256_hex(entry.to_string().as_bytes());
-                    // Preserve both legacy digests byte for byte for existing databases.
                     let n = if def.inputs.is_empty() { 16 } else { digest.len() };
                     digests.tasks.insert(task.clone(), digest[..n].into());
                 }
@@ -234,8 +232,6 @@ impl Digests {
 pub fn declared<'a>(stack: &'a Composed, service: &str) -> Option<&'a Vec<String>> {
     stack.init.get(service).map(|e: &Entry<Vec<String>>| &e.value).filter(|l| !l.is_empty())
 }
-
-// ---- markers ------------------------------------------------------------------------------
 
 /// Which data directory a marker describes, as [`crate::datadirs`] records one: where it
 /// resolved, with every link resolved, and which directory it is. A directory recreated at the
@@ -402,8 +398,6 @@ pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)])
     }
 }
 
-// ---- status -------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InitState {
@@ -479,8 +473,6 @@ pub fn statuses(state: &Path, root: &Path, stack: &Composed, data_dirs: &IndexMa
     }).collect())
 }
 
-// ---- running ------------------------------------------------------------------------------
-
 /// What `up` did about one service's init tasks.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
@@ -522,8 +514,6 @@ pub(crate) fn run(
     if services.is_empty() {
         return Ok(());
     }
-    // Installation, readiness and another init can all outlive an edit.
-    // Prepared startup already holds this across the build and snapshot.
     let _run = (!options.prepared && !options.no_init).then(|| run_lock(&ctx.state, &ctx.root)).transpose()
         .map_err(|e| progress(report, "init", e, None))?;
     let has_inputs = !digests.files.is_empty();
@@ -550,7 +540,6 @@ pub(crate) fn run(
         let dir = data_dir(service);
         let list = declared(stack, service).cloned().unwrap_or_default();
         let digest = &digests.lists[service];
-        // Read again under the run lock: another `up` may have just finished it.
         let markers = read_markers(marker_state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
         let marker = applicable(markers.get(service.as_str()), dir.as_deref());
         let forced = options.reinit.contains(service);
@@ -572,7 +561,6 @@ pub(crate) fn run(
             }
             _ => {}
         }
-        // Resume after a failure: skip the leading tasks it completed with the same definitions.
         let mut completed: Vec<CompletedTask> = Vec::new();
         if let (false, Some(m)) = (forced, marker.filter(|m| m.status == "failed")) {
             for (task, done) in list.iter().zip(&m.completed) {
@@ -584,14 +572,12 @@ pub(crate) fn run(
             }
         }
         outcome.resumed_after = completed.iter().map(|c| c.task.clone()).collect();
-        // The data directory as it is now; recorded with every marker this run writes.
         let identity = dir.as_deref().map(Path::new).and_then(DirIdentity::of);
         if dir.is_some() && identity.is_none() {
             let e = StackError::new("init_failed", format!("service '{service}' reports data directory {} but it does not exist", dir.clone().unwrap_or_default()))
                 .hint("run `stack status`; the service may have been reset while `up` ran");
             return Err(progress(report, "init", e, None));
         }
-        // A forced rerun invalidates the previous completion before any task can change data.
         if forced && marker.is_some() {
             set_marker(marker_state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
         }
@@ -602,7 +588,6 @@ pub(crate) fn run(
                     completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
                     let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
-                    // Durable after every task: an interrupted `up` resumes after the last one.
                     if completed.len() < list.len() {
                         set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
                     }
@@ -743,10 +728,8 @@ mod tests {
         rekey(state.path(), old, new, &[(PathBuf::from("/data/old/db"), PathBuf::from("/data/new/db"))]);
         assert!(read_markers(state.path(), old).unwrap().is_empty());
         let moved = read_markers(state.path(), new).unwrap();
-        // The same directory at its new place: init still counts as done.
         assert_eq!(moved["db"].data_dir, Some(dir("/data/new/db")));
         assert!(moved.contains_key("worker"));
-        // A purge that kept db's data forgets only the others.
         forget(state.path(), new, &["db".to_string()]).unwrap();
         assert_eq!(read_markers(state.path(), new).unwrap().keys().collect::<Vec<_>>(), ["db"]);
         forget(state.path(), new, &[]).unwrap();
@@ -761,7 +744,6 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let first = DirIdentity::of(&path).unwrap();
         assert_eq!(first, DirIdentity::of(&path).unwrap());
-        // Keep the old directory so its inode cannot be reused immediately.
         std::fs::rename(&path, dir.path().join("keep")).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_ne!(first, DirIdentity::of(&path).unwrap());

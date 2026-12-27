@@ -163,8 +163,6 @@ fn update(path: &Path, lock: &Path, change: impl FnOnce(&mut Vec<Entry>)) -> Res
     let mut entries = read(path)?;
     entries.retain(|e| !matches!(e.state(), State::Over));
     change(&mut entries);
-    // Removed when empty: the lock file beside it stays (a lock file is never removed), and
-    // keeps the checkout's command mark recognised (see [`Exempt`]).
     if entries.is_empty() {
         match fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(path.display(), e)),
@@ -324,16 +322,12 @@ type Recording = std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<
 /// Record the process `pid` as the command of `handle`'s entry: observed now, while the child
 /// cannot have been reaped, and written beside its start.
 fn record_spawn(handle: &Handle, recording: &Recording, pid: u32) {
-    // Observed now, while the child cannot have been reaped; written beside its start.
     let process = procinfo::process(pid);
     let record = |handle: Handle, process| {
         if let Err(e) = handle.record(process) {
             diagnose(&format!("stack: cannot record the command's process in the command registry ({e}); once this Stack process is gone, `stack down` is not confirmed until `stack down --forget-unrecorded`"));
         }
     };
-    // Beside the command, so it does not wait for the write. A thread that cannot be
-    // started (a process or thread limit) must not lose the record or end this process
-    // with the command running: the write is then made here.
     let (theirs, observed) = (handle.clone(), process.clone());
     match writer_thread(move || record(theirs, observed)) {
         Ok(write) => {
@@ -497,8 +491,6 @@ fn marked(mark: &str) -> Vec<Process> {
 /// The registry is read under its lock; one that cannot be read, or that holds an unrecorded
 /// entry, is an error.
 pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt) -> Result<Vec<RunningCommand>> {
-    // A registry this `down` could not read when it decided what to stop (so it stopped no
-    // leftover) is not confirmed by this `down`, even if it has become readable since.
     if let Some(e) = &exempt.blind {
         let again = StackError::new("state_invalid", e.message.clone());
         return Err(match &e.hint {
@@ -574,7 +566,6 @@ fn older(recorded: &[u32], known: &[u32], exempt: &Exempt) -> Vec<RunningCommand
         .filter_map(|pid| procinfo::process(*pid))
         .filter(|p| !exempt.coordinator(p))
         .map(|p| {
-            // Possibly an older MCP server: never named as something to stop.
             let mut c = from_process(&p, "older stack", "session");
             c.in_hint = false;
             c
@@ -839,7 +830,6 @@ mod tests {
         SPAWN_WRITE_FAILS.with(|f| f.set(false));
         assert!(failed.is_err());
         let (path, lock) = files(&state, &root).unwrap();
-        // Its coordinator then dies without removing it.
         std::mem::forget(registration);
         update(&path, &lock, |entries| entries[0].coordinator = gone()).unwrap();
         let none = Exempt::default();
@@ -847,7 +837,6 @@ mod tests {
         assert!(error.message.contains("never recorded") && error.message.contains("exec"), "{}", error.message);
         assert!(error.hint.as_deref().unwrap().contains("--forget-unrecorded") && !error.hint.as_deref().unwrap().contains("delet"), "{:?}", error.hint);
         assert!(confirm(0, after_down(&state, &root, &[], &none)).unwrap_err().details[0]["kind"] == "registry");
-        // Another command registered meanwhile: listed beside the unknown one, and kept.
         let mut live = register(&state, &root, StartedBy::Run("t"), Path::new("/bin/true")).unwrap();
         let (listed, unknown) = listed(&state, &root).unwrap();
         assert_eq!(listed.len(), 1);

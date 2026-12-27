@@ -41,11 +41,7 @@ pub fn find_executable(paths: &std::ffi::OsStr, dir: &Path, name: &str) -> Optio
 fn may_execute(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
-    // SAFETY: the path is NUL-terminated and only read; the id calls cannot fail.
     unsafe {
-        // `access` checks the real ids, `execve` the effective ones. They are the same unless
-        // stack runs set-id, and plain `access` works where a container's seccomp profile
-        // refuses the `faccessat2` that `AT_EACCESS` needs on Linux.
         if libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid() {
             libc::access(path.as_ptr(), libc::X_OK) == 0
         } else {
@@ -95,7 +91,6 @@ mod tests {
         std::fs::create_dir(dir("folder").join("tool")).unwrap();
         std::fs::set_permissions(root.path().join("folder/tool"), searchable).unwrap();
         executable(dir("plain").join("tool"), 0o644);
-        // Executable by others but not by its owner, this process: the OS passes it by.
         let theirs = executable(dir("theirs").join("tool"), 0o645);
         std::os::unix::fs::symlink(root.path().join("folder/tool"), dir("to-folder").join("tool")).unwrap();
         let real = executable(dir("real").join("tool"), 0o755);
@@ -107,12 +102,9 @@ mod tests {
         let linked = path(&["folder", "link", "real"]);
         assert_eq!(find_tool(&linked, Path::new("")), Some(root.path().join("link/tool")));
         assert_eq!(find_tool(&path(&["folder", "plain"]), Path::new("")), None);
-        // Root may run any file with an execute bit, so for root the OS runs `theirs`.
-        // SAFETY: geteuid cannot fail.
         let runs_theirs = unsafe { libc::geteuid() } == 0;
         let first = if runs_theirs { theirs } else { real.clone() };
         assert_eq!(find_tool(&path(&["theirs", "real"]), Path::new("")), Some(first.clone()));
-        // Relative entries, the empty one included, are found under `dir`.
         let relative = std::env::join_paths(["folder", "", "theirs", "real"]).unwrap();
         assert_eq!(find_tool(&relative, root.path()), Some(first));
     }

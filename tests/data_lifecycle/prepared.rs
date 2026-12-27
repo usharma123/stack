@@ -202,7 +202,6 @@ fn purge_finishes_a_committed_replacement_before_forgetting_the_data() {
             edit(source);
             assert_eq!(prepared(&f.ok(source, REPLACE))["outcome"], "built");
         }
-        // Hold the marker write immediately after both directories are swapped.
         let lock = f.sandbox.state().join("init").join(format!("{}.markers.lock", stack::state::project_key(at)));
         let pause = stack::state::FileLock::acquire(&lock).unwrap();
         let mut child = f.command(at, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
@@ -360,7 +359,6 @@ fn nested_up(f: &Fixture, at: &Path, args: &[&str]) -> Value {
 
 #[test]
 fn a_prepared_build_refuses_an_uncovered_nested_task_before_it_runs() {
-    // Another init task's inputs cannot vouch for the task that called apply.
     let project = nested_project().replace(r#"["migrate"]"#, r#"["migrate", "seed"]"#) + APPLY + r#"
 [tasks.seed]
 services = ["db"]
@@ -528,7 +526,6 @@ run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.b
 fn concurrent(edited: Option<usize>, expected: usize) {
     let (f, dirs) = worktrees(PROJECT, 10);
     if let Some(i) = edited {
-        // Deliberately uncommitted, with no recompile after the edit.
         fs::write(dirs[i].join("migrations/001.sql"), "schema v2\n").unwrap();
     }
     let children: Vec<_> = dirs.iter().map(|at| spawn_up(&f, at)).collect();
@@ -573,8 +570,6 @@ fn a_waiter_rechecks_its_checkout_before_restoring_and_waits_respect_the_deadlin
     let [a, b, c] = &dirs[..] else { unreachable!() };
     let original = f.ok(a, &["up", "--prepared"]);
     let project = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_string();
-    // Hold the store like a builder in the middle of publishing. Both
-    // checkouts see the same inputs until the first waiter times out.
     let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{project}.lock"))).unwrap();
     let waiting = spawn_up(&f, b);
     let until = Instant::now() + Duration::from_secs(30);
@@ -607,7 +602,6 @@ fn killed_builder_after_the_copy_leaves_no_published_or_staged_generation() {
 }
 
 fn kill_builder(after_copy: bool) {
-    // Only the first checkout blocks. Its subprocess exits when reparented.
     let block = r#"exec "$REVIEW_PYTHON" -c 'import os,time,pathlib
 parent = os.getppid()
 until = time.monotonic() + 30
@@ -655,7 +649,7 @@ cat "$MIGRATIONS""#))
     assert_ne!(f.json(&dirs[0], &["env"])["error"]["code"], "session_busy");
     let results: Vec<_> = waiters.into_iter().map(wait_up).collect();
     assert_eq!(results.iter().filter(|v| prepared(v)["outcome"] == "built").count(), 1);
-    assert_eq!(f.tasks_log().lines().count(), 2); // the killed task and one replacement
+    assert_eq!(f.tasks_log().lines().count(), 2);
     assert_eq!(f.applied(&dirs[0]), if after_copy { "schema v1\n" } else { "partial\n" });
     let name = prepared(&results[0])["snapshot"].as_str().unwrap();
     let generation = f.snapshot_dir(name);
@@ -964,7 +958,6 @@ fn a_waiter_never_combines_an_old_manifest_with_new_inputs() {
         assert!(Instant::now() < until, "waiter did not enter startup");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // A second waiter timing out demonstrates that the store is still blocked.
     assert_eq!(f.json(c, &["up", "--prepared", "--timeout", "1s"])["error"]["code"], "timed_out");
     for at in [b, c] {
         f.rewrite_stack(at, &project.replace("='es'", "='en'"));
@@ -1034,7 +1027,6 @@ fn the_stopped_copy_and_restart_do_not_spend_the_idle_lease() {
     let read = result(&f.command(b, &["--json", "run", "--up", "--prepared", "--ttl", "1s", "--timeout", "30s", "read"]).output().unwrap());
     assert_eq!(read["data"]["stdout"], "schema v2\n", "{read}");
     assert_eq!(read["data"]["prepared"][0]["prepared"]["outcome"], "built");
-    // The second build took three seconds. The first checkout is now idle.
     let gc = f.ok(a, &["gc"]);
     assert!(!stack::state::pid_alive(pid), "{gc}");
     assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
@@ -1195,8 +1187,6 @@ fn an_emptied_cache_cannot_authorize_replacing_current_postgres_rows() {
         write_local(&f, at);
         f.rewrite_stack(at, &project.replace("echo v1", "echo v2"));
     }
-    // Try with and without a matching snapshot. Only the intact, stale cache
-    // in between can authorize replacing both databases.
     for at in [miss, stale, hit] {
         let db = ino(&f.data_dir(at));
         if at == stale {

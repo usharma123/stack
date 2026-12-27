@@ -18,8 +18,6 @@
 //! would read, or no complete answer within the deadline (5 seconds, or the caller's earlier
 //! one; connecting gets at most 3, as `PGCONNECT_TIMEOUT=3` gives psql).
 
-// Managed endpoints have a separate entry point. They never use a client
-// program or downgrade to a passwordless connection.
 pub(crate) mod managed;
 
 use indexmap::IndexMap;
@@ -99,9 +97,6 @@ fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
 }
 
 fn postgres_probe_seeing(url: &str, vars: &[String], query: &str, connect_timeout: Duration) -> Probe {
-    // The URL names host, port, user and database, which win over PGHOST, PGPORT, PGUSER and
-    // PGDATABASE; every other libpq variable could change the connection (PGHOSTADDR,
-    // PGSSLMODE, PGPASSWORD, PGOPTIONS, PGSERVICE, ...) and is left to psql.
     let allowed = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT"];
     if let Some(var) = vars.iter().find(|k| k.starts_with("PG") && !allowed.contains(&k.as_str())) {
         return Probe::Fallback(format!("{var} is set"));
@@ -132,7 +127,6 @@ pub(crate) fn redis_dir_in(url: &str, env: &IndexMap<String, String>, clean: boo
 
 /// [`redis_dir`] for a client that would see the variables named `vars`.
 fn redis_dir_seeing(url: &str, vars: &[String]) -> Asked {
-    // REDISCLI_AUTH gives redis-cli a password; the others are left to it too.
     if let Some(var) = vars.iter().find(|k| k.starts_with("REDISCLI_")) {
         return Asked::Fallback(format!("{var} is set"));
     }
@@ -146,8 +140,6 @@ fn redis_dir_seeing(url: &str, vars: &[String]) -> Asked {
         Err(why) => Asked::Failed(format!("redis at {addr}: {why}")),
     }
 }
-
-// ---- targets -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PostgresTarget {
@@ -211,8 +203,6 @@ fn decode(text: &str) -> Option<String> {
     }
     percent_encoding::percent_decode_str(text).decode_utf8().ok().map(|s| s.into_owned())
 }
-
-// ---- connection ----------------------------------------------------------------------------
 
 enum Stream {
     Tcp(TcpStream),
@@ -306,8 +296,6 @@ impl Conn {
     }
 }
 
-// ---- Postgres (protocol 3.0) ----------------------------------------------------------------
-
 fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, scram: Option<&crate::security::auth::Scram>) -> Result<Asked, String> {
     postgres_conversation_with_encoding(conn, target, query, scram, None)
 }
@@ -320,9 +308,7 @@ fn postgres_conversation_with_encoding(
     mut server_encoding: Option<&mut Option<String>>,
 ) -> Result<Asked, String> {
     let mut body = Vec::new();
-    body.extend(196_608u32.to_be_bytes()); // 3.0
-    // No `client_encoding`: like psql on a pipe, the text comes in the server's encoding, so the
-    // bytes are the ones psql would print.
+    body.extend(196_608u32.to_be_bytes());
     for (key, value) in [("user", target.user.as_str()), ("database", target.database.as_str()), ("application_name", "stack")] {
         body.extend(key.as_bytes());
         body.push(0);
@@ -352,8 +338,6 @@ fn postgres_conversation_with_encoding(
         Ok((kind, body))
     };
 
-    // For a managed server require the entire SCRAM exchange here, before
-    // accepting the single AuthenticationOk shared by both paths.
     if let Some(keys) = scram {
         managed::authenticate(conn, &mut next, keys)?;
     }
@@ -367,8 +351,6 @@ fn postgres_conversation_with_encoding(
                     if scram.is_some() {
                         return Err("unexpected authentication request after SCRAM".into());
                     }
-                    // AuthenticationOk only: anything else needs credentials or a mechanism
-                    // this module does not have; psql may.
                     return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
                 }
                 if body.len() != 4 || authenticated {
@@ -376,9 +358,6 @@ fn postgres_conversation_with_encoding(
                 }
                 authenticated = true;
             }
-            // Starting up, shutting down or recovering: psql is refused the same way. Any
-            // other refusal (no such role or database, a pg_hba.conf line that wants SSL or
-            // GSS encryption, which psql would try first) is psql's to answer.
             b'E' if scram.is_some() => return Err("authenticated connection refused".into()),
             b'E' if field(&body, b'C').as_deref() == Some("57P03") => return Err(format!("refused the connection: {}", error_text(&body))),
             b'E' => return Ok(Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body)))),
@@ -407,9 +386,6 @@ fn postgres_conversation_with_encoding(
     q.extend(query.as_bytes());
     q.push(0);
     conn.send(&q)?;
-    // The answer as psql accepts it: one RowDescription of one column, rows of that width, the
-    // command's completion, then ReadyForQuery. Notices, parameter changes and notifications may
-    // come between; anything else, or anything out of that order, fails.
     let mut described = false;
     let mut completed = false;
     let mut printed = Vec::new();
@@ -451,7 +427,6 @@ fn postgres_conversation_with_encoding(
             b'C' if completed => return Err("completed the command twice".into()),
             b'C' if !described => return Err("completed the command before a row description".into()),
             b'C' => {
-                // One tag, NUL-terminated.
                 if body.last() != Some(&0) || body.iter().filter(|b| **b == 0).count() != 1 {
                     return Err("sent a malformed CommandComplete".into());
                 }
@@ -469,7 +444,6 @@ fn postgres_conversation_with_encoding(
         }
     }
     let _ = conn.send(&[b'X', 0, 0, 0, 4]);
-    // In the server's encoding, as psql prints it: what is not UTF-8 is psql's to print.
     match String::from_utf8(printed) {
         Ok(printed) => Ok(Asked::Answer(printed)),
         Err(_) => Ok(Asked::Fallback("the server answered text that is not UTF-8".into())),
@@ -570,8 +544,6 @@ fn printable(byte: u8) -> String {
     }
 }
 
-// ---- Redis (RESP2) --------------------------------------------------------------------------
-
 /// Elements a `CONFIG GET` reply may have; one parameter has two.
 const REDIS_ELEMENTS: usize = 16;
 
@@ -581,8 +553,6 @@ fn redis_conversation(conn: &mut Conn) -> Result<Asked, String> {
     let (kind, rest) = (line.as_bytes()[0], line.get(1..).unwrap_or_default());
     match kind {
         b'-' => {
-            // A server that wants credentials: redis-cli has none either (no password in the
-            // URL, no REDISCLI_AUTH), but it is the one to say so.
             let code = rest.split_whitespace().next().unwrap_or_default();
             if matches!(code, "NOAUTH" | "WRONGPASS" | "NOPERM") {
                 return Ok(Asked::Fallback(format!("the server asks for authentication ({code})")));

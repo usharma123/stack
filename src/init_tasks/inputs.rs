@@ -57,7 +57,6 @@ pub(super) fn read(root: &Path, task: &str, patterns: &[String], require_matches
     let mut files = BTreeMap::new();
     for pattern in patterns {
         let parts = parse(task, pattern)?;
-        // Only the root needs a fresh stream for each pattern.
         let found = sys::Dir::read_from(&dir).map_err(io::Error::from)
             .and_then(|entries| walk(entries, Path::new(""), &parts, &[0], &mut files))
             .map_err(|e| invalid(task, pattern, &format!("could not be read: {e}")))?;
@@ -69,8 +68,6 @@ pub(super) fn read(root: &Path, task: &str, patterns: &[String], require_matches
 }
 
 pub(super) fn digest(files: &Files) -> String {
-    // One entry per path even with overlapping patterns. NUL terminates the raw
-    // path and each content digest is fixed width, so names cannot shift boundaries.
     let mut hash = Sha256::new();
     for (path, (executable, digest)) in files {
         hash.update(path.as_os_str().as_bytes());
@@ -124,14 +121,11 @@ fn walk(
         if matches!(name.to_bytes(), b"." | b"..") || excluded(component) || generated(name.to_bytes()) {
             continue;
         }
-        // A whole ** component can consume this directory or skip directly
-        // to the next component. Keep all matching positions without backtracking.
         next.clear();
         let mut leaf = false;
         for &start in positions {
             for (i, part) in parts.iter().enumerate().skip(start) {
                 let recursive = part.as_bytes() == b"**";
-                // SAFETY: both arguments are live NUL-terminated strings.
                 if !recursive && unsafe { libc::fnmatch(part.as_ptr(), name.as_ptr(), 0) } != 0 {
                     break;
                 }
@@ -151,12 +145,7 @@ fn walk(
         if !leaf && next.is_empty() {
             continue;
         }
-        // The stream owns the directory we already opened without following links.
-        // Use that same descriptor for lookups instead of reopening "." at every level.
         let dir = entries.fd()?;
-        // A non-leaf regular file cannot contain a match. Descending still
-        // checks DIRECTORY | NOFOLLOW at open. Stat all potential matches,
-        // links, special files and entries with no type from readdir.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let listed = entry.file_type();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -275,7 +264,6 @@ mod tests {
         assert!(error.message.contains("app/b/link"), "{error}");
         fs::remove_file(root.join("app/b/link")).unwrap();
         let pipe = CString::new(root.join("app/pipe").as_os_str().as_bytes()).unwrap();
-        // SAFETY: pipe is a live NUL-terminated path under the test checkout.
         assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         assert!(scan().unwrap_err().message.contains("app/pipe"));
     }

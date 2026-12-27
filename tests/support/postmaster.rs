@@ -64,8 +64,6 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // Even on assertion failure try a fast shutdown first, so the postmaster
-        // can remove its shared memory. Group handles a stuck or dead child.
         if self.0.is_some() {
             let _ = self.halt(libc::SIGINT);
         }

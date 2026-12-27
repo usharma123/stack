@@ -142,7 +142,6 @@ impl Security {
 
 pub(super) fn probe() -> Security {
     let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
-    // SAFETY: uname fills the output on success, including a NUL-terminated release.
     let release = (unsafe { libc::uname(name.as_mut_ptr()) } == 0)
         .then(|| unsafe { std::ffi::CStr::from_ptr((*name.as_ptr()).release.as_ptr()).to_bytes() });
     let mut security = Security::empty(std::env::consts::OS, release);

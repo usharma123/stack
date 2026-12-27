@@ -88,7 +88,6 @@ impl ToolSpec {
         let mut options = ToolOptions::new();
         for (key, value) in table.iter().filter(|(k, _)| *k != "version") {
             let Some(allowed) = ALLOWED.iter().find(|a| a.key == key) else {
-                // A fetched bundle's key is shown escaped and bounded, like other bundle text.
                 let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
                 return Err(invalid(format!("option `{key}` is not supported")));
             };
@@ -263,7 +262,6 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
     };
     let spec = crate::runtime::lock::ArtifactSpec { github, url, asset, strip, bin };
     crate::runtime::catalog::generic::validate(name, &spec).map_err(|e| invalid(e.to_string()))?;
-    // An exact version, refused here rather than when resolving, so inspect and compile agree.
     if let Some(toml::Value::String(version)) = table.get("version") {
         crate::runtime::catalog::generic::version(name, version).map_err(|e| invalid(e.to_string()))?;
     }
@@ -365,10 +363,8 @@ mod tests {
             &format!("{{ version = \"1\", pubkey = \"{KEY}\", identity = \"a\", identity_prefix = \"b\", issuer = \"c\" }}"),
         )
         .unwrap();
-        // Canonical order is sorted, whatever order the table used.
         let keys: Vec<&str> = spec.options.keys().map(String::as_str).collect();
         assert_eq!(keys, ["identity", "identity_prefix", "issuer", "pubkey"]);
-        // A registry name may set them too; a table with options serialises as one.
         let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
         assert_eq!(serde_json::to_value(&fnox).unwrap(), serde_json::json!({ "version": "1.39.0", "identity": "https://ci/x" }));
     }
@@ -387,7 +383,6 @@ mod tests {
         let shown = err.message.strip_prefix("tools.jq in bundle:b: option `").and_then(|m| m.strip_suffix("` is not supported")).unwrap();
         assert!(shown.starts_with("\\tx\\u{1b}[31mkkk") && shown.ends_with("..."), "{shown}");
         assert!(shown.chars().count() <= cap, "{}", shown.chars().count());
-        // An ordinary key reads as it always did, from a bundle or the project.
         for origin in ["bundle:b", "project"] {
             let err = in_origin("{ version = \"1\", pin = \"x\" }", origin);
             assert_eq!(err.message, format!("tools.jq in {origin}: option `pin` is not supported"));
@@ -455,10 +450,8 @@ mod tests {
         assert_eq!(spec.github.as_deref(), Some("axllent/mailpit"));
         assert_eq!((spec.strip, spec.bin.as_slice()), (1, [".".to_string()].as_slice()));
         assert_eq!(ToolSpec::parse("mailpit", &v, "project").unwrap(), ToolSpec::new("1.22.3"));
-        // Nothing to take from a plain request.
         assert_eq!(take_artifact("jq", &mut value("\"1.8\""), "project").unwrap(), None);
         assert_eq!(take_artifact("jq", &mut value("{ version = \"1.8\" }"), "project").unwrap(), None);
-        // Left in the request, the same keys are unsupported options.
         let e = ToolSpec::parse("mailpit", &value("{ version = \"1\", github = \"a/b\" }"), "project").unwrap_err();
         assert!(e.message.contains("option `github` is not supported"), "{}", e.message);
         for (text, why) in [

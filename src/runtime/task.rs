@@ -199,7 +199,6 @@ impl Script {
         let staging = builder.tempdir_in(&parent).map_err(|e| io_error(parent.display(), e))?;
         let lock = staging.path().join(LOCK);
         let lock = create_new(&lock, 0o600).map_err(|e| io_error(lock.display(), e))?;
-        // Nobody else can know this file yet, so this cannot wait.
         fs2::FileExt::try_lock_exclusive(&lock).map_err(|e| io_error(staging.path().display(), e))?;
         let script = staging.path().join(SCRIPT);
         let mut file = create_new(&script, 0o700).map_err(|e| io_error(script.display(), e))?;
@@ -208,7 +207,6 @@ impl Script {
         let staged = staging.path().file_name().expect("a temporary directory has a name").to_os_string();
         let name = staged.to_str().and_then(|n| n.strip_prefix('.')).expect("named from an ASCII prefix and random ASCII").to_string();
         let dir = parent.join(name);
-        // A failed rename leaves `staging` to remove itself.
         std::fs::rename(staging.path(), &dir).map_err(|e| io_error(dir.display(), e))?;
         let _ = staging.keep();
         Ok(Self { dir, lock: Some(lock) })
@@ -222,8 +220,6 @@ impl Script {
 
 impl Drop for Script {
     fn drop(&mut self) {
-        // Removed while still locked, so no sweep can take the name meanwhile; one that cannot
-        // be removed now is left unlocked, for the next sweep.
         let _ = std::fs::remove_dir_all(&self.dir);
         drop(self.lock.take());
     }
@@ -336,15 +332,11 @@ fn retry_busy_with<T>(
     let room = || [left(), deadline_left()].into_iter().flatten().min();
     let mut wait = BUSY_WAIT_FIRST;
     for tried in 1..=BUSY_ATTEMPTS {
-        // Right before every attempt after the first: the wait may have outlasted the time
-        // left, or the call been cancelled during it.
         if tried > 1 && (cancelled() || room().is_some_and(|room| room.is_zero())) {
             return None;
         }
         match attempt(left()) {
             Err(e) if busy(&e) => {
-                // Nothing ran. The time ran out or the call was cancelled while trying: that
-                // is the outcome, whatever the number of attempts left.
                 if cancelled() || room().is_some_and(|room| room.is_zero()) {
                     return None;
                 }

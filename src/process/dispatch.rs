@@ -32,7 +32,6 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let (read, write) = {
         use std::os::fd::FromRawFd;
         let mut fds = [-1; 2];
-        // SAFETY: pipe2 initializes both descriptors on success.
         unsafe {
             os_check(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC))?;
             (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
@@ -46,7 +45,6 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 fn run(signals: OwnedFd, wakeups: OwnedFd) -> ! {
     let mut record = [0u8; REPORT_SIZE];
     let mut filled = 0;
-    // A handler can be paused between taking its number and writing its report.
     let mut ahead = BTreeSet::new();
     let mut shutdown: Option<Shutdown> = None;
     loop {
@@ -69,21 +67,16 @@ fn run(signals: OwnedFd, wakeups: OwnedFd) -> ! {
                 left.min(SHUTDOWN_SLICE).as_millis().max(1) as i32
             }
         };
-        // SAFETY: polling two owned pipe descriptors.
         if unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) } <= 0 {
             continue;
         }
         if pfds[1].revents & libc::POLLIN != 0 {
-            // One nonblocking read. A continuous stream of retirements cannot
-            // starve the signal pipe or the next deadline check.
             let mut scratch = [0u8; 256];
-            // SAFETY: scratch is writable for its entire length.
             unsafe { libc::read(wakeups.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len()) };
         }
         if pfds[0].revents & libc::POLLIN == 0 {
             continue;
         }
-        // SAFETY: read only into the unfilled part of the local buffer.
         let n = unsafe { libc::read(signals.as_raw_fd(), record[filled..].as_mut_ptr().cast(), REPORT_SIZE - filled) };
         if n <= 0 {
             continue;
@@ -161,8 +154,6 @@ impl Shutdown {
             }
             forward_to_waitable(group, leader, signal, until);
         }
-        // Preserve eligible reports even when a command reaped ahead of a
-        // delayed or out-of-order report. Transfer each call's ownership once.
         if !decision.goes_on {
             let Registry { commands, shutdown_unconfirmed } = &mut *reg;
             for command in commands {
@@ -193,8 +184,6 @@ impl Shutdown {
         }
         let claim = !decision.goes_on && !deferred;
         if claim {
-            // Close admissions before publishing HANDLED. Retiring commands can
-            // now settle while the dispatcher keeps reading subsequent signals.
             DEFAULT_SIGNAL.store(signal, SeqCst);
         }
         ahead.insert(arrival);
@@ -226,8 +215,6 @@ impl Shutdown {
     fn terminate(self) -> ! {
         match self.action {
             Action::Default => terminate_for_signal(self.signal),
-            // SAFETY: the normal return path may be stuck in stdio. _exit
-            // performs no flushing or locking, and retains the first signal.
             Action::DrainReplies => unsafe { libc::_exit(128 + self.signal) },
         }
     }

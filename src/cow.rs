@@ -46,26 +46,19 @@ pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else {
 /// mode is set; a macOS clone is made, mode included, by the one call.
 pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
     use std::os::unix::fs::OpenOptionsExt;
-    // Never blocks on a FIFO put in its place since it was checked; refused unless regular.
     let source = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(from)?;
     let meta = source.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not a regular file", from.display())));
     }
-    // A regular file never blocks; the flag has done its work, and must not reach a transfer.
-    // SAFETY: a valid open descriptor.
     if unsafe { libc::fcntl(source.as_raw_fd(), libc::F_SETFL, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // The permission bits alone: no set-ID or sticky bit is ours to hand on.
     let mode = meta.permissions().mode() & 0o777;
     #[cfg(target_os = "macos")]
     if !denied(Step::FileClone) {
         use std::os::unix::ffi::OsStrExt;
         let dst = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        // SAFETY: a valid open descriptor and a valid NUL-terminated path. fclonefileat makes
-        // `to` a clone of the open file (data, mode, attributes) or fails and makes nothing; it
-        // never replaces a file.
         if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, dst.as_ptr(), 0) } == 0 {
             return Ok(Cloned::Shared);
         }
@@ -77,13 +70,9 @@ pub fn clone_file(from: &Path, to: &Path) -> io::Result<Cloned> {
             dest.set_permissions(fs::Permissions::from_mode(mode))?;
             return Ok(Cloned::Shared);
         }
-        // A clone that failed part way (Btrfs works extent by extent) may have left some.
         dest.set_len(0)?;
     }
     transfer(&source, &dest, meta.len())?;
-    // On macOS COPYFILE_STAT has set the mode, with the system's own filtering of the set-ID
-    // bits, which are left as it left them. It can also fail to set it and still report
-    // success: the permission bits are checked, and put right or the copy fails.
     #[cfg(target_os = "macos")]
     {
         let made = dest.metadata()?.permissions().mode() & 0o7777;
@@ -108,12 +97,9 @@ use linux::transfer;
 fn transfer(source: &fs::File, dest: &fs::File, _len: u64) -> io::Result<()> {
     const FLAGS: libc::copyfile_flags_t =
         libc::COPYFILE_ACL | libc::COPYFILE_STAT | libc::COPYFILE_XATTR | libc::COPYFILE_DATA | libc::COPYFILE_DATA_SPARSE;
-    // SAFETY: two valid open descriptors and a permitted null state.
     if unsafe { libc::fcopyfile(source.as_raw_fd(), dest.as_raw_fd(), std::ptr::null_mut(), FLAGS) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // A test's stand-in for copyfile failing to set the mode without saying so: the new file
-    // is left as it was created.
     if denied(Step::CopiedMode) {
         dest.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
@@ -152,7 +138,6 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
     let (s, d) = (c(src)?, c(dst)?);
-    // SAFETY: both are valid NUL-terminated paths; clonefile only reads them.
     match unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
@@ -238,13 +223,11 @@ mod tests {
 
     #[test]
     fn every_branch_keeps_contents_and_the_exact_mode_and_says_what_it_did() {
-        // Longer than one read of the loop, and not a multiple of it.
         let data: Vec<u8> = (0..(1usize << 19) + 4097).map(|i| (i % 251) as u8).collect();
         for (steps, shared) in branches() {
             let dir = tempfile::tempdir().unwrap();
             let (from, to) = (dir.path().join("a"), dir.path().join("b"));
             fs::write(&from, &data).unwrap();
-            // Wider than any umask leaves a new file.
             fs::set_permissions(&from, fs::Permissions::from_mode(0o666)).unwrap();
             let _denied = deny(&steps);
             let cloned = clone_file(&from, &to).unwrap();
@@ -264,12 +247,10 @@ mod tests {
             assert!(matches!(cloned, Cloned::Shared | Cloned::Copied(0)), "{steps:?} {cloned:?}");
             assert_eq!(fs::metadata(dir.path().join("e")).unwrap().len(), 0);
 
-            // Neither a link nor a FIFO is followed or blocked on.
             std::os::unix::fs::symlink(&from, dir.path().join("link")).unwrap();
             assert!(clone_file(&dir.path().join("link"), &dir.path().join("c")).is_err());
             let fifo = dir.path().join("fifo");
             let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-            // SAFETY: a valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert_eq!(clone_file(&fifo, &dir.path().join("d")).unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert!(!dir.path().join("c").exists() && !dir.path().join("d").exists());
@@ -293,7 +274,6 @@ mod tests {
                 fs::write(&from, b"data").unwrap();
             }
             fs::set_permissions(&from, fs::Permissions::from_mode(0o640)).unwrap();
-            // SAFETY: valid NUL-terminated strings and a five-byte value.
             assert_eq!(unsafe { libc::setxattr(c(&from).as_ptr(), name.as_ptr(), b"value".as_ptr().cast(), 5, 0, 0) }, 0);
             let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
             fs::File::options().write(true).open(&from).unwrap().set_modified(then).unwrap();
@@ -302,7 +282,6 @@ mod tests {
             let cloned = clone_file(&from, &to).unwrap();
             assert_eq!(cloned == Cloned::Shared, shared == Some(true), "{steps:?} {cloned:?}");
             let mut value = [0u8; 16];
-            // SAFETY: valid NUL-terminated strings and a buffer of the length given.
             let n = unsafe { libc::getxattr(c(&to).as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0) };
             assert_eq!(&value[..n.max(0) as usize], b"value", "{steps:?}: the extended attribute");
             let meta = fs::metadata(&to).unwrap();
@@ -330,8 +309,6 @@ mod tests {
             clone_file(&from, &to).unwrap();
             let mode = fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode & 0o777, 0o755, "{steps:?}");
-            // A macOS clone drops the bit itself; the copy keeps what COPYFILE_STAT left, which
-            // on one ordinary volume is the source's.
             let kept = cfg!(target_os = "macos") && steps.contains(&Step::FileClone);
             assert_eq!(mode & 0o7000, if kept { 0o4000 } else { 0 }, "{steps:?}");
         }
@@ -347,7 +324,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("compressed"), dir.path().join("copy"));
         let data = [b'x'; 8192];
-        // decmpfs_disk_header, little endian: magic, type 3 (inline zlib), size.
         let mut header = b"fpmc".to_vec();
         header.extend_from_slice(&3u32.to_le_bytes());
         header.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -355,9 +331,7 @@ mod tests {
         encoder.write_all(&data).unwrap();
         let attr = encoder.finish().unwrap();
         let file = fs::File::create(&from).unwrap();
-        // SAFETY: an open file, a NUL-terminated name and a buffer of the given length.
         assert_eq!(unsafe { libc::fsetxattr(file.as_raw_fd(), c"com.apple.decmpfs".as_ptr(), attr.as_ptr().cast(), attr.len(), 0, 0) }, 0);
-        // SAFETY: the same open file, now with the compression attribute in place.
         assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_COMPRESSED) }, 0);
         drop(file);
         assert_ne!(fs::metadata(&from).unwrap().st_flags() & libc::UF_COMPRESSED, 0);
@@ -415,7 +389,6 @@ mod tests {
         let locked = dir.path().join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-        // SAFETY: geteuid has no preconditions. Root writes through a read-only mode.
         if unsafe { libc::geteuid() } != 0 {
             assert!(matches!(probe(&locked), Support::Unknown(_)));
         }

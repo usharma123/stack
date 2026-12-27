@@ -336,8 +336,6 @@ impl Recipe {
         }
     }
 
-    // The launchers depend on flags and health routes present in these releases.
-    // In particular both Mailpit invocations must disable its online version check.
     fn service_minimum(self) -> Option<[u64; 3]> {
         match self {
             Self::Mailpit => Some([1, 27, 6]),

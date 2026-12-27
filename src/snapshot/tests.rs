@@ -25,7 +25,6 @@ fn copies_drop_run_files_keep_modes_and_carry_no_server_path() {
     assert_eq!(fs::read_to_string(dst.join("base/1/1259")).unwrap(), "rows");
     assert!(!dst.join("postmaster.pid").exists() && !dst.join("postmaster.opts").exists());
     assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o700);
-    // The plain copy too.
     let plain = dir.path().join("c");
     copy_dir(&src, &plain, true, &mut CopyTally::default()).unwrap();
     assert!(!plain.join("postmaster.opts").exists());
@@ -42,7 +41,6 @@ fn a_copy_reports_logical_bytes_and_a_clone_says_nothing() {
     let copied = copy_tree(&src, &dir.path().join("a")).unwrap();
     match copied.how {
         "clonefile" | "reflink" => assert_eq!(copied.bytes, 0, "{copied:?}"),
-        // The run files are left behind, and are not counted.
         "copy" => assert_eq!(copied.bytes, 7, "{copied:?}"),
         other => panic!("copied by {other}"),
     }
@@ -72,16 +70,12 @@ fn each_fallback_reports_a_clone_only_when_every_file_is_one() {
         assert!(!dst.join("postmaster.pid").exists(), "{steps:?}");
         copied
     };
-    // The tree clone refused, every file is still cloned where the platform clones files
-    // by descriptor: the same `clonefile` result, and nothing to warn of.
     #[cfg(target_os = "macos")]
     assert_eq!(copy("files", &[Step::TreeClone]), Copied { how: "clonefile", bytes: 0 });
-    // No clone at all: the bytes of the files copied, the run files not among them.
     let full = Copied { how: "copy", bytes: 7 };
     assert_eq!(copy("copy", &[Step::TreeClone, Step::FileClone]), full);
     assert_eq!(copy("loop", &[Step::TreeClone, Step::FileClone, Step::KernelCopy]), full);
     assert!(copy_warning("db", full).unwrap().starts_with("db: copied files of 7 bytes (their logical size)"));
-    // An empty tree shares nothing, and is not called a clone.
     let empty = dir.path().join("empty");
     fs::create_dir(&empty).unwrap();
     let _denied = crate::cow::deny(&[Step::TreeClone]);
@@ -264,7 +258,6 @@ fn a_restore_replaces_every_service_and_records_them_at_once() {
             assert_eq!(entry.identity, dir_at(&r.target(name)), "the record is bound to the restored directory");
         }
     });
-    // Into data directories that do not exist yet (`up --from-snapshot`).
     let r = Restore::new(&["db", "cache"], false);
     r.run().unwrap();
     assert_eq!(r.contents(), ["new-db", "new-cache"]);
@@ -291,7 +284,6 @@ fn a_swap_failing_midway_puts_back_every_service_it_replaced() {
         assert_eq!(r.markers()["db"].digest, "mine", "nothing was recorded as restored");
         assert_eq!(r.markers().len(), 1);
     });
-    // A copy that fails: nothing was replaced at all.
     let r = Restore::new(&["db", "cache"], true);
     fs::remove_dir_all(r.snapshot.join("data/cache")).unwrap();
     let e = r.run().unwrap_err();
@@ -305,13 +297,11 @@ fn a_data_directory_replaced_after_its_check_is_never_swapped() {
     let r = Restore::new(&["db", "cache"], true);
     let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None };
     let plan = r.plan(&snap);
-    // Something else put at cache's place once it was checked and held.
     fs::rename(r.target("cache"), r.ctx.state.parent().unwrap().join("moved")).unwrap();
     write(&r.target("cache").join("file"), "intruder");
     let e = restore_services(&r.ctx, "base", &r.snapshot, None, &plan, &mut Vec::new()).unwrap_err();
     assert_eq!(e.code, "snapshot_failed", "{e}");
     assert!(e.message.contains("replaced since it was checked"), "{e}");
-    // Found by the checks before anything is journaled: nothing was swapped at all.
     assert_eq!(Restore::outcomes(&e), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
     assert_eq!(r.contents(), ["old-db", "intruder"], "what replaced it is left alone");
 }
@@ -335,7 +325,6 @@ fn a_service_that_cannot_be_put_back_keeps_its_old_data_and_is_reported() {
         assert!(e.details.iter().any(|d| d["journal"].is_string()), "{e:?}");
         assert_eq!(r.journal().unwrap().phase, "swapping", "the journal stays for the next operation");
         assert!(r.markers().is_empty(), "nothing was recorded as restored");
-        // The next operation undoes it.
         let recovered = recover_restore(&r.ctx.state, &r.ctx.root, &r.names).unwrap().unwrap();
         assert_eq!(recovered["interrupted_restore"], "rolled_back", "{recovered}");
         assert_eq!(r.contents(), ["old-db", "old-cache"]);
@@ -400,7 +389,6 @@ fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
 #[test]
 fn an_interrupted_restore_is_undone_before_it_commits_and_finished_after() {
     both_ways(|_| {
-        // Crashed with two of three services swapped.
         let r = Restore::new(&["db", "cache", "queue"], true);
         let before = r.identities();
         inject(None, None, Some(2), false);
@@ -416,7 +404,6 @@ fn an_interrupted_restore_is_undone_before_it_commits_and_finished_after() {
         assert_eq!(r.identities(), before);
         assert!(r.leftovers().is_empty() && r.journal().is_none() && r.markers().is_empty());
 
-        // Every swap done, recording it failed: the restored data stays, and is recorded next.
         inject(None, None, None, true);
         let e = r.run().unwrap_err();
         inject(None, None, None, false);
@@ -451,7 +438,6 @@ fn old_data(r: &Restore) -> Vec<Option<PathBuf>> {
 #[test]
 fn a_committed_restore_is_recorded_only_while_its_copies_checkout_and_records_are_as_it_left_them() {
     let ledger = |r: &Restore| datadirs::entries(&r.ctx.state).unwrap();
-    // The restored copy at cache's place vanished, or another directory took its place.
     for replaced in [false, true] {
         let (r, before) = committed_unrecorded(&["db", "cache"]);
         let old = old_data(&r);
@@ -470,11 +456,9 @@ fn a_committed_restore_is_recorded_only_while_its_copies_checkout_and_records_ar
         assert_eq!(ledger(&r), recorded, "no record is rebound");
         assert_eq!(old_data(&r), old, "no old data is removed");
         assert_eq!(r.journal().unwrap().phase, "committed", "the journal stays");
-        // Again, the same answer: nothing moved meanwhile.
         assert_eq!(recover_restore(&r.ctx.state, &r.ctx.root, &r.names).unwrap_err().code, "restore_incomplete");
         assert_eq!(old_data(&r), old);
     }
-    // Another checkout's token, and a record that no longer names this checkout's directory.
     for case in ["token", "ledger"] {
         let (r, _) = committed_unrecorded(&["db", "cache"]);
         let old = old_data(&r);
@@ -500,7 +484,6 @@ fn a_committed_restore_is_recorded_only_while_its_copies_checkout_and_records_ar
 fn recording_a_committed_restore_can_be_interrupted_anywhere_and_finished() {
     both_ways(|_| {
         let r = Restore::new(&["db", "cache"], true);
-        // The init markers written, the records not bound yet.
         FAIL_REBIND.with(|c| c.set(true));
         let e = r.run().unwrap_err();
         FAIL_REBIND.with(|c| c.set(false));
@@ -516,8 +499,6 @@ fn recording_a_committed_restore_can_be_interrupted_anywhere_and_finished() {
         assert!(r.leftovers().is_empty() && r.journal().is_none(), "{:?}", r.leftovers());
         assert_eq!(r.contents(), ["new-db", "new-cache"]);
     });
-    // Everything recorded, the journal still there (a crash before removing it): finished
-    // again without complaint, the records already bound.
     let r = Restore::new(&["db"], true);
     r.run().unwrap();
     let mut journal = Journal { snapshot: "base".into(), phase: "committed".into(), token: r.token(), swaps: Vec::new(), markers: r.markers().into_iter().map(|(k, v)| (k, Some(v))).collect() };
@@ -537,7 +518,6 @@ fn an_interrupted_restore_is_finished_only_with_every_service_it_names_confirmed
     r.run().unwrap_err();
     inject(None, None, None, false);
     assert_eq!(r.contents(), ["new-db", "old-cache"]);
-    // Confirming only the service a command named is not enough.
     let e = recover_restore(&r.ctx.state, &r.ctx.root, &["cache".to_string()]).unwrap_err();
     assert_eq!(e.code, "stop_unconfirmed", "{e}");
     assert!(e.message.contains("db"), "{e}");
@@ -547,7 +527,6 @@ fn an_interrupted_restore_is_finished_only_with_every_service_it_names_confirmed
     recover_restore(&r.ctx.state, &r.ctx.root, &r.names).unwrap().unwrap();
     assert_eq!(r.identities(), before);
     refuse_pending(&r.ctx.state, &r.ctx.root, "restart").unwrap();
-    // A journal that cannot be read names no services, and is never taken for none.
     write(&journal_path(&r.ctx.state, &r.ctx.root), "{ damaged");
     assert_eq!(journaled(&r.ctx.state, &r.ctx.root).unwrap_err().code, "state_invalid");
     assert_eq!(refuse_pending(&r.ctx.state, &r.ctx.root, "restart").unwrap_err().code, "state_invalid");
@@ -570,8 +549,6 @@ fn a_restore_goes_ahead_only_with_the_generation_whose_services_were_stopped() {
     let chosen = read_generation(state.path(), &project, "base").unwrap();
     check_same(&chosen, &read_generation(state.path(), &project, "base").unwrap(), &confirmed).unwrap();
 
-    // Replaced by a forced save of another checkout, even within the same second, or with
-    // another service set: refused before anything is replaced.
     for (created_at, services) in [(2, &["db"][..]), (1, &["db"][..]), (1, &["db", "cache"][..])] {
         let tmp = unique(&base, ".tmp-base");
         with_db(&tmp, created_at, services);
@@ -582,10 +559,6 @@ fn a_restore_goes_ahead_only_with_the_generation_whose_services_were_stopped() {
         assert!(e.message.contains("was replaced"), "{e}");
     }
 
-    // The chosen directory is removed by those saves, and a filesystem gives a freed inode to
-    // the next directory made (Linux does at once). Saves of the same second and services,
-    // each removing the one before, by exchange and by two renames, never publish a
-    // generation on the chosen one's inode while the restore holds it, so none passes for it.
     assert_ne!(dir_at(&base.join("base")), Some(chosen.identity));
     for round in 0..64 {
         datadirs::NO_EXCHANGE.with(|c| c.set(round % 2 == 1));
@@ -598,7 +571,6 @@ fn a_restore_goes_ahead_only_with_the_generation_whose_services_were_stopped() {
     }
     datadirs::NO_EXCHANGE.with(|c| c.set(false));
 
-    // The same generation, put back from where an interrupted save set it aside, goes ahead.
     let _ = fs::remove_dir_all(&base);
     with_db(&base.join("base"), 1, &["db"]);
     let tmp = unique(&base, ".tmp-base");
@@ -614,7 +586,6 @@ fn a_restore_goes_ahead_only_with_the_generation_whose_services_were_stopped() {
     let now = read_generation(state.path(), &project, "base").unwrap();
     assert_eq!(now.dir, base.join("base"));
     check_same(&chosen, &now, &confirmed).unwrap();
-    // A service of it that was not confirmed stopped is refused all the same.
     assert_eq!(check_same(&chosen, &now, &[]).unwrap_err().code, "stop_unconfirmed");
 }
 
@@ -630,7 +601,6 @@ fn a_restore_killed_between_the_two_renames_of_a_swap_is_undone_from_where_each_
     inject(None, None, Some(1), false);
     assert!(r.run().is_err());
     inject(None, None, None, false);
-    // The first rename of the cache's swap, as `Held::swap_in` makes it, then the kill.
     let journal = r.journal().unwrap();
     assert_eq!(journal.phase, "swapping");
     let cache = journal.swaps.iter().find(|s| s.service == "cache").unwrap();
@@ -668,20 +638,17 @@ fn undoing_a_swap_reads_where_each_directory_is() {
         Swap { service: "db".into(), dir: target.clone(), target: target.clone(), fresh: fresh.clone(), aside: aside.clone(), old: ids.0, new: ids.1 }
     };
     let content = |at: &Path| fs::read_to_string(at.join("file")).ok();
-    // Not swapped; set aside only; exchanged; renamed aside and in.
     for (old_at, new_at, outcome) in [(&target, &fresh, "unchanged"), (&aside, &fresh, "rolled_back"), (&fresh, &target, "rolled_back"), (&aside, &target, "rolled_back")] {
         let swap = setup(Some(old_at), Some(new_at));
         assert_eq!(undo(&swap), Ok(outcome), "old at {old_at:?}, new at {new_at:?}");
         assert_eq!((content(&target), dir_at(&target)), (Some("old".into()), swap.old));
         assert!(!fresh.exists() && !aside.exists());
     }
-    // Nothing was there: the copy is taken out again, or was never put in.
     for (new_at, outcome) in [(&fresh, "unchanged"), (&target, "rolled_back")] {
         let swap = setup(None, Some(new_at));
         assert_eq!(undo(&swap), Ok(outcome));
         assert!(!target.exists() && !fresh.exists());
     }
-    // Something else at the place: left as it is, the old data's place said.
     let swap = setup(Some(&fresh), Some(&aside));
     write(&target.join("file"), "other");
     let why = undo(&swap).unwrap_err();
@@ -710,12 +677,9 @@ fn restored_data_carries_the_init_state_it_was_saved_with() {
     let resume = Resume { digest: "d".into(), completed: vec![task("migrate")], failed_task: Some("seed".into()) };
     let failed = restored_marker("s", &snap(InitState::Failed, None, Some(resume)), id.clone()).unwrap();
     assert_eq!((failed.status.as_str(), failed.completed.len(), failed.failed_task.as_deref()), ("failed", 1, Some("seed")));
-    // Nothing completed, or never begun: no marker, so init runs from the start.
     let none = Resume { digest: "d".into(), completed: Vec::new(), failed_task: Some("migrate".into()) };
     assert!(restored_marker("s", &snap(InitState::Failed, None, Some(none)), id.clone()).is_none());
     assert!(restored_marker("s", &snap(InitState::Pending, None, None), id.clone()).is_none());
-    // A snapshot an earlier Stack wrote has no `init_resume`; one this Stack writes is read
-    // by an earlier Stack as having no digest (init from the start), never as done.
     let old: SnapService = serde_json::from_value(json!({ "preset": "postgres", "version": "17", "major": "17", "files": 0, "bytes": 0, "init": "failed" })).unwrap();
     assert!(old.init_resume.is_none() && old.init_digest.is_none());
 }
@@ -818,8 +782,6 @@ fn a_save_interrupted_between_its_renames_keeps_the_old_generation_readable_and_
     let tmp = unique(&base, ".tmp-base");
     snapshot_dir(&tmp, "base", 2, "new");
     datadirs::NO_EXCHANGE.with(|c| c.set(true));
-    // As a crash between the renames leaves it: the new one never published, the old one
-    // never put back.
     FAIL_RENAMES.with(|c| c.set(&["publish", "put_back"]));
     let e = publish(&base, "base", &tmp, &base.join("base")).unwrap_err();
     datadirs::NO_EXCHANGE.with(|c| c.set(false));
@@ -827,13 +789,11 @@ fn a_save_interrupted_between_its_renames_keeps_the_old_generation_readable_and_
     assert!(e.message.contains("the next snapshot command puts it back"), "{e}");
     assert!(!base.join("base").exists(), "crashed with the name empty");
 
-    // Readers without the lock see the old generation, never a missing snapshot.
     assert_eq!(names(state.path(), &project), ["base", "other"]);
     let meta = read_meta(state.path(), &project, "base").unwrap();
     assert_eq!(meta.created_at, 1);
     assert!(generation(state.path(), &project, "base").unwrap().unwrap().file_name().unwrap().to_str().unwrap().starts_with(".old-base-"));
 
-    // A stale staging directory of a process that is gone, and a live one of another.
     let mut gone = std::process::Command::new("true").spawn().unwrap();
     let gone_pid = gone.id();
     gone.wait().unwrap();
@@ -851,7 +811,6 @@ fn a_save_interrupted_between_its_renames_keeps_the_old_generation_readable_and_
     assert_eq!(entries(&base), want, "staging nobody owns is removed; a live owner's is left alone");
     alive.kill().unwrap();
     alive.wait().unwrap();
-    // Nothing to recover: a published generation is never replaced by one set aside.
     snapshot_dir(&unique(&base, ".old-base"), "base", 7, "older");
     assert!(recover_store(&base).unwrap().is_empty());
     assert_eq!(fs::read_to_string(base.join("base/data/db/PG_VERSION")).unwrap(), "old");
@@ -864,10 +823,8 @@ fn recovery_takes_the_newest_valid_generation_and_ignores_invalid_ones() {
     let base = state.path().join("store");
     snapshot_dir(&base.join(crashed(10)), "base", 3, "three");
     snapshot_dir(&base.join(crashed(20)), "base", 2, "two");
-    // Names another snapshot, and one with no metadata: neither is taken.
     snapshot_dir(&base.join(crashed(30)), "elsewhere", 9, "nine");
     write(&base.join(crashed(40)).join("data/db/PG_VERSION"), "partial");
-    // An incomplete directory at the name (no meta.json) is set aside too.
     write(&base.join("base/data/db/PG_VERSION"), "partial");
     recover_store(&base).unwrap();
     assert_eq!(fs::read_to_string(base.join("base/data/db/PG_VERSION")).unwrap(), "three");
@@ -889,19 +846,15 @@ fn a_published_generation_whose_metadata_is_malformed_never_hides_or_removes_the
         let _ = fs::remove_dir_all(base.join("base"));
         write(&base.join("base/data/db/PG_VERSION"), "damaged");
         write(&base.join("base").join(META), published);
-        // Readers take the valid generation set aside, not the damaged one at the name.
         assert!(generation(state.path(), &project, "base").unwrap().unwrap().ends_with(crashed(10)), "{published}");
         assert_eq!(read_meta(state.path(), &project, "base").unwrap().created_at, 3);
         assert_eq!(list_names(state.path(), &project), ["base"]);
-        // Recovery puts the valid one in its place, never removes it.
         let recovered = recover_store(&base).unwrap();
         assert_eq!(recovered.len(), 1, "{recovered:?}");
         assert_eq!(fs::read_to_string(base.join("base/data/db/PG_VERSION")).unwrap(), "valid");
         assert_eq!(entries(&base), ["base"]);
-        // Set aside again for the next round.
         fs::rename(base.join("base"), base.join(crashed(10))).unwrap();
     }
-    // Damaged with nothing valid set aside: reported, and left for `rm`, never removed.
     fs::remove_dir_all(base.join(crashed(10))).unwrap();
     write(&base.join("base").join(META), "{ not json");
     snapshot_dir(&base.join(crashed(20)), "elsewhere", 1, "other");
@@ -962,8 +915,6 @@ fn a_reader_that_finds_neither_the_name_nor_a_generation_set_aside_reads_the_nam
     let state = tempfile::tempdir().unwrap();
     let project = ProjectId::checkout(Path::new("/checkout"));
     let base = store(state.path(), &project);
-    // A save midway: the old generation renamed aside and its metadata already removed, the
-    // new one built but not yet published.
     let old = unique(&base, ".old-base");
     snapshot_dir(&old, "base", 1, "x");
     fs::remove_file(old.join(META)).unwrap();
@@ -984,7 +935,6 @@ fn a_reader_that_finds_neither_the_name_nor_a_generation_set_aside_reads_the_nam
     BETWEEN_READS.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(meta.unwrap().created_at, 2);
 
-    // With no save there, a missing snapshot is still missing, after a bounded look.
     fs::remove_dir_all(base.join("base")).unwrap();
     assert_eq!(read_meta(state.path(), &project, "base").unwrap_err().code, "snapshot_not_found");
 }
@@ -999,8 +949,6 @@ fn a_failed_rename_of_a_forced_save_keeps_the_published_generation() {
     let project = ProjectId::checkout(Path::new("/checkout"));
     let base = store(state.path(), &project);
     datadirs::NO_EXCHANGE.with(|c| c.set(true));
-    // The first rename (the published one aside) fails: nothing moved.
-    // The second (the new one in) fails: the published one is put back.
     for failing in [&["aside"][..], &["publish"][..]] {
         let _ = fs::remove_dir_all(&base);
         snapshot_dir(&base.join("base"), "base", 1, "old");
@@ -1022,8 +970,6 @@ fn a_failed_rename_of_recovery_keeps_the_generation_set_aside() {
     let state = tempfile::tempdir().unwrap();
     let project = ProjectId::checkout(Path::new("/checkout"));
     let base = store(state.path(), &project);
-    // Moving the incomplete directory at the name out of the way fails, then putting the
-    // generation set aside in its place does.
     for failing in [&["recover_stray"][..], &["recover_old"][..]] {
         let _ = fs::remove_dir_all(&base);
         snapshot_dir(&base.join(crashed(10)), "base", 3, "valid");
@@ -1036,7 +982,6 @@ fn a_failed_rename_of_recovery_keeps_the_generation_set_aside() {
         let old = staged(&base, "old");
         assert_eq!(old.len(), 1, "{failing:?}: the generation set aside is never removed");
         assert_eq!(fs::read_to_string(old[0].join("data/db/PG_VERSION")).unwrap(), "valid");
-        // Readers still find it, and the next recovery puts it back.
         assert_eq!(read_meta(state.path(), &project, "base").unwrap().created_at, 3, "{failing:?}");
         assert_eq!(recover_store(&base).unwrap().len(), 1, "{failing:?}");
         assert_eq!(fs::read_to_string(base.join("base/data/db/PG_VERSION")).unwrap(), "valid");
@@ -1053,7 +998,6 @@ fn a_store_that_cannot_be_read_is_an_error_not_an_empty_store() {
     snapshot_dir(&base.join(crashed(10)), "base", 3, "valid");
     let old = base.join(crashed(10));
     fs::set_permissions(&old, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root reads it anyway: nothing to show then.
     let unreadable = fs::read_to_string(old.join(META)).is_err();
     let recovered = recover_store(&base);
     fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1105,7 +1049,6 @@ fn worktrees_of_one_repository_share_an_identity() {
     let lone = dir.path().join("lone");
     fs::create_dir(&lone).unwrap();
     assert_eq!(project_id(&lone.canonicalize().unwrap()).kind, "checkout");
-    // Read from Git's files, the identity is the same.
     for at in [&repo, &wt, &sub, &lone] {
         let at = at.canonicalize().unwrap();
         let (asked, read) = (project_id(&at), project_id_offline(&at));
@@ -1211,8 +1154,6 @@ fn a_save_checks_every_service_before_copying_any() {
 fn a_mount_that_appears_while_a_save_copies_fails_it_and_the_copy_is_removed() {
     let (r, data) = held_data();
     let dst = r.ctx.state.join("copy");
-    // The name, opened directory and name after listing all agree before the copy.
-    // The check after copying sees the mount.
     let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&data.location.join("sub"), false, 3)]));
     let e = copy_one_mount(tree(&data), &dst).unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
@@ -1224,8 +1165,6 @@ fn a_mount_that_appears_while_a_save_copies_fails_it_and_the_copy_is_removed() {
 fn a_data_directory_replaced_while_a_save_copies_it_fails_the_save() {
     let (r, data) = held_data();
     let dst = r.ctx.state.join("copy");
-    // Another directory at the location once the held one was checked: the copy, made by
-    // path, is of it, and is refused.
     let moved = r.ctx.state.join("moved");
     fs::rename(&data.location, &moved).unwrap();
     write(&data.location.join("file"), "intruder");
@@ -1265,12 +1204,9 @@ fn an_ordinary_data_directory_still_copies_without_its_run_files() {
 
 #[test]
 fn a_restore_refuses_a_snapshot_holding_a_mount_with_every_service_unchanged() {
-    // Inside the service's data, at its root, and at `data` itself.
     for (mounted, bind) in [("data/cache/sub", false), ("data/cache/sub", true), ("data/cache", false), ("data/cache", true), ("data", false), ("data", true)] {
         let r = Restore::new(&["db", "cache"], true);
         write(&r.snapshot.join("data/cache/sub/more"), "45");
-        // Copying db's snapshot data would fail on this link: a mount refusal shows nothing
-        // was copied first.
         std::os::unix::fs::symlink("/", r.snapshot.join("data/db/trap")).unwrap();
         let before = r.identities();
         let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join(mounted), bind, 0)]));
@@ -1291,8 +1227,6 @@ fn a_mount_found_while_a_restore_copies_discards_every_copy_and_keeps_its_code()
     let r = Restore::new(&["db", "cache"], true);
     write(&r.snapshot.join("data/cache/sub/more"), "45");
     let before = r.identities();
-    // The first two checks of `sub` finish before the mount appears. The check
-    // after copying cache sees it, once db has also been copied.
     let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/cache/sub"), false, 6)]));
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
@@ -1334,7 +1268,6 @@ fn a_mount_put_in_a_data_directory_while_a_restore_copies_refuses_it_before_the_
     let r = Restore::new(&["db", "cache"], true);
     write(&r.target("cache").join("sub/more"), "45");
     let before = r.identities();
-    // The mount appears after the first pass over `sub`. The post-copy check sees it.
     let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.target("cache").join("sub"), true, 3)]));
     let e = r.run().unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
@@ -1378,8 +1311,6 @@ fn a_data_directory_bound_on_itself_while_a_restore_copies_is_refused_before_the
     use std::os::unix::fs::MetadataExt;
     let r = Restore::new(&["db", "cache"], true);
     let before = r.identities();
-    // Its name is asked about once by the first pass, and is a mount point by the check
-    // once copied; the directory held open still answers its old mount.
     let at = fs::metadata(r.target("cache")).unwrap().ino();
     let _b = Boundary::set(NamedBind { at, after: 1, asked: Default::default() });
     let e = r.run().unwrap_err();
@@ -1434,9 +1365,6 @@ fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_jo
     for mounted in [true, false] {
         let r = Restore::new(&["db", "cache"], false);
         assert!(!r.target("cache").exists());
-        // cache's snapshot file is asked about by the first pass, then before and after its
-        // copy: cache's data directory appears at that third question, once the first pass
-        // found nothing there and before the check that precedes the journal.
         let trigger = fs::metadata(r.snapshot.join("data/cache/file")).unwrap().ino();
         let appears = Appears { trigger, after: 3, appear: r.target("cache"), mounted, asked: Default::default(), made: Default::default() };
         let _b = Boundary::set(appears);
@@ -1459,15 +1387,10 @@ fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_jo
 fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error() {
     use crate::cow::Step;
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: geteuid cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("SKIPPED: root reads a file of mode 000, so the copy cannot be made to fail");
         return;
     }
-    // The copy fails once it has started (file by file, on a file it cannot read), so a
-    // partial copy exists; a mount over `sub` from after the check before the copy (which
-    // asks about it three times) is what the failure is reported as. With none, or with a check
-    // that cannot finish, the copy's own error stands. The partial copy is removed always.
     for case in ["mounted", "none", "unanswerable"] {
         let (r, data) = held_data();
         let locked = data.location.join("locked");
@@ -1479,7 +1402,6 @@ fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error(
         let _b = match case {
             "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 3)])),
             "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
-            // Five entries and the second name check for sub, then no more answers.
             _ => Boundary::set(AnsweredUntil { after: 6, asked: Default::default() }),
         };
         let e = copy_one_mount(tree(&data), &dst).unwrap_err();
@@ -1525,23 +1447,18 @@ fn a_redis_snapshot_restores_only_where_the_server_that_wrote_it_runs() {
         marker: marker.map(String::from),
         ..plain()
     };
-    // Saved by a Stack before markers were recorded, or from Redis's data: Valkey refuses it
-    // before any file is swapped, though the majors match.
     for snap in [redis("8.2.1", None), redis("8.2.1", Some("redis:8")), redis("7.4.2", Some("redis:7"))] {
         let err = same_redis_server("s", "cache", &snap, Some("valkey"), "8.1.12").unwrap_err();
         assert_eq!(err.code, "snapshot_incompatible", "{snap:?}");
         assert!(err.message.contains(&format!("written by Redis {}", snap.version)) && err.message.contains("runs Valkey 8.1.12"), "{}", err.message);
     }
-    // Valkey's data: restored where Valkey runs it, refused where Redis does.
     let valkey = redis("8.1.12", Some("redis:valkey-8"));
     same_redis_server("s", "cache", &valkey, Some("valkey"), "8.1.12").unwrap();
     let err = same_redis_server("s", "cache", &valkey, Some("redis"), "8.2.1").unwrap_err();
     assert!(err.message.contains("written by Valkey 8.1.12") && err.message.contains("runs Redis 8.2.1"), "{}", err.message);
-    // Redis's data where Redis runs it, and every other preset: as before.
     same_redis_server("s", "cache", &redis("8.2.1", Some("redis:8")), Some("redis"), "8.2.1").unwrap();
     same_redis_server("s", "cache", &redis("8.2.1", None), None, "8.2.1").unwrap();
     same_redis_server("s", "db", &plain(), Some("postgres"), "17.1").unwrap();
-    // The marker survives the metadata file, and one without it reads as before.
     let json = serde_json::to_value(&valkey).unwrap();
     assert_eq!(json["marker"], "redis:valkey-8");
     assert!(serde_json::to_value(plain()).unwrap().get("marker").is_none(), "no field when there is no marker");
@@ -1551,8 +1468,6 @@ fn a_redis_snapshot_restores_only_where_the_server_that_wrote_it_runs() {
 #[test]
 fn a_valkey_marker_counts_only_as_startup_writes_it() {
     let redis = |marker: &str| SnapService { preset: "redis".into(), version: "8.1.12".into(), major: "8".into(), marker: Some(marker.into()), ..plain() };
-    // Not a marker Stack writes, or one of another major than the snapshot's: refused,
-    // whichever server runs the service here.
     for bad in ["redis:valkey-", "redis:valkey-x", "redis:valkey-8.1", "redis:valkey-9"] {
         for (tool, version) in [(Some("valkey"), "8.1.12"), (Some("redis"), "8.2.1"), (None, "8.2.1")] {
             let err = same_redis_server("s", "cache", &redis(bad), tool, version).unwrap_err();
@@ -1571,12 +1486,10 @@ fn a_saved_marker_that_cannot_be_read_fails_the_save() {
     assert_eq!(saved_marker("cache", &copy).unwrap(), None, "no marker: none recorded");
     fs::write(copy.join(crate::supervisor::VERSION_FILE), "redis:8").unwrap();
     assert_eq!(saved_marker("cache", &copy).unwrap().as_deref(), Some("redis:8"));
-    // Two that disagree: which server wrote the data cannot be told.
     fs::write(copy.join(crate::supervisor::STACK_VERSION_FILE), "redis:valkey-8").unwrap();
     let err = saved_marker("cache", &copy).unwrap_err();
     assert_eq!(err.code, "snapshot_failed", "{err:?}");
     assert!(err.message.contains("'cache'") && err.message.contains("conflicting version markers"), "{}", err.message);
-    // One that cannot be read.
     fs::remove_file(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
     fs::create_dir(copy.join(crate::supervisor::STACK_VERSION_FILE)).unwrap();
     assert_eq!(saved_marker("cache", &copy).unwrap_err().code, "snapshot_failed");
@@ -1706,7 +1619,7 @@ fn the_exact_manifest_bytes_are_required_from_a_regular_file_in_the_generation()
     invalid_index(&generation, "regular file");
     fs::remove_dir(&path).unwrap();
 
-    bytes.push(b'\n'); // Identical JSON value, different bytes.
+    bytes.push(b'\n');
     fs::write(&path, &bytes).unwrap();
     invalid_index(&generation, "digest");
     for (text, reason) in [("{", "invalid manifest.json"), (r#"{"services":{}}"#, "different services"), (r#"{"services":{"db":[],"cache":[]}}"#, "different services")] {
@@ -1784,7 +1697,6 @@ fn packed_restores_multiple_services_with_sparse_files_modes_and_raw_names() {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
     let r = Restore::new(&["db", "redis"], true);
-    // APFS rejects a non-UTF-8 component before Stack can see it.
     #[cfg(target_os = "macos")]
     let raw = std::ffi::OsStr::from_bytes(b"raw");
     #[cfg(not(target_os = "macos"))]
@@ -1914,7 +1826,6 @@ fn packed_save_refuses_an_image_replaced_while_sealing() {
 
 #[test]
 fn packed_restore_never_installs_or_deletes_a_substituted_copy() {
-    // Replace the first copy during its own image check, then while the second service restores.
     for skip in [1, 2] {
         let r = Restore::new(&["db", "cache"], true);
         let g = packed_generation(&r);

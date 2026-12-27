@@ -373,21 +373,16 @@ mod tests {
         let owner = OwnerIdentity::observe_with(42, &here);
         assert_eq!(owner, OwnerIdentity { started: Some(1000), boot: Some("boot-a".into()), pid_ns: Some(4026531836) });
         assert_eq!(owner_state_with(42, Some(&owner), &here), OwnerState::Alive);
-        // The owner exited and its PID went to a later process.
         let reused = linux(vec![(42, Some(2000))]);
         assert!(exited(owner_state_with(42, Some(&owner), &reused)).contains("now names another process"));
-        // Nothing runs as 42 any more.
         assert_eq!(exited(owner_state_with(42, Some(&owner), &linux(vec![]))), "owner process 42 exited");
     }
 
     #[test]
     fn an_owner_recorded_in_another_boot_has_exited_whatever_has_its_pid() {
         let owner = OwnerIdentity { started: Some(1000), boot: Some("boot-a".into()), pid_ns: Some(4026531836) };
-        // Linux start times count from boot: the same PID and start time after a reboot is
-        // another process.
         let rebooted = Seen { boot: Some("boot-b"), ..linux(vec![(42, Some(1000))]) };
         assert!(exited(owner_state_with(42, Some(&owner), &rebooted)).contains("restarted"));
-        // A boot that cannot be read, then or now, is not taken for another one.
         let unread = Seen { boot: None, ..linux(vec![(42, Some(1000))]) };
         assert_eq!(owner_state_with(42, Some(&owner), &unread), OwnerState::Alive);
     }
@@ -395,21 +390,16 @@ mod tests {
     #[test]
     fn an_owner_named_from_another_pid_namespace_cannot_be_told_and_keeps_its_lease() {
         let owner = OwnerIdentity { started: Some(1000), boot: Some("boot-a".into()), pid_ns: Some(4026531836) };
-        // Another namespace: its PID 42 may be another process here, even one that exited or
-        // never ran, so neither alive nor exited.
         for running in [vec![(42, Some(1000))], vec![(42, Some(7))], vec![]] {
             let other = Seen { pid_ns: Some(4026532000), ..linux(running) };
             assert!(unknown(owner_state_with(42, Some(&owner), &other)).contains("another PID namespace"));
         }
-        // A namespace that cannot be read, now or when recorded.
         let unread = Seen { pid_ns: None, ..linux(vec![(42, Some(1000))]) };
         assert!(matches!(owner_state_with(42, Some(&owner), &unread), OwnerState::Unknown(_)));
         let recorded_unread = OwnerIdentity { pid_ns: None, ..owner.clone() };
         assert!(matches!(owner_state_with(42, Some(&recorded_unread), &linux(vec![(42, Some(1000))])), OwnerState::Unknown(_)));
-        // Another boot still decides: no process of an earlier boot runs now.
         let rebooted = Seen { boot: Some("boot-b"), pid_ns: Some(4026532000), ..linux(vec![]) };
         assert!(matches!(owner_state_with(42, Some(&owner), &rebooted), OwnerState::Exited(_)));
-        // Where PIDs are not per namespace (macOS), none is recorded or needed.
         let mac = Seen { boot: Some("boot-a"), pid_ns: None, namespaced: false, running: vec![(42, Some(1000))], unprobed: None };
         let on_mac = OwnerIdentity::observe_with(42, &mac);
         assert_eq!(on_mac.pid_ns, None);
@@ -418,12 +408,10 @@ mod tests {
 
     #[test]
     fn an_owner_whose_start_time_cannot_be_read_is_never_taken_for_exited_while_its_pid_runs() {
-        // Unreadable when the lease named it: a process at the PID cannot be told from it.
         let unobserved = OwnerIdentity::observe_with(42, &linux(vec![(42, None)]));
         assert_eq!(unobserved.started, None);
         assert!(unknown(owner_state_with(42, Some(&unobserved), &linux(vec![(42, Some(1000))]))).contains("could not be read when the lease named it"));
         assert!(matches!(owner_state_with(42, Some(&unobserved), &linux(vec![])), OwnerState::Exited(_)), "nothing runs as it: exited");
-        // Readable then, not now (another user's process, say).
         let owner = OwnerIdentity { started: Some(1000), boot: Some("boot-a".into()), pid_ns: Some(4026531836) };
         assert!(unknown(owner_state_with(42, Some(&owner), &linux(vec![(42, None)]))).contains("cannot be read"));
     }
@@ -437,10 +425,8 @@ mod tests {
         assert!(unknown(owner_state_with(42, None, &refused())).contains("cannot be told"));
         let owner = OwnerIdentity { started: Some(1000), boot: Some("boot-a".into()), pid_ns: Some(4026531836) };
         assert!(unknown(owner_state_with(42, Some(&owner), &refused())).contains("cannot be told"));
-        // A start time read now still decides: the probe is asked only when it cannot be.
         let reused = Seen { running: vec![(42, Some(7))], ..refused() };
         assert!(exited(owner_state_with(42, Some(&owner), &reused)).contains("another process"));
-        // Another boot still decides too.
         let rebooted = Seen { boot: Some("boot-b"), ..refused() };
         assert!(exited(owner_state_with(42, Some(&owner), &rebooted)).contains("restarted"));
     }
@@ -457,7 +443,6 @@ mod tests {
         let mut reaped = std::process::Command::new("true").spawn().unwrap();
         let pid = reaped.id();
         reaped.wait().unwrap();
-        // Its PID may already be another process's; then it runs, which is what a bare PID means.
         assert!(matches!(procinfo::liveness(pid), Liveness::Gone | Liveness::Running));
         let mut zombie = std::process::Command::new("true").spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -490,14 +475,12 @@ mod tests {
         assert!(lease.expired(u64::MAX).is_none() && !lease.owner_exited());
         let summary = LeaseSummary::at(Some(&lease), 10);
         assert_eq!((summary.owner_identity, summary.owner_alive, summary.owner_unknown), (Some("pid+start_time+boot"), Some(true), None));
-        // Its identity with another start time: what a reused PID looks like.
         let reused = Lease { owner: lease.owner.clone().map(|o| OwnerIdentity { started: o.started.map(|s| s + 1), ..o }), ..lease.clone() };
         assert!(reused.owner_exited());
         assert!(reused.expired(2).unwrap().contains("now names another process"));
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let bound = OwnerIdentity::observe(child.id());
         child.wait().unwrap();
-        // Exited, whether its PID is free now or already another process's.
         let gone = Lease { owner_pid: Some(child.id()), owner: Some(bound), ..lease };
         assert!(gone.owner_exited(), "{:?}", gone.owner_state());
     }

@@ -173,8 +173,6 @@ fn call_at(profile: Profile, policy: &Policy, params: &Value, target: Target) ->
             }
         }
     }
-    // Both representations are part of the MCP contract. Move large results
-    // directly into the reply instead of serializing them through json! again.
     let mut reply = json!({
         "content": [{ "type": "text" }],
         "structuredContent": null,
@@ -187,7 +185,6 @@ fn call_at(profile: Profile, policy: &Policy, params: &Value, target: Target) ->
 
 /// A tool `profile` leaves out is unknown to this server, with a hint saying where it is.
 fn offered(profile: Profile, name: &str) -> Result<()> {
-    // A name no profile has is left to `validate`, which names it unknown as a full server does.
     if profile.offers(name) || definition(name).is_none() {
         return Ok(());
     }
@@ -278,7 +275,6 @@ fn needs_roots(profile: Profile, policy: &Policy, params: &Value) -> bool {
 }
 
 fn ctx(project: Option<&Path>) -> Ctx {
-    // A machine-wide tool given no checkout reads only the state directory.
     Ctx::new(project.map(Path::to_path_buf).unwrap_or_default())
 }
 
@@ -301,7 +297,6 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             .map(to_value),
         "stack_up" => {
             let ttl_secs = args["ttl"].as_str().map(parse_duration).transpose()?;
-            // Validated before any lifecycle work; null means omitted.
             let owner_pid = match &args["owner_pid"] {
                 Value::Null => None,
                 v => Some(
@@ -376,7 +371,6 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             crate::logs::fetch(ctx, &q).map(to_value)
         }
         "stack_restart" => {
-            // Omitted or empty means every service; anything malformed must not widen to that.
             let services: Vec<String> = match &args["services"] {
                 Value::Null => Vec::new(),
                 Value::Array(items) => items
@@ -424,7 +418,6 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             crate::fleet::ps_with(&ctx.state, args["no_size"] != true, &opts).map(to_value)
         }
         "stack_mv" => {
-            // Never resolved against the server's working directory, like `dir`.
             let path = |key: &str| {
                 args[key]
                     .as_str()

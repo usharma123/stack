@@ -65,8 +65,6 @@ impl Fixture {
             }
         }
         let out = child.wait_with_output().unwrap();
-        // Cover the entire transcript, including the server's diagnostics
-        // and the text mirror, before parsing or displaying any reply.
         live::safe(&out.stdout);
         live::safe(&out.stderr);
         assert!(out.status.success());
@@ -141,7 +139,6 @@ fn advisory_security_check_is_read_only_and_passes_through_doctor_failures_and_m
     let rpc = f.mcp(&[], &[call("stack_doctor", json!({"dir": f.app}))]);
     assert_eq!(&rpc[1]["result"]["structuredContent"]["data"][4], row);
 
-    // The native runtime needs git and tar. Their absence alone should count.
     let out = f.command().env("PATH", f.work.join("empty")).args(["doctor", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(70));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -226,7 +223,6 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
     assert_eq!(inv[1]["result"]["structuredContent"]["ok"], true);
     assert_eq!(inv[2]["result"]["structuredContent"]["ok"], true);
     assert!(f.command().arg("compile").output().unwrap().status.success());
-    // Starting here must not run the normal machine-wide pre-start GC pass.
     fs::create_dir_all(f.work.join("state/sessions")).unwrap();
     fs::write(f.work.join("state/sessions/sibling.json"), b"{").unwrap();
     let launched = f.mcp(&["--scope", "."], &[call("stack_up", json!({})), call("stack_down", json!({}))]);

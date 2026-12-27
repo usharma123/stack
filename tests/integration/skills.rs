@@ -196,13 +196,10 @@ fn inspect_lists_the_skills_of_exactly_the_locked_releases() {
     assert_eq!(db["services"], json!(["db"]));
     assert!(db["reason"].as_str().unwrap().contains("stack install"));
 
-    // People can ask for the provider's too; they are listed apart. Stack adds no provider
-    // tool any more (services are its own), so there are none.
     let all = f.json(&["inspect", "--all-skills"]);
     assert!(all["data"]["provider_skills"].as_array().is_none_or(|a| a.is_empty()), "{all}");
     assert_eq!(statuses(&all["data"]["skills"]), EXPECTED);
 
-    // compile --json reports them too.
     assert_eq!(statuses(&f.json(&["compile"])["data"]["skills"]), EXPECTED);
 }
 
@@ -288,7 +285,6 @@ fn mcp_lists_and_returns_skills_but_never_the_providers() {
         let r = mcp.call("stack_skill", json!({ "tool": tool, "name": name }));
         assert_eq!(r["error"]["code"], "skill_not_found", "{why}: {r}");
     }
-    // Without a name: a tool's one available skill, or the choice when it has several.
     let r = mcp.call("stack_skill", json!({ "tool": "fnox" }));
     assert_eq!((r["data"]["name"].as_str(), r["data"]["version"].as_str()), (Some("fnox"), Some("1.39.0")), "{r}");
     let r = mcp.call("stack_skill", json!({ "tool": "mbx" }));
@@ -337,11 +333,9 @@ fn the_cli_prints_the_same_skill_stack_skill_returns() {
     mcp.request("initialize", json!({ "protocolVersion": "2025-06-18" }));
     let mut over_mcp = mcp.call("stack_skill", json!({ "tool": "fnox" }));
     assert!(cli["project"].is_string(), "{cli}");
-    // How long each call took is the one field that may differ.
     assert!(cli.as_object_mut().unwrap().remove("duration_ms").is_some_and(|d| d.is_u64()), "{cli}");
     assert!(over_mcp.as_object_mut().unwrap().remove("duration_ms").is_some_and(|d| d.is_u64()), "{over_mcp}");
     assert_eq!(cli, over_mcp);
-    // The same refusals, with the CLI's exit codes.
     let several = f.json(&["skill", "mbx"]);
     assert_eq!(several["error"]["code"], "usage", "{several}");
     assert_eq!(several["error"]["details"][0]["names"], json!(["mbx", "mbx-advanced"]), "{several}");
@@ -370,7 +364,6 @@ fn install_links_available_skills_into_the_configured_directory() {
     let registry: Value = serde_json::from_slice(&fs::read(dir.join(".stack-skills.json")).unwrap()).unwrap();
     assert_eq!(registry["links"].as_object().unwrap().len(), 3);
     assert!(!f.sentinel_log().contains("skills sync"), "the provider's skills sync links its own skill too");
-    // A user's own directory under a skill's name is kept; a second install changes nothing.
     fs::remove_file(dir.join("mbx")).unwrap();
     fs::create_dir(dir.join("mbx")).unwrap();
     let v = f.json(&["install"]);
@@ -398,7 +391,6 @@ fn skill_links_and_their_registry_are_excluded_from_git_but_a_users_own_skills_a
     };
     assert!(dir.join("fnox").exists() && dir.join(".stack-skills.json").exists());
     assert_eq!(untracked(), [".claude/skills/mine/SKILL.md"]);
-    // A name stack no longer links is no longer excluded: a user's own skill there shows.
     fs::remove_file(dir.join("mbx")).unwrap();
     fs::create_dir(dir.join("mbx")).unwrap();
     fs::write(dir.join("mbx/SKILL.md"), "mine too\n").unwrap();
@@ -429,7 +421,6 @@ fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another() {
     let f = Fixture::on(SYNC_PROJECT);
     let app = f.path("app");
     git_in(&app, &["init", "-q"]);
-    // An earlier release's block in the shared exclude, naming this link for checkout A.
     let exclude = app.join(".git/info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     fs::write(&exclude, format!("*.log\n\n# stack: generated files of {a}\n/.claude/skills/fnox\n# stack: end of {a}\n", a = app.display())).unwrap();
@@ -440,7 +431,6 @@ fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another() {
     let ignore = fs::read_to_string(app.join(".claude/skills/.gitignore")).unwrap();
     assert!(ignore.contains("\n/.stack-skills.json\n") && ignore.contains("\n/fnox\n") && !ignore.contains("\n/*\n"), "{ignore}");
 
-    // Checkout B, a linked worktree without [skills]: a skill the user writes at the same path.
     git_in(&app, &["add", "stack.toml", "stack.lock"]);
     git_in(&app, &["commit", "-qm", "stack"]);
     let b = f.path("b");
@@ -451,7 +441,6 @@ fn a_link_made_in_one_checkout_never_hides_the_same_path_in_another() {
     fs::create_dir_all(b.join(".claude/skills/fnox")).unwrap();
     fs::write(b.join(".claude/skills/fnox/SKILL.md"), "the user's\n").unwrap();
     assert_eq!(untracked_in(&b, ".claude/"), [".claude/skills/fnox/SKILL.md"]);
-    // And in A, still ignored.
     assert_eq!(untracked_in(&app, ".claude/"), Vec::<String>::new());
 }
 
@@ -465,7 +454,6 @@ fn a_skills_dir_linked_into_another_checkout_leaves_that_checkouts_files_alone()
     let original = fs::read_to_string(&theirs).unwrap();
     git_in(&app, &["add", "stack.toml", "stack.lock"]);
     git_in(&app, &["commit", "-qm", "stack"]);
-    // Checkout B's skills dir is a link to A's.
     let b = f.path("b");
     git_in(&app, &["worktree", "add", "-q", b.to_str().unwrap()]);
     std::os::unix::fs::symlink(app.join(".claude/skills"), b.join("linked-skills")).unwrap();
@@ -512,14 +500,12 @@ fn a_compile_stops_ignoring_a_generated_link_the_user_replaced() {
     let link = app.join(".claude/skills/fnox");
     assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     assert_eq!(untracked_in(&app, ".claude/"), Vec::<String>::new());
-    // A skill the user writes in its place: visible after a routine compile, no install needed.
     fs::remove_file(&link).unwrap();
     fs::create_dir(&link).unwrap();
     fs::write(link.join("SKILL.md"), "the user's\n").unwrap();
     let out = f.command_at(&app, &["compile"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(untracked_in(&app, ".claude/"), [".claude/skills/fnox/SKILL.md"]);
-    // A link of the user's own, pointing elsewhere: theirs too.
     fs::remove_dir_all(&link).unwrap();
     let theirs = f.path("theirs");
     fs::create_dir_all(&theirs).unwrap();
@@ -527,7 +513,6 @@ fn a_compile_stops_ignoring_a_generated_link_the_user_replaced() {
     let out = f.command_at(&app, &["compile"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(untracked_in(&app, ".claude/"), [".claude/skills/fnox"]);
-    // Removed: nothing left to name.
     fs::remove_file(&link).unwrap();
     f.command_at(&app, &["compile"]).output().unwrap();
     let ignore = fs::read_to_string(app.join(".claude/skills/.gitignore")).unwrap();
@@ -549,7 +534,6 @@ fn a_skills_dir_written_with_dot_or_doubled_separators_is_ignored_where_the_link
 #[test]
 fn skills_are_never_linked_into_stack_or_git_under_another_spelling() {
     for (alias, reserved) in [(".Stack", ".stack"), (".GIT", ".git")] {
-        // Whether the reserved directory came first or not.
         for existing in [false, true] {
             let f = Fixture::on(&SYNC_PROJECT.replace("dir = \".claude/skills\"", &format!("dir = \"{alias}/skills\"")));
             let app = f.path("app");
@@ -568,7 +552,6 @@ fn skills_are_never_linked_into_stack_or_git_under_another_spelling() {
                 assert!(!app.join(reserved).join("skills").exists(), "{case}");
                 assert_eq!(app.join(reserved).exists(), existing, "the refused directory is not left behind: {case}");
             } else {
-                // Where case matters, the alias is a directory of its own.
                 assert_eq!(names(&skills["linked"]), ["fnox", "mbx", "mbx-advanced"], "{case}");
                 assert_eq!(app.join(reserved).exists(), existing, "{case}");
             }
@@ -580,7 +563,6 @@ fn skills_are_never_linked_into_stack_or_git_under_another_spelling() {
 fn up_succeeds_with_a_warning_when_skills_cannot_be_linked() {
     let project = "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \"agents/skills\"\n";
     let f = Fixture::on(project);
-    // A malformed ownership record: nothing linked, nothing removed, the record untouched.
     fs::create_dir_all(f.path("app/agents/skills")).unwrap();
     fs::write(f.path("app/agents/skills/.stack-skills.json"), "{ not json").unwrap();
     let v = f.json(&["up"]);
@@ -588,7 +570,6 @@ fn up_succeeds_with_a_warning_when_skills_cannot_be_linked() {
     assert_eq!(fs::read_to_string(f.path("app/agents/skills/.stack-skills.json")).unwrap(), "{ not json");
     assert!(fs::symlink_metadata(f.path("app/agents/skills/fnox")).is_err());
 
-    // A link in the directory's ancestry pointing out of the project is refused.
     fs::remove_dir_all(f.path("app/agents")).unwrap();
     let outside = f.path("outside");
     fs::create_dir(&outside).unwrap();
@@ -630,7 +611,6 @@ fn repeated_installs_keep_stacks_links_until_discovery_settles_then_prune() {
     };
     assert_eq!(links().len(), 3);
 
-    // A repeated install changes nothing.
     let record = fs::read(dir.join(".stack-skills.json")).unwrap();
     let linked = links();
     let v = f.json(&["install"]);
@@ -638,7 +618,6 @@ fn repeated_installs_keep_stacks_links_until_discovery_settles_then_prune() {
     assert_eq!(links(), linked);
     assert_eq!(fs::read(dir.join(".stack-skills.json")).unwrap(), record, "the ownership record changed");
 
-    // mbx leaves the stack: stack's links to mbx's skills go, fnox's stays.
     f.write_project(&f.path("app"), "[tools]\nfnox = \"1.39\"\n\n[skills]\ndir = \".claude/skills\"\n");
     f.ok(&["compile"]);
     let v = f.json(&["install"]);

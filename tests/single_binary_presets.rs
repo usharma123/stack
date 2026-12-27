@@ -79,7 +79,6 @@ fn mailpit_sandbox() -> Sandbox {
     let tool = Tool::service("mail", "mailpit", "1.35.0", release)
         .published(&format!("https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-{os}-{arch}.tar.gz"), 0);
     let s = Sandbox::serving(vec![tool]);
-    // Neither HTTP listener should wait for reverse DNS before it can answer on loopback.
     fs::write(s.work().join("loopback_http.py"), include_str!("e2e/loopback_http.py")).unwrap();
     s
 }
@@ -108,8 +107,6 @@ fn mailpit_is_ready_on_its_own_http_port_and_loses_its_endpoints_if_the_ui_close
     native::write_exe(&s.bin().join("curl"), "#!/bin/sh\ntouch \"$NATIVE_WORK/curl-ran\"; exit 1\n");
     native::write_exe(&s.bin().join("mailpit"), "#!/bin/sh\nexit 1\n");
     fs::write(s.work().join("home/.curlrc"), "proxy = http://127.0.0.1:1\n").unwrap();
-    // The CLI starts outside the checkout. Its supervisor starts in / and the
-    // server in the data directory. All three must use the very same state.
     let out = s.command_at(&dir, &["--json", "up"])
         .current_dir(s.work()).env("STACK_STATE_DIR", "./state")
         .env("MP_SMTP_RELAY_ALL", "true").env("mp_pop3_bind_addr", "127.0.0.1:1")

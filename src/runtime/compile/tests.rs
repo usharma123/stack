@@ -117,7 +117,6 @@ fn an_unchanged_recompile_makes_no_request_and_keeps_the_file() {
     assert!(!r.lock_changed);
     assert!(offline.log.borrow().is_empty(), "{:?}", offline.log.borrow());
     assert_eq!(c.lock(), before);
-    // A locked compile and inspect agree, offline.
     c.run(Mode::Frozen, true, &offline, &linux()).unwrap();
     let inspected = c.run(project::inspect_mode(&c.root), false, &offline, &linux()).unwrap();
     assert_eq!(inspected.versions[0].resolved.as_deref(), Some("1.8.2"));
@@ -203,7 +202,6 @@ fn bundle_hash(c: &Checkout) -> String {
 #[test]
 fn a_version_3_lock_migrates_once_keeping_bundle_pins_and_exact_versions() {
     let c = v3_checkout("1.8.2");
-    // Resolving `1.8` afresh would ask for jq's tag list, which is not recorded.
     let fetch = Recorded::load();
     let r = c.run(Mode::UseLock, true, &fetch, &linux()).unwrap();
     assert!(r.lock_changed);
@@ -216,7 +214,6 @@ fn a_version_3_lock_migrates_once_keeping_bundle_pins_and_exact_versions() {
     assert_eq!(lock.tools[0].targets.len(), 3);
     assert!(!c.lock().contains("provider"), "the embedded provider lock is discarded");
     assert_eq!(r.versions[0].moved_from, None);
-    // Migrated once: the next compile keeps it without a request.
     let offline = Recorded::offline();
     assert!(!c.run(Mode::UseLock, true, &offline, &linux()).unwrap().lock_changed);
     assert!(offline.log.borrow().is_empty());
@@ -247,8 +244,6 @@ fn every_older_lock_migrates_to_version_4_and_only_stacks_generated_provider_fil
         let tools = if version == 1 { "" } else { "[[tool]]\nname = \"jq\"\nrequested = \"1.8.2\"\nresolved = \"1.8.2\"\n" };
         c.write_lock(&format!("version = {version}\n{tools}"));
         write_generated_provider_files(&c.root);
-        // The user's own: a config of that tool's, a file in conf.d, and a file that only looks
-        // like Stack's (its header is not the first line).
         let old = c.root.join(OLD_DIR);
         fs::write(old.join("config.toml"), "[tools]\nnode = \"22\"\n").unwrap();
         fs::write(old.join("conf.d/mine.toml"), "[env]\nX = \"1\"\n").unwrap();
@@ -269,7 +264,6 @@ fn every_older_lock_migrates_to_version_4_and_only_stacks_generated_provider_fil
             assert!(removed.contains(&format!("{OLD_DIR}/{name}")), "{removed}");
         }
 
-        // A file whose header is not its first line is the user's, and stays.
         fs::write(old.join(OLD_LOCK), &not_first).unwrap();
         let r = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
         assert_eq!(fs::read_to_string(old.join(OLD_LOCK)).unwrap(), not_first);
@@ -285,7 +279,6 @@ fn generated_provider_files_alone_leave_no_config_directory_and_a_link_is_never_
     c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
     assert!(!c.root.join(".config").exists(), "the directories it emptied are gone");
 
-    // [`OLD_DIR`] a link to another checkout's: nothing there is touched.
     let other = c.base.join("other");
     write_generated_provider_files(&other);
     fs::create_dir_all(c.root.join(".config")).unwrap();
@@ -296,7 +289,6 @@ fn generated_provider_files_alone_leave_no_config_directory_and_a_link_is_never_
     }
     assert!(r.warnings.iter().all(|w| !w.contains("retired provider")), "{:?}", r.warnings);
 
-    // Inspect writes nothing, so it removes nothing either.
     fs::remove_file(c.root.join(OLD_DIR)).unwrap();
     write_generated_provider_files(&c.root);
     c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &linux()).unwrap();
@@ -313,7 +305,6 @@ fn the_cleanup_removes_only_what_it_generated_and_directories_it_emptied() {
     let old = root.join(OLD_DIR);
     assert!(GENERATED_PROVIDER_IGNORE.starts_with(crate::ignore::HEADER));
 
-    // An empty conf.d it did not empty stays, so does the directory holding it.
     fs::create_dir_all(old.join("conf.d")).unwrap();
     fs::write(old.join(".gitignore"), GENERATED_PROVIDER_IGNORE).unwrap();
     let warning = remove_generated_provider_files(root, None).unwrap();
@@ -321,7 +312,6 @@ fn the_cleanup_removes_only_what_it_generated_and_directories_it_emptied() {
     assert!(old.join("conf.d").is_dir());
     assert_eq!(warning, format!("removed {OLD_DIR}/.gitignore, which an older Stack generated for its retired provider and this Stack does not use"));
 
-    // What it emptied goes, named.
     fs::remove_dir(old.join("conf.d")).unwrap();
     write_generated_provider_files(root);
     let warning = remove_generated_provider_files(root, None).unwrap();
@@ -330,7 +320,6 @@ fn the_cleanup_removes_only_what_it_generated_and_directories_it_emptied() {
         assert!(warning.contains(&path), "{path}: {warning}");
     }
 
-    // The skills directory's ignore file stays, whatever it holds, however the dir is written.
     for skills in [OLD_DIR.to_string(), format!("./{}", OLD_DIR.replace('/', "//"))] {
         write_generated_provider_files(root);
         let warning = remove_generated_provider_files(root, Some(&skills)).unwrap();
@@ -339,7 +328,6 @@ fn the_cleanup_removes_only_what_it_generated_and_directories_it_emptied() {
         fs::remove_file(old.join(".gitignore")).unwrap();
     }
 
-    // Sharing the header is not enough: a skills ignore file elsewhere's text is kept.
     let shared = format!("{}\n/.gitignore\n/.stack-skills.json\n", crate::ignore::HEADER);
     fs::write(old.join(".gitignore"), &shared).unwrap();
     assert_eq!(remove_generated_provider_files(root, None), None);
@@ -363,15 +351,12 @@ fn a_platform_never_resolved_is_lock_outdated_and_a_recorded_miss_is_not() {
     let c = Checkout::new("[tools]\npnpm = \"12.26.0\"\n");
     c.run(Mode::UseLock, true, &Recorded::load().missing(gone), &linux()).unwrap();
     let offline = Recorded::offline();
-    // linux-arm64 is a recorded miss: fine for a locked compile under best-effort.
     c.run(Mode::Frozen, true, &offline, &host("linux", "arm64")).unwrap();
-    // macos-x64 was never resolved: this machine cannot run from the lock.
     let e = c.run(Mode::Frozen, true, &offline, &host("macos", "x64")).unwrap_err();
     assert_eq!(e.code, "lock_outdated");
     assert_eq!(e.details[0], json!({ "name": "pnpm", "platforms": ["macos-x64"] }));
     assert!(e.hint.as_deref().unwrap().contains("add macos-x64 to `[lock] platforms`"), "{e:?}");
 
-    // Under `required`, the miss is artifact_unlocked at compile and in locked operations.
     let strict = "[tools]\npnpm = \"12.26.0\"\n\n[lock]\nartifacts = \"required\"\n";
     fs::write(c.root.join("stack.toml"), strict).unwrap();
     let before = c.lock();
@@ -497,15 +482,12 @@ fn verified_artifacts_compose_like_the_rest_of_the_request() {
     stack.tools.insert("t".into(), crate::compose::Entry { value: crate::tool::ToolSpec::new("1"), origin: "project".into() });
     let layer = |origin: &str, s: Option<ArtifactSpec>| (origin.to_string(), IndexMap::from([("t".to_string(), s)]));
     let none = IndexMap::new();
-    // One layer, or layers that agree.
     assert_eq!(artifact_specs(&mut stack, &[layer("bundle:a", spec("a/t")), layer("project", spec("a/t"))], &none).unwrap()["t"], spec("a/t").unwrap());
-    // Disagreeing layers, declaring none being a value too, conflict.
     for layers in [vec![layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))], vec![layer("bundle:a", spec("a/t")), layer("project", None)]] {
         let e = artifact_specs(&mut stack, &layers, &none).unwrap_err();
         assert_eq!(e.code, "conflict");
         assert!(e.hint.unwrap().contains("[override.tools]"));
     }
-    // An override stands, declaring one or none.
     let layers = [layer("bundle:a", spec("a/t")), layer("project", spec("b/t"))];
     assert_eq!(artifact_specs(&mut stack, &layers, &IndexMap::from([("t".to_string(), spec("c/t"))])).unwrap()["t"], spec("c/t").unwrap());
     assert!(artifact_specs(&mut stack, &layers, &IndexMap::from([("t".to_string(), None)])).unwrap().is_empty());
@@ -522,8 +504,6 @@ fn skill_discovery_starts_no_subprocess_and_reads_the_store() {
     assert_eq!(found.unsettled, ["jq@1.8.2"]);
     assert!(found.warnings.is_empty());
 }
-
-// ---- review fixes ----
 
 #[test]
 fn a_migrated_release_without_a_build_on_any_listed_platform_fails() {
@@ -612,7 +592,6 @@ fn a_verified_artifact_named_like_a_catalog_tool_uses_the_machine_platform() {
         targets: vec![v4::Target { platform: "linux-x64".into(), bin: vec![".".into()], skills_dir: None, env: Default::default(), artifacts: vec![artifact] }],
     };
     c.write_lock(&v4::render(&Lock { written_by: Some(crate::lock::writer()), tools: vec![pin], ..Lock::default() }).unwrap());
-    // An x64 machine without AVX2: Bun's catalog builds would be `linux-x64-baseline`.
     let old_cpu = Host { avx2: false, ..linux() };
     let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &old_cpu).unwrap();
     let found = r.discover_skills();
@@ -641,13 +620,10 @@ fn a_linux_machine_whose_c_library_cannot_be_told_is_lock_outdated_naming_both_k
     let hint = e.hint.as_deref().unwrap();
     assert!(hint.contains("linux-x64 or linux-x64-musl"), "{hint}");
     assert_eq!(e.details[0]["candidates"], json!(["linux-x64", "linux-x64-musl"]));
-    // A stack of local tools needs no key.
     let local = Checkout::new("[tools]\nsh = \"system\"\n");
     local.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
     local.run(Mode::Frozen, true, &Recorded::offline(), &unknown).unwrap();
 }
-
-// ---- postgres and redis (Valkey) from stack-binaries ----
 
 fn redis(version: Option<&str>) -> String {
     let version = version.map(|v| format!("version = \"{v}\"\n")).unwrap_or_default();
@@ -670,7 +646,6 @@ fn the_redis_preset_runs_valkey_8_1_for_no_version_latest_7_and_8() {
         assert_eq!(pin.targets.len(), 3);
         assert_eq!(r.versions[0].tool.as_deref(), Some("valkey"));
         assert!(!fetch.asked("releases/latest"), "{:?}", fetch.log.borrow());
-        // Locked operations agree, offline.
         c.run(Mode::Frozen, true, &Recorded::offline(), &linux()).unwrap();
     }
 }
@@ -699,7 +674,6 @@ fn a_redis_version_other_than_7_8_or_latest_is_refused_before_resolving() {
 fn the_valkey_notice_is_given_once_by_a_writing_compile_and_kept_outside_the_checkout() {
     let c = Checkout::new(&redis(Some("7")));
     let marker = c.base.join("state/notices").join(format!("{}.json", crate::state::project_key(&c.root)));
-    // `inspect` never gives it nor records it.
     let r = c.run(project::inspect_mode(&c.root), false, &Recorded::offline(), &linux()).unwrap();
     assert!(notice(&r).is_empty() && !marker.exists());
     let r = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
@@ -710,7 +684,6 @@ fn the_valkey_notice_is_given_once_by_a_writing_compile_and_kept_outside_the_che
     let mut files: Vec<String> = fs::read_dir(&c.root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     files.sort();
     assert_eq!(files, ["stack.lock", "stack.toml"], "nothing recorded in the checkout");
-    // Never again: not by a later compile, an update, a locked compile or inspect.
     let offline = Recorded::offline();
     for (mode, write) in [(Mode::UseLock, true), (Mode::Frozen, true), (project::inspect_mode(&c.root), false)] {
         assert!(notice(&c.run(mode, write, &offline, &linux()).unwrap()).is_empty(), "{mode:?}");
@@ -726,7 +699,6 @@ fn a_locked_compile_neither_gives_nor_records_the_valkey_notice() {
     fs::remove_file(&marker).unwrap();
     let r = c.run(Mode::Frozen, true, &Recorded::offline(), &linux()).unwrap();
     assert!(notice(&r).is_empty() && !marker.exists());
-    // A compile that fails records nothing.
     fs::write(c.root.join("stack.toml"), redis(Some("6"))).unwrap();
     c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap_err();
     assert!(!marker.exists());
@@ -741,7 +713,6 @@ fn postgres_locks_the_release_stack_binaries_publishes() {
         assert_eq!((pin.tool.as_deref(), pin.resolved.as_str()), (Some("postgres"), "17.12"), "{requested}");
         assert!(notice(&r).is_empty());
     }
-    // A release it does not publish fails, and writes nothing.
     for requested in ["17.6", "16"] {
         let c = Checkout::new(&format!("[services.db]\npreset = \"postgres\"\nversion = \"{requested}\"\n"));
         let e = c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap_err();
@@ -781,7 +752,6 @@ fn migration_relocks_postgres_and_redis_to_stack_binaries_and_reports_the_move()
     assert_eq!(warned.len(), 2, "{:?}", r.warnings);
     assert!(warned.contains(&&"services.db: stack.lock version 3 pinned postgres 17.6 from another source; locked Stack's own build of postgres 17.12 instead".to_string()), "{warned:?}");
     assert!(warned.contains(&&"services.cache: stack.lock version 3 pinned redis 7.4.7 from another source; locked Stack's own build of valkey 8.1.12 instead".to_string()), "{warned:?}");
-    // Migrated once: nothing moves again.
     let again = c.run(Mode::UseLock, true, &Recorded::offline(), &linux()).unwrap();
     assert!(!again.lock_changed && again.warnings.iter().all(|w| !w.contains("from another source")));
 }
@@ -795,8 +765,6 @@ fn migration_still_fails_for_an_explicit_postgres_release_stack_binaries_does_no
     assert!(e.message.contains("postgres 17.6"), "{}", e.message);
     assert_eq!(c.lock(), before);
 }
-
-// ---- review fixes: stack-binaries ----
 
 #[test]
 fn migration_reports_a_postgres_pin_rebuilt_from_stack_binaries_at_the_same_version() {
@@ -830,7 +798,6 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
     for (manifest, from, to) in [(redis(Some("8")), "8.1.12", "9.0.1"), (redis(None), "8.1.12", "8.1.12.1"), ("[services.db]\npreset = \"postgres\"\nversion = \"17\"\n".to_string(), "17.12", "17.12.1")] {
         let c = Checkout::new(&manifest);
         c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
-        // Consistent URLs throughout: only the release itself is wrong.
         c.write_lock(&c.lock().replace(from, to));
         let offline = Recorded::offline();
         for (mode, write) in [(Mode::Frozen, true), (project::inspect_mode(&c.root), false), (Mode::UseLock, true)] {
@@ -839,7 +806,6 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
             assert!(e.message.contains(to), "{}", e.message);
         }
         assert!(offline.log.borrow().is_empty());
-        // `--update` replaces it.
         c.run(Mode::Update, true, &Recorded::load(), &linux()).unwrap();
         assert_eq!(v4::parse(&c.lock()).unwrap().services[0].resolved, from);
     }
@@ -849,8 +815,6 @@ fn a_lock_row_outside_what_its_request_selects_is_invalid() {
 fn a_task_or_service_cannot_claim_any_preset_export_as_a_secret() {
     let offline = Recorded::offline();
     for preset in Preset::ALL {
-        // Ask the command environment for the names, including any auxiliary ports. The
-        // service name must not accidentally protect the preset's own names.
         let ports = preset.roles().iter().enumerate()
             .map(|(i, (role, _))| (format!("my-service.{role}"), 24001 + i as u16)).collect();
         let keys: Vec<_> = crate::runtime::env::service_urls("my-service", Some(preset.name()), 24000, &ports)
@@ -888,7 +852,6 @@ fn a_preset_version_is_checked_alike_by_every_mode() {
             assert_eq!(e.code, "version_unavailable", "{preset} {bad:?} {mode:?}: {e:?}");
             assert!(e.message.contains(&format!("version = {bad:?} is not available")), "{}", e.message);
         }
-        // A locked compile, and inspect, of a project whose lock was made for a good version.
         fs::write(c.root.join("stack.toml"), manifest(good)).unwrap();
         c.run(Mode::UseLock, true, &Recorded::load(), &linux()).unwrap();
         fs::write(c.root.join("stack.toml"), manifest(bad)).unwrap();

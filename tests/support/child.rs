@@ -23,7 +23,6 @@ pub fn poll<T>(until: Instant, mut check: impl FnMut() -> Option<T>) -> Option<T
 /// Observe the leader without reaping it or cleaning up any descendants.
 pub fn exited(id: u32) -> io::Result<bool> {
     let pid = id as libc::pid_t;
-    // SAFETY: waitid fills this zeroed siginfo_t on exit, leaving the child waitable.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         if libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) < 0 {
@@ -43,7 +42,6 @@ pub struct Group {
 impl Group {
     /// For a single use of `command`. The child setup stays on the Command.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        // SAFETY: setsid is async-signal-safe and changes only the child.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -72,7 +70,6 @@ impl Group {
         if self.exited()? {
             return Err(io::Error::other("fixture already exited"));
         }
-        // SAFETY: the only handle that can reap this child is still here.
         if unsafe { libc::kill(self.id() as libc::pid_t, signal) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -85,7 +82,6 @@ impl Group {
             result => Some(result),
         })
         .transpose()?;
-        // A cleanup failure matters even if the command already timed out.
         let status = self.stop()?;
         if exited.is_none() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("fixture {} did not exit", self.id())));
@@ -96,12 +92,8 @@ impl Group {
     fn stop(&mut self) -> io::Result<ExitStatus> {
         self.stopped = true;
         let until = Instant::now() + Duration::from_secs(3);
-        // Verify waitability even on the error path. A zombie still pins this group.
         let done = self.exited()?;
-        // SAFETY: signal the private group before reaping its leader, never a scanned PID.
         let signal = unsafe { libc::killpg(self.id() as libc::pid_t, libc::SIGKILL) };
-        // No live targets left. Darwin reports EPERM for a group containing
-        // just a zombie. Confirm the exit before accepting that result.
         let error = (signal < 0).then(io::Error::last_os_error).filter(|e| match e.raw_os_error() {
             Some(libc::ESRCH) => false,
             #[cfg(target_os = "macos")]

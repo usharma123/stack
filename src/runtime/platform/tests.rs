@@ -37,17 +37,14 @@ fn the_c_library_is_detected_from_os_release_then_loaders_and_never_guessed() {
     assert_eq!(detect_libc(gnu.path()), Libc::Gnu);
     let musl = linux_root(&["lib/ld-musl-x86_64.so.1"], None);
     assert_eq!(detect_libc(musl.path()), Libc::Musl);
-    // Alpine with gcompat has a glibc loader too; os-release decides first.
     let gcompat = linux_root(&["lib/ld-linux-x86-64.so.2", "lib/ld-musl-x86_64.so.1"], Some("NAME=\"Alpine Linux\"\nID=alpine\n"));
     assert_eq!(detect_libc(gcompat.path()), Libc::Musl);
     let derived = linux_root(&["lib/ld-linux-aarch64.so.1"], Some("ID=\"mydistro\"\nID_LIKE='postmarketos alpine'\n"));
     assert_eq!(detect_libc(derived.path()), Libc::Musl);
     let both_loaders = linux_root(&["lib/ld-linux-x86-64.so.2", "lib/ld-musl-x86_64.so.1"], Some("ID=ubuntu\nID_LIKE=debian\n"));
     assert_eq!(detect_libc(both_loaders.path()), Libc::Gnu, "a glibc loader wins over a musl one");
-    // No ID line: os-release says nothing, even with ID_LIKE.
     let no_id = linux_root(&[], Some("ID_LIKE=alpine\n"));
     assert_eq!(detect_libc(no_id.path()), Libc::Undetected);
-    // A scratch container: nothing says, and Stack does not guess.
     let scratch = linux_root(&["lib/libc.so"], None);
     assert_eq!(detect_libc(scratch.path()), Libc::Undetected);
 }

@@ -236,8 +236,6 @@ fn err<T>(why: impl Into<String>) -> Result<T, Error> {
     Err(Error(why.into()))
 }
 
-// ---- reading ----
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLock {
@@ -439,7 +437,6 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
             } else if p.requested.is_empty() || p.resolved.is_empty() {
                 return err(format!("{at}: requested and resolved must not be empty"));
             } else if !crate::runtime::store::component(&p.resolved) {
-                // The release names its store directory.
                 return err(format!("{at}: resolved {:?} is not a plain release name (letters, digits, `.`, `_`, `+`, `-`, not starting with `.`)", p.resolved));
             }
             match (p.kind, &p.path) {
@@ -467,8 +464,6 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
                 (_, Some(_)) => return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\"")),
                 _ => {}
             }
-            // A recorded tag (a GitHub artifact's release tag, Python's standalone build) must
-            // be the one every target was resolved under.
             crate::runtime::catalog::check_pin(p).map_err(|why| Error(format!("{at}: {why}")))?;
             let mut listed = BTreeSet::new();
             for platform in &p.platforms {
@@ -567,8 +562,6 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
         if !names.insert(name) {
             return err(format!("two artifacts are written as {name:?}"));
         }
-        // The executable's name may be neither an include path, nor under one, nor above one
-        // (`jq` beside an include of `jq/plugins` would need `jq` to be a file and a directory).
         let under = |inc: &str| name == inc || name.starts_with(&format!("{inc}/")) || inc.starts_with(&format!("{name}/"));
         if let Some(other) = artifacts.iter().find(|o| o.format != Format::Bin && o.include.iter().any(|i| under(i))) {
             return err(format!("{} is written as {name:?}, where {} unpacks", a.url, other.url));
@@ -634,8 +627,6 @@ pub(crate) fn template(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
-// ---- writing ----
 
 /// The canonical text of `lock`. Refuses a lock [`validate`] refuses.
 pub(crate) fn render(lock: &Lock) -> Result<String, Error> {

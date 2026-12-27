@@ -191,7 +191,6 @@ fn separate_projects_cold_fetch_one_digest_into_a_shared_cache_concurrently() {
     let tree = machine.path().join("cache/bundles").join(&published);
     assert_eq!(stack::hash::hash_dir(&tree).unwrap(), expected);
 
-    // Warm cache: a third project installs nothing and downloads nothing.
     let (c, mut compile_c) = project(machine.path(), &registry, &digest);
     assert_ok(&compile_c.output().unwrap());
     assert_eq!(registry.blob_requests(), 2);
@@ -202,7 +201,6 @@ fn separate_projects_cold_fetch_one_digest_into_a_shared_cache_concurrently() {
 fn a_failed_install_leaves_neither_a_destination_nor_staging() {
     let source = bundle();
     let full = stack::oci::archive(source.path()).unwrap();
-    // Digest-valid but truncated: extraction itself fails.
     let blob = full[..full.len() / 2].to_vec();
     let (manifest, digest) = manifest_for(&blob);
     let registry = Registry::new(manifest, blob, 1);
@@ -315,7 +313,6 @@ fn an_override_cannot_hide_an_invalid_name_in_a_pulled_bundle() {
     let (dir, mut compile) = project(machine.path(), &registry, &digest);
     let mut project = std::fs::OpenOptions::new().append(true).open(dir.path().join("stack.toml")).unwrap();
     writeln!(project, "[override.tasks.t]\nrun='true'\nservices=[]").unwrap();
-    // Check a cold pull and a second compile from the digest-verified cache.
     for _ in 0..2 {
         let output = compile.output().unwrap();
         assert!(!output.status.success());
@@ -332,7 +329,6 @@ fn an_override_cannot_hide_an_invalid_name_in_a_pulled_bundle() {
 #[test]
 fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
     let source = bundle();
-    // Characters that each escape to eight, then a terminal escape and a long run of text.
     let value = format!("{}\\u001b[2J{}", "\u{202e}".repeat(150), "a".repeat(300));
     std::fs::write(source.path().join("bundle.toml"), format!("[bundle]\nname='shared'\n[paths]\nbin = \"{value}\"\n")).unwrap();
     let blob = stack::oci::archive(source.path()).unwrap();
@@ -345,8 +341,6 @@ fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
     let error = error_of(&output);
     assert_eq!(error["code"], "bundle_invalid", "{error}");
     let json = error["message"].as_str().unwrap().to_string();
-    // The JSON hint and details carry no manifest text: the details are Stack's cache path, the
-    // source and numeric coordinates.
     const HINT: &str = "Fix bundle.toml at the file, line and column the message names, then retry.";
     assert_eq!(error["hint"], HINT, "{error}");
     let details = error["details"].as_array().unwrap();
@@ -359,7 +353,6 @@ fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
     let file = std::path::PathBuf::from(detail["file"].as_str().unwrap());
     assert_eq!(file, cached(machine.path(), &digest).0.join("bundle.toml"), "{error}");
     assert_eq!(detail["source"], format!("oci:{}/shared@{digest}", registry.host), "{error}");
-    // The same failure in text output.
     let text = Command::new(env!("CARGO_BIN_EXE_stack"))
         .args(["-C", project_dir.path().to_str().unwrap(), "compile"])
         .env("STACK_CACHE_DIR", machine.path().join("cache"))
@@ -376,8 +369,6 @@ fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
     assert!(text.lines().any(|line| line == format!("  hint: {HINT}")), "{text}");
     for (label, diagnostic) in [("json", json.as_str()), ("text", text.as_str())] {
         assert!(!diagnostic.chars().any(|c| c.is_control() && c != '\n'), "{label}: {diagnostic:?}");
-        // The heading, the excerpt row and the caret row are all there. The parser's message
-        // keeps its explanation within the limit; every other line is short.
         let lines: Vec<&str> = diagnostic.lines().collect();
         let heading = lines.iter().position(|l| l.contains("bundle.toml:4:7: ")).unwrap_or_else(|| panic!("{label}: {diagnostic}"));
         assert!(lines.get(heading + 2).is_some_and(|l| l.starts_with("4 | bin = \"\\u{202e}")), "{label}: no excerpt row: {diagnostic}");
@@ -387,7 +378,6 @@ fn an_over_long_paths_bin_in_a_fetched_bundle_still_says_what_was_expected() {
                 assert!(parser.starts_with("invalid type: string") && parser.ends_with("..., expected a sequence"), "{label}: {parser}");
                 assert!(parser.chars().count() <= stack::error::MAX_SHOWN_ARCHIVE_TEXT, "{label}: {}", parser.chars().count());
             } else if !line.trim_start().starts_with("file: ") {
-                // (The details line names Stack's own cache path and the source.)
                 assert!(line.chars().count() <= 110, "{label}: {} characters: {line}", line.chars().count());
             }
         }
@@ -427,13 +417,10 @@ fn an_unlocked_cached_bundle_is_reused_only_with_evidence_tying_it_to_its_manife
     let recorded: Value = serde_json::from_slice(&std::fs::read(&evidence).unwrap()).unwrap();
     assert_eq!((recorded["manifest"].as_str(), recorded["content_hash"].as_str()), (Some(digest.as_str()), Some(expected.as_str())));
 
-    // Another project, no lock: the evidence vouches, nothing is downloaded.
     let (_b, mut compile) = project(machine.path(), &registry, &digest);
     assert_ok(&compile.output().unwrap());
     assert_eq!(registry.blob_requests(), 1);
 
-    // No evidence (as an earlier Stack left its cache): checked against the registry once,
-    // then recorded.
     std::fs::remove_file(&evidence).unwrap();
     let (_c, mut compile) = project(machine.path(), &registry, &digest);
     assert_ok(&compile.output().unwrap());
@@ -443,7 +430,6 @@ fn an_unlocked_cached_bundle_is_reused_only_with_evidence_tying_it_to_its_manife
     assert_ok(&compile.output().unwrap());
     assert_eq!(registry.blob_requests(), 2);
 
-    // The project whose stack.lock pins it needs no evidence and no registry.
     std::fs::remove_file(&evidence).unwrap();
     let mut again = Command::new(env!("CARGO_BIN_EXE_stack"));
     again
@@ -454,8 +440,6 @@ fn an_unlocked_cached_bundle_is_reused_only_with_evidence_tying_it_to_its_manife
     assert_ok(&again.output().unwrap());
     assert_eq!(registry.blob_requests(), 2);
 
-    // Changed since it was installed (dummy content): the evidence no longer matches, the
-    // registry's layer does not either, and the tree is refused, not replaced.
     std::fs::write(tree.join("bin/tool"), "#!/bin/sh\necho changed\n").unwrap();
     let (_e, mut compile) = project(machine.path(), &registry, &digest);
     let output = compile.output().unwrap();
@@ -464,7 +448,6 @@ fn an_unlocked_cached_bundle_is_reused_only_with_evidence_tying_it_to_its_manife
     assert!(error["message"].as_str().unwrap().contains("is not what"), "{error}");
     assert_eq!(registry.blob_requests(), 3);
     assert_eq!(std::fs::read_to_string(tree.join("bin/tool")).unwrap(), "#!/bin/sh\necho changed\n");
-    // The locked project refuses it by its lock, offline.
     let output = again.output().unwrap();
     assert_eq!(error_of(&output)["code"], "content_hash_mismatch");
     assert_eq!(registry.blob_requests(), 3);
@@ -496,8 +479,6 @@ fn a_cached_bundle_holding_an_excluded_directory_is_refused() {
 fn only_digests_name_cache_paths_or_registry_requests() {
     let source = bundle();
     let blob = stack::oci::archive(source.path()).unwrap();
-    // A manifest naming a layer by something that is not a digest: refused before the blob is
-    // asked for.
     let manifest = serde_json::to_vec(&json!({
         "schemaVersion": 2,
         "layers": [{ "mediaType": stack::oci::LAYER_TYPE, "digest": "sha256:../../../dummy", "size": blob.len() }],
@@ -513,7 +494,6 @@ fn only_digests_name_cache_paths_or_registry_requests() {
     assert_eq!(registry.blob_requests(), 0);
     assert!(!machine.path().join("cache/bundles").exists() || cache_entries(machine.path()).iter().all(|e| !e.contains("dummy")));
 
-    // A reference's digest, and the one stack.lock records.
     let (manifest, digest) = manifest_for(&blob);
     let registry = Registry::new(manifest, blob, 1);
     let (bad, mut compile) = project(machine.path(), &registry, "sha256:../../dummy");

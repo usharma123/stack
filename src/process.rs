@@ -19,8 +19,6 @@ use std::io::{self, Read};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-// ---- operation deadlines -----------------------------------------------------------------
-
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The [`Cancel`] of the call this thread works for, if it may be cancelled.
@@ -356,8 +354,6 @@ pub struct Captured {
     pub stderr_bytes: u64,
 }
 
-// ---- redaction -----------------------------------------------------------------------------
-
 /// Prefixed to a captured stream that kept only its last `limit` bytes.
 pub const TRUNCATED: &str = "…[truncated]…";
 
@@ -615,8 +611,6 @@ impl RedactStream<'_> {
         let longest = self.redactor.longest;
         let mut i = 0;
         while i < self.pending.len() {
-            // Never hold a service's last log line until its next write unless the tail
-            // really could be the beginning of a split match (including a multiline one).
             let rest = &self.pending[i..];
             if !end && rest.len() < longest && self.redactor.entries.iter().any(|e| e.value.len() > rest.len() && e.value.starts_with(rest)) {
                 break;
@@ -881,8 +875,6 @@ impl OwnedChild {
                 return;
             }
         }
-        // SAFETY: the child was launched into its own process group and was just confirmed
-        // waitable (unreaped), so its PID/PGID cannot have been reused.
         unsafe {
             libc::kill(-(self.pid as i32), libc::SIGKILL);
         }
@@ -1109,7 +1101,6 @@ struct PendingSessionHelper;
 fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<PendingSessionHelper> {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id() as libc::pid_t;
-    // SAFETY: only raw syscalls in the child before exec.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -1126,7 +1117,6 @@ fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc:
                 ) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // The parent may already have died before we armed the signal.
                 if libc::getppid() != parent {
                     return Err(io::Error::from_raw_os_error(libc::EINTR));
                 }
@@ -1140,7 +1130,6 @@ fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc:
 #[cfg(unix)]
 fn restore_child_mask(mask: Option<&libc::sigset_t>) -> io::Result<()> {
     if let Some(mask) = mask {
-        // SAFETY: the mask is valid and sigprocmask is async-signal-safe.
         os_check(unsafe { libc::sigprocmask(libc::SIG_SETMASK, mask, std::ptr::null_mut()) })?;
     }
     Ok(())
@@ -1257,7 +1246,6 @@ mod macos_pipe;
 /// returns (closing the parent's copies of the child's pipe ends) via [`finish`](Self::finish).
 #[cfg(target_os = "macos")]
 struct PendingSessionHelper {
-    // Command retains its pre_exec closures across failed and repeated launches.
     _armed: std::sync::Arc<()>,
     _req_r: std::os::fd::OwnedFd,
     req_w: std::os::fd::OwnedFd,
@@ -1273,16 +1261,11 @@ impl PendingSessionHelper {
         let (req_r, req_w) = macos_pipe::make()?;
         let (ack_r, ack_w) = macos_pipe::make()?;
         nonblocking(&ack_r)?;
-        // SAFETY: prevent SIGPIPE if the helper exits before Stack writes a request.
         os_check(unsafe { libc::fcntl(req_w.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) })?;
         let req_r_raw = req_r.as_raw_fd();
         let ack_w_raw = ack_w.as_raw_fd();
         let armed = std::sync::Arc::new(());
         let active = std::sync::Arc::downgrade(&armed);
-        // SAFETY: pre_exec calls only raw syscalls (setsid, fork, waitpid, setpgid, getsid,
-        // getpgrp, signal, sigprocmask, proc_pidinfo, close, read, write, kill, _exit) with no
-        // heap allocation. The weak count check is just an atomic load. A later use of
-        // the same Command must not send stale descriptor numbers to a new helper.
         unsafe {
             command.pre_exec(move || {
                 if active.strong_count() == 0 {
@@ -1336,10 +1319,7 @@ impl PendingSessionHelper {
 /// recycled cannot be accepted as the live helper's identity.
 #[cfg(target_os = "macos")]
 fn fd_still_open(fd: libc::c_int) -> bool {
-    // Darwin poll does not reliably report EOF on a FIFO. No data is expected
-    // between the hello and the first request. Only EAGAIN proves an open writer.
     let mut byte = 0u8;
-    // SAFETY: this pipe end is nonblocking and byte is valid for one byte.
     let n = unsafe { libc::read(fd, std::ptr::addr_of_mut!(byte).cast(), 1) };
     n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
@@ -1437,7 +1417,6 @@ unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with
         return;
     }
     if mid > 0 {
-        // Reap the intermediate child before `exec` so the user command has no extra children.
         let mut status: libc::c_int = 0;
         while libc::waitpid(mid, &mut status, 0) < 0 {
             if *errno_location() != libc::EINTR {
@@ -1446,7 +1425,6 @@ unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with
         }
         return;
     }
-    // Intermediate process: fork the helper and exit at once so the helper is reparented to PID 1.
     let helper = libc::fork();
     if helper != 0 {
         libc::_exit(0);
@@ -1456,7 +1434,6 @@ unsafe fn spawn_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with
 
 #[cfg(target_os = "macos")]
 unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with_parent: bool) -> ! {
-    // Own process group inside the command's session, so signals to the primary group miss us.
     if libc::setpgid(0, 0) != 0 {
         libc::_exit(1);
     }
@@ -1481,7 +1458,6 @@ unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with_p
     libc::sigemptyset(&mut empty);
     libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
 
-    // Close every inherited fd (including std's CLOEXEC exec-error pipe, stdout/stderr, locks).
     if !close_all_except(req_r, ack_w) {
         libc::_exit(1);
     }
@@ -1502,11 +1478,6 @@ unsafe fn run_session_helper(req_r: libc::c_int, ack_w: libc::c_int, stop_with_p
             break;
         }
     }
-    // A direct probe has no intervening Stack helper to notice its parent's
-    // death. Losing the control pipe is our last chance to stop it. Normally
-    // the leader has already been reaped. Never signal a numeric group here:
-    // join it and recheck that it is still in our session before signalling.
-    // This helper is itself disposable now, so no more forks are needed.
     if stop_with_parent {
         disposable_join_and_kill(
             my_sid, my_pid, my_pid, my_sid,
@@ -1550,30 +1521,25 @@ unsafe fn close_all_except(keep_a: libc::c_int, keep_b: libc::c_int) -> bool {
 
 #[cfg(target_os = "macos")]
 fn real_getsid(pid: libc::pid_t) -> libc::pid_t {
-    // SAFETY: getsid only reads the session ID.
     unsafe { libc::getsid(pid) }
 }
 
 #[cfg(target_os = "macos")]
 fn real_setpgid(pid: libc::pid_t, pgid: libc::pid_t) -> Result<(), libc::c_int> {
-    // SAFETY: setpgid is async-signal-safe and updates process group membership.
     if unsafe { libc::setpgid(pid, pgid) } == 0 {
         Ok(())
     } else {
-        // SAFETY: reads thread-local errno immediately after a failed syscall.
         Err(unsafe { *errno_location() })
     }
 }
 
 #[cfg(target_os = "macos")]
 fn real_getpgrp() -> libc::pid_t {
-    // SAFETY: getpgrp only reads the caller's process group ID.
     unsafe { libc::getpgrp() }
 }
 
 #[cfg(target_os = "macos")]
 fn real_kill_self_group() -> libc::c_int {
-    // SAFETY: kill(0, SIGKILL) addresses the caller's own verified, pinned process group.
     unsafe { libc::kill(0, libc::SIGKILL) }
 }
 
@@ -1638,7 +1604,6 @@ unsafe fn read_exact_raw(fd: libc::c_int, mut buf: &mut [u8]) -> bool {
 
 #[cfg(target_os = "macos")]
 fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> bool {
-    // SAFETY: fd is a live pipe owned by SessionHelper.
     unsafe { write_all_raw(fd, buf) }
 }
 
@@ -1653,7 +1618,6 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
         if remaining.is_zero() {
             return Err("timed out waiting for in-session helper".into());
         }
-        // SAFETY: reads into the unfilled rest of buf. The descriptor is nonblocking.
         let n = unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
         if n > 0 {
             filled += n as usize;
@@ -1668,11 +1632,8 @@ fn read_exact_timeout(fd: libc::c_int, buf: &mut [u8], timeout: Duration) -> Res
             io::ErrorKind::WouldBlock => {}
             _ => return Err(format!("read from in-session helper failed ({err})")),
         }
-        // poll wakes on data, but can miss FIFO EOF on Darwin. Check read again
-        // periodically so a closed writer does not cost the whole timeout.
         let millis = remaining.as_millis().clamp(1, 10) as libc::c_int;
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: pfd points to a valid local pollfd.
         if unsafe { libc::poll(&mut pfd, 1, millis) } < 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::Interrupted {
@@ -1706,7 +1667,6 @@ fn sigchld_disposition_allows_wait(
 /// cannot be inspected or reset.
 #[cfg(unix)]
 pub fn ensure_waitable_children() -> io::Result<()> {
-    // SAFETY: inspecting and resetting SIGCHLD to SIG_DFL has no preconditions.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
         os_check(libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old))?;
@@ -1729,7 +1689,6 @@ pub fn ensure_waitable_children() -> io::Result<()> {
 /// (`SIG_IGN` or `SA_NOCLDWAIT`), failing closed if the disposition cannot be inspected.
 #[cfg(unix)]
 fn check_sigchld_waitable() -> io::Result<()> {
-    // SAFETY: reading the current SIGCHLD disposition into zeroed memory.
     let (rc, old) = unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
         let rc = libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old);
@@ -1777,7 +1736,6 @@ fn inspect_waitable_pid(pid: u32) -> Waitability {
 #[cfg(unix)]
 fn inspect_waitable_pid_until(pid: u32, deadline: Option<Instant>) -> Waitability {
     loop {
-        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::waitid(
@@ -1842,7 +1800,6 @@ fn settle_session_sweep(outcome: Cleanup, refused: Option<Refusal>) -> Cleanup {
     let Some(r) = refused else { return outcome };
     let (reason, pids) = match outcome {
         Cleanup::Confirmed => {
-            // Two complete empty scans always clear the refusal. Fail closed if that changes.
             return Cleanup::Unverifiable { reason: r.reason, pids: r.pids };
         }
         Cleanup::Unverifiable { reason, pids } | Cleanup::StillRunning { reason, pids } => (reason, pids),
@@ -1865,8 +1822,6 @@ fn end_session_with_clock(
     mut signal: impl FnMut(&crate::procinfo::Process, Duration) -> crate::stopping::SessionSignal,
 ) -> Cleanup {
     let deadline = now() + budget;
-    // Require two consecutive complete empty scans so a fork racing the initial kill or a prior
-    // pass's kill is less likely to be mistaken for an empty session.
     let mut empty_passes: u8 = 0;
     let mut refused: Option<Refusal> = None;
     let mut scan_deadline = deadline;
@@ -1898,17 +1853,12 @@ fn end_session_with_clock(
             Err(reason) => break Cleanup::Unverifiable { reason, pids: Vec::new() },
         };
         scan_deadline = deadline;
-        // Exclude ONLY the verified helper process itself (matching both PID and start time).
-        // Never exclude by numeric PID alone (protects against PID reuse if the helper exited)
-        // and never exclude other members that joined the helper's process group.
         let members: Vec<_> = scan
             .members
             .into_iter()
             .filter(|m| !helper.is_some_and(|h| h.same(m)))
             .collect();
 
-        // A complete scan supersedes the previous PID list even when the budget
-        // expires before the next signal. A partial scan cannot establish absence.
         if let (Some(r), None) = (&mut refused, &scan.incomplete) {
             if members.iter().any(|m| m.group == r.group) {
                 r.pids.clear();
@@ -2003,8 +1953,6 @@ fn end_session_with_clock(
                     unbound_reason.get_or_insert(reason);
                 }
                 crate::stopping::SessionSignal::RefusedRetryable(reason) => {
-                    // This pass can still stop before the next signal. Every such
-                    // exit already carries the current scan's PIDs.
                     refused_this_pass = true;
                     refused.get_or_insert(Refusal { group: member.group, reason, pids: Vec::new(), grace_until: None });
                 }
@@ -2012,7 +1960,6 @@ fn end_session_with_clock(
         }
 
         let at = now();
-        // A hard failure with no progress always stops the sweep, even during the grace.
         if !progress {
             if let Some(reason) = unbound_reason {
                 break Cleanup::Unverifiable { reason, pids: combined_pids(&gone_pids) };
@@ -2023,8 +1970,6 @@ fn end_session_with_clock(
             Some(r) if refused_this_pass => {
                 let pids = combined_pids(&gone_pids);
                 r.pids = if scan.incomplete.is_some() { merge_pids(pids, &r.pids) } else { pids };
-                // Progress elsewhere neither restarts the grace nor shortens the next
-                // scan. Only a refusal-only pass caps enumeration at the grace deadline.
                 let until = *r.grace_until.get_or_insert(at + REFUSED_RESCAN_GRACE);
                 if !progress {
                     if at >= until {
@@ -2034,8 +1979,6 @@ fn end_session_with_clock(
                     scan_deadline = deadline.min(until);
                 }
             }
-            // Every retry in the primary group succeeded or found its member gone.
-            // A hard failure in a different group has no bearing on that result.
             Some(_) if scan.incomplete.is_none() && !primary_unbound => refused = None,
             _ => {}
         }
@@ -2092,8 +2035,6 @@ fn end_session_listed(
     #[cfg(not(target_os = "macos"))]
     let helper_identity: Option<crate::procinfo::Process> = None;
 
-    // Cache secondary-group kill outcomes within a single scan pass on macOS so multiple
-    // members in the same secondary PGID trigger one helper call per scan.
     #[cfg(target_os = "macos")]
     let pass_cache: std::cell::RefCell<Vec<(u32, crate::stopping::SessionSignal)>> = std::cell::RefCell::new(Vec::new());
 
@@ -2131,12 +2072,9 @@ fn end_session_listed(
                 has_group_helper,
             ) {
                 crate::stopping::SessionTarget::PinnedPrimaryGroup(pgid) => {
-                    // SAFETY: `leader` was just confirmed waitable, so its initial PGID is pinned.
                     if unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) } == 0 {
                         crate::stopping::SessionSignal::Delivered
                     } else {
-                        // A member listed by the scan may have finished exiting before this kill;
-                        // on macOS the group then refuses it with EPERM rather than ESRCH.
                         crate::stopping::classify_primary_group_kill_error(pgid, &io::Error::last_os_error(), cfg!(target_os = "macos"))
                     }
                 }
@@ -2178,7 +2116,6 @@ fn end_session_listed(
 #[cfg(unix)]
 fn exited_pid(pid: u32) -> io::Result<bool> {
     loop {
-        // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::waitid(
@@ -2189,7 +2126,6 @@ fn exited_pid(pid: u32) -> io::Result<bool> {
             )
         };
         if rc == 0 {
-            // With WNOHANG and nothing to report, the zeroed siginfo is left unchanged.
             return Ok(info.si_signo != 0);
         }
         let err = io::Error::last_os_error();
@@ -2243,11 +2179,8 @@ static REAP_QUEUE: std::sync::Mutex<VecDeque<Child>> = std::sync::Mutex::new(Vec
 
 #[cfg(unix)]
 fn queue_for_reap(mut child: Child) {
-    // Match Child::wait: a reader must be able to see EOF before it exits.
     drop(child.stdin.take());
     REAP_QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(child);
-    // Supervised launches already have a dispatcher. It can reap without
-    // starting another thread, even under sustained resource exhaustion.
     notify_shutdown_waiter();
 }
 
@@ -2259,8 +2192,6 @@ fn reap_one_pending() -> bool {
         Err(std::sync::TryLockError::WouldBlock) => return true,
     };
     if let Some(child) = queue.pop_front() {
-        // SAFETY: the queue owns this unreaped child exclusively. Use a single
-        // nonblocking waitpid so EINTR also returns control to the dispatcher.
         let rc = unsafe { libc::waitpid(child.id() as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
         if rc == 0 || (rc < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD)) {
             queue.push_back(child);
@@ -2293,11 +2224,9 @@ impl ExitWatch {
     fn new(pid: u32) -> Self {
         let (exited, exit) = std::sync::mpsc::channel();
         let pid = pid as libc::id_t;
-        // Without the thread (it could not be started) every wait is a plain sleep.
         let spent = std::thread::Builder::new()
             .name("exit-watch".into())
             .spawn(move || loop {
-                // SAFETY: waitid only writes the zeroed siginfo; WNOWAIT leaves the child waitable.
                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
                 let rc = unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
                 if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -2323,7 +2252,6 @@ impl ExitWatch {
 #[cfg(unix)]
 fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let fd = pipe.as_raw_fd();
-    // SAFETY: fd is a live pipe owned by the caller; fcntl only adjusts its flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
@@ -2334,7 +2262,6 @@ fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
 /// Read what is available without blocking. Returns `false` once the pipe reached EOF.
 fn drain(pipe: &mut impl Read, tail: &mut Sink<'_>) -> io::Result<bool> {
     let mut buffer = [0; 8192];
-    // Yield to deadline checks even when a child writes continuously.
     for _ in 0..16 {
         match pipe.read(&mut buffer) {
             Ok(0) => return Ok(false),
@@ -2363,12 +2290,10 @@ fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
             revents: 0,
         })
         .collect();
-    // Round up so a sub-millisecond remainder cannot become a busy loop.
     let millis = wait
         .as_micros()
         .div_ceil(1000)
         .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
-    // SAFETY: `polled` is a live, correctly sized array of pollfd for the duration of the call.
     let ready = unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, millis) };
     if ready < 0 {
         let err = io::Error::last_os_error();
@@ -2457,19 +2382,15 @@ enum Capture {
 #[cfg(unix)]
 fn capture_with(command: &mut Command, timeout: Duration, limit: usize, redactor: Option<&Redactor>, mode: Capture) -> io::Result<Captured> {
     use std::os::unix::process::CommandExt;
-    // A session leader spends its budget on admission, spawn and helper startup too.
     let passing = mode != Capture::Provider;
     let at = if passing { Instant::now().checked_add(timeout) } else { None };
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // A user's command leads a session, ended with it when it is cut short.
-    // Session setup and the helper handshake run outside the registry lock.
     let spawned = if passing {
         spawn_named_session(piped(command), caller_mask, mode == Capture::Probe, at)
             .map(|(child, passed, pending)| (OwnedChild::leading_session(child, pending), Some(passed)))
     } else {
-        // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
         unsafe {
             command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
         }
@@ -2566,7 +2487,6 @@ fn collect(
     let mut out = Sink::new(limit, redactor);
     let mut err = Sink::new(limit, redactor);
     let (mut out_open, mut err_open) = (true, true);
-    // After both pipes close the command is normally exiting; reap it with a short backoff.
     let mut reap_backoff = Duration::from_micros(250);
     let mut stopped = false;
     let timed_out = loop {
@@ -2608,7 +2528,6 @@ fn collect(
     };
     let timed_out = timed_out || cancelled();
     finish(child, timed_out || stopped);
-    // These reads never wait for EOF. A detached child cannot keep the server blocked.
     if out_open {
         drain(&mut stdout, &mut out)?;
     }
@@ -2887,8 +2806,6 @@ static SIMULATE_NON_TERMINATING_RAISE: std::sync::atomic::AtomicBool = std::sync
 /// called from [`report_signal`] as well as the signal dispatcher.
 #[cfg(unix)]
 fn terminate_for_signal(signal: libc::c_int) -> ! {
-    // SAFETY: signal, sigemptyset, sigaddset, pthread_sigmask, raise, and _exit are all
-    // async-signal-safe POSIX functions.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -3132,7 +3049,6 @@ pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
         BEST_EFFORT_STDERR_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     };
-    // Even an unrepresentable caller budget must not create an unbounded wait.
     let now = Instant::now();
     let cutoff = now.checked_add(budget).unwrap_or(now + SHUTDOWN_WAIT_LIMIT);
     write_bounded_stderr(bytes, cutoff, Some(slot));
@@ -3153,10 +3069,7 @@ fn notify_shutdown_waiter() {
     let fd = SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
         let byte = 1u8;
-        // A full pipe already has a wakeup pending. An interrupted write may
-        // be the only notification of an otherwise idle reaper queue.
         loop {
-            // SAFETY: single-byte nonblocking wakeup write to owned pipe fd.
             let rc = unsafe { libc::write(fd, std::ptr::addr_of!(byte).cast(), 1) };
             if rc >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
@@ -3333,8 +3246,6 @@ fn settle(arrival: u64) {
         SETTLE_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     while HANDLED.load(std::sync::atomic::Ordering::SeqCst) < arrival {
-        // This slow path is taken only for a pending signal. The dispatcher
-        // must never need a lock held by a settling thread to make progress.
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -3354,8 +3265,6 @@ const REPORT_SIZE: usize = 16;
 /// report is ever lost.
 #[cfg(unix)]
 extern "C" fn report_signal(signal: libc::c_int) {
-    // The exit fallback must always know a signal once it sees a pending
-    // arrival, even if the handler is suspended before writing its report.
     use std::sync::atomic::Ordering::SeqCst;
     let _ = FIRST_REPORT.compare_exchange(0, signal, SeqCst, SeqCst);
     let arrival = ARRIVALS.fetch_add(1, SeqCst) + 1;
@@ -3363,8 +3272,6 @@ extern "C" fn report_signal(signal: libc::c_int) {
     let mut record = [0u8; REPORT_SIZE];
     record[0] = signal as u8;
     record[8..].copy_from_slice(&arrival.to_ne_bytes());
-    // SAFETY: errno is thread-local and saved around write. The raised signal is blocked while
-    // this handler runs and is delivered, with the default action, once it returns.
     unsafe {
         let errno = *errno_location();
         let written = fd >= 0 && libc::write(fd, record.as_ptr().cast(), REPORT_SIZE) == REPORT_SIZE as isize;
@@ -3441,8 +3348,6 @@ fn spawn_named_session(
 ) -> io::Result<(Child, Passed, PendingSessionHelper)> {
     check_sigchld_waitable()?;
     let pending = own_session(command, stop_with_parent, Some(caller_mask))?;
-    // Check after admission and helper preparation, immediately before spawning.
-    // Both paths release the reservation on failure without registering a child.
     let spawn = |command: &mut Command| {
         if expired() || cancelled() || at.is_some_and(|at| Instant::now() >= at) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, LaunchExpired));
@@ -3517,8 +3422,6 @@ fn spawn_macos_session(command: &mut Command, spawn: impl FnOnce(&mut Command) -
 #[cfg(unix)]
 fn forward_to_waitable(group: i32, leader: bool, signal: libc::c_int, deadline: Instant) {
     if group > 1 && inspect_waitable_pid_until(group as u32, Some(deadline)) == Waitability::Waitable {
-        // SAFETY: the named leader is still waitable. All callers hold REGISTRY
-        // through this check and the signal so it cannot be reaped between them.
         unsafe { libc::kill(if leader { group } else { -group }, signal) };
     }
 }
@@ -3622,9 +3525,6 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     }
     let mut was_signalled = already_forwarded;
     if needs_settle {
-        // Keep the command eligible for new arrivals in `Phase::Settling` until either a
-        // forwarded signal arrives for it, cancellation fires, or all in-flight arrivals have
-        // been handled under `REGISTRY`, closing the natural-exit vs sweep decision atomically.
         loop {
             if cancelled() {
                 cut_short = true;
@@ -3662,8 +3562,6 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     let kill_primary = kill_group || cut_short || was_signalled;
 
     if sweep_session {
-        // Kill the pinned primary group immediately, then drop the registry lock before running
-        // the bounded session sweep so unrelated spawns and signal forwarding are never blocked.
         child.kill_primary_group();
         drop(registry);
         #[cfg(test)]
@@ -3671,7 +3569,6 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         child.sweep_session();
         registry = self::registry();
     } else {
-        // Ordinary completion (or a command without a session sweep): keep secondary groups alive.
         child.session = false;
         if kill_primary {
             if leader {
@@ -3682,16 +3579,11 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
         }
     }
 
-    // Coordinate the lifecycle transition with a nonblocking reap under `REGISTRY`. If the
-    // leader has not finished exiting yet (e.g. just signalled or stuck in a kernel wait), wait
-    // boundedly outside `REGISTRY` while keeping it unreaped and in `Phase::Sweeping`, then hand
-    // off to a detached reaper thread if it still has not exited.
     if !child.try_reap() {
         drop(registry);
         child.wait_exited_unreaped(REAP_LIMIT);
         registry = self::registry();
         if !child.try_reap() {
-            // This entry stays in Sweeping and the PID remains pinned until handoff.
             drop(registry);
             let reaper = start_reaper();
             registry = self::registry();
@@ -3728,7 +3620,6 @@ fn retire(child: &mut OwnedChild, cut_short: bool, kill_group: bool) {
     if shutting_down {
         notify_shutdown_waiter();
     }
-    // Shut down any macOS in-session helper strictly outside `REGISTRY`.
     child.shutdown_helper();
     settle(until);
 }
@@ -3754,7 +3645,6 @@ const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 /// The forwarded signals, as a set to block.
 #[cfg(unix)]
 fn forwarded_set() -> libc::sigset_t {
-    // SAFETY: building a signal set in local memory.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -3773,7 +3663,6 @@ fn os_check(rc: libc::c_int) -> io::Result<()> {
 /// Set this thread's signal mask, returning the previous one.
 #[cfg(unix)]
 fn set_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
-    // SAFETY: plain pthread_sigmask call with valid pointers.
     unsafe {
         let mut old: libc::sigset_t = std::mem::zeroed();
         match libc::pthread_sigmask(how, set, &mut old) {
@@ -3797,7 +3686,6 @@ pub(crate) fn filter_output<T>(command: &mut Command, redactor: &Redactor, run: 
         let (input, writer) = io::pipe()?;
         let redactor = redactor.clone();
         let done = done.clone();
-        // The command thread controls when forwarded signals are unblocked.
         let mask = set_mask(libc::SIG_BLOCK, &forwarded_set())?;
         let reader = std::thread::Builder::new().spawn(move || {
             let _ = io::copy(&mut redactor.reader(input), &mut output);
@@ -3822,7 +3710,6 @@ pub(crate) fn filter_output<T>(command: &mut Command, redactor: &Redactor, run: 
 fn install_forwarding(handler: extern "C" fn(libc::c_int)) -> io::Result<Vec<(libc::c_int, libc::sigaction)>> {
     let mut previous = Vec::new();
     for signal in FORWARDED {
-        // SAFETY: plain sigaction calls; the handler only reads an atomic and calls kill.
         let installed = unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
             os_check(libc::sigaction(signal, std::ptr::null(), &mut old)).and_then(|()| {
@@ -3850,7 +3737,6 @@ fn install_forwarding(handler: extern "C" fn(libc::c_int)) -> io::Result<Vec<(li
 #[cfg(unix)]
 fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
     for (signal, old) in previous {
-        // SAFETY: restores a disposition read by install_forwarding.
         unsafe {
             libc::sigaction(*signal, old, std::ptr::null_mut());
         }
@@ -3874,8 +3760,6 @@ fn restore_dispositions(previous: &[(libc::c_int, libc::sigaction)]) {
 /// signal ended) and whether the deadline passed.
 #[cfg(unix)]
 pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result<DeadlineRun> {
-    // Fixed before the spawn: session setup (and the Darwin helper) must not extend the budget.
-    // One too far off to represent is no deadline.
     let at = Instant::now().checked_add(timeout).into_iter().chain(deadline()).min();
     forwarder()?;
     let held = forwarded_set();
@@ -3894,7 +3778,6 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         let (child, mut passed, pending) = spawn_named_session(command, caller_mask, false, at)?;
         let mut child = OwnedChild::leading_session(child, pending);
         let mut watch = ExitWatch::new(child.pid());
-        // Returns Ok((timed_out, cut_short)).
         let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
             loop {
                 if child.check_exited()? {
@@ -3903,7 +3786,6 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
                 if at.is_some_and(|at| Instant::now() >= at) {
                     break Ok((true, true));
                 }
-                // Stopped after a passed-on signal: killed below, not reported as timed out.
                 if passed.expired() {
                     break Ok((false, true));
                 }
@@ -3917,7 +3799,6 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
         if !timed_out && child.status.is_none() {
             return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
         }
-        // Like a shell: a command ended by a signal reports 128 + its number.
         let code = child.status.and_then(|status| {
             use std::os::unix::process::ExitStatusExt;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
@@ -3947,14 +3828,12 @@ pub fn run_with_deadline(command: &mut Command, timeout: Duration) -> io::Result
 pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatus> {
     use std::os::unix::process::CommandExt;
     forwarder()?;
-    // SAFETY: isatty only inspects the descriptor.
     let terminal = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().any(|fd| unsafe { libc::isatty(fd) } == 1);
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
     if !terminal {
         command.process_group(0);
     }
-    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
     }
@@ -3966,7 +3845,6 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
         }
     };
     let mut watch = ExitWatch::new(child.pid());
-    // Whether the command was stopped after a passed-on signal, rather than exiting.
     let waited = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| loop {
         if child.check_exited()? {
             break Ok(false);
@@ -3977,7 +3855,6 @@ pub fn run_attached(command: &mut Command) -> io::Result<std::process::ExitStatu
         watch.wait(EXIT_CHECK_INTERVAL);
     });
     let _ = set_mask(libc::SIG_BLOCK, &held);
-    // One that exited keeps what it started unless a signal was its, which `retire` decides.
     retire(&mut child, !matches!(waited, Ok(false)), false);
     let _ = set_mask(libc::SIG_SETMASK, &caller_mask);
     let _ = waited.map_err(|e| wrap_wait_error(e, &child))?;
@@ -4014,7 +3891,6 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
         }
         return output_within(command, remaining);
     }
-    // Only a command in its own group can be ended for a cancellation (see [`cancel_scope`]).
     #[cfg(unix)]
     if cancellable() {
         return output_within(command, Duration::from_secs(u32::MAX.into()));
@@ -4028,10 +3904,6 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
     forwarder()?;
     let held = forwarded_set();
     let caller_mask = set_mask(libc::SIG_BLOCK, &held)?;
-    // This thread blocks those signals from before the spawn to after the reaping; the command
-    // starts unblocked. Every command running at once is named (several threads may each run
-    // one), so a signal reaches each before stack ends.
-    // SAFETY: sigprocmask is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(move || os_check(libc::sigprocmask(libc::SIG_SETMASK, &caller_mask, std::ptr::null_mut())));
     }
@@ -4046,14 +3918,10 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
     let piped = set_mask(libc::SIG_SETMASK, &caller_mask).and_then(|_| {
         collect(&mut child, timeout, OUTPUT_LIMIT, None, None, |child, timed_out| {
             let _ = set_mask(libc::SIG_BLOCK, &held);
-            // A command that finished may have started something meant to outlive it, as a
-            // supervisor client starts the supervisor; only a command cut short loses its group,
-            // or one a signal was passed on to, which then ends stack (see `retire`).
             retire(child, timed_out, false);
             retired = true;
         })
     });
-    // `collect` may have failed before its teardown ran; then nothing it started is kept.
     let _ = set_mask(libc::SIG_BLOCK, &held);
     if !retired {
         retire(&mut child, true, false);
@@ -4064,8 +3932,6 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
         return Err(wrap_wait_error(missing_exit_status_error(&child), &child));
     }
     Ok(Output {
-        // When timed out and handed off to a background reaper without an immediate exit status,
-        // represent the cut-short provider as SIGKILLed.
         status: child.status.unwrap_or_else(|| std::process::ExitStatus::from_raw(libc::SIGKILL)),
         stdout: piped.stdout.into_bytes(),
         stderr: piped.stderr.into_bytes(),
@@ -4080,7 +3946,6 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
 #[cfg(unix)]
 pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<std::process::ExitStatus>> {
     use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is async-signal-safe, as pre_exec requires.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -4089,7 +3954,6 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
             Ok(())
         });
     }
-    // Detached commands have no dispatcher fallback. Reserve the receiver before launch.
     let reaper = start_reaper()?;
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     let mut watch = ExitWatch::new(child.id());
@@ -4113,9 +3977,6 @@ pub fn run_detached(command: &mut Command, wait: Duration) -> io::Result<Option<
 #[cfg(unix)]
 fn handoff_detached(reaper: std::sync::mpsc::Sender<Child>, child: Child) -> io::Result<()> {
     let Err(disconnected) = reaper.send(child) else { return Ok(()) };
-    // The reserved receiver normally waits for exactly this send. Retain
-    // ownership even on unexpected disconnect. A detached-only caller need
-    // not have a dispatcher and should not acquire signal handlers here.
     queue_for_reap(disconnected.0);
     if SHUTDOWN_WAKE.load(std::sync::atomic::Ordering::SeqCst) < 0 {
         std::thread::Builder::new().name("detached-reaper".into()).spawn(|| {

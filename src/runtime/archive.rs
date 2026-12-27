@@ -240,7 +240,6 @@ impl Extractor {
             }
         };
         match result {
-            // Whatever failed reading past the budget failed because of it.
             Err(Error::Io(_)) if self.exceeded.get() => refused(format!("archive expands to more than {} bytes", self.limits.expanded())),
             other => other,
         }
@@ -290,8 +289,6 @@ impl Extractor {
         for entry in archive.entries()?.raw(true) {
             let mut entry = entry?;
             self.count_entry()?;
-            // A base-256 size (high bit set) whose value needs more than the 64 bits the reader
-            // keeps: refused, since the reader would silently drop the high bytes.
             let size_field = &entry.header().as_old().size;
             if size_field[0] & 0x80 != 0 && (size_field[0] != 0x80 || size_field[1..4].iter().any(|b| *b != 0)) {
                 return refused("archive has an entry whose size does not fit in 64 bits");
@@ -347,13 +344,7 @@ impl Extractor {
     fn add_zip(&mut self, src: impl Read + Seek, unpack: &Unpack) -> Result<(), Error> {
         let include = includes(unpack)?;
         let mut zip = zip::ZipArchive::new(src).map_err(zip_error)?;
-        // Names listed twice (the reader keeps one of them), local headers that disagree with
-        // the central directory, overlapping entries and entries hidden between listed ones:
-        // each lets another reader see a different archive in the same bytes.
         zip.validate_header_consistency().map_err(zip_error)?;
-        // Nothing before the first entry, measured in the file itself: `header_start` is where a
-        // local header physically is, whether the archive's own offsets count a preamble (a
-        // shifted archive, `offset()` above zero) or include it (`offset()` zero).
         let mut first = if zip.is_empty() { zip.offset() } else { u64::MAX };
         for index in 0..zip.len() {
             first = first.min(zip.by_index_data(index).map_err(zip_error)?.header_start());
@@ -383,11 +374,6 @@ impl Extractor {
             let Some(rel) = relative(name) else {
                 return refused(format!("entry {} is absolute or climbs out with ..", shown(name)));
             };
-            // The reader turns DOS attributes into a Unix mode before this sees them (the
-            // directory attribute into a directory type, anything else into a regular file), so
-            // the mode is a Unix mode or none at all. A directory is an entry whose mode says so
-            // or whose name ends in `/`; anything else is what its mode says, a regular file if
-            // it has none.
             let mode = mode.unwrap_or(0);
             let kind = match mode & 0o170000 {
                 _ if raw.ends_with(b"/") => ZipKind::Dir,
@@ -494,7 +480,6 @@ impl Extractor {
             }
             Err(e) => return Err(e.into()),
         };
-        // Whatever the umask: the store seals from these, `stack setup` runs it.
         file.set_permissions(fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
         let written = std::io::copy(&mut (&mut src).take(left.saturating_add(1)), &mut file)?;
         self.done.bytes += written;
@@ -507,8 +492,6 @@ impl Extractor {
     }
 
     fn make_symlink(&mut self, rel: &Path, target: &Path) -> Result<(), Error> {
-        // Lexically first: the target, read from the link's own directory, stays in the tree.
-        // Links through other links are checked by `finish`, once every link exists.
         let mut depth = rel.components().count() - 1;
         for part in target.components() {
             match part {
@@ -532,8 +515,6 @@ impl Extractor {
     }
 
     fn make_hard_link(&mut self, rel: &Path, target: &Path) -> Result<(), Error> {
-        // The target must be a regular file this archive already wrote (not another archive's,
-        // not another hard link), reached through directories only.
         if !self.archive_files.contains(target) {
             return refused(format!("hard link {} does not point to a file extracted before it from the same archive", shown(rel)));
         }
@@ -663,8 +644,6 @@ impl Pending {
                     b"path" => (&mut name, "path"),
                     b"linkpath" => (&mut link, "linkpath"),
                     b"size" => {
-                        // The reader runs raw and moves on by the header's size, so a PAX size
-                        // that differs would split the archive differently from other readers.
                         if std::str::from_utf8(value).ok().and_then(|v| v.parse::<u64>().ok()) != Some(size) {
                             return refused("archive's PAX size disagrees with its entry header");
                         }
@@ -673,8 +652,6 @@ impl Pending {
                     k if k.starts_with(b"GNU.sparse") => return refused("archive has a GNU sparse entry, which a tool archive may not hold"),
                     _ => continue,
                 };
-                // A GNU record and a PAX record may both name the entry, as some writers do,
-                // but only if they agree.
                 match slot {
                     Some(given) if given.as_slice() != value => {
                         return refused(format!("archive gives an entry's {field} two different ways (PAX and GNU records)"));
@@ -711,8 +688,6 @@ type PaxRecord<'a> = (&'a [u8], &'a [u8]);
 /// keyless record is refused.
 fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<PaxRecord<'a>>, Error> {
     let bad = || Error::Refused(format!("archive has a malformed {what}"));
-    // Every header record has at least one record: an empty body is as malformed as an empty
-    // record.
     if body.is_empty() {
         return Err(bad());
     }
@@ -725,7 +700,6 @@ fn pax_records<'a>(body: &'a [u8], what: &str) -> Result<Vec<PaxRecord<'a>>, Err
             return Err(bad());
         }
         let len: usize = std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()).ok_or_else(bad)?;
-        // At least `<digits> k=\n`.
         if len > rest.len() || len < space + 4 {
             return Err(bad());
         }
@@ -838,9 +812,6 @@ pub(crate) fn resolve(root: &Path, rel: &Path) -> Result<PathBuf, Error> {
             }
         }
     }
-    // The walk above reads paths by their components, which drop a trailing `/` or `/.`; the
-    // kernel reads those as "must be a directory". So the path, exactly as given (and every link
-    // target on the way, exactly as written), must also resolve as the filesystem resolves it.
     if let Err(e) = fs::metadata(root.join(rel)) {
         return match e.kind() {
             std::io::ErrorKind::PermissionDenied => Err(e.into()),
@@ -873,7 +844,6 @@ fn stripped(rel: &Path, strip: usize) -> Option<PathBuf> {
 /// `fsync`, not `F_FULLFSYNC`: the store flushes the drive's cache once, at its receipt.
 pub(crate) fn flush(file: &fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: a valid open descriptor.
     if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }

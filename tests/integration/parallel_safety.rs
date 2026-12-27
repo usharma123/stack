@@ -91,7 +91,6 @@ impl Fixture {
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_at(dir, args);
-        // `lsof`, which names a port's listener, is in /usr/sbin on macOS: a caller's PATH has it.
         command.env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).env("REVIEW_PYTHON", python::python());
         command
     }
@@ -190,15 +189,12 @@ fn gc_step(up: &Value) -> Value {
     up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "gc").cloned().unwrap()
 }
 
-// ---- gc inside up ------------------------------------------------------------------------
-
 #[test]
 fn up_skips_another_checkouts_busy_expired_session_instead_of_waiting_for_it() {
     let fixture = Fixture::new();
     let other = fixture.add_project("other");
     fixture.ok_at(&other, &["up", "--ttl", "1s"]);
     thread::sleep(Duration::from_millis(2100));
-    // Another command (a long `up`, say) holds the other checkout's lock throughout.
     let held = stack::state::project_lock(&fixture.path("state"), &other.canonicalize().unwrap()).unwrap();
 
     let started = Instant::now();
@@ -231,7 +227,6 @@ fn a_gc_problem_is_a_warning_of_up_never_its_failure() {
     assert_eq!(gc["status"], "warning", "{gc}");
     assert!(gc["detail"]["warnings"][0].as_str().unwrap().contains("broken.json"), "{gc}");
     assert!(up["data"]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("gc: ")), "{up}");
-    // The standalone collector still reports it, as a checkout it left alone.
     let (ok, result) = fixture.gc(&[]);
     assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
     assert_eq!(result["error"]["details"][0]["reason"], "session record unreadable", "{result}");
@@ -249,23 +244,18 @@ fn standalone_gc_never_locks_a_session_that_is_not_a_candidate() {
     drop(held);
 }
 
-// ---- gc --dry-run ------------------------------------------------------------------------
-
 #[test]
 fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
     let fixture = Fixture::new();
     fixture.ok(&["up", "--ttl", "1s"]);
     fixture.edit_session(|s| s["services"] = json!({ "worker": { "port": 41234, "pid": 999_999, "identity": "liveness", "verified_at": 0, "provider_id": "app-x/worker" } }));
-    // A deleted checkout with no session left: a port reservation and a data directory.
     let gone = fixture.add_project("gone");
     let gone = gone.canonicalize().unwrap();
-    // Where it was, as `up` records it with each record (its device and mount).
     let at = serde_json::to_value(stack::checkout::Recorded::of(&gone)).unwrap();
     let with_at = |mut record: Value| {
         record.as_object_mut().unwrap().extend(at.as_object().unwrap().clone());
         record
     };
-    // A checkout an earlier Stack recorded, with nothing of where it was: never shown deleted.
     let legacy = fixture.add_project("legacy").canonicalize().unwrap();
     let mut ports: Value = serde_json::from_slice(&fs::read(fixture.path("state/ports.json")).unwrap()).unwrap();
     ports["reservations"].as_array_mut().unwrap().push(with_at(json!({ "port": 41999, "project": gone, "service": "db" })));
@@ -300,7 +290,6 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
     assert!(data["deleted_checkouts"].as_array().unwrap().iter().all(|d| d["project"] != json!(legacy)), "{data}");
     let unavailable = data["unavailable"].as_array().unwrap().iter().find(|u| u["project"] == json!(legacy)).cloned().unwrap_or_else(|| panic!("{data}"));
     assert!(unavailable["reason"].as_str().unwrap().contains("recorded no filesystem"), "{unavailable}");
-    // With --reclaim-data, what it would remove.
     let (ok, result) = fixture.gc(&["--dry-run", "--reclaim-data"]);
     assert!(ok, "{result}");
     let deleted = result["data"]["deleted_checkouts"].as_array().unwrap().iter().find(|d| d["project"] == json!(gone)).cloned().unwrap();
@@ -319,8 +308,6 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
     assert_eq!(results[0]["data"]["would_reclaim"][0]["action"], "stop", "{}", results[0]);
     assert_eq!(before, state_files(), "a dry run over MCP changed a record");
 }
-
-// ---- gc --stop-orphans -------------------------------------------------------------------
 
 const WEB: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n";
 /// A service command for Stack's supervisor that listens on `$PORT` until stopped.
@@ -343,7 +330,6 @@ fn a_stopped_service_is_dead_even_before_the_fixture_reaps_it() {
     service.signal(libc::SIGKILL).unwrap();
     child::poll(Instant::now() + Duration::from_secs(10), || service.exited().unwrap().then_some(()))
         .expect("the service is still reported alive");
-    // Observing a zombie must leave its PID pinned until group cleanup.
     assert!(service.exited().unwrap());
     assert_eq!(service.wait_until(Instant::now()).unwrap().signal(), Some(libc::SIGKILL));
 }
@@ -446,8 +432,6 @@ fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid() {
     assert_eq!(results[0]["error"]["code"], "usage", "{}", results[0]);
 }
 
-// ---- leases ------------------------------------------------------------------------------
-
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
@@ -460,7 +444,6 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     assert_eq!((lease["kind"].as_str(), lease["ttl_secs"].as_u64(), lease["expired"].as_bool()), (Some("ttl"), Some(1800), Some(false)), "{up}");
     assert_eq!(lease["expires_at"].as_u64(), Some(lease["renewed_at"].as_u64().unwrap() + 1800), "{up}");
 
-    // Make the lease look idle for ten minutes, then check: status counts as activity.
     let idle_since = unix_now() - 600;
     fixture.edit_session(|s| s["lease"]["renewed_at"] = json!(idle_since));
     let status = fixture.json(&["status", "--json"]);
@@ -473,7 +456,6 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     let human = String::from_utf8_lossy(&fixture.output(&["status"]).stdout).into_owned();
     assert!(human.contains("lease: ttl 1800s, "), "{human}");
 
-    // An expired lease is reported, not revived.
     fixture.edit_session(|s| {
         s["lease"]["ttl_secs"] = json!(1);
         s["lease"]["renewed_at"] = json!(1_000);
@@ -487,7 +469,6 @@ fn status_renews_a_lease_and_status_and_up_report_it_structured() {
     let human = String::from_utf8_lossy(&fixture.output(&["status"]).stdout).into_owned();
     assert!(human.contains("lease: lease expired"), "{human}");
 
-    // No lease: kind none.
     fixture.ok(&["down"]);
     fixture.ok(&["up"]);
     let status = fixture.json(&["status", "--json"]);
@@ -519,7 +500,6 @@ fn renew_sets_the_ttl_and_a_session_without_a_lease_says_how_to_give_it_one() {
 #[test]
 fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     let fixture = Fixture::new();
-    // This test process is the parent of the stack command it runs.
     let me = stack::procinfo::named(std::process::id()).unwrap();
     let up = fixture.json(&["up", "--json", "--owner-pid", &format!("ancestor:{}", me.comm)]);
     assert_eq!(up["data"]["session"]["lease"]["owner_pid"], std::process::id(), "{up}");
@@ -540,7 +520,6 @@ fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(json_result(&out)["error"]["code"], "usage");
 
-    // Over MCP the server itself is the stack process; its parent is this test.
     let results = fixture.mcp(&[
         ("stack_up", json!({ "owner_ancestor": me.comm })),
         ("stack_up", json!({ "owner_ancestor": "x", "owner_pid": 5 })),
@@ -549,8 +528,6 @@ fn owner_pid_can_name_the_nearest_ancestor_by_command_name() {
     assert_eq!(results[1]["error"]["code"], "usage", "{}", results[1]);
     fixture.ok(&["down"]);
 }
-
-// ---- fewer round-trips -------------------------------------------------------------------
 
 fn saved_session(fixture: &Fixture) -> Value {
     serde_json::from_slice(&fs::read(fixture.path("app/.stack/session.json")).unwrap()).unwrap()
@@ -568,11 +545,9 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
     assert_eq!(session["lease"]["ttl_secs"], 300);
     let id = session["id"].clone();
 
-    // A healthy session: nothing more runs.
     let result = json_result(&fixture.ok(&["--json", "exec", "--up", "--", "true"]));
     assert!(result["data"].get("prepared").is_none(), "{result}");
 
-    // A configuration change makes the session stale: up runs again, keeping the TTL.
     fs::write(fixture.path("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nMODE='changed'\n").unwrap();
     let result = json_result(&fixture.ok(&["--json", "run", "--up", "t"]));
     assert_eq!(result["data"]["prepared"][0]["step"], "up", "{result}");
@@ -583,7 +558,6 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
     let out = fixture.output(&["exec", "--up", "--", "true"]);
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    // --ttl alone is refused, on both surfaces.
     let out = fixture.output(&["--json", "exec", "--ttl", "5m", "--", "true"]);
     assert_eq!(json_result(&out)["error"]["code"], "usage");
     let results = fixture.mcp(&[
@@ -597,7 +571,6 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
     assert_eq!(results[2]["data"]["exit_code"], 0, "{}", results[2]);
     assert!(results[2]["data"].get("prepared").is_none(), "{}", results[2]);
 
-    // Stopped: up runs again over MCP too.
     fixture.ok(&["down"]);
     let results = fixture.mcp(&[("stack_run", json!({ "task": "t", "up": true, "ttl": "1h" }))]);
     assert_eq!(results[0]["data"]["prepared"][0]["step"], "up", "{}", results[0]);
@@ -608,7 +581,6 @@ fn exec_up_starts_the_stack_only_when_needed_and_keeps_the_lease() {
 #[test]
 fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.t]\nrun='true'\n");
-    // No --ttl and no [session] default_ttl: 30 minutes, not a session until `stack down`.
     let result = json_result(&fixture.ok(&["--json", "exec", "--up", "--", "true"]));
     assert_eq!(result["data"]["prepared"][0]["step"], "up", "{result}");
     assert_eq!(result["data"]["prepared"][0]["lease"]["kind"], "ttl", "{result}");
@@ -619,8 +591,6 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
     assert_eq!(results[0]["data"]["prepared"][0]["lease"]["ttl_secs"], 1800, "{}", results[0]);
     fixture.ok(&["down"]);
 
-    // `stack up` alone still records no lease; a stale session without one gets the default
-    // when `run --up` starts it again.
     fixture.ok(&["up"]);
     assert!(saved_session(&fixture).get("lease").is_none_or(Value::is_null), "{}", saved_session(&fixture));
     fs::write(fixture.path("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nMODE='changed'\n").unwrap();
@@ -629,7 +599,6 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
     assert_eq!(saved_session(&fixture)["lease"]["ttl_secs"], 1800, "{result}");
     fixture.ok(&["down"]);
 
-    // [session] default_ttl: what `up` with no lease named, and `exec --up`, record.
     fs::write(fixture.path("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[session]\ndefault_ttl='10m'\n").unwrap();
     let up = json_result(&fixture.ok(&["--json", "up"]));
     assert_eq!((up["data"]["lease"]["kind"].as_str(), up["data"]["lease"]["ttl_secs"].as_u64()), (Some("ttl"), Some(600)), "{up}");
@@ -647,7 +616,6 @@ fn exec_up_and_run_up_never_start_a_session_that_lives_forever() {
     assert_eq!(results[0]["data"]["lease"]["ttl_secs"], 600, "{}", results[0]);
     fixture.ok(&["down"]);
 
-    // An invalid default is refused before anything starts.
     fs::write(fixture.path("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[session]\ndefault_ttl='soon'\n").unwrap();
     let out = fixture.output(&["--json", "exec", "--up", "--", "true"]);
     let error = &json_result(&out)["error"];
@@ -667,7 +635,6 @@ fn exec_install_installs_missing_pins_instead_of_failing() {
     assert_eq!(result["data"]["exit_code"], 0, "{result}");
     assert_eq!(result["data"]["prepared"][0]["step"], "install", "{result}");
     assert_eq!(result["data"]["prepared"][0]["missing"], json!(["jq@1.8.2"]));
-    // Installed now: the flag does nothing more.
     let result = json_result(&fixture.ok(&["--json", "exec", "--install", "--", "true"]));
     assert!(result["data"].get("prepared").is_none(), "{result}");
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["true"], "install": true })), ("stack_run", json!({ "task": "t", "install": true }))]);
@@ -677,14 +644,11 @@ fn exec_install_installs_missing_pins_instead_of_failing() {
 
 #[test]
 fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone() {
-    // Moving the first service leaves it last in the registry. Read-only commands
-    // must still see exactly the generation that up recorded.
     let fixture = Fixture::with_bundle(&format!("{}[services.other]\nrun='''{LISTEN}'''\n", listening_web()));
     let inspect = json_result(&fixture.ok(&["inspect", "--json"]));
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap() as u16;
     let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 
-    // Without the flag: the conflict, whose hint names it.
     let out = fixture.output(&["up", "--json"]);
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "port_conflict", "{error}");
@@ -700,7 +664,6 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     assert_ne!(new, u64::from(port));
     assert_eq!(up["data"]["checks"][0]["ready"], true, "{up}");
     assert_eq!(up["data"]["checks"][0]["port"], new);
-    // The other program still has its port.
     assert!(squatter.local_addr().is_ok());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
     assert_eq!(json_result(&fixture.ok(&["inspect", "--json"]))["data"]["ports"]["web"], new);
@@ -709,7 +672,6 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
     assert_eq!(status["data"]["checks"][1]["port"], inspect["data"]["ports"]["other"]);
     let after = fixture.mcp(&[("stack_status", json!({}))]);
     assert_eq!(after[0]["data"]["healthy"], true, "{}", after[0]);
-    // Nothing to move: the flag changes nothing.
     let results = fixture.mcp(&[("stack_up", json!({ "reassign_ports": true }))]);
     assert!(results[0]["data"].get("reassigned_ports").is_none(), "{}", results[0]);
     fixture.ok(&["down"]);
@@ -719,7 +681,6 @@ fn up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_a
 fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     let fixture = Fixture::with_tools("[bundle]\nname='test'\n[tools]\njq='1.8.2'\n", vec![jq()]);
     let step = |up: &Value| up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").cloned().unwrap();
-    // Installs so far: the downloads served.
     let installs = || fixture.sandbox.served();
     let first = fixture.json(&["up", "--json"]);
     assert_eq!(first["ok"], true, "{first}");
@@ -729,8 +690,6 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     assert_eq!(second["ok"], true, "{second}");
     let (first, second) = (step(&first), step(&second));
     assert!(first["detail"]["skipped"].is_null(), "the first up installs: {first}");
-    // The install has no step to skip: it leases what the store already holds, and `up`
-    // reports that routine step without its detail. `stack install` says what it found.
     assert_eq!(second["status"], "ok", "{second}");
     let install = json_result(&fixture.ok(&["install", "--json"]));
     let detail = install["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == "install").unwrap()["detail"].clone();
@@ -738,8 +697,6 @@ fn a_repeated_up_skips_the_install_only_while_every_pin_is_installed() {
     assert!(detail["cached"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains("jq")), "it names what it covers: {install}");
     assert_eq!(installs(), after_first, "nothing was downloaded again");
 
-    // The release's store entry removed behind stack's back (sealed read-only, so made writable
-    // first): the next up installs it again.
     let entries = fixture.sandbox.entries("jq", "1.8.2");
     assert!(!entries.is_empty(), "the first up installed jq into the store");
     for entry in entries {
@@ -789,8 +746,6 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.release();
-        // Give even the last successful spawn a chance to finish. Group drops
-        // stop and reap any holdouts without waiting on an unbounded wait().
         child::poll(Instant::now() + Duration::from_secs(5), || {
             self.children.iter().all(|child| child.exited().unwrap_or(true)).then_some(())
         });
@@ -825,12 +780,10 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     fixture.ok(&["up"]);
     let index = fixture.index_files().pop().unwrap();
     let session = || serde_json::from_str::<Value>(&fs::read_to_string(&index).unwrap()).unwrap();
-    // Each command recorded as running: its token and the process that runs it.
     let recorded = || -> BTreeMap<String, u64> {
         session()["active_executions"].as_object().map_or(BTreeMap::new(), |a| a.iter().map(|(token, pid)| (token.clone(), pid.as_u64().unwrap())).collect())
     };
 
-    // Each cat stays alive until released, however slowly the others start.
     let mut held = Held::default();
     for _ in 0..8 {
         held.start(&mut fixture.command(&["exec", "--", "cat"])).unwrap();
@@ -846,15 +799,11 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
     assert_eq!(seen.values().copied().collect::<BTreeSet<u64>>(), started, "every running command is recorded in the session, none overwrote another: {seen:?}");
     assert_eq!(seen.len(), 8, "each under its own token: {seen:?}");
 
-    // While they run, a lifecycle command still sees the session as busy.
     let busy = fixture.json(&["up", "--json", "--timeout", "30s"]);
     assert_eq!(busy["error"]["code"], "session_busy", "{busy}");
     held.assert_running();
 
     held.finish();
-    // Each command removed its own record, or, having waited a second for the lock the others
-    // were taking in turn, left a completion record for the next lifecycle command instead:
-    // one that names this session, this execution and the process that ran it.
     let (id, left) = (session()["id"].clone(), recorded());
     let completed = fixture.path("state/completed").join(index.file_stem().unwrap());
     let finished: Vec<PathBuf> = left.keys().map(|token| completed.join(format!("{token}.json"))).collect();
@@ -864,8 +813,6 @@ fn commands_in_one_checkout_plan_side_by_side_and_every_one_is_recorded_then_rel
         let record: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("the completion record of {token} is not JSON ({e}): {text}"));
         assert_eq!((&record["session"], &record["token"], &record["pid"]), (&id, &json!(token), &json!(pid)), "the completion record of {token}: {text}");
     }
-    // And nothing is left that would keep the next lifecycle command out: it applied every
-    // completion record and removed it.
     let up = fixture.json(&["up", "--json"]);
     assert_eq!(up["ok"], true, "{up}");
     assert_eq!(recorded(), BTreeMap::new(), "the next lifecycle command settled every record");
@@ -881,7 +828,6 @@ fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_
     fixture.ok(&["exec", "--", "true"]);
     let exec = || Group::spawn(fixture.command(&["exec", "--", "true"]).stdout(Stdio::null()).stderr(Stdio::null())).unwrap();
 
-    // Held alone, as `up`, `down` or `compile` hold it: a command waits until it is let go.
     let alone = stack::state::project_lock(&state, &root).unwrap();
     let waiting = exec();
     thread::sleep(Duration::from_millis(700));
@@ -889,10 +835,8 @@ fn a_command_waits_while_a_lifecycle_command_holds_the_project_and_plans_beside_
     drop(alone);
     assert!(waiting.wait_until(Instant::now() + Duration::from_secs(20)).unwrap().success());
 
-    // Shared, as another command planning holds it: a command plans beside it.
     let planning = stack::state::project_lock_shared(&state, &root, true).unwrap();
     assert!(exec().wait_until(Instant::now() + Duration::from_secs(20)).unwrap().success(), "exec planned beside another planner");
-    // A lifecycle command still waits for it.
     let (sent, got) = std::sync::mpsc::channel();
     let waiter = thread::spawn({
         let (state, root) = (state.clone(), root.clone());

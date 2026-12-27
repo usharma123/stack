@@ -37,8 +37,6 @@ impl Package {
             let spec = manager.as_str().and_then(|v| v.split_once('@'));
             match spec {
                 Some((name @ ("pnpm" | "bun"), version)) => {
-                    // Corepack may append an integrity hash. Stack locks the standalone
-                    // release, which is a different artifact from the npm package.
                     let version = version.split_once('+').map_or(version, |(v, _)| v);
                     if Version::parse(version).is_ok() && version.starts_with(|c: char| c.is_ascii_digit()) {
                         package.manager = Some((name.into(), version.into()));

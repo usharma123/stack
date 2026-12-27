@@ -64,7 +64,6 @@ impl Entry {
 /// the daemon id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Supervisor {
-    // TEMPORARY: read-only, removed in 0.3.0 with the field of data records this old.
     /// The retired supervisor's binary; empty for Stack's own supervisor (older releases
     /// require the field).
     #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
@@ -93,7 +92,6 @@ pub fn record_all(state: &Path, entries: Vec<Entry>) -> Result<()> {
     let mut ledger: Ledger = read_json(&file)?;
     let mut changed = false;
     for mut entry in entries {
-        // Where its checkout is, kept from the entry it replaces when it cannot be learned now.
         if let Some(previous) = ledger.entries.iter().find(|e| e.project == entry.project && e.service == entry.service) {
             entry.project_at = entry.project_at.or_kept(&previous.project_at);
         }
@@ -207,7 +205,6 @@ pub fn bind_all(state: &Path, dirs: &[&Path], checkout: &str) -> Result<()> {
             ledger.entries.iter().filter(|e| e.dir == *dir && e.checkout == checkout).all(|e| (e.location.as_ref(), e.identity) == (location.as_ref(), Some(*identity)))
         })
     };
-    // Read without the lock first: bound already is the common case (every later `up`).
     if found.is_empty() || read_json::<Ledger>(&paths(state).0).is_ok_and(|l| bound(&l)) {
         return Ok(());
     }
@@ -347,7 +344,6 @@ mod imp {
     }
 
     fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
-        // SAFETY: fstatat with a valid descriptor, a NUL-terminated name and local storage.
         unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             match libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) {
@@ -358,7 +354,6 @@ mod imp {
     }
 
     fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
-        // SAFETY: fstat with a valid descriptor and local storage.
         unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             match libc::fstat(fd.as_raw_fd(), &mut st) {
@@ -380,13 +375,10 @@ mod imp {
     /// Open `name` in `dir` (the root when `None`), never following a link.
     fn open_at(dir: Option<&OwnedFd>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
         let at = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
-        // SAFETY: openat with a valid descriptor (or AT_FDCWD with an absolute name) and a
-        // NUL-terminated name; the descriptor returned is owned here.
         let fd = unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: a descriptor openat just returned, owned by nothing else.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
@@ -404,7 +396,6 @@ mod imp {
         if !is(&st, libc::S_IFDIR) {
             return Err(format!("{} is no longer a directory", shown.display()));
         }
-        // O_NOFOLLOW: a link put there since the check fails here rather than being followed.
         open_at(Some(dir), name, libc::O_RDONLY | libc::O_DIRECTORY)
             .map(Some)
             .map_err(|e| format!("{} changed while it was checked ({e})", shown.display()))
@@ -515,7 +506,6 @@ mod imp {
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced while it was being removed; what replaced it is left alone"));
             }
-            // SAFETY: unlinkat with the held parent and a NUL-terminated name.
             if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -523,7 +513,6 @@ mod imp {
             let mut marker = self.name.as_bytes().to_vec();
             marker.extend_from_slice(suffix.as_bytes());
             let marker = CString::new(marker).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
-            // SAFETY: as above.
             if unsafe { libc::unlinkat(self.parent.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::NotFound {
@@ -568,8 +557,6 @@ mod imp {
                 return Err(io::Error::other("the directory was replaced since it was checked; what replaced it is left alone"));
             }
             let target = cstring(to.as_os_str())?;
-            // SAFETY: renameat with the held parent, NUL-terminated names and AT_FDCWD for an
-            // absolute target.
             if unsafe { libc::renameat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_FDCWD, target.as_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -578,14 +565,12 @@ mod imp {
                 [m.dev(), m.ino()]
             });
             if moved != Some(self.identity) {
-                // SAFETY: as above, the other way.
                 unsafe { libc::renameat(libc::AT_FDCWD, target.as_ptr(), self.parent.as_raw_fd(), self.name.as_ptr()) };
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
             }
             let mut marker = self.name.as_bytes().to_vec();
             marker.extend_from_slice(suffix.as_bytes());
             let marker = CString::new(marker).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a path"))?;
-            // SAFETY: unlinkat with the held parent and a NUL-terminated name.
             if unsafe { libc::unlinkat(self.parent.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::NotFound {
@@ -613,10 +598,8 @@ mod imp {
         }
         let (fa, fb) = (dir_a.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()), dir_b.map_or(libc::AT_FDCWD, |d| d.as_raw_fd()));
         #[cfg(target_os = "macos")]
-        // SAFETY: valid descriptors (or AT_FDCWD) and NUL-terminated names, only read.
         let rc = unsafe { libc::renameatx_np(fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_SWAP) };
         #[cfg(target_os = "linux")]
-        // SAFETY: as above; renameat2 only reads its arguments.
         let rc = unsafe { libc::syscall(libc::SYS_renameat2, fa, a.as_ptr(), fb, b.as_ptr(), libc::RENAME_EXCHANGE) };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let rc = {
@@ -627,8 +610,6 @@ mod imp {
             return Ok(true);
         }
         let e = io::Error::last_os_error();
-        // No such call (an old kernel, a seccomp filter), or a filesystem without exchange
-        // (EOPNOTSUPP is ENOTSUP on Linux, another number on macOS).
         let code = e.raw_os_error().unwrap_or(0);
         if [libc::ENOSYS, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code) {
             return Ok(false);
@@ -721,7 +702,6 @@ mod imp {
                 return Err(io::Error::other("the data directory was replaced since it was checked; nothing was swapped"));
             }
             let renameat = |from: &CStr, to: &CStr| {
-                // SAFETY: renameat within the held parent, with NUL-terminated names.
                 match unsafe { libc::renameat(self.parent.as_raw_fd(), from.as_ptr(), self.parent.as_raw_fd(), to.as_ptr()) } {
                     0 => Ok(()),
                     _ => Err(io::Error::last_os_error()),
@@ -857,7 +837,6 @@ mod imp {
 
     /// The names in `dir`, without `.` and `..`.
     fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
-        // SAFETY: dup of a valid descriptor; fdopendir takes the copy, closedir closes it.
         unsafe {
             let copy = libc::dup(dir.as_raw_fd());
             if copy < 0 {
@@ -872,8 +851,6 @@ mod imp {
             libc::rewinddir(stream);
             let mut names = Vec::new();
             loop {
-                // readdir answers NULL both at the end and on an error: only errno tells them
-                // apart, so it is cleared first. A listing cut short is never taken for whole.
                 set_errno(0);
                 let entry = libc::readdir(stream);
                 if entry.is_null() {
@@ -895,7 +872,6 @@ mod imp {
     }
 
     fn set_errno(value: libc::c_int) {
-        // SAFETY: the calling thread's errno, which it alone writes.
         unsafe {
             #[cfg(target_os = "linux")]
             {
@@ -1038,8 +1014,6 @@ mod imp {
     /// is removed. A directory is removed only while its name still is the directory emptied.
     fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>, mut visit: Option<&mut Visitor<'_>>) -> io::Result<u64> {
         let entries = within.boundary.list(dir)?;
-        // A mount or replacement at the name leaves an open directory unchanged.
-        // Check the name after listing and before descending, on both passes.
         if let Some(named) = named {
             let current = named.mount(within.boundary)?;
             if !current.same(&within.mount) {
@@ -1060,7 +1034,6 @@ mod imp {
             let shown = at.join(OsStr::from_bytes(name.as_bytes()));
             let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(&within.mount), mode });
             if directory {
-                // A directory gone since it was looked at stops the walk, as opening it would.
                 let named = within.boundary.entry_mount(dir, &name, &st)?;
                 if !named.same(&within.mount) {
                     if mode == Walk::Size {
@@ -1110,7 +1083,6 @@ mod imp {
             }
             if mode == Walk::Remove {
                 let flag = if directory { libc::AT_REMOVEDIR } else { 0 };
-                // SAFETY: unlinkat with a held descriptor and a NUL-terminated name.
                 if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
                     let e = io::Error::last_os_error();
                     if e.kind() != io::ErrorKind::NotFound {
@@ -1220,9 +1192,7 @@ pub(crate) mod tests {
         record(state.path(), entry("/a", "pg", "/d/a", "t1")).unwrap();
         record(state.path(), entry("/a", "pg", "/d/a", "t1")).unwrap();
         record(state.path(), entry("/a", "redis", "/d/ar", "t1")).unwrap();
-        // The same checkout path recreated: its new token replaces the old entry.
         record(state.path(), entry("/a", "pg", "/d/a", "t2")).unwrap();
-        // Another project took the directory over: the earlier claim on it goes.
         record(state.path(), entry("/b", "pg", "/d/ar", "t3")).unwrap();
         assert_eq!(entries(state.path()).unwrap(), [entry("/a", "pg", "/d/a", "t2"), entry("/b", "pg", "/d/ar", "t3")]);
         forget(state.path(), |e| e.project == Path::new("/a")).unwrap();
@@ -1279,7 +1249,6 @@ pub(crate) mod tests {
     fn the_recorded_directory_is_reclaimed_through_what_was_checked_and_nothing_beside_it() {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        // macOS's temporary directory is under /var, a link: the location has it resolved.
         assert_eq!(entry.location.as_deref(), Some(parent.join("data").canonicalize().unwrap().as_path()));
         let found = held(hold(&entry));
         assert_eq!(found.beside(".stack-checkout").as_deref(), Some(&b"{\"checkout\":\"t1\"}"[..]));
@@ -1296,7 +1265,6 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        // Recorded through an alias that was already there, as `/tmp/...` is on macOS.
         std::os::unix::fs::symlink(&real, root.path().join("alias")).unwrap();
         let (_, entry) = recorded(&root.path().join("alias"));
         assert!(entry.location.as_ref().unwrap().starts_with(real.canonicalize().unwrap()));
@@ -1310,28 +1278,22 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let (original, backup) = (root.path().join("original"), root.path().join("backup"));
-        // The data directory itself replaced by a link.
         std::fs::rename(parent.join("data"), root.path().join("data-moved")).unwrap();
         std::os::unix::fs::symlink(root.path().join("data-moved"), parent.join("data")).unwrap();
         assert!(refused(hold(&entry)).contains("is now a link"));
         std::fs::remove_file(parent.join("data")).unwrap();
         std::fs::rename(root.path().join("data-moved"), parent.join("data")).unwrap();
-        // A directory above it moved away, and a link to an independent copy, marker and all,
-        // put in its place.
         std::fs::rename(&parent, &original).unwrap();
         copy(&original, &backup);
         std::os::unix::fs::symlink(&backup, &parent).unwrap();
         assert!(refused(hold(&entry)).contains("is now a link"));
-        // The same link, to the very directory recorded: still a link, still refused.
         std::fs::remove_file(&parent).unwrap();
         std::os::unix::fs::symlink(&original, &parent).unwrap();
         assert!(refused(hold(&entry)).contains("is now a link"));
         std::fs::remove_file(&parent).unwrap();
-        // A copy put in its place with no link, marker and all.
         copy(&original, &parent);
         assert!(refused(hold(&entry)).contains("not the directory Stack recorded"));
         assert!(intact(&original) && intact(&backup) && intact(&parent));
-        // A directory recorded before it was seen, or before locations were recorded.
         assert!(matches!(hold(&Entry { identity: None, ..entry.clone() }), Found::Unbound(_)));
         assert!(matches!(hold(&Entry { location: None, ..entry }), Found::Unbound(_)));
     }
@@ -1342,18 +1304,15 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
-        // Between the check and the removal, its parent is moved and a link to a copy put there.
         let (moved, backup) = (root.path().join("moved"), root.path().join("backup"));
         std::fs::rename(&parent, &moved).unwrap();
         copy(&moved, &backup);
         std::os::unix::fs::symlink(&backup, &parent).unwrap();
-        // The directory checked is the one removed, wherever it went; the copy is untouched.
         found.remove(".stack-checkout").unwrap();
         assert!(intact(&backup));
         assert!(!moved.join("data").exists() && !moved.join("data.stack-checkout").exists());
         assert_eq!(std::fs::read(moved.join("unsaved.txt")).unwrap(), b"keep me");
 
-        // If the directory itself was swapped out, keep both it and what replaced it.
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
@@ -1377,7 +1336,6 @@ pub(crate) mod tests {
         assert!(!parent.join("data").exists() && !parent.join("data.stack-checkout").exists());
         assert!(parent.join("unsaved.txt").exists());
 
-        // Swapped for a copy after the check: the copy stays, and nothing moves.
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
@@ -1429,11 +1387,9 @@ pub(crate) mod tests {
             let mut asked = self.asked.borrow_mut();
             let n = asked.entry(ino).or_default();
             *n += 1;
-            // Simulate Linux bind mounts even on platforms without mount IDs.
             let real = imp::Mount { id: real.id.or(Some(0)), ..real };
             match self.at.iter().find(|(i, _, after)| *i == ino && *n > *after) {
                 Some((_, true, _)) => imp::Mount { id: real.id.map(|i| i + 1000), ..real },
-                // Another filesystem: its own device and, where the kernel gives ids, its own id.
                 Some((_, false, _)) => imp::Mount { dev: real.dev.wrapping_add(1), id: real.id.map(|i| i + 2000) },
                 None => real,
             }
@@ -1487,7 +1443,6 @@ pub(crate) mod tests {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
             let found = held(hold(&entry));
-            // A mount at `data/sub`: refused before anything is removed.
             let mounted = Mounted::new(&[(&parent.join("data/sub"), bind, 0)]);
             assert_eq!(found.size_within(&mounted), 3, "what the mount holds is not counted");
             let e = found.remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
@@ -1497,7 +1452,6 @@ pub(crate) mod tests {
         }
     }
 
-    // A mount can cover a name without changing the directory descriptor already open.
     #[cfg(unix)]
     #[test]
     fn a_mount_covering_a_held_name_preserves_the_directory_under_it() {
@@ -1594,7 +1548,6 @@ pub(crate) mod tests {
         let at = std::fs::metadata(parent.join("data/sub")).unwrap().ino();
         let unlistable = Unlistable { at, after: 0, asked: Default::default() };
         assert_eq!(found.nested_mount_within(&unlistable).unwrap_err().raw_os_error(), Some(libc::EIO));
-        // A link at the path itself is refused, not followed.
         std::os::unix::fs::symlink(parent.join("data"), root.path().join("link")).unwrap();
         assert!(imp::nested_mount_below_within(&root.path().join("link"), Path::new(""), &Mounted::new(&[])).is_err());
         assert!(imp::nested_mount_below_within(root.path(), Path::new("link"), &Mounted::new(&[])).is_err());
@@ -1754,8 +1707,6 @@ pub(crate) mod tests {
     fn a_mount_put_inside_the_data_during_its_removal_stops_it_there() {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        // The check observes the name, the descriptor and the name after listing.
-        // During removal the mount appears between the name check and open.
         let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 4)]);
         let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
         assert!(e.contains("sub inside it is a mount point") && e.contains("removal stopped there"), "{e}");
@@ -1796,7 +1747,6 @@ pub(crate) mod tests {
             assert!(e.contains(if bind { "of the same filesystem" } else { "device" }), "{e}");
             assert!(intact(&parent), "bind {bind}");
         }
-        // Mounted between the check and its removal: the check asked once, the removal again.
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let mounted = Mounted::new(&[(&parent.join("data/sub/more"), true, 1)]);
@@ -1836,7 +1786,6 @@ pub(crate) mod tests {
     #[test]
     fn a_directory_inside_that_cannot_be_opened_refuses_the_removal() {
         use std::os::unix::fs::PermissionsExt;
-        // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1866,7 +1815,6 @@ pub(crate) mod tests {
         assert!(intact(&parent));
         let e = remove_tree(&parent.join("../parent/data"), identity).unwrap_err().to_string();
         assert!(e.contains("not a resolved path"), "{e}");
-        // Another directory where the recorded one was.
         std::fs::rename(&data, base.join("moved")).unwrap();
         std::fs::create_dir(&data).unwrap();
         std::fs::write(data.join("new"), b"x").unwrap();
@@ -1885,12 +1833,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(root.path().join("a/b")).unwrap();
         let open = |p: &Path| {
             let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: open with a NUL-terminated path; the descriptor is owned here.
             unsafe { OwnedFd::from_raw_fd(libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)) }
         };
         let mount = |p: &Path| {
             let fd = open(p);
-            // SAFETY: fstat with a valid descriptor and local storage.
             let st = unsafe {
                 let mut st: libc::stat = std::mem::zeroed();
                 assert_eq!(libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&fd), &mut st), 0);

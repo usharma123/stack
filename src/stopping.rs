@@ -173,21 +173,15 @@ impl Bound {
     /// kernel or sandbox refuses `pidfd_open`.
     fn open_reason(p: &Process) -> Result<Option<Bound>, String> {
         use std::os::fd::FromRawFd;
-        // SAFETY: a raw pidfd_open on a pid; a descriptor returned is owned from here on.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid as libc::pid_t, 0) } as libc::c_int;
         if fd < 0 {
             let err = std::io::Error::last_os_error();
-            // A reaped leader can still name a process group. Some kernels return EINVAL
-            // for that number until its last member exits. Check the process independently.
             if err.raw_os_error() == Some(libc::EINVAL) && crate::procinfo::liveness(p.pid) == crate::procinfo::Liveness::Gone {
                 return Ok(None);
             }
             return classify_pidfd_open_error(&err).map(|()| None);
         }
-        // SAFETY: `fd` was just returned by the kernel and is owned by nothing else.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        // The descriptor names whatever had the pid when it was opened: checked to be the
-        // observed process after opening, it can only ever signal that one.
         Ok(p.current().map(|_| Bound(fd)))
     }
 
@@ -199,7 +193,6 @@ impl Bound {
 
     fn send_reason(&self, sig: i32) -> SessionSignal {
         use std::os::fd::AsRawFd;
-        // SAFETY: a raw pidfd_send_signal through a descriptor this value owns.
         match unsafe { libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) } {
             0 => SessionSignal::Delivered,
             _ => classify_pidfd_send_error(&std::io::Error::last_os_error()),
@@ -210,8 +203,6 @@ impl Bound {
         match self.send_reason(sig) {
             SessionSignal::Delivered => Sent::Delivered,
             SessionSignal::Gone => Sent::Gone,
-            // `send_reason` never yields a retryable refusal; were it to, the process is not
-            // known to be stopped.
             SessionSignal::Unbound(_) | SessionSignal::RefusedRetryable(_) => Sent::Unbound,
         }
     }
@@ -231,8 +222,6 @@ fn signal_process(p: &Process, sig: i32) -> Sent {
     if p.current().is_none() {
         return Sent::Gone;
     }
-    // SAFETY: kill only sends a signal, to the process just observed again (see the module
-    // documentation for the gap between that check and this call).
     if unsafe { libc::kill(p.pid as libc::pid_t, sig) } == 0 { Sent::Delivered } else { Sent::Gone }
 }
 
@@ -325,8 +314,6 @@ fn signal_group(stray: &Stray, sig: i32, observe: &dyn Fn(u32) -> Vec<Process>) 
         if !leads(top, group) {
             return GroupLook::default();
         }
-        // SAFETY: kill only sends a signal; the group's leader was just observed again leading
-        // it, so the group cannot be another's (see the module documentation for the gap).
         unsafe { libc::kill(-(group as libc::pid_t), sig) };
         GroupLook { members, unbound: false }
     }
@@ -417,15 +404,11 @@ pub fn stop(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn() -> Ve
 /// [`stop`], with the groups' members found by `observe`.
 #[cfg(unix)]
 fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn() -> Vec<Found>>, grace: Duration, observe: &dyn Fn(u32) -> Vec<Process>) -> Vec<Value> {
-    // A stray's members are signalled one by one only while still in the group they were
-    // observed in (a member that left it is no longer known to be the service's).
     let mut processes: Vec<(Process, i32, Known)> = strays
         .iter()
         .flat_map(|s| s.chain.iter().map(move |p| (p.clone(), s.signal, Known::Itself)).chain(s.members.iter().map(move |p| (p.clone(), s.signal, Known::InGroup))).chain(s.unproven.iter().map(move |p| (p.clone(), s.signal, Known::Unproven))))
         .chain(others.iter().map(|p| (p.clone(), libc::SIGTERM, Known::Itself)))
         .collect();
-    // Members remembered from accepted looks at each stray's group, by stray, and whether they
-    // were sent the stray's stop signal once its leader was gone.
     let mut remembered: Vec<Vec<Process>> = vec![Vec::new(); strays.len()];
     let mut released = vec![false; strays.len()];
     let mut unbound: Vec<Process> = Vec::new();
@@ -462,7 +445,6 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
             }
         }
     };
-    // Members of a stray whose leader exited get the stray's stop signal, once.
     let release = |remembered: &[Vec<Process>], released: &mut [bool], unbound: &mut Vec<Process>| {
         for (i, stray) in strays.iter().enumerate() {
             if released[i] || remembered[i].is_empty() || stray.chain.last().is_some_and(|top| top.current().is_some()) {
@@ -476,10 +458,6 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
             }
         }
     };
-    // Adds what `rescan` finds that is not known yet, signalled at once with the current
-    // phase's signal, and says how many that were. One found only by its group is signalled,
-    // then and later, only while still in that group; found again by what it is itself, it no
-    // longer needs to be.
     let discover = |processes: &mut Vec<(Process, i32, Known)>, remembered: &[Vec<Process>], unbound: &mut Vec<Process>, kill: bool| -> usize {
         let mut found: Vec<Found> = Vec::new();
         for (p, known) in rescan.map(|r| r()).unwrap_or_default() {
@@ -536,7 +514,6 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
         if unbound.iter().any(|q| q.same(p)) {
             v["reason"] = json!("this kernel cannot signal it through a pidfd, so it was not signalled");
         }
-        // Not shown to be the checkout's: never presented as one of its processes.
         let unproven = match known {
             Known::Unproven => Some("found by a process group number that may since name another group; it could not be shown to belong to this checkout, so it was not signalled: check what it is before stopping it"),
             Known::InGroup if !known.allows(p) => Some("it left the process group it was found in, so it can no longer be shown to belong to this checkout and was not signalled: check what it is before stopping it"),
@@ -624,12 +601,10 @@ mod tests {
         for (moved, known) in [(true, Known::InGroup), (false, Known::InGroup), (true, Known::Itself), (false, Known::Unproven)] {
             let mut command = std::process::Command::new("sleep");
             command.arg("30");
-            // SAFETY: signal is async-signal-safe; the child ignores SIGTERM.
             unsafe { command.pre_exec(|| { libc::signal(libc::SIGTERM, libc::SIG_IGN); Ok(()) }) };
             let mut child = command.spawn().unwrap();
             let mut seen = crate::procinfo::process(child.id()).unwrap();
             if moved {
-                // As if found in a group it has left since.
                 seen.group = seen.group.wrapping_add(1_000_000);
             }
             let rescan = || vec![(seen.clone(), known)];
@@ -638,7 +613,6 @@ mod tests {
             let spared = known == Known::Unproven || (moved && known == Known::InGroup);
             assert_eq!(survived, spared, "moved {moved}, {known:?}: {left:?}");
             assert_eq!(!left.is_empty(), survived, "{left:?}");
-            // What was spared is never presented as the checkout's own.
             assert!(left.iter().all(|d| d["unproven"] == true && d["reason"].as_str().unwrap().contains("check what it is before stopping it")), "{left:?}");
             let _ = child.kill();
             let _ = child.wait();
@@ -661,10 +635,8 @@ mod tests {
         let is_exempt = |q: &Process| q.same(&exempt);
         let found = group_members(&groups, &observe, &current, &is_exempt);
         assert_eq!(found, vec![(anchor.clone(), Known::InGroup), (worker.clone(), Known::InGroup)]);
-        // The anchor exits; the worker found while anchored now holds the group.
         alive.borrow_mut().retain(|a| !a.same(&anchor));
         assert_eq!(group_members(&groups, &observe, &current, &is_exempt), vec![(worker.clone(), Known::InGroup)]);
-        // Every identified process is gone and the number now lists another group's process.
         *alive.borrow_mut() = vec![stranger.clone()];
         assert_eq!(group_members(&groups, &observe, &current, &is_exempt), vec![(stranger, Known::Unproven)]);
     }
@@ -680,14 +652,12 @@ mod tests {
         let observe = |_: u32| vec![stranger.clone()];
         let held = |p: &Process| Some(p.clone());
         assert_eq!(bracketed(&leader, &observe, &held), Ok(vec![stranger.clone()]));
-        // Gone right after the listing (the number may have been reused in between).
         let calls = std::cell::Cell::new(0);
         let gone_after = |p: &Process| {
             calls.set(calls.get() + 1);
             (calls.get() == 1).then(|| p.clone())
         };
         assert_eq!(bracketed(&leader, &observe, &gone_after), Err(vec![stranger.clone()]));
-        // Gone before it: never held.
         assert_eq!(bracketed(&leader, &observe, &|_| None), Err(vec![stranger.clone()]));
         let left_group = |p: &Process| Some(Process { group: 7, ..p.clone() });
         assert!(bracketed(&leader, &observe, &left_group).is_err());
@@ -731,19 +701,15 @@ mod tests {
         let secondary = Process { pid: 200, parent: 100, group: 200, started: 20 };
         let group_one = Process { pid: 201, parent: 100, group: 1, started: 21 };
 
-        // Primary group is pinned only while the direct child leader stays waitable.
         assert_eq!(choose_session_target(&primary, 100, true, false, false), SessionTarget::PinnedPrimaryGroup(100));
         assert_eq!(choose_session_target(&primary, 100, false, true, true), SessionTarget::Unbound);
 
-        // Secondary group with no kernel-bound per-process handle and no in-session helper is Unbound.
         assert_eq!(choose_session_target(&secondary, 100, true, false, false), SessionTarget::Unbound);
         assert_eq!(choose_session_target(&secondary, 100, false, true, true), SessionTarget::Unbound);
 
-        // With Linux pidfd or macOS in-session helper, the kernel-bound mechanism is selected.
         assert_eq!(choose_session_target(&secondary, 100, true, true, false), SessionTarget::BoundProcess);
         assert_eq!(choose_session_target(&secondary, 100, true, false, true), SessionTarget::InSessionGroupHelper(200));
 
-        // Never target group <= 1 through a group helper.
         assert_eq!(choose_session_target(&group_one, 100, true, false, true), SessionTarget::Unbound);
     }
 
@@ -865,7 +831,6 @@ mod tests {
             SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
         ];
         let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
-        // SAFETY: installs a read-only seccomp BPF filter for this isolated child process only.
         let rc_nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
         let rc_seccomp = if rc_nnp == 0 {
             unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const SockFprog) }

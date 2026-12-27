@@ -112,7 +112,6 @@ fn initialize(version: &str, capabilities: Value) -> Value {
 fn sleeper(log: Arc<Mutex<Vec<(String, Instant, Instant)>>>) -> Caller {
     Arc::new(move |params: &Value, _: Target| {
         let start = Instant::now();
-        // Outside `arguments`, which are checked against the tool's schema.
         let ms = params["ms"].as_u64().unwrap_or(0);
         while start.elapsed() < Duration::from_millis(ms) && !crate::process::cancelled() {
             std::thread::sleep(Duration::from_millis(5));
@@ -238,8 +237,6 @@ fn calls_on_one_checkout_take_turns_and_others_run_alongside() {
 
 #[test]
 fn a_cancelled_call_stops_its_command_and_gets_no_response() {
-    // The caller runs a command that would sleep for a minute, through the same deadline
-    // machinery the lifecycle uses.
     let caller: Caller = Arc::new(|_: &Value, _: Target| {
         let start = Instant::now();
         let ran = crate::process::output(std::process::Command::new("sleep").arg("60"));
@@ -345,7 +342,6 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
             "method": "notifications/cancelled",
             "params": { "requestId": id, "reason": "client cancelled" }
         }).to_string());
-        // Drain the single worker's Done event before starting the next.
         match received.recv_timeout(Duration::from_secs(5)).expect("worker finished") {
             Event::Done(p) => server.done(p),
             other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
@@ -381,14 +377,10 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
 #[test]
 fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
     use std::os::unix::process::ExitStatusExt;
-    // The cancelled command is a Perl one-liner: without Perl it would only never start.
     let perl = std::process::Command::new("perl").args(["-e", "exit 0"]).stdin(std::process::Stdio::null()).status();
     assert!(perl.as_ref().is_ok_and(std::process::ExitStatus::success), "this fixture needs perl on PATH: {perl:?}");
     let dir = tempfile::tempdir().unwrap();
     let name = "mcp::server::tests::cancelled_call_later_shutdown_child";
-    // Output goes to regular files and the wait is bounded here, independently of the
-    // child's own watchdog: a stalled call or a descendant holding inherited output cannot
-    // hold this test. The budget covers that watchdog plus the deferred shutdown after it.
     let logs = tempfile::tempdir().unwrap();
     let (out_log, err_log) = (logs.path().join("stdout"), logs.path().join("stderr"));
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -417,8 +409,6 @@ fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
         std::fs::read_to_string(&err_log).unwrap_or_default()
     );
     let status = status.unwrap_or_else(|| panic!("the fixture child did not end within its budget\n{shown}"));
-    // The child ends through the deferred shutdown its second SIGTERM completes, which
-    // terminates it with that signal.
     assert_eq!(
         (status.code(), status.signal()),
         (None, Some(libc::SIGTERM)),
@@ -446,14 +436,9 @@ fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {
 fn cancelled_call_later_shutdown_child() {
     let Some(dir) = std::env::var_os("STACK_TEST_S2_DIR").map(PathBuf::from) else { return };
     let warnings_file = dir.join("warnings.log");
-    // One watchdog bounds every gate below, the worker's included, so a slow start cannot
-    // spend the time a later gate needs.
     let watchdog = Instant::now() + Duration::from_secs(60);
     let left = move || watchdog.saturating_duration_since(Instant::now());
     let launched = dir.join("launched");
-    // The cancelled command runs only while `hold` exists, and writes `ended` whenever it
-    // ends by itself. Removing `hold` (here on any failure, and by the parent test when it
-    // removes this directory) ends the command, so no failure leaves it running.
     let (hold, ended) = (dir.join("hold"), dir.join("ended"));
     std::fs::write(&hold, "").unwrap();
     struct Release(PathBuf);
@@ -470,14 +455,6 @@ fn cancelled_call_later_shutdown_child() {
 
     let command_args = [launched.clone(), hold.clone(), ended.clone()];
     let caller: Caller = Arc::new(move |_params: &Value, _: Target| {
-        // Run a real command under this call's cancellation scope, so it retires and is
-        // forgotten via `forget_settled` before any signal arrives. The process that names
-        // itself leader is the one that then waits, which is when the test cancels it,
-        // and it starts no other: the warning names the leader alone. Both of its
-        // consuming waits fail, so its actual retirement cannot confirm cleanup. Its own
-        // lifetime (the 120-second failsafe of its loop) and timeout far outlast the
-        // retirement gate below, and however it ends by itself it says so: only
-        // cancellation can end it in time and silently.
         let mut cmd = std::process::Command::new("perl");
         cmd.args([
             "-e",
@@ -493,7 +470,6 @@ fn cancelled_call_later_shutdown_child() {
         .args(&command_args);
         crate::process::TEST_REAP_ERRORS.lock().unwrap().extend([libc::EINVAL, libc::EINVAL]);
         let captured = crate::process::capture_redacted(&mut cmd, Duration::from_secs(120), 1024, None);
-        // No injected error may reach the later, unrelated commands.
         let unused = crate::process::TEST_REAP_ERRORS.lock().unwrap().drain(..).count();
         let result = match captured {
             Ok(out) => {
@@ -516,8 +492,6 @@ fn cancelled_call_later_shutdown_child() {
         if let Some(tx) = retired_tx.lock().unwrap().take() {
             let _ = tx.send((unused, warns, envelope.clone()));
         }
-        // Wait until an unrelated later provider-overlap SIGTERM has claimed deferred shutdown
-        // BEFORE returning the unconfirmed result to `Server::start`.
         shutdown_claimed_rx
             .lock()
             .unwrap()
@@ -564,22 +538,16 @@ fn cancelled_call_later_shutdown_child() {
         "method": "notifications/cancelled",
         "params": { "requestId": 1, "reason": "client cancelled" }
     }).to_string());
-    // Cancellation must end the command well before its own 120-second lifetime.
     let Ok((unused, warns, envelope)) = retired_rx.recv_timeout(left().min(Duration::from_secs(10))) else {
-        // Let the command end and its call reap it before failing.
         drop(release);
         let reaped = retired_rx.recv_timeout(Duration::from_secs(10)).is_ok();
         panic!("cancellation did not retire the command within 10 s (released since; its call returned: {reaped})");
     };
-    // It was cancellation that ended it: the command never ended by itself, and its call
-    // reports a command cut short, which its 120-second timeout cannot have done yet.
     assert!(!ended.exists() && hold.exists(), "the command ended by itself, not by cancellation: {envelope}");
     assert_eq!(envelope["data"]["timed_out"], true, "the command's call must report it cut short: {envelope}");
     assert_eq!(unused, 0, "the cancelled command must consume both injected reap errors: {envelope}");
     assert!(warns, "the cancelled command's retirement must leave cleanup unconfirmed: {envelope}");
 
-    // Now start an unrelated overlapping user command (ignoring SIGTERM so deferred shutdown
-    // stays active long enough for worker #1 to finish) and provider command, then send SIGTERM.
     let other_ready = dir.join("other_ready");
     let prov_ready = dir.join("prov_ready");
     let other_arg = other_ready.clone();
@@ -606,23 +574,17 @@ fn cancelled_call_later_shutdown_child() {
     }
     assert!(other_ready.exists() && prov_ready.exists(), "overlap commands did not start");
 
-    // Send SIGTERM to trigger deferred shutdown on the later overlapping commands.
-    // SAFETY: sending SIGTERM to self in an isolated test child.
     unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
     while !crate::process::deferred_shutdown_claimed_for_test() && !left().is_zero() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(crate::process::deferred_shutdown_claimed_for_test(), "deferred shutdown was not claimed");
 
-    // Release worker #1 so `Server::start` evaluates its cancelled-warning branch now that an
-    // unrelated deferred shutdown is active.
     shutdown_claimed_tx.send(()).unwrap();
     match received.recv_timeout(left()).expect("worker #1 finished") {
         Event::Done(p) => server.done(p),
         other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
     }
-    // Send a second SIGTERM so the ignoring user command ends promptly without waiting 10s.
-    // SAFETY: sending SIGTERM to self in an isolated test child.
     unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
     crate::process::wait_for_deferred_shutdown();
 }
@@ -719,7 +681,6 @@ fn a_queued_call_stays_with_the_checkout_it_waited_for_when_an_alias_moves() {
     session.send(tool_call(1, "stack_status", json!({"dir": first})));
     gate.running(1);
     session.send(tool_call(2, "stack_inspect", json!({"dir": alias})));
-    // Ping bypasses the waiting queue and confirms the loop accepted the inspect.
     session.send(json!({"jsonrpc":"2.0", "id":3, "method":"ping"}));
     let ping = session.recv();
     std::fs::remove_file(&alias).unwrap();
@@ -808,17 +769,14 @@ fn calls_past_the_worker_bound_wait_without_a_thread_and_past_the_waiting_bound_
     for id in 1..=total {
         server.line(&anywhere(id));
     }
-    // Only the bound got a thread; the rest wait as data, and the one past both is refused.
     gate.running(MAX_RUNNING);
     assert_eq!((server.workers.len(), server.running, server.waiting.len()), (MAX_RUNNING, MAX_RUNNING, MAX_WAITING));
     let refused = output.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!((refused["id"].as_u64(), refused["error"]["code"].as_i64()), (Some(total), Some(BUSY)), "{refused}");
     assert_eq!(refused["error"]["data"]["retryable"], true, "{refused}");
-    // A waiting call cancelled never runs and is not answered.
     let cancelled = (MAX_RUNNING + 1) as u64;
     server.line(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": cancelled } }).to_string());
     assert_eq!(server.waiting.len(), MAX_WAITING - 1);
-    // Input ends; every accepted call still runs, never more at once than the bound.
     gate.open();
     server.finish(&received);
     let answered: Vec<Value> = output.try_iter().collect();
@@ -863,14 +821,11 @@ fn after_a_signal_a_call_ending_admits_no_waiting_call() {
         server.line(&anywhere(id));
     }
     gate.running(MAX_RUNNING);
-    // The signal comes while the loop waits; the calls running then end, each freeing a
-    // worker a waiting call would have taken.
     signal.store(true, std::sync::atomic::Ordering::SeqCst);
     gate.open();
     ended(&mut server, &received, MAX_RUNNING);
     assert_eq!(gate.counts().1, MAX_RUNNING, "a waiting call started after the signal");
     assert!(server.waiting.is_empty() && server.running == 0);
-    // Nor does anything else start one: roots arriving, input ending.
     server.line(&anywhere(total + 1));
     server.roots_failed("test");
     server.finish(&received);
@@ -883,7 +838,6 @@ fn after_a_signal_a_call_ending_admits_no_waiting_call() {
 fn a_batch_whose_held_calls_a_signal_drops_still_gets_its_other_responses() {
     let gate = Arc::new(Gate::default());
     let (mut server, received, output, signal) = signalled_server(gate.caller());
-    // The revision with batches, and a client with roots it has not given yet.
     server.line(&initialize(BATCH_VERSION, json!({ "roots": {} })).to_string());
     server.line(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
     let (init, ask) = (output.recv().unwrap(), output.recv().unwrap());
@@ -892,7 +846,6 @@ fn a_batch_whose_held_calls_a_signal_drops_still_gets_its_other_responses() {
         server.line(&anywhere(id));
     }
     gate.running(MAX_RUNNING);
-    // One batch with a call waiting for a worker, one with a call held for the roots.
     server.line(&json!([{ "jsonrpc": "2.0", "id": "a1", "method": "ping" }, tool_call(100, "stack_ps", json!({}))]).to_string());
     server.line(&json!([{ "jsonrpc": "2.0", "id": "b1", "method": "ping" }, tool_call(200, "stack_status", json!({}))]).to_string());
     assert_eq!((server.waiting.len(), server.deferred.len()), (1, 1));
@@ -934,17 +887,14 @@ fn a_signal_after_a_call_got_its_worker_and_before_its_tool_runs_drops_it_and_ho
         } else {
             server.line(&call.to_string());
         }
-        // `admit`'s scan saw no signal: the call got a worker.
         assert_eq!((server.running, server.workers.len()), (1, 1), "batched {batched}");
         ended(&mut server, &received, 1);
         assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(gate.counts().1, 0, "batched {batched}: the tool was called after the signal");
         assert!(server.inflight.lock().unwrap().is_empty());
-        // The batch is owed nothing more for the dropped call: its sibling goes out.
         if batched {
             assert_eq!(output.recv_timeout(Duration::from_secs(5)).unwrap(), json!([{ "jsonrpc": "2.0", "id": "p1", "result": {} }]));
         }
-        // Nothing starts after the signal, and input ending finishes at once.
         server.line(&anywhere(2));
         server.finish(&received);
         assert_eq!(gate.counts().1, 0, "batched {batched}");
@@ -982,13 +932,10 @@ fn a_reader_holds_at_most_the_pending_bound_and_a_call_ending_still_reaches_the_
         _ => panic!("a line was expected"),
     };
     let mut seen: Vec<usize> = (0..MAX_PENDING_FRAMES).map(|_| line(received.recv_timeout(Duration::from_secs(5)).unwrap())).collect();
-    // Saturated: nothing more is read until a line is handled.
     std::thread::sleep(Duration::from_millis(100));
     assert!(received.try_recv().is_err(), "the reader went past the bound");
-    // A call ending is never held behind the input.
     events.send(Event::Done(None)).unwrap();
     assert!(matches!(received.recv_timeout(Duration::from_secs(5)), Ok(Event::Done(None))));
-    // Each line handled makes room for one more: every line, in order, then the end.
     loop {
         credit.give();
         match received.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -1009,16 +956,13 @@ fn a_line_past_the_frame_bound_is_refused_and_nothing_else_changes() {
         assert_eq!((message["id"].clone(), message["error"]["code"].clone()), (Value::Null, json!(-32600)), "{message}");
         assert_eq!(message["error"]["data"]["limit"], MAX_FRAME);
     };
-    // Not JSON, and JSON naming an id: neither is read, so neither is answered as a request.
     session.input.as_ref().unwrap().send("x".repeat(MAX_FRAME + 1)).unwrap();
     refused(session.recv());
     session.send(json!({ "jsonrpc": "2.0", "id": 7, "method": "ping", "params": { "pad": "y".repeat(MAX_FRAME) } }));
     refused(session.recv());
-    // A line of exactly the bound is read.
     let base = json!({ "jsonrpc": "2.0", "id": 8, "method": "ping", "params": { "pad": "" } }).to_string().len();
     session.send(json!({ "jsonrpc": "2.0", "id": 8, "method": "ping", "params": { "pad": "z".repeat(MAX_FRAME - base) } }));
     assert_eq!(session.recv(), json!({ "jsonrpc": "2.0", "id": 8, "result": {} }));
-    // The revision negotiated before still holds: batches are still answered.
     session.send(json!([{ "jsonrpc": "2.0", "id": 9, "method": "ping" }]));
     assert_eq!(session.recv(), json!([{ "jsonrpc": "2.0", "id": 9, "result": {} }]));
     session.close();
@@ -1026,8 +970,6 @@ fn a_line_past_the_frame_bound_is_refused_and_nothing_else_changes() {
 
 #[test]
 fn input_that_ends_at_once_or_mid_line_still_has_every_accepted_call_answered() {
-    // More calls than run at once plus the reader's bound, all in input that has ended
-    // before the first runs; the last line has no newline.
     let gate = Arc::new(Gate::default());
     let total = (MAX_RUNNING + 2 * MAX_PENDING_FRAMES) as u64;
     let mut input: String = (1..=total).map(|id| format!("{}\n", anywhere(id))).collect();
@@ -1044,7 +986,6 @@ fn input_that_ends_at_once_or_mid_line_still_has_every_accepted_call_answered() 
     let expected: BTreeSet<String> = (1..=total).map(|id| id.to_string()).chain(["\"last\"".to_string()]).collect();
     assert_eq!(answered, expected);
     assert_eq!(gate.counts(), (MAX_RUNNING, total as usize));
-    // A line past the bound that input ends in is refused as well.
     let (messages, output) = mpsc::channel();
     serve_signalled(std::io::Cursor::new("y".repeat(MAX_FRAME + 1).into_bytes()), Sink { buffer: Vec::new(), messages }, Arc::new(call), Profile::Full, Policy::default(), Arc::new(|| false)).unwrap();
     assert_eq!(output.try_iter().map(|m| m["error"]["code"].clone()).collect::<Vec<_>>(), [json!(-32600)]);
@@ -1097,21 +1038,17 @@ fn a_batch_across_checkouts_with_a_cancelled_waiting_call_is_answered_once_in_or
     let mut server = Server::new(out, caller, events, Profile::Full, Policy::default());
     server.line(&initialize(BATCH_VERSION, json!({})).to_string());
     assert_eq!(output.recv().unwrap()["id"], 0);
-    // A call on a checkout, tagged beside its arguments (outside the tool's schema) so the
-    // caller records the order calls reach their tools.
     let call = |id: u64, dir: &PathBuf| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "stack_status", "arguments": { "dir": dir }, "n": id } });
     server.line(&call(1, &a).to_string());
     server.line(&call(2, &b).to_string());
     server.line(&json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "stack_ps", "arguments": {}, "n": 6 } }).to_string());
     server.line(&json!([call(3, &a), { "jsonrpc": "2.0", "id": "p", "method": "ping" }, call(4, &b), call(5, &a)]).to_string());
     gate.running(3);
-    // Work-conserving: a worker is free, and every waiting call waits for its own checkout.
     assert_eq!((server.running, server.waiting.len()), (3, 3));
     assert!(server.running < MAX_RUNNING && server.waiting.iter().all(|w| w.project().is_some_and(|p| server.busy.contains_key(p))));
     server.line(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 4 } }).to_string());
     assert_eq!(server.waiting.iter().map(|w| w.message["id"].as_u64().unwrap()).collect::<Vec<_>>(), [3, 5]);
     assert!(output.try_recv().is_err(), "nothing answered while every call is held");
-    // Input ends.
     gate.open();
     server.finish(&received);
     let messages: Vec<Value> = output.try_iter().collect();
@@ -1134,7 +1071,6 @@ fn a_busy_checkout_holds_only_its_own_calls_and_keeps_their_order() {
     let (a, b) = (checkout(), checkout());
     let log: Arc<Mutex<Vec<(String, Instant, Instant)>>> = Arc::default();
     let session = Session::start(sleeper(Arc::clone(&log)));
-    // Many calls on `a` wait for one another without taking a worker each, so `b` still runs.
     for id in 1..=(MAX_RUNNING as u64 + 2) {
         session.send(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "stack_status", "arguments": { "dir": a.path() }, "ms": 20 } }));
     }
@@ -1166,7 +1102,6 @@ fn progress_reports_each_step_before_the_response() {
     let counts: Vec<u64> = progress.iter().map(|m| m["params"]["progress"].as_u64().unwrap()).collect();
     assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
     assert_eq!(seen.last().unwrap()["result"]["done"], true);
-    // Without a token, nothing but the response.
     session.send(tool_call(8, "stack_up", json!({ "dir": "/" })));
     assert_eq!(session.until(json!(8)).len(), 1);
     session.close();
@@ -1179,7 +1114,6 @@ fn a_call_without_dir_uses_the_clients_only_root() {
     let session = Session::start(Arc::new(call));
     session.send(initialize("2025-06-18", json!({ "roots": { "listChanged": true } })));
     session.recv();
-    // Held until the roots are known.
     session.send(tool_call(1, "stack_status", json!({})));
     session.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     let ask = session.recv();
@@ -1189,7 +1123,6 @@ fn a_call_without_dir_uses_the_clients_only_root() {
     let reply = session.recv();
     assert_eq!(reply["id"], 1);
     assert_eq!(reply["result"]["structuredContent"]["project"], json!(root), "{reply}");
-    // Two roots: no guess.
     session.send(json!({ "jsonrpc": "2.0", "method": "notifications/roots/list_changed" }));
     let ask = session.recv();
     assert_eq!(ask["method"], "roots/list");
@@ -1249,7 +1182,6 @@ fn the_core_profile_lists_and_answers_only_its_tools() {
     let error = session.recv()["result"]["structuredContent"]["error"].clone();
     assert_eq!(error["code"], "unknown_tool", "{error}");
     assert!(error["hint"].as_str().unwrap().contains("--profile full"), "{error}");
-    // A core tool still refuses a relative `dir`.
     session.send(tool_call(3, "stack_status", json!({ "dir": "relative" })));
     assert_eq!(session.recv()["result"]["structuredContent"]["error"]["code"], "usage");
     session.close();

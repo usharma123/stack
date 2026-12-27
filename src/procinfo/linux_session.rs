@@ -51,8 +51,6 @@ impl View {
 
     pub(super) fn verified_pids(&mut self, mut expired: impl FnMut() -> bool) -> Result<(Vec<u32>, Option<String>), String> {
         self.verify_namespace()?;
-        // Preserve visible members on a restricted mount or partial directory read. Only
-        // an enumeration with no observation gaps can confirm that a session is empty.
         let mut incomplete = self.verify_mount().err();
         let mut pids = Vec::new();
         for entry in &mut self.0 {
@@ -97,14 +95,12 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
-    // An actual session leader for getsid and signal-zero checks. It exits on stdin EOF.
     struct Leader(Child);
 
     impl Leader {
         fn start() -> Self {
             let mut command = Command::new("cat");
             command.stdin(Stdio::piped()).stdout(Stdio::null());
-            // SAFETY: setsid is async-signal-safe.
             unsafe {
                 command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
             }

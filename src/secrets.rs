@@ -71,12 +71,10 @@ pub fn protected(key: &str, stack: &Composed) -> Option<String> {
 }
 
 fn is_service_var(key: &str, name: &str, preset: Option<&str>) -> bool {
-    // Keep the service's own aliases reserved even when its preset exports different names.
     let folded = name.to_uppercase().replace('-', "_");
     if matches!(key.strip_prefix(&folded), Some("_HOST" | "_PORT" | "_URL")) {
         return true;
     }
-    // Compile runs before port assignment. Only the values depend on the ports.
     preset.and_then(Preset::find).is_some_and(|p| {
         p.exports(0, &Secondary::new()).into_iter().any(|(var, _)| var == key)
     })
@@ -339,8 +337,6 @@ fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requ
     for var in request.removed {
         command.env_remove(var);
     }
-    // The provider resolves a grant for the command. It does not need
-    // the command's database credentials (including copies inside URLs).
     for (key, value) in request.env {
         if crate::security::auth::contains_password(value) {
             command.env_remove(key);
@@ -351,9 +347,6 @@ fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requ
     command
         .env("FNOX_NON_INTERACTIVE", "1")
         .env("NO_COLOR", "1")
-        // fnox's resolution daemon detaches into a session of its own, so the process-group
-        // kill at the deadline would not reach it, and it keeps resolved values cached in
-        // memory for hours. Stack resolves in the foreground only.
         .args(["--non-interactive", "--no-daemon"])
         .args(args)
         .current_dir(request.root);
@@ -367,7 +360,6 @@ fn run_within(request: &Request<'_>, exe: &Path, args: &[&str], step: &str, requ
 fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) -> Result<serde_json::Map<String, Value>> {
     let detail = |kind: &str| json!({ "step": step, "kind": kind, "exit_code": out.exit_code, "timed_out": out.timed_out });
     if out.timed_out {
-        // The call's remaining budget after capture says nothing about how long fnox had.
         let limit = if process::expired() { "before the deadline".into() } else { format!("within {}s", timeout.as_secs_f64()) };
         let outcome = match out.cleanup {
             process::Cleanup::Confirmed => "was killed",
@@ -384,7 +376,6 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
         unavailable(format!("fnox env ({step}) did not answer with its JSON protocol (exit {})", exit_text(out.exit_code)), detail("protocol"))
             .hint("run `fnox env --json --describe` in the project yourself to see fnox's own message")
     };
-    // serde's messages can quote the input, so none is kept.
     let Ok(Value::Object(object)) = serde_json::from_str::<Value>(out.stdout.trim()) else {
         return Err(violation());
     };
@@ -519,8 +510,6 @@ fn doctor_native(
     let Some(found) = in_entry(&installed.bin) else {
         return report(false, format!("fnox {version} in Stack's store has no fnox executable in its bin directories"), Some("check the fnox pin's `bin` in stack.toml"));
     };
-    // What runs is the verified file itself: an absolute path, inside the entry once links are
-    // resolved, so neither the child's working directory nor a link can make it another.
     let Some(exe) = contained_exe(&installed.dir, &found) else {
         return report(false, format!("fnox {version}: {} is not a file inside its verified store entry {}; it was not run", found.display(), installed.dir.display()), Some("check the fnox pin's `bin` in stack.toml"));
     };
@@ -738,8 +727,6 @@ fn finish(grant: &Grant, values: Vec<(String, String)>, fnox: FnoxAnswer) -> Res
             .details(refused));
     }
     let mut redactor = Redactor::granted(&values);
-    // A value that a marker (with its key or without), the truncation notice or lossy decoding
-    // could spell out cannot be kept out of captured output, so it is not granted there.
     let conflicts = redactor.conflicts();
     if grant.captured && !conflicts.is_empty() {
         let refused: Vec<Value> = conflicts.iter().map(|k| json!({ "key": k, "reason": CONFLICT })).collect();
@@ -747,8 +734,6 @@ fn finish(grant: &Grant, values: Vec<(String, String)>, fnox: FnoxAnswer) -> Res
             .hint("change the value. For CLI tasks and commands only, running without --json leaves output uncaptured")
             .details(refused));
     }
-    // Dependencies fnox resolved along the way are never given to the command; they are
-    // replaced too where that is safe (one that conflicts is left out, like a short one).
     for (key, value) in fnox.set.iter().filter(|(k, v)| !grant.keys.contains(k) && v.len() >= MIN_CAPTURED_LEN) {
         let mut with = redactor.clone();
         with.add(key, value.as_bytes());
@@ -840,7 +825,6 @@ mod tests {
         validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap();
         s.tools.insert("fnox".into(), Entry { value: ToolSpec::new("system"), origin: "project".into() });
         assert_eq!(validate(&["DEPLOY_KEY".into()], &s, Origin::Command).unwrap_err().code, "invalid_secret");
-        // No grant, no requirement.
         validate(&[], &s, Origin::Command).unwrap();
         s.tasks.insert("t".into(), Entry { value: Task { run: "x".into(), description: None, services: None, inputs: Vec::new(), secrets: vec!["K".into()] }, origin: "bundle:b".into() });
         let e = validate_declarations(&s, Security::default()).unwrap_err();
@@ -884,17 +868,14 @@ mod tests {
         let local = native_check(Some(crate::runtime::lock::Pin { kind: Some(crate::runtime::lock::Kind::System), requested: String::new(), resolved: String::new(), ..fnox_pin(&[]) }), &host);
         assert!(local.ok && local.detail.contains("names no release Stack installs"), "{}", local.detail);
 
-        // The C library cannot be told, so no build can be named.
         let undetermined = Host { libc: Some(Libc::Undetected), ..host.clone() };
         let r = native_check(Some(fnox_pin(&["linux-x64"])), &undetermined);
         assert!(!r.ok && r.detail.starts_with("fnox 1.39.0: Stack cannot tell whether this linux-x64 machine uses glibc or musl"), "{}", r.detail);
 
-        // Resolved for this machine, and the upstream has no build for it.
         let r = native_check(Some(fnox_pin(&["linux-x64"])), &host);
         assert!(!r.ok && r.detail == "fnox 1.39.0 (pinned by stack.lock) has no build for this machine (linux-x64)", "{}", r.detail);
         assert_eq!(r.hint, Some("pin a fnox release that builds for this machine"));
 
-        // Not resolved for this machine at all: the lock is out of date for it.
         let r = native_check(Some(fnox_pin(&["macos-arm64"])), &host);
         assert!(!r.ok && r.detail == "stack.lock was not resolved for this machine (linux-x64), so it names no fnox 1.39.0 build here", "{}", r.detail);
         assert_eq!(r.hint, Some("run `stack compile` and commit stack.lock"));
@@ -1027,7 +1008,6 @@ mod tests {
                 {"key":"MINIMAL","kind":"secret","injectable":{"exec":true,"shell":true}}],
                "dynamic_leases":["DYNAMIC"]}"#,
         );
-        // Optional fields fnox omits when unset are not required.
         check_described(&described, &["OK".into(), "MINIMAL".into()]).unwrap();
         for (key, code) in [("NOPE", "secret_missing"), ("FILE", "secret_unsupported"), ("HIDDEN", "secret_unsupported"), ("LEASED", "secret_unsupported"), ("BY_LEASE", "secret_unsupported")] {
             let e = check_described(&described, &[key.into()]).unwrap_err();
@@ -1082,7 +1062,6 @@ mod tests {
             }
             assert!(!serde_json::to_string(&e).unwrap().contains("seven77"));
         }
-        // Terminal mode has no minimum.
         let r = interpret(object(r#"{"schema":1,"set":{"DEPLOY_KEY":"seven77"}}"#), &grant(&["DEPLOY_KEY"], false), &none).unwrap();
         assert_eq!(r.set[0].1, "seven77");
     }
@@ -1091,23 +1070,18 @@ mod tests {
     fn values_a_marker_could_spell_out_are_refused_when_captured() {
         let none = |_: &str| false;
         let answer = |set: &str| object(&format!(r#"{{"schema":1,"set":{set}}}"#));
-        // The marker word: no marker could be written without it.
         let e = interpret(answer(r#"{"DEPLOY_KEY":"redacted","SENTRY_DSN":"sentry-value-1"}"#), &grant(&["DEPLOY_KEY", "SENTRY_DSN"], true), &none).unwrap_err();
         assert_eq!(e.code, "secret_unsupported");
         assert_eq!(e.details, vec![json!({ "key": "DEPLOY_KEY", "reason": CONFLICT })]);
         assert!(!serde_json::to_string(&e).unwrap().contains("sentry-value"));
-        // On the terminal nothing is captured, so nothing is refused.
         let r = interpret(answer(r#"{"DEPLOY_KEY":"redacted"}"#), &grant(&["DEPLOY_KEY"], false), &none).unwrap();
         assert_eq!(r.set[0].1, "redacted");
 
-        // A value equal to its key, or to another granted key: that key is not shown.
         let r = interpret(answer(r#"{"DEPLOY_KEY":"DEPLOY_KEY"}"#), &grant(&["DEPLOY_KEY"], true), &none).unwrap();
         assert_eq!(r.redactor.redact("DEPLOY_KEY=DEPLOY_KEY"), "[redacted]=[redacted]");
         let r = interpret(answer(r#"{"DEPLOY_KEY":"deploy-value-123","SENTRY_DSN":"DEPLOY_KEY"}"#), &grant(&["DEPLOY_KEY", "SENTRY_DSN"], true), &none).unwrap();
         assert_eq!(r.redactor.redact("deploy-value-123 DEPLOY_KEY"), "[redacted] [redacted:SENTRY_DSN]");
 
-        // Dependencies: a name containing a granted value is not shown, nor one that is not a
-        // variable name; one whose value a marker could spell out is left out, as a short one is.
         let set = r#"{"DEPLOY_KEY":"LEAKVALUE9","DEP_LEAKVALUE9":"dependency-value-1","odd dep":"dependency-value-2","DEP3":"[redacted","DEP4":"redacted"}"#;
         let r = interpret(answer(set), &grant(&["DEPLOY_KEY"], true), &none).unwrap();
         assert!(r.redactor.conflicts().is_empty());
@@ -1130,7 +1104,6 @@ mod tests {
         assert_eq!(r.redactor.redact("x fake-stripe-key-0001 fake-other-value-02"), "x [redacted:DEPLOY_KEY] fake-other-value-02");
         assert!(!format!("{r:?}").contains("fake-stripe"));
 
-        // Without fnox, a key the store lacks is missing and the hint names the store commands.
         let e = resolve(Some(&s), &grant(&["DEPLOY_KEY", "ABSENT"], true), || Ok(None), none).unwrap_err();
         assert_eq!((e.code, e.details.len()), ("secret_missing", 1));
         assert_eq!(e.details[0]["key"], "ABSENT");
@@ -1138,7 +1111,6 @@ mod tests {
         assert_eq!(resolve(None, &grant(&["ABSENT"], true), || Ok(None), none).unwrap_err().code, "secret_missing");
         assert!(!serde_json::to_string(&e).unwrap().contains("fake-"));
 
-        // A store-held key stack controls in this command is refused, naming only the key.
         let e = resolve(Some(&s), &grant(&["DEPLOY_KEY"], true), never, |k: &str| k == "DEPLOY_KEY").unwrap_err();
         assert_eq!(e.code, "invalid_secret");
         assert!(!serde_json::to_string(&e).unwrap().contains("fake-"));
@@ -1201,8 +1173,6 @@ mod tests {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::time::Instant;
 
-        // Only the descendant opens the read end. A nonblocking open for writing succeeds
-        // exactly while it has a reader, independent of PID reuse or when init reaps it.
         fn writer(gate: &Path) -> Option<File> {
             match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(gate) {
                 Ok(file) => Some(file),
@@ -1220,9 +1190,6 @@ mod tests {
         let env = IndexMap::new();
         let request = Request { root: dir.path(), cache: dir.path(), pin: ToolSpec::new("1.39.0"), env: &env, removed: &[], clean_env: false, exe: exe.clone() };
 
-        // Let capture start its clock only once the child is waiting. Hold the writer
-        // through the exit check. Even if capture stops honoring its timeout, the test's
-        // own timeout drops the writer and lets the child exit before joining the worker.
         let timeout = Duration::from_millis(1500);
         let limit = Duration::from_secs(5);
         let (_writer, e) = std::thread::scope(|scope| {

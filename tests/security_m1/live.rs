@@ -57,8 +57,6 @@ fn packaged() -> Option<PathBuf> {
 
 struct Live {
     f: Fixture,
-    // Occupied for the entire UDS lifecycle. Never accept a connection on
-    // either. The reservation is just a number on this transport.
     occupied: Vec<TcpListener>,
 }
 
@@ -189,16 +187,11 @@ fn check(data: &Value, name: &str) -> Value {
     data["checks"].as_array().unwrap().iter().find(|s| s["service"] == name).unwrap().clone()
 }
 
-// A terminal, like a file or pipe, is a possible destination for a
-// transcript. Test both channels without ever including their bytes in a
-// failure message. A raw write directly to /dev/tty is outside Stack.
 fn terminal(live: &Live) {
     use std::io::{self, IsTerminal, Read};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::ptr::null_mut;
 
-    // SAFETY: openpty writes both fresh descriptors on success. No name,
-    // terminal settings or window size are requested. Each owner is unique.
     let (mut master, slave) = unsafe {
         let (mut master, mut slave) = (-1, -1);
         assert_eq!(libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()), 0, "{}", io::Error::last_os_error());
@@ -214,9 +207,6 @@ fn terminal(live: &Live) {
         .status()
         .unwrap();
     assert!(status.success());
-    // The command has exited. Do not block on an unrelated test process
-    // that inherited an open descriptor during a concurrent spawn.
-    // SAFETY: master remains open and fcntl takes only an integer flag.
     assert_eq!(unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
     let mut bytes = Vec::new();
     if let Err(e) = master.read_to_end(&mut bytes) {
@@ -268,7 +258,6 @@ fn clients(live: &Live, check_data: &Value, unix: bool) {
         assert!(text.contains("[redacted:PGPASSWORD]") && text.contains("[redacted:REDISCLI_AUTH]"), "{captured}");
     }
     terminal(live);
-    // Stream files and pipes without introducing a capture size limit.
     for args in [
         &["exec", "--require-all", "--", "sh", "-ec", r#"printf '%070000d%s' 1 "$PGPASSWORD"; echo "$REDIS_URL" >&2"#][..],
         &["exec", "--timeout", "10s", "--", "sh", "-ec", r#"printf '%070000d%s' 1 "$PGPASSWORD"; echo "$REDIS_URL" >&2"#][..],
@@ -450,8 +439,6 @@ fn lifecycle(base: &Path, mode: &str, long: bool) {
         inherited_credentials(&live, base);
     }
     let remaining = if unix { live.sockets(long) } else { Vec::new() };
-    // A down must use the recorded transport, even with no manifest and
-    // even after losing the password the service used.
     let lost = live.credential("postgres");
     fs::remove_file(&lost).unwrap();
     if unix && long {
@@ -568,8 +555,6 @@ cat started
 '''
 "#;
 
-// A real custom service. It deliberately prints its demo connection in both
-// streams and splits a password across the supervisor's record size.
 #[test]
 #[ignore = "subprocess for the packaged test"]
 fn fixture_worker() {
@@ -653,8 +638,6 @@ fn dependency_waves(base: &Path) {
     let wrong = live.json(&["status"], false);
     assert!(check(&wrong["data"], "worker")["reason"].as_str().unwrap().contains("[redacted:REDISCLI_AUTH]"), "{wrong}");
     fs::remove_file(live.f.app.join("break-probe")).unwrap();
-    // Restarting a dependency restarts its consumer with a new grant.
-    // A surviving sibling must keep its original generation.
 
     let old = fs::read_to_string(&redis).unwrap();
     live.ok(&["restart", "redis", "--timeout", "30s"]);
@@ -668,8 +651,6 @@ fn dependency_waves(base: &Path) {
     retained_logs(&live);
     live.check_occupied();
 
-    // One service needs both a stored secret and its managed dependency.
-    // Injecting the grant must preserve the existing connection redactor.
     let manifest = live.f.app.join("stack.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(manifest, text.replace("[services.worker]", "[services.worker]\nsecrets = ['WORKER_KEY']")).unwrap();
@@ -688,8 +669,6 @@ fn dependency_waves(base: &Path) {
 }
 
 fn inherited_credentials(live: &Live, base: &Path) {
-    // Simulate launching a second, legacy checkout from a shell using
-    // this checkout's exported endpoints, plus a user-defined alias.
     let other = Live::new(base, "legacy", false, "");
     let mut up = other.f.command();
     for (name, key) in [("postgres", "PGPASSWORD"), ("redis", "REDISCLI_AUTH")] {
@@ -769,8 +748,6 @@ fn garbage_collection_and_move(base: &Path) {
     live.ok(&["up", "--timeout", "45s"]);
     let second = live.sockets(true);
     let supervisor = live.supervisor();
-    // Reclaim a deleted checkout, including a private /tmp directory
-    // whose password file has been lost.
     fs::remove_file(live.credential("redis")).unwrap();
     let removed = live.f.work.join("removed");
     fs::rename(&live.f.app, &removed).unwrap();

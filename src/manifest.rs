@@ -293,8 +293,6 @@ impl Service {
                 format!("service '{name}' in {origin} must set exactly one of `preset` or `run`"),
             ));
         }
-        // A preset service's version is a version request, literal like any tool's (see
-        // `tool::TEMPLATE`); the preset is a name.
         for (field, value) in [("version", &self.version), ("preset", &self.preset)] {
             if value.as_deref().is_some_and(crate::tool::templated) {
                 return Err(StackError::new(
@@ -377,7 +375,6 @@ pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<Bu
 
 pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
     let path = dir.join(BUNDLE_FILE);
-    // Read only as the regular file the content hash covers, never through a link.
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
         return Err(StackError::new(
             "bundle_invalid",
@@ -407,8 +404,6 @@ fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleMani
         } else {
             return Ok(());
         };
-        // A malformed grant can be a pasted assignment. Identify the field
-        // without repeating a potential secret, even before composition.
         let shown = if field.ends_with(".secrets") { String::new() } else { format!(" '{}'", crate::error::shown_archive_text(name)) };
         Err(StackError::new("bundle_invalid", format!("{source}: {}: name{shown} in {field} {why}", path.display()))
             .hint("rename it in bundle.toml and update references to it")
@@ -518,7 +513,6 @@ fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> s
 fn shown_parser_message(raw: &str) -> String {
     use crate::error::{shown_archive_text, shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
     const SERDE_FORMS: [&str; 5] = ["invalid type: ", "invalid value: ", "invalid length ", "unknown field `", "unknown variant `"];
-    // Stops counting at the first character past the limit.
     let fits = raw.chars().try_fold(0, |n, c| Some(n + c.escape_debug().count()).filter(|n| *n <= MAX_SHOWN_ARCHIVE_TEXT)).is_some();
     let split = raw.rsplit_once(", expected ").filter(|(found, _)| SERDE_FORMS.iter().any(|form| found.starts_with(form)));
     let Some((found, expected)) = split.filter(|_| !fits) else {
@@ -550,7 +544,6 @@ impl ParseFailure {
     /// first. The details repeat the location for programs.
     fn into_error(self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
         let origin = source.map(|s| format!("{s}: ")).unwrap_or_default();
-        // The cache directory need not be UTF-8. Use the same spelling as in the message.
         let mut detail = serde_json::json!({ "file": file.to_string_lossy() });
         if let Some(source) = source {
             detail["source"] = source.into();
@@ -620,7 +613,6 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let before = column - 1;
     let row: Vec<char> = text[start..end].trim_end_matches('\r').chars().collect();
 
-    // A window of the line that contains the column, marked where it was cut.
     let (from, to) = if untrusted {
         shown_window(&row, before.min(row.len()))
     } else {
@@ -633,8 +625,6 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
         if untrusted { chars.iter().copied().map(shown_toml_char).collect() } else { chars.iter().collect() }
     };
     let shown = show(&row[from..to]);
-    // Tabs are kept so the caret lines up however the terminal renders them; an escaped
-    // character takes the width of its escape.
     let pad: String = cut_before
         .chars()
         .chain(show(&row[from..before.min(row.len())]).chars())
@@ -658,7 +648,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BUNDLE_FILE);
         let source = "path:../bundle";
-        // A valid TOML escape becomes a control character only after decoding.
         for (field, manifest) in [
             ("bundle.name", "[bundle]\nname=\"BAD\"\n"),
             ("tools", "[bundle]\nname='b'\n[tools]\n\"BAD\"='system'\n"),
@@ -710,7 +699,6 @@ mod tests {
         };
         let at_limit = "界".repeat(200);
         assert_eq!(parse_name(&at_limit).unwrap().bundle.name, at_limit);
-        // Preserve decomposed accents, joining characters and spaces without normalization.
         let name = " Cafe\u{301} 👩\u{200d}💻 ";
         assert_eq!(parse_name(name).unwrap().bundle.name, name);
         let too_long = format!("{at_limit}x");
@@ -722,8 +710,6 @@ mod tests {
             assert_eq!(err.code, "bundle_invalid", "{bad:?}: {err}");
             assert!(err.message.contains("bundle.name"), "{err}");
         }
-        // Escaping the preview expands each character. Neither text nor structured details
-        // may copy the rest of the name, and the explanation must survive the cut.
         let err = parse_name(&format!("{}after-the-limit", r"\u202e".repeat(4096))).unwrap_err();
         let shown = crate::error::shown_archive_text(&"\u{202e}".repeat(4096));
         assert!(shown.ends_with("...") && err.message.contains(&shown), "{err:?}");
@@ -740,20 +726,17 @@ mod tests {
             let (row, caret) = (lines[lines.len() - 2], lines[lines.len() - 1]);
             (row.to_string(), row[caret.find('^').unwrap()..].to_string())
         };
-        // A raw control character, which TOML refuses where it stands.
         let err = parse_bundle(Some(b"x = \"\x1b[2J\"\n"), dir, "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
         let (row, at) = caret_under(&err);
         assert!(row.ends_with("x = \"\\u{1b}[2J\""), "{row}");
         assert!(at.starts_with("\\u{1b}"), "caret under the escape: {row}");
         assert_eq!(err.details[0]["column"], 6, "the source column is kept");
-        // An error after a character shown escaped: the caret moves by the escape's width.
         let err = parse_bundle(Some("x = \"\u{202e}\" !\n".as_bytes()), dir, "oci:x").unwrap_err();
         let (row, at) = caret_under(&err);
         assert!(row.ends_with("x = \"\\u{202e}\" !"), "{row}");
         assert_eq!(at, "!", "caret under the error: {row}");
         assert_eq!(err.details[0]["column"], 9, "the source column is kept");
-        // A key the schema does not know, echoed by the parser.
         let err = parse_bundle(Some(b"\"\\u001b]52;c;x\\u0007\" = 1\n"), dir, "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
         assert!(err.message.contains("\\u{1b}]52;c;x\\u{7}"), "{}", err.message);
@@ -761,8 +744,6 @@ mod tests {
 
     #[test]
     fn project_syntax_errors_render_as_written() {
-        // The project's own file is the reader's: the parser's message and the excerpt are
-        // shown as written, byte for byte. A missing token is shown where it belongs.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROJECT_FILE);
         for (text, expected) in [
@@ -783,7 +764,6 @@ mod tests {
         let (head, _excerpt) = err.message.split_once('\n').unwrap();
         let shown = head.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, m)| m).unwrap();
         assert!(shown.chars().count() <= crate::error::MAX_SHOWN_ARCHIVE_TEXT, "{shown}");
-        // The key is cut; the fields the bundle may set are still named.
         assert!(shown.starts_with("unknown field `kkk") && shown.contains("kkk..., expected one of `name`, `version`"), "{shown}");
         assert!(err.message.len() < 1024, "the key is not shown in full: {} bytes", err.message.len());
     }
@@ -792,7 +772,6 @@ mod tests {
     fn an_over_long_bundle_value_keeps_what_the_field_expected() {
         let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
         let long = "a".repeat(300);
-        // Every list field of a bundle, given a string.
         for (field, toml) in [
             ("paths.bin", format!("[paths]\nbin = '{long}'\n")),
             ("depends_on", format!("[services.s]\nrun = 'x'\ndepends_on = '{long}'\n")),
@@ -807,21 +786,16 @@ mod tests {
             assert!(f.message.ends_with("aaa..., expected a sequence"), "{field}: {}", f.message);
             assert!(f.message.chars().count() <= cap, "{field}: {}", f.message.chars().count());
         }
-        // A short value is shown whole, as before.
         let f = parse_untrusted::<BundleManifest>("[bundle]\nname = 'b'\n[paths]\nbin = 'bin'\n").unwrap_err();
         assert_eq!(f.message, "invalid type: string \\\"bin\\\", expected a sequence");
-        // A value that itself says `, expected ` and carries control characters: the split is at
-        // serde's own tail, and nothing raw reaches the message.
         let hostile = format!("x, expected a string\\u001b[2J{}", "\\u0007".repeat(200));
         let text = format!("[bundle]\nname = 'b'\n[paths]\nbin = \"{hostile}\"\n");
         let f = parse_untrusted::<BundleManifest>(&text).unwrap_err();
         assert!(f.message.ends_with("..., expected a sequence"), "{}", f.message);
-        // The parser quotes the value as Rust debug text, which is escaped again.
         assert!(f.message.contains("x, expected a string\\\\u{1b}[2J\\\\u{7}"), "{}", f.message);
         assert!(f.message.chars().count() <= cap, "{}", f.message);
         let err = parse_bundle(Some(text.as_bytes()), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
-        // The project's own file is shown as written, unbounded.
         let f = failure(&format!("[services.s]\nrun = 'x'\nwatch = '{long}'\n"));
         assert_eq!(f.message, format!("invalid type: string \"{long}\", expected a sequence"));
     }
@@ -835,11 +809,9 @@ mod tests {
         let row = lines[1].strip_prefix("4 | ").unwrap();
         assert!(row.chars().count() <= EXCERPT_WIDTH + 1, "{} characters: {row}", row.chars().count());
         assert!(row.starts_with("bin = \"\\u{202e}") && row.ends_with("\\u{202e}…"), "{row}");
-        // The caret is under the opening quote, where the error is reported.
         let caret = lines[2].strip_prefix("  | ").unwrap();
         let under = |row: &str, caret: &str| row.chars().skip(caret.chars().position(|c| c == '^').unwrap()).collect::<String>();
         assert!(under(row, caret).starts_with("\"\\u{202e}"), "{row}\n{caret}");
-        // Far into such a row, the window still holds the column and stays bounded.
         let text = format!("x = \"{rlo}\" !\n");
         let at = parse_untrusted::<BundleManifest>(&text).unwrap_err().at.unwrap();
         let lines: Vec<&str> = at.excerpt.lines().collect();
@@ -863,13 +835,10 @@ mod tests {
     #[test]
     fn bundle_parser_messages_of_other_shapes_are_cut_as_before() {
         let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
-        // Not serde's shape: no tail is kept, even if the echoed text looks like one.
         let raw = format!("{}, expected a sequence", "z".repeat(300));
         assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
-        // serde's shape, but short enough to show whole: unchanged.
         let raw = format!("invalid type: string \"{}\", expected a sequence", "b".repeat(100));
         assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
-        // A tail longer than half the limit is itself cut, and the total stays within it.
         let raw = format!("unknown field `{}`, expected one of {}", "k".repeat(300), "`f`, ".repeat(100));
         let shown = shown_parser_message(&raw);
         assert!(shown.chars().count() <= cap && shown.contains("k..., expected one of `f`"), "{shown}");
@@ -907,10 +876,6 @@ mod tests {
 
     #[test]
     fn errors_at_the_start_of_a_short_document_are_located_in_projects_and_bundles() {
-        // The parser's own report, which Stack does not second-guess: v0.1.27 pointed at a bare
-        // `@` (1:1, "invalid key"); toml 1.x reports the missing `=` after it first, and reports
-        // the invalid key only once an `=` follows (`@ = 1`: 1:1, "invalid unquoted key"). After
-        // `[`, the caret is where the table's name belongs.
         for (text, message, column) in [
             ("@", "key with no value, expected `=`", 2),
             ("@\n", "key with no value, expected `=`", 2),
@@ -953,11 +918,6 @@ mod tests {
 
     #[test]
     fn syntax_errors_are_located_across_lines_line_endings_tabs_and_non_ascii_text() {
-        // Each caret is where the reader fixes the file: where the missing token belongs, or
-        // under the duplicate. A CR is never shown, a tab is kept so the caret lines up, and a
-        // column counts characters, not bytes. The caret is padded one space per character,
-        // so under wide characters (`日本`, two cells each) a terminal shows it too far left;
-        // only the column is checked there.
         for (text, message, line, column, excerpt) in [
             ("x = [1, 2\n", "unclosed array, expected `]`", 1, 10, "1 | x = [1, 2\n  |          ^"),
             ("x = 'a'\r\ny =\r\n", "string values must be quoted, expected literal string", 2, 4, "2 | y =\n  |    ^"),
@@ -980,8 +940,6 @@ mod tests {
 
     #[test]
     fn toml_1_1_syntax_reads_in_projects_and_bundles() {
-        // Multi-line inline tables with a trailing comma, and the `\e` and `\xHH` escapes. A
-        // file that uses them cannot be read by Stack 0.1.27 or older.
         let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  strip = 1,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
         let project: ProjectManifest = parse(tables).unwrap();
         let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
@@ -995,9 +953,6 @@ mod tests {
 
     #[test]
     fn a_dotted_key_may_extend_a_table_only_a_deeper_header_implied() {
-        // `[services.api.identity]` implies `services.api`; toml 1.x lets a dotted key under
-        // `[services]` add to it, as toml 0.8 (Stack 0.1.27 and older) did not. Defining a key
-        // twice is still refused.
         let tables = "[services.api.identity]\ncommand = 'id'\n[services]\napi.run = 'serve'\n";
         let project: ProjectManifest = parse(tables).unwrap();
         let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
@@ -1019,8 +974,6 @@ mod tests {
 
     #[test]
     fn datetimes_are_still_refused_where_a_string_version_or_port_is_expected() {
-        // TOML 1.1 makes the seconds optional, so `07:32` is now a time rather than a syntax
-        // error; it is refused as every other datetime was.
         for value in ["07:32", "1979-05-27T07:32", "1979-05-27 07:32:00", "1979-05-27T07:32:00Z"] {
             let f = failure(&format!("[env]\nA = {value}\n"));
             assert_eq!(f.message, "invalid type: map, expected a string", "{value}");
@@ -1035,7 +988,6 @@ mod tests {
 
             let project: ProjectManifest = parse(&format!("[services.s]\nrun = 'x'\nport = {value}\n")).unwrap();
             let e = project.services["s"].validate("s", "stack.toml").unwrap_err();
-            // Shown in TOML's own spelling (a space before the time is written `T`).
             let shown = value.replace(' ', "T");
             assert_eq!(e.message, format!("service 's' in stack.toml has port {shown}; use \"auto\" or 1-65535"));
         }
@@ -1060,7 +1012,6 @@ mod tests {
         let lines: Vec<&str> = at.excerpt.lines().collect();
         assert!(lines[1].starts_with("1 | …x") && lines[1].ends_with("\" ?"), "{}", at.excerpt);
         assert_eq!(lines[1].chars().count(), "1 | …".chars().count() + EXCERPT_WIDTH);
-        // The caret is under the last character shown.
         assert_eq!(lines[2].chars().count(), lines[1].chars().count());
         assert_eq!(at.column, long.chars().count());
     }
@@ -1068,7 +1019,6 @@ mod tests {
     #[test]
     fn a_service_name_is_one_path_component() {
         let service: Service = toml::from_str("run = 'serve'").unwrap();
-        // Dots, dashes, spaces, case and other scripts name services as before.
         for name in ["web", "api.v2", "db.http", "My Service", "w_1-2", "...", ".hidden", "サービス"] {
             assert!(valid_service_name(name), "{name}");
             service.validate(name, "project").unwrap();
@@ -1079,7 +1029,6 @@ mod tests {
                 assert_eq!(service.validate(name, origin).unwrap_err().code, "invalid_service", "{name:?}");
             }
         }
-        // An init-only table names a service too.
         let init: Service = toml::from_str("init = ['true']").unwrap();
         assert_eq!(init.validate("../x", "project").unwrap_err().code, "invalid_service");
     }
@@ -1130,14 +1079,12 @@ mod tests {
             assert!(e.hint.as_deref().unwrap().contains("30m"), "{bad}: {e:?}");
             assert_eq!(e.details[0]["key"], "session.default_ttl");
         }
-        // Not a string, or a key [session] does not have: the schema refuses it, located.
         write("[session]\ndefault_ttl = 30\n");
         assert_eq!(read_project(dir.path()).unwrap_err().code, "manifest_invalid");
         write("[session]\nttl = '30m'\n");
         let e = read_project(dir.path()).unwrap_err();
         assert!(e.code == "manifest_invalid" && e.message.contains("unknown field `ttl`"), "{e}");
 
-        // A bundle cannot set it.
         let f = parse::<BundleManifest>("[bundle]\nname = 'b'\n[session]\ndefault_ttl = '30m'\n").unwrap_err();
         assert!(f.message.contains("unknown field `session`"), "{f:?}");
         let bundle = tempfile::tempdir().unwrap();
@@ -1177,7 +1124,6 @@ mod tests {
         assert_eq!(t["a"].services, None);
         assert_eq!(t["b"].services, Some(vec![]));
         assert_eq!(t["c"].services, Some(vec!["pg".to_string()]));
-        // Omitted stays omitted in `inspect` and `compile` output; `[]` is shown as written.
         assert!(serde_json::to_value(&t["a"]).unwrap().get("services").is_none());
         assert_eq!(serde_json::to_value(&t["b"]).unwrap()["services"], serde_json::json!([]));
         assert_eq!(serde_json::to_value(&t["c"]).unwrap()["services"], serde_json::json!(["pg"]));

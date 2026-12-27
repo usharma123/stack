@@ -14,7 +14,6 @@ struct Row {
 }
 
 const ROWS: &[Row] = &[
-    // Single-line bodies that never name their arguments: appended, each one word.
     Row { case: "e2e scenario 14", body: "printf '[%s]'", args: &["--timeout", "3", "--json", "-q", "x"], stdout: "[--timeout][3][--json][-q][x]", exit: 0 },
     Row { case: "no arguments", body: "printf '[%s]'", args: &[], stdout: "[]", exit: 0 },
     Row {
@@ -39,7 +38,6 @@ const ROWS: &[Row] = &[
         exit: 0,
     },
     Row { case: "backslash and mixed quotes", body: "printf '[%s]'", args: &["a\"b", "c'd", "\\"], stdout: "[a\"b][c'd][\\]", exit: 0 },
-    // Arguments are not positional parameters.
     Row {
         case: "\"$@\" and $1 are empty; arguments follow the last word",
         body: "printf '<%s>' \"$@\"; echo; echo one=$1",
@@ -49,26 +47,22 @@ const ROWS: &[Row] = &[
     },
     Row { case: "\"$@\" without arguments", body: "printf '<%s>' \"$@\"; echo; echo one=$1", args: &[], stdout: "<>\none=\n", exit: 0 },
     Row { case: "$0 is sh, $# is 0", body: "echo zero=$0 n=$#", args: &["a", "b"], stdout: "zero=sh n=0 a b\n", exit: 0 },
-    // Bodies of many lines: one script, arguments extend its last line.
     Row { case: "multi-line", body: "printf 'L1[%s]' first\nprintf 'L2[%s]'\n", args: &[], stdout: "L1[first]L2[]", exit: 0 },
     Row { case: "multi-line with arguments", body: "printf 'L1[%s]' first\nprintf 'L2[%s]'\n", args: &["extra1", "extra 2"], stdout: "L1[first]L2[extra1]L2[extra 2]", exit: 0 },
     Row { case: "multi-line, $# and \"$@\"", body: "echo n=$#\nprintf '<%s>' \"$@\"\n", args: &["a", "b c", ""], stdout: "n=0\n<a><b c><>", exit: 0 },
     Row { case: "multi-line ending in a comment swallows arguments", body: "printf '[%s]'\n# trailing comment\n", args: &["a", "b"], stdout: "[]", exit: 0 },
     Row { case: "single line ending in a comment swallows arguments", body: "printf '[%s]' # comment", args: &["a", "b"], stdout: "[]", exit: 0 },
     Row { case: "a trailing `;` makes the arguments a command", body: "printf '[%s]';", args: &["a"], stdout: "[]", exit: 127 },
-    // Whitespace around the body is trimmed.
     Row { case: "leading and trailing spaces", body: "   printf '[%s]'   ", args: &["a", "b"], stdout: "[a][b]", exit: 0 },
     Row { case: "trailing CRLF", body: "printf '[%s]'\r\n", args: &["a", "b"], stdout: "[a][b]", exit: 0 },
     Row { case: "leading blank line", body: "\nprintf '[%s]'\n", args: &["a"], stdout: "[a]", exit: 0 },
     Row { case: "empty body", body: "", args: &["a"], stdout: "", exit: 127 },
-    // errexit, in one line or many; no pipefail, no nounset.
     Row { case: "multi-line, first command fails", body: "false\necho after-false\n", args: &[], stdout: "", exit: 1 },
     Row { case: "single line, first command fails", body: "false; echo after-false", args: &[], stdout: "", exit: 1 },
     Row { case: "exit status", body: "exit 3", args: &[], stdout: "", exit: 3 },
     Row { case: "multi-line exit status", body: "echo x\nexit 7\n", args: &[], stdout: "x\n", exit: 7 },
     Row { case: "no pipefail", body: "false | true\necho after-pipe\n", args: &[], stdout: "after-pipe\n", exit: 0 },
     Row { case: "no nounset", body: "echo \"u=[$NOPE_UNSET]\"\necho after-unset\n", args: &[], stdout: "u=[]\nafter-unset\n", exit: 0 },
-    // Shebang bodies: a script run with the arguments as its argv, its interpreter's rules.
     Row { case: "shebang argv", body: "#!/bin/sh\necho n=$#\nprintf '<%s>' \"$@\"\necho\n", args: &["a", "b c", ""], stdout: "n=3\n<a><b c><>\n", exit: 0 },
     Row { case: "shebang exit status", body: "#!/bin/sh\nexit 5\n", args: &[], stdout: "", exit: 5 },
     Row { case: "shebang after leading spaces", body: "  #!/bin/sh\necho lead-shebang n=$#\n", args: &["a"], stdout: "lead-shebang n=1\n", exit: 0 },
@@ -114,12 +108,7 @@ struct Difference {
 }
 
 const KNOWN_DIFFERENCES: &[Difference] = &[
-    // The old runner left `{a,b}` unquoted; bash as `sh` (macOS) expanded it into two words.
     Difference { case: "braces in an argument", body: "printf '[%s]'", args: &["{a,b}"], path_only: None, old: ("[a][b]", 0), stack: Ok(("[{a,b}]", 0)) },
-    // The old runner ran a body it judged one simple external command directly, without `sh`, printing
-    // `[direct] $ basename /tmp/example x` on stderr; Stack runs every body without `#!` in
-    // `sh`, so with no `sh` on the task's PATH it is not found. (A body with a pipe failed
-    // under the old runner too.)
     Difference {
         case: "a simple command with no `sh` on PATH",
         body: "basename /tmp/example",
@@ -145,8 +134,6 @@ fn task_bodies_run_as_stack_0_1_ran_them() {
             Some(programs) => {
                 let only = cache.path().join(format!("path-{}", row.case.len()));
                 std::fs::create_dir_all(&only).unwrap();
-                // Each prints its arguments' last components, as `basename` would; named by
-                // its absolute interpreter, so it runs with nothing else on PATH.
                 for program in programs {
                     std::fs::write(only.join(program), "#!/bin/sh\nfor a; do echo \"${a##*/}\"; done\n").unwrap();
                     std::fs::set_permissions(only.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -170,7 +157,6 @@ fn a_shell_body_runs_in_sh_with_errexit_and_the_script_as_one_argument() {
     assert_eq!(task.program, Program::Shell);
     assert_eq!(task.args, ["-o", "errexit", "-c", "printf '[%s]' a 'b c'", "sh"]);
     assert!(task.script.is_none());
-    // As the shell reports its own options: errexit set.
     let cache = tempfile::tempdir().unwrap();
     let (stdout, _, _) = run("echo $-", &[], cache.path(), &[]);
     assert!(stdout.contains('e'), "{stdout}");
@@ -212,13 +198,11 @@ fn a_shebang_script_is_private_and_removed_with_its_plan() {
     assert_eq!((&task.program, task.args.is_empty()), (&Program::Script(script.clone()), true));
     assert_eq!((stdout.trim_end(), exit), (script.to_str().unwrap(), 0));
     assert!(script.starts_with(cache.path().canonicalize().unwrap().join("tasks")), "{}", script.display());
-    // Written trimmed, as the old runner wrote it: the `#!` first, no trailing newline.
     assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho \"$0\"");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     let entry = script.parent().unwrap();
     assert_eq!((mode(&script), mode(entry), mode(&entry.join(LOCK))), (0o700, 0o700, 0o600));
     assert!(recognised(entry.file_name().unwrap()), "{}", entry.display());
-    // Nothing else in the directory: the entry was renamed whole, after its lock was held.
     assert_eq!(names(entry.parent().unwrap()), [entry.file_name().unwrap().to_str().unwrap()]);
     drop(task);
     assert!(!entry.exists());
@@ -251,8 +235,6 @@ fn held_elsewhere(lock: &Path) -> std::process::Child {
     let fd = file.as_raw_fd();
     let mut command = Command::new("/bin/cat");
     command.stdin(Stdio::piped()).stdout(Stdio::null());
-    // SAFETY: only `fcntl` between fork and exec. The child inherits the open file, and with
-    // it the lock; this process then closes its own descriptor.
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -288,15 +270,12 @@ fn an_entry_whose_lock_is_held_survives_a_sweep_and_an_abandoned_one_is_reclaime
     let parent = scripts_dir(cache.path()).unwrap();
     let name = |c: char| format!("{ENTRY_PREFIX}{}", c.to_string().repeat(ENTRY_RANDOM));
     let (held, abandoned) = (entry(&parent, &name('a')), entry(&parent, &name('b')));
-    // Held by another process: the sweep cannot take its lock, whatever that process's PID.
     let holder = held_elsewhere(&held.join(LOCK));
-    // And this process's own live plan, holding its entry's lock on another descriptor.
     let live = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
     let live_entry = live.script.as_ref().unwrap().path().parent().unwrap().to_path_buf();
     assert!(!abandoned.exists(), "the sweep run by that plan reclaims an entry nobody holds");
     let other = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
     assert!(held.join(SCRIPT).exists() && live_entry.join(SCRIPT).exists(), "a held entry is never touched");
-    // Its holder gone, the entry is abandoned: the next plan reclaims it.
     release(holder);
     drop(other);
     let next = command("#!/bin/sh\ntrue\n", &[], cache.path()).unwrap();
@@ -311,21 +290,17 @@ fn a_sweep_leaves_anything_it_does_not_recognise() {
     let cache = tempfile::tempdir().unwrap();
     let parent = scripts_dir(cache.path()).unwrap();
     let random = "x".repeat(ENTRY_RANDOM);
-    // Each has a lock file nobody holds, so only its name or kind keeps it.
     let foreign = [
         "not-ours".to_string(),
         "12345-abcdef".to_string(),
         format!("{ENTRY_PREFIX}short"),
         format!("{ENTRY_PREFIX}{random}x"),
         format!("{ENTRY_PREFIX}{}", "-".repeat(ENTRY_RANDOM)),
-        // Being written: its name is not yet an entry's.
         format!(".{ENTRY_PREFIX}{random}"),
     ];
     for name in &foreign {
         entry(&parent, name);
     }
-    // A recognised name that is no entry: a file, a link to a directory elsewhere, a directory
-    // without a lock file, and one whose lock file is a link.
     let outside = tempfile::tempdir().unwrap();
     let target = entry(outside.path(), "target");
     let file = parent.join(format!("{ENTRY_PREFIX}{}", "f".repeat(ENTRY_RANDOM)));
@@ -356,10 +331,7 @@ fn a_sweep_skips_an_entry_whose_lock_is_a_directory_or_a_fifo_without_waiting() 
     std::fs::create_dir(&fifo_lock).unwrap();
     let fifo = fifo_lock.join(LOCK);
     let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: a NUL-terminated path, only read.
     assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "{}", std::io::Error::last_os_error());
-    // Bounded: a sweep still blocked (or gone without a word) after the wait fails the test at
-    // once, leaving its thread behind rather than waiting on it.
     let (done, swept) = std::sync::mpsc::channel();
     let sweeping = parent.clone();
     let sweeper = std::thread::spawn(move || {
@@ -413,16 +385,12 @@ fn stopped_during_a_wait(timeout: Option<std::time::Duration>, stop: impl Fn(&st
 #[test]
 fn no_attempt_follows_a_wait_that_outlasted_the_time_or_saw_the_call_cancelled() {
     use std::time::Duration;
-    // Cancelled during the wait: nothing more is started.
     let (outcome, attempts) = stopped_during_a_wait(None, |cancelled, _| cancelled.set(true));
     assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
-    // The thread's deadline passes during the wait (as cancelling an MCP call ends it too).
     let (outcome, attempts) = stopped_during_a_wait(None, |_, left| left.set(Some(Duration::ZERO)));
     assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
-    // The run's own timeout passes during the wait.
     let (outcome, attempts) = stopped_during_a_wait(Some(Duration::from_millis(20)), |_, _| std::thread::sleep(Duration::from_millis(40)));
     assert!(outcome.is_none() && attempts == 1, "{outcome:?} after {attempts}");
-    // Time left and not cancelled: started again.
     let (outcome, attempts) = stopped_during_a_wait(Some(Duration::from_secs(60)), |_, left| left.set(Some(Duration::from_secs(60))));
     assert!(outcome.is_some_and(|o| o.is_err()) && attempts == BUSY_ATTEMPTS, "after {attempts}");
 }
@@ -455,23 +423,18 @@ fn busy_with(
 fn a_busy_attempt_that_returns_after_the_time_or_a_cancellation_is_a_timeout_not_its_error() {
     use std::time::Duration;
     let ended = |outcome: &Option<std::io::Result<()>>| outcome.is_none();
-    // Cancelled while the first attempt ran.
     let (outcome, attempts) = busy_with(None, None, |_, cancelled, _| cancelled.set(true));
     assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
-    // The thread's deadline passed while it ran.
     let (outcome, attempts) = busy_with(None, Some(Duration::from_secs(60)), |_, _, left| left.set(Some(Duration::ZERO)));
     assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
-    // The run's own timeout passed while it ran.
     let (outcome, attempts) = busy_with(Some(Duration::from_millis(20)), None, |_, _, _| std::thread::sleep(Duration::from_millis(40)));
     assert!(ended(&outcome) && attempts == 1, "{outcome:?} after {attempts}");
-    // On the last attempt too: the time is up, whatever the attempts left.
     let (outcome, attempts) = busy_with(None, Some(Duration::from_secs(60)), |n, _, left| {
         if n == BUSY_ATTEMPTS {
             left.set(Some(Duration::ZERO));
         }
     });
     assert!(ended(&outcome) && attempts == BUSY_ATTEMPTS, "{outcome:?} after {attempts}");
-    // Time still left but too little for another wait: the busy error itself, as before.
     let (outcome, attempts) = busy_with(None, Some(Duration::from_micros(500)), |_, _, _| {});
     assert!(outcome.is_some_and(|o| o.unwrap_err().raw_os_error() == Some(libc::ETXTBSY)) && attempts == 1, "after {attempts}");
 }
@@ -481,19 +444,15 @@ fn a_busy_script_is_started_again_with_bounded_waits_and_nothing_else_is() {
     use std::time::Duration;
     let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
     let ms = Duration::from_millis;
-    // Busy three times, then started: the fourth attempt's result, after waits that double.
     let (outcome, budgets, waits) = retried(3, None, busy);
     assert_eq!((outcome.unwrap(), budgets, waits), (4, vec![None; 4], vec![ms(1), ms(2), ms(4)]));
-    // Never free: given up after the most attempts, with the error itself, waits capped.
     let (outcome, budgets, waits) = retried(u32::MAX, None, busy);
     assert_eq!(outcome.unwrap_err().raw_os_error(), Some(libc::ETXTBSY));
     assert_eq!(budgets.len() as u32, BUSY_ATTEMPTS);
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 50, 50, 50].map(ms));
-    // Within the timeout: each attempt gets what is left, and no wait outlasts it.
     let (outcome, budgets, waits) = retried(1, Some(Duration::from_secs(5)), busy);
     assert_eq!((outcome.unwrap(), waits), (2, vec![ms(1)]));
     assert!(budgets.iter().all(|b| b.is_some_and(|b| b <= Duration::from_secs(5))) && budgets[1] <= budgets[0], "{budgets:?}");
-    // Any other error, or `ETXTBSY` wrapped by a run that had started, is not retried.
     for error in [
         (|| std::io::Error::from_raw_os_error(libc::ENOENT)) as fn() -> std::io::Error,
         || std::io::Error::from_raw_os_error(libc::EACCES),
@@ -526,18 +485,15 @@ fn the_shell_is_the_first_executable_sh_on_path_found_from_the_task_directory() 
         std::fs::write(path, "#!/bin/sh\necho fake\n").unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
-    // Not executable (0644), ahead of one that is: skipped, as the OS skips it.
     write(&root.join("plain/sh"), 0o644);
     write(&root.join("runnable/sh"), 0o755);
     let path = format!("{}:{}", root.join("plain").display(), root.join("runnable").display());
     assert_eq!(Program::Shell.resolve(Some(&path), &root).unwrap(), root.join("runnable/sh"));
-    // A relative entry is found from the task's directory, not from where Stack started.
     let task_dir = root.join("project");
     write(&task_dir.join("tools/sh"), 0o755);
     assert_ne!(std::env::current_dir().unwrap(), task_dir);
     let path = format!("{}:tools", root.join("plain").display());
     assert_eq!(Program::Shell.resolve(Some(&path), &task_dir).unwrap(), task_dir.join("tools/sh"));
-    // None at all: refused with the code `stack exec` uses.
     let none = Program::Shell.resolve(Some(root.join("plain").to_str().unwrap()), &root).unwrap_err();
     assert_eq!(none.code, "command_not_found");
     assert_eq!(Program::Shell.resolve(None, &root).unwrap_err().code, "command_not_found");
@@ -569,7 +525,6 @@ fn template_syntax_is_refused_wherever_it_appears() {
         ("echo hi {# note #}", "{#"),
         ("echo ${#x}", "{#"),
         ("#!/bin/bash\na=(hello there); i=1; echo \"${#a[${i}]}\"", "{#"),
-        // Stack 0.1.x printed `start $ end`: one Tera comment from `{#` to `#}`.
         ("x=abc; echo \"start ${#x} body #} end\"", "{#"),
         ("echo ${##}", "{#"),
         ("echo '{{'", "{{"),
@@ -601,11 +556,9 @@ fn the_alternatives_the_refusal_suggests_pass_and_run() {
     let literal = "printf '%s\\n' '{''{' '{''%' '{''#'";
     assert!(literal.contains(LITERAL_ALTERNATIVE));
     let cache = tempfile::tempdir().unwrap();
-    // Characters, not bytes, under a UTF-8 locale: `café` is 4, as Tera's `length` gave.
     let locales = std::process::Command::new("/usr/bin/locale").arg("-a").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let utf8 = ["C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"].into_iter().find(|l| locales.lines().any(|have| have == *l));
     let accented = (format!("VAR=café; echo {LENGTH_ALTERNATIVE}"), format!("name=café; {DOCUMENTED_LENGTH}"));
-    // Each body, what it prints, and the locale it runs under (`None`: the inherited one).
     let mut cases = vec![(length.as_str(), "4\n0\n2\n6\n", None), (documented.as_str(), "4\n0\n2\n6\n", None), (literal, "{{\n{%\n{#\n", None)];
     match utf8 {
         Some(locale) => cases.extend([(accented.0.as_str(), "4\n", Some(locale)), (accented.1.as_str(), "4\n", Some(locale))]),

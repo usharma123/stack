@@ -69,7 +69,6 @@ pub(crate) fn version(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<St
             .strip_prefix(&format!("https://github.com/{repo}/releases/tag/"))
             .ok_or_else(|| Error::upstream(&url, "does not redirect to a release tag"))?;
         let v = tag.strip_prefix(prefix).filter(|v| Spec::parse(v).is_ok()).ok_or_else(|| Error::upstream(&url, format!("latest release tag {tag:?} is not {prefix}<version>")))?;
-        // A release marked latest may still be a pre-release by its name (`2.0.0-rc.1`).
         if numeric(v).is_some() {
             return Ok(v.to_string());
         }
@@ -128,7 +127,6 @@ pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform) -> Result<Pla
             let asset = format!("bun-{go_os}-{arch}{musl}{baseline}.zip");
             Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::Zip, 1, listed("SHASUMS256.txt", &asset))])
         }
-        // Static binaries: the Linux build serves musl too.
         Recipe::Jq => {
             let os = match p.os {
                 Os::Macos => "macos",
@@ -158,8 +156,6 @@ pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform) -> Result<Pla
             Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 1, listed("SHA256SUMS", &asset))])
         }
         Recipe::Qdrant => {
-            // The static build is available for both Linux architectures, including arm64
-            // where there is no GNU tarball.
             let target = Platform { musl: p.os == Os::Linux, ..p };
             let asset = format!("qdrant-{}.tar.gz", target.triple());
             Plan::new(&["."], vec![Download::archive(download_url(repo, &tag, &asset), Format::TarGz, 0, Digest::Computed)])
@@ -204,8 +200,6 @@ fn pnpm_plan(repo: &str, tag: &str, v: &str, p: Platform) -> Planned {
         _ => Planned::Unsupported(format!("Stack's catalog has standalone pnpm builds from pnpm 9 on, not {v}")),
     }
 }
-
-// ---- fnox ----
 
 /// What fnox's release attestation ([`FNOX_ATTESTATION`]) says: the digest and size of every
 /// release asset.

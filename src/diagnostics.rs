@@ -34,8 +34,6 @@ impl Writer {
         Some(Self { send, done, left: budget })
     }
 
-    // Serialized by the caller. At most one write can be outstanding, even if the reader
-    // never drains the pipe. Successful writes spend their wait time too.
     fn write(&mut self, write: Write) {
         if self.left.is_zero() {
             return;
@@ -50,8 +48,6 @@ impl Writer {
 }
 
 fn dispatch(write: impl FnOnce() + Send + 'static) {
-    // Lazy so the supervisor can fork before starting any threads. The worker never needs
-    // this lock. If it cannot start, skip the diagnostic instead of writing synchronously.
     static STDERR: LazyLock<Option<Mutex<Writer>>> = LazyLock::new(|| Writer::start(BUDGET).map(Mutex::new));
     if let Some(writer) = STDERR.as_ref() {
         writer
@@ -107,7 +103,6 @@ mod tests {
             assert!(writer.left < before && !writer.left.is_zero());
             assert_eq!(received.try_recv().unwrap(), n);
         }
-        // Hold one write until after its caller has given up, then offer a second one.
         let (release, blocked) = mpsc::channel();
         writer.left = Duration::from_millis(50);
         let report = sent.clone();

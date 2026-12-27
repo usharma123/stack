@@ -161,7 +161,6 @@ pub fn exec_failed(program: &std::path::Path, verb: &str, err: std::io::Error) -
 /// through [`run_and_finish`], which also releases the execution. `raise` says how the caller
 /// gives a command more time, should it not start in time.
 pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration, raise: &str) -> Result<Value> {
-    // Granted values are replaced as the output streams in, before it is bounded.
     let _recorded = plan.record_spawn();
     let output = plan
         .start(&ctx.root, Some(timeout), raise, |command, left| crate::process::capture_redacted(command, left.unwrap_or(timeout), OUTPUT_LIMIT, Some(&plan.redactor)))?
@@ -178,22 +177,18 @@ pub fn run_captured(ctx: &Ctx, plan: &session::ExecPlan, timeout: Duration, rais
         "unverified": plan.checks.iter().filter(|c| !c.ready).map(|c| &c.service).collect::<Vec<_>>(),
         "checks": plan.checks,
     });
-    // Only when `up` (or `install`) ran first, so other results keep their shape.
     if !plan.prepared.is_empty() {
         result["prepared"] = json!(plan.prepared);
     }
-    // Only for a command a signal ended, so other results keep their shape.
     if let Some(signal) = output.signal {
         result["signal"] = json!(signal);
     }
-    // Only on timeout or when session cleanup could not be confirmed, so other results keep their shape.
     if output.timed_out || !output.cleanup.confirmed() {
         result["cleanup"] = output.cleanup.json();
     }
     if let Some(reap_err) = &output.reap_error {
         result["reap_error"] = json!(reap_err);
     }
-    // Names only, and only for commands granted secrets, so other results keep their shape.
     if !plan.secrets.is_empty() {
         result["secrets"] = json!(plan.secrets);
     }
@@ -269,8 +264,6 @@ mod tests {
         assert_eq!(still_running.details[0]["cleanup"]["status"], "still_running");
         assert_eq!(still_running.details[0]["cleanup"]["pids"], json!([7777]));
 
-        // Missing or unrecognized cleanup status fails closed to Unverifiable (never claims killed)
-        // AND normalizes the structured detail alongside the prose.
         let missing = timed_out(timeout, json!({ "timed_out": true }), "raise --timeout");
         assert_eq!(missing.code, "timed_out");
         assert!(!missing.message.contains("was killed"), "{}", missing.message);
@@ -287,8 +280,6 @@ mod tests {
         assert!(unknown.message.contains("unrecognized cleanup status"), "{}", unknown.message);
         assert_eq!(unknown.details[0]["cleanup"]["status"], "unverifiable", "{:?}", unknown.details);
 
-        // Wait-error teardown surfacing retains `exec_failed` code, uses post-spawn wording,
-        // attaches cleanup + exit status + reap_error, and omits cleanup when no sweep ran.
         let wait_io = std::io::Error::other(crate::process::WaitError {
             source: std::io::Error::other("wait failed"),
             cleanup: Some(crate::process::Cleanup::Unverifiable {
@@ -310,7 +301,6 @@ mod tests {
         assert_eq!(surfaced.details[0]["signal"], json!(15));
         assert_eq!(surfaced.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
 
-        // Post-retirement pipe error with skipped sweep omits `cleanup` instead of claiming Confirmed.
         let skipped_sweep_io = std::io::Error::other(crate::process::WaitError {
             source: std::io::Error::other("pipe read failed"),
             cleanup: None,
@@ -324,14 +314,11 @@ mod tests {
         assert_eq!(skipped.details[0].get("cleanup"), None, "{:?}", skipped.details);
         assert_eq!(skipped.details[0]["exit_code"], json!(0));
 
-        // Pre-spawn failure keeps the "cannot <verb>" wording and no WaitError detail.
         let launch_err = exec_failed(std::path::Path::new("/bin/missing"), "start", std::io::Error::from_raw_os_error(libc::ENOENT));
         assert_eq!(launch_err.code, "exec_failed");
         assert!(launch_err.message.starts_with("cannot start /bin/missing:"), "{}", launch_err.message);
         assert!(launch_err.details.is_empty());
 
-        // Post-spawn wait failure without extra detail fields still uses post-spawn wording
-        // without emitting an empty detail object.
         let bare_wait = std::io::Error::other(crate::process::WaitError {
             source: std::io::Error::other("waitid failed"),
             cleanup: None,
@@ -344,7 +331,6 @@ mod tests {
         assert!(bare_err.message.contains("failed after starting"), "{}", bare_err.message);
         assert!(bare_err.details.is_empty(), "{:?}", bare_err.details);
 
-        // Timed-out result carrying both an earlier unconfirmed cleanup and a reap_error keeps both.
         let timed_with_reap = timed_out(
             timeout,
             json!({
@@ -361,7 +347,6 @@ mod tests {
         assert_eq!(timed_with_reap.details[0]["cleanup"]["status"], "still_running");
         assert_eq!(timed_with_reap.details[0]["reap_error"], json!("Invalid argument (os error 22)"));
 
-        // Plain CLI diagnostic uses the same helper and never says "was killed" when unconfirmed.
         let plain_unverifiable = timed_out_message(
             timeout,
             &crate::process::Cleanup::Unverifiable {

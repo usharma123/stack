@@ -119,8 +119,6 @@ impl Reference {
         if repository.is_empty() || reference.is_empty() {
             return Err(invalid());
         }
-        // The registry is a host and an optional port: nothing that could add userinfo, a path,
-        // a query or a fragment to the URLs built from it.
         if !registry.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')) {
             return Err(invalid());
         }
@@ -181,7 +179,6 @@ fn path_component(part: &str) -> bool {
     if bytes.is_empty() || !alnum(&bytes[0]) || !alnum(&bytes[bytes.len() - 1]) {
         return false;
     }
-    // Separators: '.', '_', '__' or any run of '-', always between letters or digits.
     let mut i = 0;
     while i < bytes.len() {
         if alnum(&bytes[i]) {
@@ -227,12 +224,6 @@ impl Default for Client {
 
 impl Client {
     fn with_resolver(resolver: impl ureq::unversioned::resolver::Resolver) -> Self {
-        // Stack installs no `log` logger, so ureq's own logging goes nowhere. At trace level
-        // ureq can log full request paths and queries and `Location` values, and ureq-proto
-        // the raw HTTP bytes it handles, request headers such as `Authorization` included: a
-        // program embedding Stack with a logger installed must keep `ureq` and `ureq_proto`
-        // below trace.
-        // Handle redirects explicitly so they cannot carry auth to another origin.
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -460,9 +451,6 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             now,
             timeout,
             current_time: details.current_time.clone(),
-            // ureq 3.6 deducts proxy setup time on each CONNECT read and write.
-            // Refuse a late proxy connection here, before even asking the transport
-            // to write the first byte with a zero timeout.
             run_connector: if details.config.proxy().is_some() {
                 Arc::new(move |proxy| {
                     let transport = run_connector(proxy)?;
@@ -475,8 +463,6 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             register_shutdown: details.register_shutdown.clone(),
         };
         let result = self.0.connect(&bounded, chained);
-        // CONNECT or TLS can finish on a final read that returns late. Once the
-        // chain returns, the next request phase no longer checks the connect limit.
         remaining_timeout(&bounded)?;
         result
     }
@@ -509,20 +495,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             return self.inner.connect(details, None).map(|t| t.map(Either::B));
         }
 
-        // Keep ureq's geometric shares and give each funded attempt a 10 ms slot.
-        // A fast refusal leaves time to try more addresses. With less than 20 ms
-        // left, give the current attempt all remaining time. ureq 3.6 caps even
-        // its 10 ms minimum socket timeout at the remaining budget.
-        //
-        // Protect later fallbacks (#76). Reserve their shares of the original budget
-        // even after a refusal. With four addresses and 30 s, a refusal at 15 s leaves
-        // 9 / 4 / 2 s. Recomputing the reserve from time left gives the last address
-        // only 819 ms and loses a connection that takes 1.5 s.
-        //
-        // A late return costs the next address time first, down to its floor. Only
-        // then does the shortfall reach later addresses. With four addresses and 1 s,
-        // a timeout back at 750 ms leaves about 50 / 133 / 67 ms. Leveling the first
-        // two of those at 92 ms would lose a third address that needs 120 ms.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -580,8 +552,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             };
 
             let result = self.inner.connect(&attempt, None);
-            // A socket can succeed or refuse after its timer expires. Accept a
-            // working connection past its share only while the shared budget lasts.
             remaining_timeout(details)?;
             match result {
                 Ok(Some(transport)) => return Ok(Some(Either::B(transport))),
@@ -694,12 +664,10 @@ impl Resolver {
         let slot = LookupSlot(self.running);
         let (lookup, host) = (self.lookup.clone(), netloc.to_owned());
         let (found, result) = mpsc::sync_channel(1);
-        // Should the thread not start, the closure is dropped with the slot in it.
         std::thread::Builder::new()
             .name("registry-lookup".into())
             .spawn(move || {
                 let addrs = lookup(&host);
-                // Freed before the answer is sent, so a caller that receives it can look up again.
                 drop(slot);
                 let _ = found.send(addrs);
             })?;
@@ -774,7 +742,6 @@ impl CredentialEnv {
                     "registry {origin} asked for authentication, but STACK_OCI_USERNAME and STACK_OCI_PASSWORD are not bound to a registry origin; Stack sent no credentials"
                 )))
             }
-            // Not echoed: a malformed value may hold userinfo.
             Some(value) => registry_origin(value).ok_or_else(|| {
                 unbound(
                     "STACK_OCI_REGISTRY is not a registry origin (scheme://host[:port], no path, query or userinfo); Stack sent no credentials".into(),
@@ -801,14 +768,12 @@ fn registry_origin(value: &str) -> Option<String> {
         && url.path() == "/"
         && url.query().is_none()
         && url.fragment().is_none()
-        // `Url` accepts `https:host`; an origin is written with `//`.
         && value.split_once("://").is_some();
     bare.then(|| url.origin().ascii_serialization())
 }
 
 fn basic(user: &str, pass: &str) -> String {
     use std::fmt::Write;
-    // Minimal base64 so we don't pull in a crate for one header.
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let input = format!("{user}:{pass}").into_bytes();
     let mut out = String::from("Basic ");
@@ -856,7 +821,6 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
             }
             err
         }
-        // Report transport failures without displaying the URL or the underlying error.
         other => {
             let reason = match other {
                 ureq::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => "request did not finish in time".into(),
@@ -1093,9 +1057,6 @@ impl Client {
                 continue;
             }
             if !accepts(method, status) {
-                // The reply may echo what this request carried: credentials, or a location the
-                // registry chose (an upload session or any redirect target, whose path alone
-                // can be a capability).
                 let secret = authorized || destination == Destination::UploadLocation || redirects > 0;
                 return Err(if secret {
                     oci_status_codes_err(&context(), &registry, resp)
@@ -1161,7 +1122,6 @@ impl Client {
             if let Grant::Credentials(u, p) = &grant {
                 req = req.header("Authorization", basic(u, p));
             }
-            // Auth requests never follow redirects, even to another approved origin.
             let resp = req.call().map_err(|e| auth_err(&realm, registry, e))?;
             if resp.status().is_redirection() {
                 return Err(StackError::new(
@@ -1260,7 +1220,6 @@ impl Client {
         let (parent, name) = cache_slot(dest)?;
         let _lock = FileLock::acquire(&parent.join(format!(".{name}.lock")))?;
         let prefix = format!(".{name}.verify-");
-        // Only one verifier holds the lock: any other such directory was left by a crash.
         for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
             if entry.file_name().to_string_lossy().starts_with(&prefix) {
                 remove_tree(&entry.path());
@@ -1326,8 +1285,6 @@ impl Client {
         let config = b"{}".to_vec();
         let manifest = Self::manifest(&layer, &config, title, version);
         let digest = format!("sha256:{}", sha256_hex(&manifest));
-        // Consumers that resolved this tag earlier pinned its old digest; silently moving it
-        // makes `compile --update` change their bundle. Republishing identical content is fine.
         if !force {
             match self.resolve(r) {
                 Ok(existing) if existing != digest => {
@@ -1445,7 +1402,6 @@ fn install_with(blob: &[u8], dest: &Path, limits: ExtractLimits, before: impl Fn
     );
     extract(blob, &staging.0, limits)?;
     before(&staging.0)?;
-    // Once renamed, nothing is left at the staging path for the guard to remove.
     fs::rename(&staging.0, dest).map_err(|e| io_error(dest.display(), e))
 }
 
@@ -1581,18 +1537,12 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         for part in path.components() {
             let prefix = relative.as_os_str().len();
             match part {
-                // Count only the separators between normal components. Check before folding
-                // or copying a long name, and before tar can build an error naming the full
-                // destination or create any of its parents.
                 std::path::Component::Normal(part) if prefix + usize::from(prefix != 0) + part.len() > MAX_ENTRY_PATH_BYTES => {
                     let shown = shown_archive_display(&path.display());
                     return Err(malformed(&format!("entry {shown} is longer than {MAX_ENTRY_PATH_BYTES} bytes"))
                         .hint("shorten the path inside the bundle and publish it again"));
                 }
-                // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
-                    // Both pieces share the one limit; the directory is short unless padded
-                    // with the code points `excluded` ignores.
                     let part = shown_archive_text_within(&part.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 4);
                     let path = shown_archive_text_within(&path.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT - part.chars().count());
                     return Err(malformed(&format!("entry {path} is inside {part}, which bundles cannot contain")))
@@ -1611,14 +1561,11 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
             }
         }
         if kind.is_dir() {
-            // Created with default permissions, not the archived mode: a directory without
-            // owner access could not be filled, hashed or cleaned up.
             fs::create_dir_all(into.join(&relative)).map_err(invalid)?;
             continue;
         }
         unpack_in(entry, &into, &invalid)?;
     }
-    // Tar stops at its end marker; the gzip trailer behind it has not been checked yet.
     let mut stream = archive.into_inner();
     let mut chunk = [0u8; 8192];
     loop {
@@ -1641,8 +1588,6 @@ fn unpack_in<R: Read>(
     into: &Path,
     invalid: &impl Fn(std::io::Error) -> StackError,
 ) -> Result<()> {
-    // `unpack_in` strips leading `/` and refuses symlinked parents outside `into`; it skips
-    // entries containing `..`, which `extract` has already rejected rather than dropped.
     if entry.unpack_in(into).map_err(invalid)? {
         Ok(())
     } else {

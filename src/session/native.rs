@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 pub(crate) fn store(ctx: &Ctx) -> Store {
     let store = Store::open(ctx.data.join("store"));
     match test_origin() {
-        // Plain HTTP to loopback, and no redirect followed: nothing leaves this machine.
         Some(origin) => store.with_download_origin(origin),
         None => store,
     }
@@ -371,8 +370,6 @@ pub(super) fn install<'a>(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Res
     });
     Ok((detail, releases))
 }
-
-// ---- gc ----
 
 /// What `stack gc` did with Stack's store, or would do (`dry_run`).
 #[derive(Debug, Serialize)]

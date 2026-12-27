@@ -118,8 +118,6 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
             };
             return Err(usage(format!("unknown argument `{key}`")).hint(hint));
         };
-        // The generic array diagnostic quotes an offending item. Don't repeat a
-        // malformed grant (for example an object containing a pasted value).
         if key == "secrets" && !value.is_null() {
             let names = value.as_array().and_then(|items| {
                 items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()
@@ -183,7 +181,6 @@ fn check_value(value: &Value, property: &Value) -> std::result::Result<(), Strin
         }
         "boolean" => value.as_bool().map(drop).ok_or_else(|| format!("must be true or false, not {}", shown(value))),
         "integer" => {
-            // Beyond i64 (only u64 is) counts as past any maximum.
             let Some(n) = value.as_i64().or_else(|| value.as_u64().map(|_| i64::MAX)) else {
                 return Err(format!("must be a whole number, not {}", shown(value)));
             };
@@ -278,8 +275,6 @@ pub(super) fn output_schema() -> Value {
     })
 }
 
-// Validation and tools/list use the same immutable schemas. Only clients listing
-// the full profile need an output schema attached to each tool.
 static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(tool_definitions);
 
 pub(super) fn definition(name: &str) -> Option<&'static Value> {

@@ -45,8 +45,6 @@ struct Entry {
     sha256: Option<String>,
 }
 
-// A UTF-8 string or {"hex":"..."}. No literal file name can be mistaken for
-// the encoding of a different one, even one named "hex:ff".
 pub(super) mod path {
     use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 

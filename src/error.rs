@@ -144,9 +144,6 @@ pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budg
 pub fn shown_archive_display(value: &dyn fmt::Display) -> String {
     use fmt::Write;
     let mut shown = ShownText::within(MAX_SHOWN_ARCHIVE_TEXT);
-    // Past the limit, the sink stops formatting with an error and has already marked the cut.
-    // A value whose own formatting fails (where `to_string` would panic) shows what it wrote,
-    // marked as cut the same way.
     if write!(shown, "{value}").is_err() && !shown.full {
         shown.mark_cut();
     }
@@ -216,8 +213,6 @@ pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
     }
     e
 }
-
-// ---- registry ------------------------------------------------------------------------------
 
 /// One error code: what it means, what to do about it, and whether retrying can help.
 #[derive(Debug)]
@@ -583,7 +578,6 @@ mod tests {
         fn literals(s: &str) -> Vec<&str> {
             s.split('"').skip(1).step_by(2).filter(|w| literal(&format!("\"{w}\"")).is_some()).collect()
         }
-        // The text of a call's arguments: from after `(` to the matching `)`.
         fn call_args(s: &str) -> &str {
             let mut depth = 1;
             for (i, c) in s.char_indices() {
@@ -606,7 +600,6 @@ mod tests {
         for path in sources {
             let text = std::fs::read_to_string(&path).unwrap();
             let after = |pat: &str| text.match_indices(pat).map(|(i, _)| &text[i + pat.len()..]).collect::<Vec<_>>();
-            // A call of exactly this function, not of one whose name ends the same way.
             let calls = |name: &str| {
                 text.match_indices(name)
                     .filter(|(i, _)| !text[..*i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
@@ -616,7 +609,6 @@ mod tests {
             for rest in after("StackError::new(") {
                 found.extend(literal(rest).map(String::from));
             }
-            // Helpers given the code as an argument: their last code-like literal.
             for helper in ["into_error(", "checked(", "request(", "detach_supervisor("] {
                 for rest in calls(helper) {
                     if let Some(last) = literals(call_args(rest)).last() {
@@ -656,7 +648,6 @@ mod tests {
         for i in REGISTRY {
             assert!(i.meaning.ends_with('.') && i.hint.ends_with('.'), "{}: end meaning and hint with a period", i.code);
             assert!(!i.meaning.contains('\n') && !i.hint.contains('\n'), "{}", i.code);
-            // A default hint names an action: a command to run, or something to change.
             let actionable = i.hint.contains('`')
                 || ["Set ", "Use ", "Pass ", "Add ", "Remove ", "Fix ", "Check ", "Install ", "Delete ", "Define ", "Wait ", "Retry", "Read ", "Make ", "Publish ", "Pin ", "Drop ", "Do not", "Call ", "Create ", "Run ", "For each"]
                     .iter()
@@ -739,7 +730,6 @@ mod tests {
             assert!(expected.chars().count() <= cap, "{expected}");
             assert!(!expected.contains(|c: char| c.is_control()), "{expected:?}");
         }
-        // An io::Error wrapping a long message, as tar returns them.
         let e = std::io::Error::other(format!("failed to unpack `{}`", "p".repeat(100_000)));
         assert_eq!(shown_archive_display(&e), shown_archive_text(&e.to_string()));
     }
@@ -756,11 +746,9 @@ mod tests {
         }
         assert_eq!(shown_archive_display(&Failing("prefix".into())), "prefix...");
         assert_eq!(shown_archive_display(&Failing(String::new())), "...");
-        // Near the limit, the marker still fits within it.
         let cap = MAX_SHOWN_ARCHIVE_TEXT;
         assert_eq!(shown_archive_display(&Failing("a".repeat(cap))), format!("{}...", "a".repeat(cap - 3)));
         assert_eq!(shown_archive_display(&Failing("a".repeat(cap - 3))), format!("{}...", "a".repeat(cap - 3)));
-        // A value that formats fine and fits is not marked.
         assert_eq!(shown_archive_display(&"fits"), "fits");
     }
 

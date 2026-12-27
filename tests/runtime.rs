@@ -134,7 +134,6 @@ impl Fixture {
             fs::create_dir(dir.path().join(name)).unwrap();
         }
         fs::write(dir.path().join("bundle/bundle.toml"), bundle).unwrap();
-        // Naming this machine when the default platforms do not, for a bundle that pins.
         fs::write(dir.path().join("app/stack.toml"), format!("{}[[use]]\nbundle='path:../bundle'\n", sandbox::lock_table())).unwrap();
         let log = dir.path().canonicalize().unwrap().join("sentinel.log");
         for name in sandbox::retired::PROGRAMS {
@@ -152,7 +151,6 @@ impl Fixture {
     }
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
-        // `STACK_TEST_BIN` runs another build (to show a regression test fails without its fix).
         let mut command = Command::new(std::env::var("STACK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_stack").to_string()));
         command
             .args(["-C", dir.to_str().unwrap()])
@@ -169,7 +167,6 @@ impl Fixture {
             .env("REVIEW_PYTHON", python::python())
             .env("STACK_STATE_DIR", self.dir.path().join("state"))
             .env("STACK_CACHE_DIR", self.dir.path().join("cache"))
-            // Where Stack 0.1.x's presets kept data, which Stack still reads (see `legacy_data`).
             .env(sandbox::retired::STATE_DIR_VAR, self.dir.path().join("old-state"));
         command.env("STACK_DATA_DIR", &*self.data.lock().unwrap());
         for proxy in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
@@ -249,10 +246,8 @@ fn init_writes_a_project_that_compiles_and_never_replaces_one() {
         sandbox::Tool::service("db", "postgres", "17.11", sandbox::Payload::tar_gz("postgres", "#!/bin/sh\n")).requested("17"),
     ];
     fixture.serve(&pins);
-    // A preset's build is locked at its stack-binaries release, wherever it is served from.
     let release = format!("https://github.com/usharma123/stack-binaries/releases/download/postgres-17.11/postgresql-17.11-{}.tar.gz", sandbox::platform());
     fs::write(fresh.join("stack.lock"), lock_of(&pins).replace(&pins[1].url(), &release)).unwrap();
-    // The pins are served for this machine only: named, when the default platforms do not.
     let written = fs::read_to_string(fresh.join("stack.toml")).unwrap();
     fs::write(fresh.join("stack.toml"), format!("{}{written}", sandbox::lock_table())).unwrap();
 
@@ -279,7 +274,6 @@ fn cli_exec_runs_in_the_selected_project_directory() {
 
 #[test]
 fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_on_path() {
-    // jq 1.8.2 a loopback artifact the lock pins, not yet in the store.
     let fixture = Fixture::new();
     let root = fixture.dir.path();
     let jq = sandbox::Tool::artifact("jq", "1.8.2", sandbox::Payload::tar_gz("jq", "#!/bin/sh\necho jq-1.8.2\n"));
@@ -288,7 +282,6 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
     lock_tools(&fixture, &[jq]);
     fixture.ok(&["compile"]);
 
-    // Another jq on the stack's PATH, as a system one would be when the pin is missing.
     write_exe(&fixture.dir.path().join("bin/jq"), "#!/bin/sh\ntouch \"$REVIEW_FIXTURE/fallback-ran\"\necho jq-1.7.1\n");
     let ran = fixture.dir.path().join("fallback-ran");
     for cmd in [&["jq", "--version"][..], &["sh", "-c", "jq --version"]] {
@@ -304,7 +297,6 @@ fn exec_refuses_a_pin_that_is_not_installed_instead_of_running_another_release_o
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["sh", "-c", "jq --version"] }))], &[]);
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "tools_not_installed", "{}", results[0]);
     assert!(!ran.exists(), "MCP: the unpinned jq ran");
-    // A task is not refused: its missing pin is installed before it runs.
     assert_eq!(String::from_utf8_lossy(&fixture.ok(&["run", "q"]).stdout), "task-ran\n");
     assert!(fixture.dir.path().join("data/store/jq/1.8.2").is_dir());
 
@@ -339,19 +331,13 @@ fn untracked(dir: &Path, under: &str) -> Vec<String> {
 
 #[test]
 fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_are_not() {
-    // Stack generates nothing under `.config/`, so another tool's config there stays the user's,
-    // and `.stack/` is what is ignored. (No tool is needed to generate these files, and a
-    // catalog tool would need a pin.)
     let fixture = Fixture::new();
     let top = fixture.dir.path();
     git(top, &["init", "-q"]);
     let exclude = top.join(".git/info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-    // The user's lines, and a block an earlier release kept for another checkout, which hid a
-    // file of the user's in this one.
     let mine = "# mine\n*.log\n";
     fs::write(&exclude, format!("{mine}\n# stack: generated files of /elsewhere/app\n/app/.claude/skills/mine/\n/app/.config/tool/config.toml\n# stack: end of /elsewhere/app\n")).unwrap();
-    // Files of the user's own beside stack's: another tool's config and a hand-written skill.
     fs::create_dir_all(top.join("app/.config/tool")).unwrap();
     fs::write(top.join("app/.config/tool/config.toml"), "[tools]\n").unwrap();
     fs::create_dir_all(top.join("app/.claude/skills/mine")).unwrap();
@@ -364,14 +350,12 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
         untracked(top, "app/"),
         ["app/.claude/skills/mine/SKILL.md", "app/.config/tool/config.toml", "app/stack.lock", "app/stack.toml"],
     );
-    // The shared exclude holds the user's lines only: the old block, and what it hid, are gone.
     assert_eq!(fs::read_to_string(&exclude).unwrap(), mine);
     assert!(!top.join(".git/info/exclude.lock").exists());
     let config: Vec<_> = fs::read_dir(top.join("app/.config/tool")).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(config, ["config.toml"], "nothing of Stack's is there to ignore");
 
 
-    // A worktree of the same repository: its own ignore files; the shared exclude is untouched.
     git(top, &["add", "bundle", "app/stack.toml", "app/stack.lock"]);
     git(top, &["commit", "-qm", "stack"]);
     let wt = top.join("wt");
@@ -380,12 +364,9 @@ fn generated_files_are_ignored_by_each_checkouts_own_gitignore_and_user_files_ar
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(untracked(&wt, "app/"), Vec::<String>::new());
     assert_eq!(fs::read_to_string(&exclude).unwrap(), mine);
-    // A `.gitignore` of the user's in `.stack/` is never changed. (The warning about what one
-    // leaves unignored is checked natively for a skills directory, `tests/skills.rs`.)
     fs::write(top.join("app/.stack/.gitignore"), "# mine\n/session.json\n").unwrap();
     fixture.ok(&["--json", "compile"]);
     assert_eq!(fs::read_to_string(top.join("app/.stack/.gitignore")).unwrap(), "# mine\n/session.json\n");
-    // Outside a repository nothing is written anywhere.
     fs::remove_dir_all(top.join(".git")).unwrap();
     fs::remove_dir_all(wt.join("app/.stack")).ok();
     let out = fixture.command_at(&wt.join("app"), &["compile"]).output().unwrap();
@@ -403,7 +384,6 @@ fn stacks_own_directory_stays_ignored_after_up_and_through_the_old_exclude_migra
     let stack_warning = |out: &Output| json_result(out)["data"].get("warnings").filter(|w| w.to_string().contains(".stack")).cloned();
     assert_eq!(stack_warning(&fixture.ok(&["--json", "compile"])), None);
     assert_eq!(untracked(top, "app/.stack"), Vec::<String>::new());
-    // A session from a release that hid .stack with a block in the shared exclude instead.
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     fs::remove_file(app.join(".stack/.gitignore")).unwrap();
     let exclude = top.join(".git/info/exclude");
@@ -423,7 +403,6 @@ fn concurrent_compiles_of_many_projects_in_one_repository_each_keep_their_files_
     git(top, &["init", "-q"]);
     let exclude = top.join(".git/info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
-    // Old per-checkout blocks, removed once whichever compile gets git's lock first.
     let mine = "# mine\n*.log\n";
     let mut text = mine.to_string();
     for i in 0..32 {
@@ -462,7 +441,6 @@ fn a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_no
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     let old = "# mine\n\n# stack: generated files of /elsewhere/app\n/app/.stack/\n# stack: end of /elsewhere/app\n";
     fs::write(&exclude, old).unwrap();
-    // Another writer holds git's lock on the file, for longer than any call here allows.
     let lock = top.join(".git/info/exclude.lock");
     fs::write(&lock, "another writer's\n").unwrap();
     let marker = top.join("ran");
@@ -480,7 +458,6 @@ fn a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_no
     let started = Instant::now();
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["sh", "-c", cmd], "timeout_secs": 1 }))], &[]);
     check("mcp", &results[0]["structuredContent"]["error"], started.elapsed());
-    // Without a deadline the migration still waits its own while for the lock, then removes the block.
     let release = thread::spawn(move || {
         thread::sleep(Duration::from_millis(1500));
         fs::remove_file(&lock).unwrap();
@@ -492,7 +469,6 @@ fn a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_no
 
 #[test]
 fn install_prints_only_the_kinds_of_install_that_ran() {
-    // The store's kinds: a download into the store, and nothing for a stack with no tools.
     let jq = sandbox::Tool::artifact("jq", "1.7.1", sandbox::Payload::tar_gz("jq", "#!/bin/sh\n"));
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}", jq.declaration()), std::slice::from_ref(&jq));
     let text = String::from_utf8(fixture.ok(&["install"]).stdout).unwrap();
@@ -546,8 +522,6 @@ fn supervisor_failure_preserves_ownership_instead_of_confirming_cleanup() {
     fixture.ok(&["up"]);
     let paths = fixture.session_paths();
     let mut session: Value = serde_json::from_slice(&fs::read(&paths[0]).unwrap()).unwrap();
-    // A recorded process Stack's supervisor does not run (and so cannot stop) is still alive:
-    // `down` must not confirm, and keeps the record.
     session["services"] = json!({ "worker": { "port":0, "pid":std::process::id(), "identity":"liveness", "verified_at":0 } });
     for path in &paths {
         fs::write(path, session.to_string()).unwrap();
@@ -587,8 +561,6 @@ fn a_timed_out_command_releases_its_execution_even_while_the_project_is_locked()
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
-    // Another command holds the project lock when the timed-out command ends and its
-    // execution is released, after the run's deadline has passed.
     let holder = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !fs::read_to_string(&session_file).is_ok_and(|s| s.contains("active_executions\": {\n    \"")) {
@@ -598,7 +570,6 @@ fn a_timed_out_command_releases_its_execution_even_while_the_project_is_locked()
         let _lock = stack::state::project_lock(&state, &app).unwrap();
         thread::sleep(Duration::from_millis(2500));
     });
-    // The same server then starts the stack again: no execution of its own is left behind.
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["sleep", "5"], "timeout_secs": 1 })), ("stack_up", json!({}))], &[]);
     holder.join().unwrap();
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "timed_out", "{}", results[0]);
@@ -671,7 +642,6 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     let records = completions(&fixture);
-    // Another command holds the project lock for longer than the release waits for it.
     let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(5));
     let mut server = Server::start(&fixture);
     let started = Instant::now();
@@ -679,7 +649,6 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     let elapsed = started.elapsed();
     assert_eq!(result["error"]["code"], "timed_out", "{result}");
     assert!(elapsed < Duration::from_secs(4), "the call stays bounded: {elapsed:?}");
-    // While the lock is still held: the execution is recorded, with a record that it finished.
     let recorded = read_value(&session_file)["active_executions"].clone();
     let (token, pid) = recorded.as_object().unwrap().iter().next().unwrap_or_else(|| panic!("{recorded}"));
     let completion = read_value(&records.join(format!("{token}.json")));
@@ -688,7 +657,6 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     assert_eq!(completion["pid"], server.child.id());
     assert_eq!(completion["session"], read_value(&session_file)["id"]);
     holder.join().unwrap();
-    // Neither another process, while the server lives, nor the same server sees it as busy.
     let out = fixture.command(&["--json", "up"]).output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "another process: {}", String::from_utf8_lossy(&out.stdout));
     let result = server.call("stack_up", json!({}));
@@ -776,8 +744,6 @@ fn a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept() {
     }
     let renew = {
         let _lock = stack::state::project_lock(&state, &app).unwrap();
-        // The command finishes late in one second; `renew` waits for the lock with its
-        // release, and gets it first, in the next second.
         while !(700..740).contains(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis()) {
             thread::sleep(Duration::from_millis(2));
         }
@@ -791,7 +757,6 @@ fn a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept() {
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
     let lease = read_value(&session_file)["lease"].clone();
     assert!(lease["renewed_at"].as_u64().unwrap() >= renewed, "renewed at {renewed}, then moved back: {lease}");
-    // One second after that renewal the session is not yet idle past its TTL.
     while unix_now() < renewed + 1 {
         thread::sleep(Duration::from_millis(5));
     }
@@ -807,23 +772,19 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
-    // No completion record can be written: where they go is a file.
     fs::write(state.join("completed"), "").unwrap();
     let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(3));
     let mut server = Server::start(&fixture);
     let result = server.call("stack_exec", json!({ "command": ["sh", "-c", "sleep 0.5; exit 3"] }));
     holder.join().unwrap();
-    // The command's own result stands, with the warning beside it.
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["data"]["exit_code"], 3, "{result}");
     let warning = result["data"]["warnings"][0].as_str().unwrap_or_else(|| panic!("{result}"));
     assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{warning}");
-    // Nothing claims it finished: the session stays busy while the server lives.
     assert_eq!(read_value(&session_file)["active_executions"].as_object().unwrap().len(), 1);
     let result = server.call("stack_up", json!({}));
     assert_eq!(result["error"]["code"], "session_busy", "{result}");
     server.close();
-    // The same through `exec --json`, whose command's exit code is kept.
     let mut session = read_value(&session_file);
     session["active_executions"] = json!({});
     for path in fixture.session_paths() {
@@ -850,7 +811,6 @@ fn output_within(command: &mut Command, input: Option<&str>, what: &str, limit: 
 /// [`cannot_start_cannot_record_holder`], in the fixture's environment.
 #[test]
 fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
-    // Start before the fixture's usual compile, so setup and teardown have the same bound.
     let fixture = Fixture::checkout("[bundle]\nname='test'\n");
     let limit = Duration::from_secs(60);
     let ok = |action| {
@@ -860,15 +820,12 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     ok("compile");
     ok("up");
     let index = fixture.session_paths().pop().unwrap();
-    // No completion record can be written: where they go is a file.
     fs::write(fixture.dir.path().join("state/completed"), "").unwrap();
     let missing = "/nonexistent/stack-review-command";
-    // Unrecorded or not, both routes report that it cannot start.
     let scratch = fixture.dir.path();
     let out = output_within(&mut fixture.command(&["--json", "exec", "--", missing]), None, "cli-exec", limit);
     let error = json_result(&out)["error"].clone();
     assert!(!out.status.success() && error["code"] == "exec_failed" && error["message"].as_str().unwrap().contains(missing), "cli: {error}");
-    // One call, then the end of its input: the server answers and exits.
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{
         "dir": scratch.join("app"), "command": [missing]}}});
     let out = output_within(&mut fixture.command(&["mcp"]), Some(&format!("{call}\n")), "mcp-exec", limit);
@@ -881,7 +838,6 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     let report = fixture.dir.path().join("holder-report.json");
     let mut holder = Command::new(std::env::current_exe().unwrap());
     holder.args(["--exact", "cannot_start_cannot_record_holder", "--ignored", "--test-threads", "1", "--nocapture"]);
-    // The environment every `stack` of this fixture runs in.
     for (name, value) in fixture.command(&[]).get_envs() {
         match value {
             Some(value) => holder.env(name, value),
@@ -892,8 +848,6 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
         .env("CANNOT_RECORD_APP", fixture.dir.path().join("app").canonicalize().unwrap())
         .env("CANNOT_RECORD_COMMAND", missing)
         .env("CANNOT_RECORD_REPORT", &report);
-    // The holder publishes the error and waits on stdin. Run the competing up here,
-    // so a timeout or a panic cannot leave a nested up behind when the holder dies.
     let mut holder = child::Group::spawn(holder.stdin(Stdio::piped()).stdout(Stdio::null())).unwrap();
     child::poll(Instant::now() + limit, || {
         assert!(!holder.exited().unwrap(), "the lock holder exited before the up check");
@@ -906,13 +860,11 @@ fn a_command_that_cannot_start_and_cannot_be_recorded_says_so_with_its_error() {
     assert_eq!(json_result(&up)["error"]["code"], "session_busy", "{}", String::from_utf8_lossy(&up.stdout));
     holder.close_stdin();
     assert!(holder.wait_until(Instant::now() + limit).unwrap().success());
-    // The error that kept it from starting stands, with the warning beside it.
     let error = &reported["error"];
     assert_eq!(error["code"], "exec_failed", "{reported}");
     assert!(error["message"].as_str().unwrap().contains(missing), "{reported}");
     let warning = error["details"][0]["warnings"][0].as_str().unwrap_or_else(|| panic!("{reported}"));
     assert!(warning.contains("still recorded as running") && warning.contains("stack down"), "{warning}");
-    // Nothing claimed it finished while the process was still alive.
     assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
     ok("down");
 }
@@ -973,7 +925,6 @@ fn a_finished_execution_is_settled_and_a_running_one_still_keeps_the_session_bus
     let fixture = Fixture::new();
     fixture.ok(&["up"]);
     let session_file = fixture.dir.path().join("app/.stack/session.json");
-    // Another process's command, still running.
     let mut running = fixture.command(&["exec", "--", "sleep", "4"]).stdout(Stdio::null()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while read_value(&session_file)["active_executions"].as_object().is_none_or(|e| e.is_empty()) {
@@ -981,14 +932,12 @@ fn a_finished_execution_is_settled_and_a_running_one_still_keeps_the_session_bus
         thread::sleep(Duration::from_millis(10));
     }
     let other = read_value(&session_file)["active_executions"].as_object().unwrap().keys().next().unwrap().clone();
-    // And one that finished but could not remove itself.
     let done = "d".repeat(64);
     let session = record_execution(&fixture, &done, None);
     let record = complete(&fixture, &session, &done, unix_now());
     let out = fixture.command(&["--json", "up"]).output().unwrap();
     let error = json_result(&out)["error"].clone();
     assert_eq!(error["code"], "session_busy", "{}", String::from_utf8_lossy(&out.stdout));
-    // It says which stack process runs a command, and what to do.
     assert!(error["hint"].as_str().unwrap().contains(&format!("pid {}", running.id())), "{error}");
     assert!(error["hint"].as_str().unwrap().contains("stack down"), "{error}");
     assert_eq!(error["details"][0]["pid"], running.id(), "{error}");
@@ -1007,7 +956,6 @@ fn gc_applies_a_completion_renewing_the_lease_and_reclaims_a_deleted_project_it_
     fixture.ok(&["up", "--ttl", "30s"]);
     let index = fixture.session_paths().pop().unwrap();
     let token = "e".repeat(64);
-    // Idle long past the TTL by the record, but its command finished just now.
     let session = record_execution(&fixture, &token, Some(unix_now() - 120));
     let finished = unix_now();
     let record = complete(&fixture, &session, &token, finished);
@@ -1018,8 +966,6 @@ fn gc_applies_a_completion_renewing_the_lease_and_reclaims_a_deleted_project_it_
     assert!(saved["lease"]["renewed_at"].as_u64().unwrap() >= finished, "{saved}");
     assert!(!record.exists());
 
-    // A deleted project whose only execution finished is reclaimed, not kept as busy, and
-    // nothing recreates the directory.
     let session = record_execution(&fixture, &token, None);
     let record = complete(&fixture, &session, &token, unix_now());
     let app = fixture.dir.path().join("app");
@@ -1041,8 +987,6 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     let index = fixture.session_paths().pop().unwrap();
-    // The command finishes while another command holds the lock, so its release leaves a
-    // record; then the CLI process exits before anything applies it.
     let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_millis(5500));
     let exec = fixture.command(&["--json", "exec", "--", "sleep", "3"]).stdout(Stdio::piped()).spawn().unwrap();
     let pid = exec.id();
@@ -1055,7 +999,6 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     let completed_at = read_value(&record)["completed_at"].as_u64().unwrap();
     assert!(completed_at >= session["lease"]["renewed_at"].as_u64().unwrap() + 3, "{session}");
     holder.join().unwrap();
-    // Idle more than the TTL since the command started, but not since it finished.
     let out = fixture.ok(&["gc", "--json"]);
     assert_eq!(reclaimed(&json_result(&out)), json!([]), "the lease counts from when the command finished");
     let saved = read_value(&index);
@@ -1213,7 +1156,6 @@ fn unverified_endpoints_keep_an_unresolvable_host_for_every_host_form() {
         &[postgres_pin("postgres"), valkey_pin("redis")],
     );
     fixture.ok(&["install"]);
-    // The caller's own values must not leak through either, whether poisoned or removed.
     let caller = [
         ("DATABASE_URL", "postgresql://caller@localhost:5432/caller"),
         ("PGHOST", "localhost"),
@@ -1314,7 +1256,6 @@ fn verified_endpoints_pass_through_and_are_poisoned_once_verification_fails() {
     fixture.set_env(&[("WEB_URL", format!("http://[::1]:{port}/health"))]);
     fixture.sleepers();
 
-    // Accept connections only once the provider has started, so `up` sees nothing to stop first.
     let up = fixture
         .command(&["up", "--json"])
         .stdout(Stdio::piped())
@@ -1382,7 +1323,6 @@ fn a_callers_stale_unverified_list_never_reaches_a_command_once_every_service_ve
     fixture.sleepers();
     let caller = [("STACK_UNVERIFIED", "web")];
 
-    // Unverified: Stack's own list replaces the caller's.
     let out = fixture.command(&["exec", "--", "sh", "-c", PRINT_ENDPOINTS]).envs(caller).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(printed(&String::from_utf8_lossy(&out.stdout))["STACK_UNVERIFIED"], "web");
@@ -1408,7 +1348,6 @@ fn a_callers_stale_unverified_list_never_reaches_a_command_once_every_service_ve
     assert_eq!(data["exit_code"], 0, "{data}");
     assert_eq!(printed(data["stdout"].as_str().unwrap())["STACK_UNVERIFIED"], "ABSENT", "MCP exec");
 
-    // A shell evaluating `stack env` now drops the list it loaded before.
     let env: Value = serde_json::from_slice(&fixture.command(&["env", "--json"]).envs(caller).output().unwrap().stdout).unwrap();
     assert!(env["data"]["env"].get("STACK_UNVERIFIED").is_none(), "{env}");
     assert!(env["data"]["unset"].as_array().unwrap().contains(&json!("STACK_UNVERIFIED")), "{env}");
@@ -1465,7 +1404,6 @@ fn a_verified_service_is_withheld_once_its_launch_evidence_is_lost() {
     };
     check("as launched", true, None);
 
-    // Each record of the session (the machine index and the checkout's copy), rewritten.
     let records: Vec<(std::path::PathBuf, Vec<u8>)> = fixture.session_paths().into_iter().map(|p| { let b = fs::read(&p).unwrap(); (p, b) }).collect();
     let rewrite = |edit: &dyn Fn(&mut Value)| {
         for (path, bytes) in &records {
@@ -1524,8 +1462,6 @@ fn an_up_that_restarts_a_dead_service_of_a_verified_launch_records_only_the_proc
     let first = tracked();
     assert_eq!(recorded("verified"), (false, first));
 
-    // The service dies, and the process the next `up` starts again listens only after its
-    // deadline: that `up` fails.
     fs::remove_file(fixture.dir.path().join("pf-tracked-pid")).unwrap();
     unsafe { libc::kill(first as i32, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1538,8 +1474,6 @@ fn an_up_that_restarts_a_dead_service_of_a_verified_launch_records_only_the_proc
     assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(recorded("after the failed up"), (false, first), "no launch record, and the dead process still named");
 
-    // Serving now, the new process is still not the launch's: withheld. The service records
-    // its pid just before it listens, so wait for the port before judging the reason.
     let second = tracked();
     assert_ne!(second, first);
     let mut status = Value::Null;
@@ -1604,7 +1538,6 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     let exec = ["exec", "--", "sh", "-c", DUMP_RAW];
     let mcp_exec = ("stack_exec", json!({ "command": ["sh", "-c", DUMP_RAW] }));
 
-    // No services: commands inherit an unrelated value byte for byte.
     let fixture = Fixture::new();
     let out = with_caller(&fixture, &exec, &caller[..1]).output().unwrap();
     assert!(
@@ -1620,11 +1553,8 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     assert_eq!(results[0]["structuredContent"]["data"]["exit_code"], 0);
     assert_eq!(dumped(&fixture)["UNRELATED_RAW"], unrelated, "MCP exec");
 
-    // An unverified service: relevant values are poisoned or removed even when not Unicode,
-    // and unrelated ones still pass through untouched.
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_pin("postgres")]);
     fixture.ok(&["install"]);
-    // The preset's URL takes precedence over the caller's.
     let withheld_url = format!("postgresql://postgres@{UNVERIFIED}:{}/", assigned_port(&fixture, "postgres"));
     let check_withheld = |context: &str| {
         let seen = dumped(&fixture);
@@ -1650,7 +1580,6 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
     let status: Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|_| panic!("CLI status: {}", String::from_utf8_lossy(&out.stderr)));
     let withheld = &status["data"]["checks"][0]["withheld"];
-    // Unverified: no endpoints, only what is withheld.
     assert!(status["data"]["checks"][0].get("endpoints").is_none(), "CLI status: {status}");
     for var in ["DATABASE_URL", "PGHOST", "PGHOSTADDR", "PGPASSWORD"] {
         assert!(
@@ -1658,7 +1587,6 @@ fn non_unicode_caller_variables_are_inherited_raw_or_withheld_without_crashing()
             "CLI status: {status}"
         );
     }
-    // Nor is an unverified service's address shown to people.
     let out = with_caller(&fixture, &["status"], &caller).output().unwrap();
     let human = String::from_utf8_lossy(&out.stdout);
     assert!(!human.contains("DATABASE_URL=") && !human.contains("port 0"), "CLI status: {human}");
@@ -1710,7 +1638,6 @@ impl Listeners {
     }
 
     fn seen(&self) -> usize {
-        // Let a connection that was just made reach the accept loop.
         thread::sleep(Duration::from_millis(50));
         self.seen.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1739,12 +1666,10 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
         .map(|d| d.join("psql"))
         .find(|p| p.is_file())
     else {
-        // A check the formal verification lists: CI requires it to run.
         assert!(std::env::var_os("STACK_REQUIRE_PSQL").is_none(), "STACK_REQUIRE_PSQL is set, but psql is not on PATH");
         eprintln!("skipping: psql is not on PATH");
         return;
     };
-    // Omit the fake psql so the command uses the host's real libpq.
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.postgres]\npreset='postgres'\n", &[postgres_release_pin("postgres", "17.12", "latest", &["bin/psql"])]);
     let listeners = Listeners::start();
     fixture.ok(&["install"]);
@@ -1754,7 +1679,6 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
     );
     let at = |url: &str| url.replace("PORT", &port).replace("DIR", &dir);
     type Vars = Vec<(&'static str, String)>;
-    // Each case reaches a listener without stack: (provider variables, caller variables).
     let cases: Vec<(&str, Vars, Vars)> = vec![
         (
             "host parameter after #",
@@ -1824,12 +1748,10 @@ fn libpq_never_reaches_a_listener_through_a_withheld_postgres_endpoint() {
     for (name, provider, caller) in cases {
         let mut caller = caller;
         caller.push(("PGCONNECT_TIMEOUT", "3".into()));
-        // Control: the unpoisoned configuration does reach a listener.
         let before = listeners.seen();
         Command::new(&psql)
             .args(["-w", "-Atc", "select 1"])
             .args(
-                // The provider's value wins over the caller's, as in `stack exec`.
                 caller
                     .iter()
                     .chain(&provider)
@@ -1911,7 +1833,6 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
     let root = fixture.dir.path();
     let _ = fs::remove_file(root.join("sentinel.log"));
     let ran = ["sh", "-c", "touch \"$REVIEW_FIXTURE/ran\""];
-    // (tool, arguments, what the message names, what the hint says)
     let cases: Vec<(&str, Value, &str, &str)> = vec![
         ("stack_exec", json!({ "command": ran, "secret": ["DEPLOY_KEY"] }), "unknown argument `secret`", "did you mean `secrets`?"),
         ("stack_exec", json!({ "command": ran, "timeout": "1s", "timeout_secs": 1 }), "`timeout` and `timeout_secs` cannot be given together", ""),
@@ -1954,8 +1875,6 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
         assert!(error["message"].as_str().unwrap().contains(message), "{tool} {args}: {error}");
         assert!(error["hint"].as_str().unwrap_or_default().contains(hint), "{tool} {args}: {error}");
     }
-    // A malformed secret name is `invalid_secret`, as `--secret` reports it on the CLI, still
-    // before anything runs.
     let malformed = fixture.mcp(&[("stack_exec", json!({ "command": ran, "secrets": ["deploy_key"] }))], &[]);
     let error = &malformed[0]["structuredContent"]["error"];
     assert_eq!(error["code"], "invalid_secret", "{error}");
@@ -1969,7 +1888,6 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
     assert!(!root.join("sentinel.log").exists(), "provider work ran: {}", fs::read_to_string(root.join("sentinel.log")).unwrap_or_default());
     assert!(!root.join("app/.stack/session.json").exists() && !root.join("state/sessions").exists());
 
-    // `null` still means omitted, and well-formed calls run.
     let results = fixture.mcp(
         &[
             ("stack_exec", json!({ "command": ran, "secrets": null, "require": null, "require_all": null, "timeout_secs": null })),
@@ -2144,7 +2062,6 @@ fn exec_json_reports_the_command_in_one_object_and_keeps_its_exit_code() {
     assert_eq!(result["data"]["stderr"], "err\n");
     assert!(result["data"].get("signal").is_none(), "only a command a signal ended names one: {result}");
 
-    // A command a signal ended: no exit code, the signal named, and 128 + it, like a shell.
     let out = fixture.command(&["--json", "exec", "--", "sh", "-c", "kill -KILL $$"]).output().unwrap();
     assert_eq!(out.status.code(), Some(137));
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -2152,7 +2069,6 @@ fn exec_json_reports_the_command_in_one_object_and_keeps_its_exit_code() {
     let out = fixture.command(&["exec", "--", "sh", "-c", "kill -KILL $$"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(137), "the terminal path reports the signal the same way");
 
-    // A command stack had to kill did not do its job: an error, with the output so far.
     let out = fixture
         .command(&["--json", "exec", "--timeout", "1s", "--", "sh", "-c", "echo partial; sleep 10"])
         .output()
@@ -2200,17 +2116,12 @@ fn status_with_closed_stderr(fixture: &Fixture, args: &[&str]) -> std::process::
 #[test]
 fn a_closed_stderr_does_not_change_a_timed_commands_exit_status() {
     let fixture = Fixture::new();
-    // The timeout report fails to write; the exit status is still the timeout's, not a panic's.
     let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "1s", "--", "sleep", "5"]);
     assert_eq!(status.code(), Some(124), "{status:?}");
-    // A deadline gone before the command starts is reported through the error path.
     let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "0s", "--", "true"]);
     assert_eq!(status.code(), Some(124), "{status:?}");
-    // Run to completion after a pre-run note (`--up` says it ran `stack up`), the command's own
-    // code comes through.
     let status = status_with_closed_stderr(&fixture, &["exec", "--up", "--timeout", "10s", "--", "sh", "-c", "exit 7"]);
     assert_eq!(status.code(), Some(7), "{status:?}");
-    // A start failure keeps its own code.
     let status = status_with_closed_stderr(&fixture, &["exec", "--timeout", "10s", "--", "/nonexistent/stack-test-command"]);
     assert_eq!(status.code(), Some(70), "{status:?}");
 }
@@ -2221,7 +2132,6 @@ fn run_into(fixture: &Fixture, args: &[&str], out: Stdio, pre: Option<fn() -> st
     let mut command = fixture.command(args);
     command.stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     if let Some(pre) = pre {
-        // SAFETY: `pre` only calls setrlimit and signal, both async-signal-safe.
         unsafe { command.pre_exec(pre) };
     }
     let run = command.output().unwrap();
@@ -2250,16 +2160,13 @@ fn text_output_stdout_cannot_take_never_panics() {
     ] {
         let healthy = fixture.ok(args);
         assert!(!healthy.stdout.is_empty(), "{args:?}");
-        // A reader that stopped early (head, grep -q) is normal.
         let (status, gone) = run_into(&fixture, args, gone_pipe(), None);
         assert_eq!(status.code(), Some(0), "{args:?}: {gone}");
         assert_eq!(gone.as_bytes(), healthy.stderr, "{args:?}");
-        // EBADF is hidden by std's stdout. The text was the whole result.
         let (status, said) = run_into(&fixture, args, read_only(), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1, "{args:?}: {said}");
     }
-    // Nonblocking backpressure is also a delivery error.
     let (reader, mut writer) = std::io::pipe().unwrap();
     let filled = fill(&mut writer);
     let (status, said) = run_into(&fixture, &["errors"], writer.into(), None);
@@ -2267,7 +2174,6 @@ fn text_output_stdout_cannot_take_never_panics() {
     assert_eq!(said.matches("error[io]: cannot write to stdout").count(), 1);
     assert_eq!(unread(&reader), filled);
 
-    // Once work was done, losing its summary cannot undo it or change its status.
     for args in [&["up"][..], &["down"]] {
         let (status, said) = run_into(&fixture, args, read_only(), None);
         assert_eq!(status.code(), Some(0), "{args:?}: {said}");
@@ -2348,8 +2254,6 @@ fn a_lost_text_summary_does_not_stop_gc_watch_after_one_pass() {
     set_nonblocking(&reader, true);
     let child = fixture.command(&["gc", "--watch", "--interval", "1s", "--max-passes", "2"])
         .env_remove("STACK_TIMINGS").stdout(read_only()).stderr(writer).spawn().unwrap();
-    // Install a new candidate only after the first pass has removed the old one and its
-    // summary has failed. The second pass must run without a second write or diagnostic.
     let mut said = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !take(&mut reader, &mut said) && !said.contains(&b'\n') && Instant::now() < deadline {
@@ -2370,13 +2274,11 @@ fn a_lost_text_summary_does_not_stop_gc_watch_after_one_pass() {
 #[test]
 fn an_unwritable_json_result_is_never_reported_as_success() {
     let fixture = Fixture::new();
-    // A call that otherwise succeeded exits 70 and says why on stderr.
     for args in [&["--json", "errors"][..], &["--json", "exec", "--", "true"]] {
         let (status, said) = run_into(&fixture, args, gone_pipe(), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
     }
-    // A call that already failed keeps its own code: the command's, or the timeout's.
     let (status, said) = run_into(&fixture, &["--json", "exec", "--", "sh", "-c", "exit 7"], gone_pipe(), None);
     assert_eq!(status.code(), Some(7), "{said}");
     let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "1s", "--", "sleep", "5"], gone_pipe(), None);
@@ -2384,12 +2286,9 @@ fn an_unwritable_json_result_is_never_reported_as_success() {
     let (status, said) = run_into(&fixture, &["--json", "exec", "--timeout", "0s", "--", "true"], gone_pipe(), None);
     assert_eq!(status.code(), Some(124), "{said}");
 
-    // A file that takes only part of the result: a short write, not success.
     let file = fixture.dir.path().join("result.json");
     let limited = || {
-        // The soft limit only: the hard one may already be finite, and cannot be raised.
         let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // SAFETY: plain getrlimit, setrlimit and signal calls in the child before exec.
         unsafe {
             if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -2407,7 +2306,6 @@ fn an_unwritable_json_result_is_never_reported_as_success() {
     assert!(said.contains("cannot write the JSON result to stdout"), "{said}");
     assert_eq!(fs::metadata(&file).unwrap().len(), 64, "the fragment the limit let through");
 
-    // A full pipe that will not wait for its reader (non-blocking): nothing written, not success.
     let (_reader, mut writer) = std::io::pipe().unwrap();
     fill(&mut writer);
     let (status, said) = run_into(&fixture, &["--json", "exec", "--", "true"], Stdio::from(writer), None);
@@ -2429,7 +2327,6 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[tasks.probe]\nrun = 'true'\n").unwrap();
     let sentinel = fixture.dir.path().join("read-only");
     fs::write(&sentinel, "sentinel\n").unwrap();
-    // Each succeeds into a pipe, in this order (`renew` and `down` need what `up` started).
     let commands: &[&[&str]] = &[
         &["errors"],
         &["compile"],
@@ -2460,13 +2357,11 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
         let args = [&["--json"][..], command].concat();
         let (code, result) = one_json_object(&fixture, &args);
         assert_eq!((code, &result["ok"]), (Some(0), &json!(true)), "{args:?}: {result}");
-        // Open, but for reading only: every write fails with EBADF, which std's stdout hides.
         let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
         assert_eq!(status.code(), Some(70), "{args:?}: {said}");
         assert!(said.contains("cannot write the JSON result to stdout"), "{args:?}: {said}");
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel\n", "{args:?}");
     }
-    // A call that failed anyway keeps its own code.
     for (command, code) in [(&["exec", "--", "sh", "-c", "exit 7"][..], 7), (&["exec", "--timeout", "0s", "--", "true"], 124), (&["run", "missing"], 70), (&["status", "--nope"], 2)] {
         let args = [&["--json"][..], command].concat();
         let (status, said) = run_into(&fixture, &args, Stdio::from(fs::File::open(&sentinel).unwrap()), None);
@@ -2477,7 +2372,6 @@ fn a_json_result_stdout_cannot_take_is_never_reported_as_success_by_any_command(
 
 /// Make a descriptor this test owns non-blocking (or blocking again).
 fn set_nonblocking(fd: &impl std::os::fd::AsRawFd, on: bool) {
-    // SAFETY: fcntl on a descriptor this test owns.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         assert_ne!(flags, -1);
@@ -2502,7 +2396,6 @@ fn fill(writer: &mut std::io::PipeWriter) -> usize {
 fn unread(reader: &std::io::PipeReader) -> usize {
     use std::os::fd::AsRawFd;
     let mut n: libc::c_int = 0;
-    // SAFETY: FIONREAD writes one int.
     assert_eq!(unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut n) }, 0);
     n as usize
 }
@@ -2550,8 +2443,6 @@ fn a_json_gc_watch_stops_when_its_reader_is_gone() {
     let fixture = Fixture::new();
     let (code, result) = one_json_object(&fixture, &["--json", "gc", "--watch", "--max-passes", "1"]);
     assert_eq!((code, &result["ok"], &result["data"]["pass"]), (Some(0), &json!(true), &json!(1)), "{result}");
-    // An hour between passes: a watch that went on after the failed write would still be asleep
-    // at the 60 s this waits, and is killed then.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let (mut err_reader, err_writer) = std::io::pipe().unwrap();
@@ -2583,8 +2474,6 @@ fn a_deadline_spent_blocked_on_stderr_before_launch_starts_nothing() {
         .spawn()
         .unwrap();
 
-    // Registration is inside the budget, after --up. Leave the pre-launch note blocked for
-    // a full command timeout from then, within stderr's independent two-second allowance.
     let session = fixture.dir.path().join("app/.stack/session.json");
     let until = Instant::now() + Duration::from_secs(20);
     let registered = || fs::read(&session).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -2614,22 +2503,20 @@ fn a_full_stderr_nobody_reads_does_not_hold_a_commands_exit_or_change_fd_flags()
     for (args, code) in [
         (&["exec", "--timeout", "1s", "--", "sleep", "30"][..], 124),
         (&["run", "missing"], 70),
-        (&["--no-such-flag"], 2), // clap's own diagnostic
+        (&["--no-such-flag"], 2),
         (&["exec", "--up", "--timeout", "15s", "--", python::python().to_str().unwrap(), "-I", "-c",
             "import os,sys; sys.exit(7 if os.get_blocking(2) else 8)"], 7),
-        (&["--json", "exec", "--", "sh", "-c", "exit 9"], 9), // result delivery also fails
+        (&["--json", "exec", "--", "sh", "-c", "exit 9"], 9),
     ] {
         let (reader, mut writer) = std::io::pipe().unwrap();
         let filled = fill(&mut writer);
         set_nonblocking(&writer, false);
-        // Keep the same open file description as Stack and its command.
-        // SAFETY: F_GETFL only inspects a live file descriptor.
         let flags = || unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
         let original = flags();
         assert!(original >= 0 && original & libc::O_NONBLOCK == 0);
         let mut command = fixture.command(args);
         if code == 7 {
-            command.env("STACK_TIMINGS", "1"); // many diagnostics, one wait budget
+            command.env("STACK_TIMINGS", "1");
         }
         let stdout = if code == 9 { Stdio::from(fs::File::open("/dev/null").unwrap()) } else { Stdio::null() };
         let child = command.stdin(Stdio::null()).stdout(stdout).stderr(writer.try_clone().unwrap()).spawn().unwrap();
@@ -2648,7 +2535,6 @@ fn a_session_copied_in_from_another_checkout_is_ignored_and_never_committed() {
     let ignore = fixture.dir.path().join("app/.stack/.gitignore");
     assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
 
-    // A worktree or clone that received the project copy (say, committed by mistake).
     let other = fixture.dir.path().join("other");
     fs::create_dir_all(other.join(".stack")).unwrap();
     fs::write(other.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
@@ -2668,7 +2554,6 @@ fn restart_changed_restarts_exactly_the_services_whose_watched_files_changed() {
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let before = up["data"]["checks"][0]["pid"].clone();
-    // Nothing changed: nothing restarts, and the stack is verified as it runs.
     let none = json_result(&fixture.ok(&["restart", "--changed", "--json"]));
     assert_eq!((none["data"]["restarted"].clone(), none["data"]["checks"][0]["pid"].clone()), (json!([]), before.clone()), "{none}");
     thread::sleep(Duration::from_millis(1100));
@@ -2691,20 +2576,16 @@ fn restart_replaces_only_the_named_service_and_keeps_the_session() {
     fs::write(fixture.dir.path().join("app/main.py"), "v1").unwrap();
     let port = assigned_port(&fixture, "web");
     supervise_listener(&fixture, port);
-    // What the project's `[env]` exports.
     fixture.set_env(&[("WEB_URL", format!("http://127.0.0.1:{port}")), ("WEB_PORT", port.to_string()), ("WEB_TOKEN", "t0ps3cr3t-value".into())]);
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let before = up["data"]["checks"][0]["pid"].as_u64().unwrap();
     assert!(fixture.session()["services"]["web"]["started_at_ms"].is_u64(), "{up}");
 
-    // Edited after the service started: reported, not a verification failure.
     thread::sleep(Duration::from_millis(1100));
     fs::write(fixture.dir.path().join("app/main.py"), "v2").unwrap();
     let status = json_result(&fixture.ok(&["status", "--json"]));
     assert_eq!(status["data"]["checks"][0]["ready"], true);
     assert_eq!(status["data"]["checks"][0]["changed_since_start"], json!(["main.py"]), "{status}");
-    // A verified service lists the addresses commands get for it, in `status` as in `up`, and
-    // nothing else of its environment.
     let endpoints = json!({ "WEB_PORT": port.to_string(), "WEB_URL": format!("http://127.0.0.1:{port}") });
     assert_eq!(status["data"]["checks"][0]["endpoints"], endpoints, "{status}");
     assert_eq!(up["data"]["checks"][0]["endpoints"], endpoints, "{up}");
@@ -2718,13 +2599,11 @@ fn restart_replaces_only_the_named_service_and_keeps_the_session() {
     assert_ne!(after, before, "a new process");
     assert!(!pid_alive(before as u32));
 
-    // The new process is the verified one, and it loaded the edit.
     let status = json_result(&fixture.ok(&["status", "--json"]));
     assert_eq!(status["data"]["healthy"], true, "{status}");
     assert!(status["data"]["checks"][0].get("changed_since_start").is_none(), "{status}");
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
 
-    // Logs since the start keep only what the new process wrote.
     let log = fs::read_dir(fixture.dir.path().join("state/supervisors")).unwrap().next().unwrap().unwrap().path().join("logs/web.log");
     let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
     std::io::Write::write_all(&mut file, b"1000 from the old process\n").unwrap();
@@ -2733,8 +2612,6 @@ fn restart_replaces_only_the_named_service_and_keeps_the_session() {
     assert_eq!(logs["data"]["since_start"], true);
     assert_eq!(logs["data"]["lines"], json!(["new"]), "{logs}");
 
-    // People are shown the address commands get, as `--json` lists it, and nothing else of the
-    // service's environment (its token stays out).
     let url = format!("WEB_URL=http://127.0.0.1:{port}");
     for args in [&["up"][..], &["status"], &["restart", "web"]] {
         let human = String::from_utf8(fixture.ok(args).stdout).unwrap();
@@ -2765,7 +2642,6 @@ fn up_and_restart_results_carry_one_check_per_service_and_leave_internals_to_the
         assert!(data["steps"].as_array().unwrap().iter().all(|s| s["step"] != "stop_previous"), "{result}");
         assert!(result.to_string().len() < 800, "{} bytes: {result}", result.to_string().len());
     }
-    // The record keeps everything stack itself needs.
     let record = fixture.session();
     assert!(record["config_digest"].is_string() && record["services"]["web"]["pid"].is_u64(), "{record}");
     fixture.ok(&["down"]);
@@ -2777,7 +2653,6 @@ fn a_failed_restart_records_the_replacement_it_launched() {
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let old = up["data"]["checks"][0]["pid"].as_u64().unwrap();
-    // The replacement starts but never becomes ready within the restart's time.
     fs::write(fixture.dir.path().join("slow-start"), "30").unwrap();
     let out = fixture.command(&["restart", "web", "--timeout", "2s", "--json"]).output().unwrap();
     assert!(!out.status.success());
@@ -2794,8 +2669,6 @@ fn a_failed_restart_records_the_replacement_it_launched() {
     let out = fixture.command(&["restart", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "session_stale");
 
-    // A deleted checkout's GC stops what Stack's supervisor recorded for it (by pid and start
-    // time) before releasing the record.
     let moved = fixture.dir.path().join("moved");
     fs::rename(fixture.dir.path().join("app"), &moved).unwrap();
     let gc = json_result(&fixture.command_at(fixture.dir.path(), &["gc", "--json"]).output().unwrap());
@@ -2814,20 +2687,16 @@ fn retrying_an_incomplete_launch_keeps_what_it_recorded_until_down_confirms_it()
     let fixture = Fixture::with_bundle(WEB);
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     fixture.ok(&["up"]);
-    // A restart whose replacement does not become ready in time (see
-    // `a_failed_restart_records_the_replacement_it_launched`).
     fs::write(fixture.dir.path().join("slow-start"), "30").unwrap();
     assert!(!fixture.command(&["restart", "web", "--timeout", "2s", "--json"]).output().unwrap().status.success());
     let replacement = fixture.session()["services"]["web"]["pid"].as_u64().unwrap() as u32;
 
-    // The recovery `up` runs out of time too: the same process is still the one recorded.
     let retry = json_result(&fixture.command(&["up", "--timeout", "2s", "--json"]).output().unwrap());
     assert_eq!(retry["ok"], false, "{retry}");
     let record: Value = serde_json::from_slice(&fs::read(&fixture.session_paths()[0]).unwrap()).unwrap();
     assert_eq!(record["services"]["web"]["pid"], replacement, "{record}");
     assert_eq!(record["launching"], true, "{record}");
 
-    // The recorded process is stopped, not abandoned.
     let down = json_result(&fixture.command(&["down", "--json"]).output().unwrap());
     assert_eq!(down["data"]["confirmed"], true, "{down}");
     assert!(!pid_alive(replacement), "down confirmed while {replacement} lived: {down}");
@@ -2848,18 +2717,14 @@ fn a_legacy_session_copy_is_ignored_unless_it_may_be_the_last_record_of_a_live_s
     fs::write(other.join(".stack/session.json"), legacy.to_string()).unwrap();
     let status = || json_result(&fixture.command_at(&other, &["status", "--json"]).output().unwrap());
 
-    // The original checkout still holds the record in the machine index.
     assert_eq!(status()["data"]["session"], Value::Null);
-    // Without that index entry, the copy may be the last record of the running service.
     let index = fixture.session_paths().into_iter().nth(1).unwrap();
     let saved = fs::read(&index).unwrap();
     fs::remove_file(&index).unwrap();
     assert_eq!(status()["error"]["code"], "session_conflict");
-    // Once the supervisor confirms nothing it names runs, the copy describes nothing and is ignored.
     fs::write(&index, saved).unwrap();
     fixture.ok(&["down"]);
     assert_eq!(status()["data"]["session"], Value::Null);
-    // A launch that was in progress may still register services, so that copy is kept.
     legacy["launching"] = Value::Bool(true);
     fs::write(other.join(".stack/session.json"), legacy.to_string()).unwrap();
     assert_eq!(status()["error"]["code"], "session_conflict");
@@ -3042,7 +2907,6 @@ fn sigterm_to_a_captured_or_attached_exec_stops_the_command_and_its_descendants_
         let _ = fs::remove_file(dir.join("tree"));
         let script = tree_script(dir, false);
         let args: Vec<&str> = if json { vec!["--json", "exec", "--", "sh", "-c", &script] } else { vec!["exec", "--", "sh", "-c", &script] };
-        // No terminal on any stream, as for an agent or CI runner.
         let mut stack = fixture.command(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let (command, child) = started_tree(dir);
         let (status, _) = terminate(&mut stack, None);
@@ -3050,7 +2914,6 @@ fn sigterm_to_a_captured_or_attached_exec_stops_the_command_and_its_descendants_
         let mut stdout = String::new();
         std::io::Read::read_to_string(stack.stdout.as_mut().unwrap(), &mut stdout).unwrap();
         if json {
-            // The result is still reported: the command ended by the signal it was passed.
             let result: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout:?}"));
             assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["signal"].clone()), (json!(true), Value::Null, json!(15)), "{result}");
         }
@@ -3081,7 +2944,6 @@ fn sigterm_to_the_mcp_server_stops_a_running_command_answers_and_ends_the_server
     let mut server = fixture.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{"command":["sh","-c",script],"dir":dir.join("app")}}});
     use std::io::Write;
-    // Input stays open: only the signal may end the server.
     let mut input = server.stdin.take().unwrap();
     writeln!(input, "{call}").unwrap();
     let (command, child) = started_tree(dir);
@@ -3114,8 +2976,6 @@ fn sigterm_to_timed_json_or_mcp_exec_sweeps_a_secondary_group_worker() {
         let check = dir.join(format!("check-{tag}"));
         let release_left = dir.join(format!("release-left-{tag}"));
         let done = dir.join(format!("done-{tag}"));
-        // Both workers stay gated until after Stack exits and liveness is checked, with a 60s
-        // outer watchdog, so survivors exit on gate release with zero PID-based teardown signals.
         format!(
             r#"perl -e 'setpgrp(0, 0); $SIG{{TERM}} = "IGNORE"; open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (time < $end) {{ if (-e $ARGV[2]) {{ open my $d, ">", $ARGV[3] or die; print $d "done\n"; close $d; last; }} select undef, undef, undef, 0.02; }}' {} "$$" {} {} >/dev/null 2>&1 &
 perl -MPOSIX -e 'setsid(); open my $f, ">", "$ARGV[0].tmp" or die; print $f "$$ ", getpgrp(0), " $ARGV[1]\n"; close $f; rename "$ARGV[0].tmp", $ARGV[0]; my $end = time + 60; while (!-e $ARGV[2] && time < $end) {{ select undef, undef, undef, 0.02; }}' {} "$$" {} >/dev/null 2>&1 &
@@ -3167,8 +3027,6 @@ exec sleep 60"#,
         assert_membership(tag, moved_info, left_info);
         let (moved, left) = (moved_info.0, left_info.0);
         let (status, _) = terminate(&mut stack, None);
-        // Check disappearance and survival BEFORE releasing the gates so a surviving worker cannot
-        // exit on its own beforehand, and never send SIGKILL to a recorded PID.
         let moved_gone = gone_soon(moved);
         let left_alive = pid_alive(left);
         fs::write(dir.join(format!("check-{tag}")), "go\n").unwrap();
@@ -3188,7 +3046,6 @@ exec sleep 60"#,
             assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["signal"].clone()), (json!(true), Value::Null, json!(15)), "{result}");
         }
     }
-    // MCP stack_exec
     let script = script_for("mcp");
     let mut server = fixture.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_exec","arguments":{"command":["sh","-c",script],"dir":dir.join("app")}}});
@@ -3236,8 +3093,6 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     let compile_doctor = fixture.command_at(&doctor_dir, &["compile"]).output().unwrap();
     assert!(compile_doctor.status.success(), "{}", String::from_utf8_lossy(&compile_doctor.stderr));
 
-    // Place a fake `stack` ahead of PATH so `stack_doctor` blocks inside its own non-passing
-    // provider `stack --version` check while `stack_exec` is running on the first checkout.
     let bin_dir = dir.join("fake-bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let provider_ready = dir.join("provider-ready");
@@ -3341,7 +3196,6 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
     }
     assert!(provider_ready.exists(), "overlapping stack_doctor provider call never became ready");
 
-    // Send the FIRST SIGTERM while both `stack_exec` and `stack_doctor` are Running.
     unsafe { libc::kill(server.id() as libc::pid_t, libc::SIGTERM) };
     let wait_deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
@@ -3352,8 +3206,6 @@ fn mcp_sigterm_during_provider_overlap_sweeps_user_command_secondary_worker() {
         thread::sleep(Duration::from_millis(20));
     };
 
-    // Check disappearance BEFORE releasing the survivor gate (never signal a recorded PID that
-    // may already have exited and been recycled).
     let worker_gone = {
         let end = Instant::now() + Duration::from_secs(2);
         while stack::procinfo::liveness(worker_pid) != stack::procinfo::Liveness::Gone && Instant::now() < end {
@@ -3378,7 +3230,6 @@ fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     let mut cmd = fixture.command(&["--json", "exec", "--timeout", "10s", "--", "sh", "-c", "echo ok"]);
-    // SAFETY: signal(SIGCHLD, SIG_IGN) is async-signal-safe; simulates a parent that ignores SIGCHLD.
     unsafe {
         cmd.pre_exec(|| {
             libc::signal(libc::SIGCHLD, libc::SIG_IGN);
@@ -3409,8 +3260,6 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
         let release = dir.join(format!("release-{label}"));
         let _release_guard = ReleaseOnDrop(release.clone());
 
-        // Open a real POSIX PTY pair (works on macOS, Linux glibc, and Linux musl without -lutil).
-        // SAFETY: standard POSIX PTY setup on owned descriptors.
         let (master_fd, slave_fd) = unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
             assert!(master >= 0, "{label}: posix_openpt failed: {}", std::io::Error::last_os_error());
@@ -3426,7 +3275,6 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
             assert!(slave >= 0, "{label}: open({name:?}) failed: {}", std::io::Error::last_os_error());
             (master, slave)
         };
-        // SAFETY: we own both descriptors; slave is duplicated for stdin/stdout/stderr.
         let mut master_file = unsafe { fs::File::from_raw_fd(master_fd) };
         let slave_in = unsafe { fs::File::from_raw_fd(slave_fd) };
         let slave_out = slave_in.try_clone().unwrap();
@@ -3441,8 +3289,6 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
         cmd.stdin(Stdio::from(slave_in))
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::from(slave_err));
-        // Ensure inherited SIG_IGN (e.g. from nohup or CI/agent runners) does not mask SIGHUP/SIGINT.
-        // SAFETY: libc::signal is async-signal-safe, as pre_exec requires.
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(|| {
@@ -3462,7 +3308,6 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
         assert!(ready.exists(), "{label}: attached child never became ready");
 
         let sent = Instant::now();
-        // SAFETY: signalling our own spawned `stack` child.
         unsafe { libc::kill(child.id() as libc::pid_t, sig) };
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -3507,14 +3352,12 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
 fn down_before_any_up_in_a_checkout_without_its_generated_configuration_confirms_nothing_runs() {
     let fixture = Fixture::with_bundle(WEB);
     let app = fixture.dir.path().join("app");
-    // A fresh clone: stack.toml and stack.lock, its ports reserved, no generated configuration
     let out = fixture.command(&["--json", "down"]).output().unwrap();
     let result = json_result(&out);
     assert!(out.status.success(), "{result}");
     assert_eq!((result["ok"].clone(), result["data"]["confirmed"].clone()), (json!(true), json!(true)), "{result}");
     assert!(!app.join(".config").exists(), "Stack's supervisor needs no generated configuration to stop anything");
 
-    // A checkout that owns nothing (never compiled here) gets no configuration and no ports.
     let other = fixture.dir.path().join("other");
     fs::create_dir(&other).unwrap();
     fs::copy(app.join("stack.toml"), other.join("stack.toml")).unwrap();
@@ -3543,7 +3386,6 @@ fn adding_or_editing_a_task_keeps_the_running_session_current() {
         assert_eq!(again["data"]["session"]["id"], session, "{tasks}: the same generation keeps running: {again}");
         assert!(!again["data"]["steps"].as_array().unwrap().iter().any(|s| s["step"] == "stop_previous"), "{again}");
     }
-    // A change services do see still needs a fresh start.
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nMODE='changed'\n").unwrap();
     fixture.ok(&["compile"]);
     let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
@@ -3582,7 +3424,6 @@ fn argument_errors_honour_json() {
         &["--json", "up", "--owner-pid", "0"][..],
         &["--json", "no-such-command"],
         &["exec", "--json"],
-        // Values stack checks itself are argument errors too: the same exit status, and a hint.
         &["--json", "exec", "--timeout", "1ms", "--", "true"],
         &["--json", "up", "--ttl", "banana"],
         &["--json", "up", "--timeout", "0"],
@@ -3594,7 +3435,6 @@ fn argument_errors_honour_json() {
         assert_eq!(result["error"]["code"], "usage", "{args:?}");
         assert!(result["error"]["hint"].as_str().is_some_and(|h| !h.is_empty()), "{args:?}: {result}");
     }
-    // The missing argument is named, not cut off after "were not provided:".
     let out = fixture.command(&["--json", "mv"]).output().unwrap();
     let error = &json_result(&out)["error"];
     assert_eq!(error["message"], "the following required arguments were not provided: <OLD> <NEW>", "{error}");
@@ -3605,7 +3445,6 @@ fn argument_errors_honour_json() {
         assert_eq!(error["code"], "usage", "{result}");
         assert!(error["hint"].as_str().is_some_and(|h| !h.is_empty()), "{result}");
     }
-    // After `--`, `--json` belongs to the command, so stack's own error stays text.
     let out = fixture.command(&["exec", "--bogus", "--", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
@@ -3620,12 +3459,9 @@ fn a_failed_start_keeps_ownership_even_after_the_service_is_removed() {
     assert_eq!(result["error"]["details"][0]["exit"], "exit code 3", "{result}");
     assert_eq!(fixture.session()["launching"], true, "the launch stays recorded");
 
-    // The launch record withholds the service: nothing verified it.
     let status: Value = serde_json::from_slice(&fixture.command(&["status", "--json"]).output().unwrap().stdout).unwrap();
     assert_eq!(status["data"]["checks"][0]["ready"], false);
 
-    // Dropping the service also drops its port reservation; the launch record still names it,
-    // and `down` stops what the supervisor runs for it before forgetting it.
     fs::write(fixture.dir.path().join("bundle/bundle.toml"), "[bundle]\nname='test'\n").unwrap();
     fixture.ok(&["compile"]);
     let down = json_result(&fixture.ok(&["down", "--json"]));
@@ -3646,7 +3482,6 @@ fn a_failed_start_reports_the_services_error_without_the_supervisors_animation()
         "Traceback (most recent call last):\n  File \"/p/server.py\", line 2, in <module>\nRuntimeError: bad edit",
         "{result}"
     );
-    // The same lines are the service's log.
     let logs = json_result(&fixture.ok(&["logs", "web", "--json"]));
     assert_eq!(logs["data"]["lines"][2], "RuntimeError: bad edit", "{logs}");
     fixture.ok(&["down"]);
@@ -3684,7 +3519,6 @@ fn startup_time_does_not_consume_the_idle_ttl() {
     let out = up.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
 
-    // Startup took longer than the TTL; the lease must start from verification, not launch.
     let status: Value = serde_json::from_slice(&fixture.command(&["status", "--json"]).output().unwrap().stdout).unwrap();
     assert!(status["data"].get("lease_expired").is_none(), "{status}");
     let gc: Value = serde_json::from_slice(&fixture.ok(&["gc", "--json"]).stdout).unwrap();
@@ -3760,7 +3594,6 @@ fn identity_probes_accept_only_this_checkouts_instance() {
     assert!(token.starts_with("stack-") && token.len() > 30, "{token}");
     fixture.sleepers();
 
-    // The correct instance verifies as an instance, not merely as alive.
     let up = fixture.command(&["up", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !fixture.dir.path().join("started").exists() {
@@ -3774,7 +3607,6 @@ fn identity_probes_accept_only_this_checkouts_instance() {
     assert_eq!(result["data"]["checks"][0]["identity"], "instance", "{result}");
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
 
-    // --up must use this command's own check, once, including on a warm checkout.
     let pids = fixture.dir.path().join("probe-pids");
     for args in [&["exec", "--up", "--", "true"][..], &["run", "--up", "check"], &["exec", "--up", "--install", "--", "true"]] {
         fs::write(&pids, "").unwrap();
@@ -3794,17 +3626,13 @@ fn identity_probes_accept_only_this_checkouts_instance() {
         let out = fixture.ok(&["exec", "--", "sh", "-c", PRINT_ENDPOINTS]);
         assert_eq!(printed(&String::from_utf8_lossy(&out.stdout))["STACK_UNVERIFIED"], "web");
     };
-    // A healthy server that is some other instance.
     refused(b"stack-0123456789abcdef0123456789abcdef".to_vec(), Duration::ZERO, "reached a different instance");
-    // Missing and malformed output.
     refused(Vec::new(), Duration::ZERO, "printed no identity");
     refused(format!("{token}\nextra").into_bytes(), Duration::ZERO, "reached a different instance");
     refused(format!("prefix {token}").into_bytes(), Duration::ZERO, "reached a different instance");
-    // Output flooding stays bounded and is rejected even when it ends with the token.
     let mut flood = vec![b'a'; 200_000];
     flood.extend_from_slice(token.as_bytes());
     refused(flood, Duration::ZERO, "more than 4096 bytes");
-    // A probe that hangs is killed with its descendants at the deadline.
     let _ = fs::remove_file(fixture.dir.path().join("probe-pids"));
     refused(token.clone().into_bytes(), Duration::from_secs(20), "did not answer within 2s");
     let pids = fs::read_to_string(fixture.dir.path().join("probe-pids")).unwrap();
@@ -3814,11 +3642,9 @@ fn identity_probes_accept_only_this_checkouts_instance() {
         assert!(!alive, "probe descendant {pid} survived its deadline");
     }
 
-    // Back to the right answer: verified again.
     responder.set(token.clone(), Duration::ZERO);
     assert_eq!(web_status(&fixture)["identity"], "instance");
 
-    // A new token is a new generation: the running process cannot be this one any more.
     fs::remove_file(fixture.dir.path().join("state/identities.json")).unwrap();
     fixture.ok(&["compile"]);
     assert_ne!(compiled_env(&fixture)["STACK_IDENTITY_WEB"].as_str().unwrap(), token);
@@ -3895,8 +3721,6 @@ impl Fixture {
         let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         self.ok(&["down"]);
         let service = Detached::spawn();
-        // The record names that supervisor, as `up` wrote it, and the detached process as the
-        // service; the supervisor's state says the service runs.
         session["services"]["web"]["pid"] = json!(service.0);
         for path in [index, self.dir.path().join("app/.stack/session.json")] {
             fs::write(path, session.to_string()).unwrap();
@@ -3980,7 +3804,6 @@ fn deleted_projects_are_retained_until_the_supervisor_confirms_terminal_cleanup(
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
     let index: Value = serde_json::from_slice(&fs::read(fs::read_dir(fixture.dir.path().join("state/sessions")).unwrap().next().unwrap().unwrap().path()).unwrap()).unwrap();
-    // The record names Stack's own supervisor, which recorded the service's pid and start time.
     assert_eq!(index["provider"]["state_dir"].as_str().map(Path::new), Some(fixture.supervisor_dir().as_path()), "{index}");
     assert!(index["project_dir_id"].is_array());
     let state = fixture.supervisor_dir().join("state.json");
@@ -3988,8 +3811,6 @@ fn deleted_projects_are_retained_until_the_supervisor_confirms_terminal_cleanup(
 
     let app = fixture.dir.path().join("app");
     fs::remove_dir_all(&app).unwrap();
-    // While what the supervisor recorded cannot be read, nothing is confirmed: the service is
-    // left alone and its record kept.
     fs::write(&state, "not json").unwrap();
     let (ok, result) = fixture.gc(&[]);
     assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
@@ -4001,8 +3822,6 @@ fn deleted_projects_are_retained_until_the_supervisor_confirms_terminal_cleanup(
     assert_eq!(fixture.index_files(), 1);
     assert!(!app.exists(), "cleanup recreated the deleted project");
 
-    // Readable again: the supervisor's record shows the process is the service (its pid and
-    // start time), so it is stopped through that record, and the record goes once it is.
     fs::write(&state, recorded).unwrap();
     let (ok, result) = fixture.gc(&[]);
     assert!(ok, "{result}");
@@ -4016,8 +3835,6 @@ fn deleted_projects_are_retained_until_the_supervisor_confirms_terminal_cleanup(
 fn every_gc_mode_shows_the_recovery_commands() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
-    // The record names no supervisor: a live pid
-    // nothing can confirm is the service.
     for path in fixture.session_paths().into_iter().filter(|p| p.is_file()) {
         let mut record = read_value(&path);
         record["provider"] = Value::Null;
@@ -4031,13 +3848,11 @@ fn every_gc_mode_shows_the_recovery_commands() {
     let (ok, result) = fixture.gc(&[]);
     assert!(!ok, "{result}");
     let recovery = &result["error"]["details"][0]["services"][0]["recovery"];
-    // Only `inspect`: with no supervisor identity there is no stop command to offer.
     assert!(recovery["stop"].is_null(), "{result}");
     let commands = vec![recovery["inspect"].as_str().unwrap()];
     for args in [&["gc"][..], &["gc", "--watch", "--max-passes", "1"], &["gc", "--watch", "--max-passes", "1", "--json"]] {
         let out = fixture.command_at(fixture.dir.path(), args).output().unwrap();
         assert_eq!(out.status.code(), Some(70), "{args:?}: a Stack error exits 70");
-        // People read stderr; with --json, each pass is one object on stdout.
         let shown = match args.contains(&"--json") {
             true => serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["hint"].as_str().unwrap().to_string(),
             false => String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -4051,9 +3866,6 @@ fn every_gc_mode_shows_the_recovery_commands() {
 
 #[test]
 fn stale_or_reused_pids_are_never_signalled_and_ownership_is_kept() {
-    // A deleted checkout's service recorded as `pid`, alive, and Stack's supervisor's record of
-    // it in each case: whatever the case, nothing is signalled; the record goes only where the
-    // supervisor's record shows the live pid is another process.
     for case in ["another start time", "another boot", "not tracked", "no state", "stopped", "unreadable"] {
         let fixture = Fixture::with_bundle(WEB);
         let running = fixture.start_web(&[]);
@@ -4098,7 +3910,6 @@ fn a_foreign_process_on_a_dead_services_port_is_left_alone() {
     let fixture = Fixture::with_bundle(WEB);
     let mut running = fixture.start_web(&[]);
     fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
-    // Our service died; some unrelated program now listens on its port.
     let port = running.port;
     drop(running.listener.take());
     drop(running.service);
@@ -4119,12 +3930,10 @@ fn a_reused_directory_inode_does_not_inherit_the_old_sessions_authority() {
     let running = fixture.start_web(&[]);
     for path in fixture.session_paths() {
         let mut session: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        // Model a prior directory with this same device/inode, but an older birth time.
         let created = session["project_dir_created"]["secs_since_epoch"].as_u64().unwrap();
         session["project_dir_created"]["secs_since_epoch"] = json!(created - 1);
         fs::write(path, serde_json::to_vec(&session).unwrap()).unwrap();
     }
-    // The directory at the path is another one: it neither adopts nor stops the old one's services.
     for args in [&["status", "--json"][..], &["down", "--json"], &["exec", "--json", "--", "true"]] {
         let out = fixture.command(args).output().unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -4132,14 +3941,11 @@ fn a_reused_directory_inode_does_not_inherit_the_old_sessions_authority() {
     }
     assert!(running.service.alive());
     assert_eq!(fixture.index_files(), 1);
-    // GC reclaims them through the supervisor's record of them (pid and start time).
     let (ok, result) = fixture.gc(&[]);
     assert!(ok, "{result}");
     assert_eq!(reclaimed(&result)[0]["reason"], "project directory replaced", "{result}");
     assert!(!running.service.alive(), "the recorded service was not stopped");
     assert_eq!(fixture.index_files(), 0);
-    // GC and the directory's own commands then give one account: nothing of the old session
-    // owns anything, though its copy is still in `.stack/`.
     assert!(fixture.dir.path().join("app/.stack/session.json").exists());
     for args in [&["status", "--json"][..], &["down", "--json"]] {
         let out = fixture.command(args).output().unwrap();
@@ -4190,11 +3996,9 @@ fn a_replaced_directorys_copy_stops_refusing_once_gc_reclaims_a_reused_pid() {
         let record = fixture.dir.path().join(format!("state/reclaimed/{id}.json"));
         assert!(record.is_file(), "{case}: no reclaim record");
 
-        // Another Stack state has no record of it: still refused, the copy as it was.
         let other = json_result(&fixture.command(&["status", "--json"]).env("STACK_STATE_DIR", fixture.dir.path().join("other-state")).output().unwrap());
         assert_eq!(other["error"]["code"], "session_conflict", "{case}: {other}");
         assert_eq!(fs::read(&copy).unwrap(), kept, "{case}");
-        // A record of that id for another checkout is not this copy's.
         let recorded = fs::read(&record).unwrap();
         let mut elsewhere: Value = serde_json::from_slice(&recorded).unwrap();
         elsewhere["project"] = json!(fixture.dir.path().join("elsewhere"));
@@ -4257,20 +4061,17 @@ fn a_replaced_project_directory_does_not_inherit_the_old_sessions_authority() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&["--ttl", "1s"]);
     let app = fixture.dir.path().join("app");
-    // Same path, different directory: another checkout now lives here.
     fs::remove_dir_all(&app).unwrap();
     fs::create_dir(&app).unwrap();
     fs::write(app.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
     thread::sleep(Duration::from_secs(2));
     fixture.ok(&["compile"]);
-    // The new directory cannot adopt or stop the old session's services.
     for args in [&["status", "--json"][..], &["down", "--json"], &["exec", "--json", "--", "true"]] {
         let out = fixture.command(args).output().unwrap();
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(result["error"]["code"], "session_conflict", "{args:?}: {result}");
     }
     assert!(running.service.alive());
-    // Nor does GC while the supervisor's record cannot vouch for them (its lease expired too).
     let state = fixture.supervisor_dir().join("state.json");
     let recorded = fs::read(&state).unwrap();
     fs::write(&state, "not json").unwrap();
@@ -4279,7 +4080,6 @@ fn a_replaced_project_directory_does_not_inherit_the_old_sessions_authority() {
     assert_eq!(result["error"]["details"][0]["reason"], "project directory replaced", "{result}");
     assert!(running.service.alive());
     assert_eq!(fixture.index_files(), 1);
-    // With it, GC stops them through it (pid and start time) and the record goes.
     fs::write(&state, recorded).unwrap();
     let (ok, result) = fixture.gc(&[]);
     assert!(ok, "{result}");
@@ -4291,10 +4091,6 @@ fn a_replaced_project_directory_does_not_inherit_the_old_sessions_authority() {
 
 #[test]
 fn nonterminal_supervisor_states_keep_ownership_even_when_the_recorded_pid_is_dead() {
-    // Stack's supervisor records each process by pid and start time. Once that process is gone,
-    // what keeps a deleted checkout's record is evidence that something of it may still run, not
-    // the status the supervisor last wrote: a record that cannot be read, or a recorded pid that
-    // is alive (see `stale_or_reused_pids_are_never_signalled_and_ownership_is_kept`).
     for status in ["starting", "stopping", "failed", "running", "stopped", "unreadable"] {
         let fixture = Fixture::with_bundle(WEB);
         let running = fixture.start_web(&[]);
@@ -4325,8 +4121,6 @@ fn nonterminal_supervisor_states_keep_ownership_even_when_the_recorded_pid_is_de
 fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
-    // The command signals once it runs: stack has registered it and finished writing the
-    // project before starting it, so deleting the project cannot race that write.
     let started = fixture.dir.path().join("exec-started");
     let script = format!("touch '{}'; sleep 3", started.display());
     let mut child = fixture.command(&["exec", "--", "sh", "-c", &script]).stdout(Stdio::null()).spawn().unwrap();
@@ -4343,7 +4137,6 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     assert!(running.service.alive(), "stopped under an active command");
     assert_eq!(fixture.index_files(), 1);
     child.wait().unwrap();
-    // Finished: the service is stopped through the supervisor's record of it, then the record goes.
     let (ok, result) = fixture.gc(&[]);
     assert!(ok, "{result}");
     assert!(!running.service.alive(), "the recorded service was not stopped");
@@ -4365,8 +4158,6 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
         passes
     };
 
-    // Setup can consume the original lease, and gc sleeps for the interval
-    // between passes however long each takes. Renew from before launch until exit.
     fixture.ok(&["renew"]);
     let passes = thread::scope(|scope| {
         let watcher = scope.spawn(watch);
@@ -4381,7 +4172,6 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
     assert!(passes.iter().all(|p| p["ok"] == true && p["data"]["reclaimed"] == json!([])), "{passes:?}");
     assert_eq!(fixture.index_files(), 1);
 
-    // Left idle, it expires and is collected by the next pass, with no `stack up`.
     let mut running = running;
     drop(running.listener.take());
     fixture.supervisor_tracks(running.service.0, running.port);
@@ -4399,7 +4189,6 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
 
 #[test]
 fn every_partial_start_failure_preserves_observed_ownership() {
-    // One service runs (without listening, so it never verifies), the other exits at once.
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\n[services.other]\nrun='false'\n");
     fixture.sleepers();
     let out = fixture.command(&["up", "--json"]).output().unwrap();
@@ -4415,10 +4204,6 @@ fn every_partial_start_failure_preserves_observed_ownership() {
         let record: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         assert_eq!(record["launching"], true, "{record}");
         assert_eq!(record["services"]["web"]["pid"], web, "{record}");
-        // The native start is fast enough to observe `other` alive before `false` exits,
-        // and an observed pid is kept until `down` confirms it gone (ownership is never
-        // dropped on a later observation that does not show it): natively it may be
-        // recorded, but only as a process that no longer runs.
         let other = &record["services"]["other"]["pid"];
         assert!(other.is_null() || other.as_u64().is_some_and(|pid| !pid_alive(pid as u32)), "{record}");
 
@@ -4427,8 +4212,6 @@ fn every_partial_start_failure_preserves_observed_ownership() {
     fixture.ok(&["down"]);
     assert!(!pid_alive(web as u32));
 }
-
-// ---- port conflicts -------------------------------------------------------------------------
 
 fn assigned_port(fixture: &Fixture, service: &str) -> u16 {
     let out = fixture.ok(&["inspect", "--json"]);
@@ -4458,14 +4241,12 @@ fn a_foreign_listener_on_an_assigned_port_is_a_port_conflict_not_a_stop_failure(
     assert_eq!(steps["changed"], false);
     assert!(!fixture.dir.path().join("app/.stack/session.json").exists(), "no ownership was recorded");
 
-    // Stopping owns nothing here; the foreign listener is reported, not waited for.
     let out = fixture.command(&["down", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["data"]["confirmed"], true);
     assert_eq!(result["data"]["conflicts"][0]["port"], port);
 
-    // Recovery: fresh ports, then a normal start on the new one.
     fixture.ok(&["compile", "--reassign-ports"]);
     let moved = assigned_port(&fixture, "web");
     assert_ne!(moved, port);
@@ -4519,7 +4300,6 @@ fn a_declared_readiness_check_holds_the_start_until_it_passes() {
     let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert_eq!(result["error"]["code"], "timed_out", "a listening service is not ready before its check passes: {result}");
-    // The check that never passed is named, with how it answers, instead of only "keep waiting".
     let hint = result["error"]["hint"].as_str().unwrap();
     assert!(hint.starts_with("web's ready_cmd exits 1") && hint.contains("stack logs") && hint.contains("stack down"), "{hint}");
     let cause = &result["error"]["details"][0]["cause"]["details"];
@@ -4527,8 +4307,6 @@ fn a_declared_readiness_check_holds_the_start_until_it_passes() {
     assert_eq!((readiness["service"].clone(), readiness["exit_code"].clone()), (json!("web"), json!(1)), "{result}");
     assert_eq!(readiness["ready_cmd"], "test -f ready && test -n \"$PORT\"", "{result}");
     fixture.ok(&["down"]);
-    // A check that cannot run at all (no `sh` on the stack's PATH) never passes, and the
-    // report says why it did not run, rather than nothing.
     fs::write(fixture.dir.path().join("app/ready"), "").unwrap();
     let no_shell = fixture.dir.path().join("no-shell");
     fs::create_dir(&no_shell).unwrap();
@@ -4558,8 +4336,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     let token = stack::checkout::token(&app).unwrap();
     fixture.ok(&["up"]);
     fixture.ok(&["down"]);
-    // `up` recorded where the data is, whose it is, which directory it is (where it resolves,
-    // device and inode) and which supervisor runs the service.
     let ledger: Value = serde_json::from_slice(&fs::read(dir.join("state/data.json")).unwrap()).unwrap();
     assert_eq!(ledger["entries"][0]["checkout"], token.as_str(), "{ledger}");
     assert_eq!(ledger["entries"][0]["supervisor"]["id"], "web", "{ledger}");
@@ -4567,10 +4343,8 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     assert_eq!(ledger["entries"][0]["location"], json!(data.canonicalize().unwrap()), "{ledger}");
     assert!(ledger["entries"][0]["identity"].is_array(), "{ledger}");
     let recorded = ledger["entries"][0].clone();
-    // A checkout that still exists keeps its data, even when asked.
     let out = fixture.command_at(dir, &["gc", "--reclaim-data", "--json"]).output().unwrap();
     assert!(out.status.success() && data.join("rows").exists(), "{}", json_result(&out));
-    // Removed after a confirmed `down`, as a worktree manager's hook does.
     fs::remove_dir_all(&app).unwrap();
     let gc = |args: &[&str]| -> Vec<String> {
         let out = fixture.command_at(dir, args).output().unwrap();
@@ -4581,15 +4355,12 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     let ports = || fs::read_to_string(dir.join("state/ports.json")).unwrap();
     assert!(ports().contains(app.to_str().unwrap()));
 
-    // Ports come back at once; the data is only reported.
     let outcomes = gc(&["gc", "--json"]);
     assert!(outcomes.contains(&format!("port {port} released")), "{outcomes:?}");
     assert!(outcomes.iter().any(|o| o.starts_with("data kept in") && o.ends_with("`stack gc --reclaim-data` removes it")), "{outcomes:?}");
     assert!(!ports().contains(app.to_str().unwrap()), "{}", ports());
     assert!(data.join("rows").exists());
 
-    // A process still carrying the deleted checkout's token keeps it, even when asked.
-    // Not a macOS platform binary such as /bin/sleep, whose environment nobody may read.
     let mut carrier = Command::new(python::python()).args(["-c", "import time; time.sleep(30)"]).env("STACK_CHECKOUT_TOKEN", &token).spawn().unwrap();
     thread::sleep(Duration::from_millis(300));
     let outcomes = gc(&["gc", "--reclaim-data", "--json"]);
@@ -4598,7 +4369,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     assert!(outcomes.iter().any(|o| o.contains("still runs") && o.contains(&carrier.id().to_string())), "{outcomes:?}");
     assert!(data.join("rows").exists());
 
-    // Nor while the recorded supervisor still reports the service running.
     let mut busy = Command::new("sleep").arg("30").spawn().unwrap();
     let supervisor_dir = std::path::PathBuf::from(recorded["supervisor"]["state_dir"].as_str().unwrap());
     fixture.report_running(&supervisor_dir, "web", busy.id());
@@ -4608,7 +4378,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     assert!(outcomes.iter().any(|o| o.contains("Stack's supervisor reports web running")), "{outcomes:?}");
     assert!(data.join("rows").exists());
 
-    // Data whose marker now names another checkout is never touched, and no longer reported.
     let marker = data.with_file_name("web.stack-checkout");
     let mine = fs::read(&marker).unwrap();
     fs::write(&marker, json!({ "checkout": "another-checkout" }).to_string()).unwrap();
@@ -4617,11 +4386,8 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     assert!(data.join("rows").exists());
     assert!(gc(&["gc", "--reclaim-data", "--json"]).is_empty(), "settled");
 
-    // From here the supervisor the record names reports nothing for it, so only where the
-    // directory is and which one it is decide.
     fs::write(&marker, mine).unwrap();
     let mut entry = recorded.clone();
-    // Stack's own supervisor, in a directory with no record of it.
     entry["supervisor"] = json!({ "state_dir": dir.join("no-supervisor"), "id": "web" });
 
     let record = || fs::write(dir.join("state/data.json"), json!({ "entries": [entry.clone()] }).to_string()).unwrap();
@@ -4634,8 +4400,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     };
     fs::write(parent.join("unsaved.txt"), "keep me").unwrap();
 
-    // The recorded directory's parent moved away and replaced by a link to an independent
-    // copy, marker and all, with a file of its own: neither is touched.
     fs::rename(&parent, &original).unwrap();
     copy(&original, &backup);
     fs::write(backup.join("web/backup-only"), "only here").unwrap();
@@ -4648,7 +4412,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     assert!(backup.join("web/backup-only").exists());
     fs::remove_file(&parent).unwrap();
 
-    // A copy put in its place, marker and all, with no link: not the directory `up` saw.
     copy(&original, &parent);
     record();
     let outcomes = gc(&["gc", "--reclaim-data", "--json"]);
@@ -4657,8 +4420,6 @@ fn gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_an
     untouched(&original, "copied in place");
     fs::remove_dir_all(&parent).unwrap();
 
-    // The recorded directory back where it was: asked, with the marker its own and nothing
-    // running, it is removed with its marker, once, and nothing beside it.
     fs::rename(&original, &parent).unwrap();
     record();
     let outcomes = gc(&["gc", "--json"]);
@@ -4680,15 +4441,12 @@ fn a_services_setup_runs_before_each_start_and_a_failing_one_stops_it() {
     let log = fixture.dir.path().join("app/setup.log");
     fixture.ok(&["up"]);
     assert_eq!(fs::read_to_string(&log).unwrap(), format!("setup port={port}\n"));
-    // A running service with unchanged configuration is not set up again.
     fixture.ok(&["up"]);
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-    // A restart starts it again, after its setup.
     fixture.ok(&["restart", "web"]);
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
     fixture.ok(&["down"]);
 
-    // A failing setup: the service is not requested, and the error says what the setup said.
     fs::write(fixture.dir.path().join("bundle/bundle.toml"), "[bundle]\nname='test'\n[services.web]\nrun='true'\nsetup='echo migrating; echo boom >&2; exit 4'\n").unwrap();
     fixture.ok(&["compile"]);
     let _ = fs::remove_file(fixture.dir.path().join("start-requests.log"));
@@ -4705,7 +4463,6 @@ fn a_services_setup_runs_before_each_start_and_a_failing_one_stops_it() {
 
 #[test]
 fn a_service_is_requested_only_once_the_services_it_depends_on_are_ready() {
-    // Declared first, but it waits for its dependency, which never becomes ready here.
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.api]\nrun='true'\ndepends_on=['db']\n[services.db]\nrun='true'\n");
     let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
     let result = json_result(&out);
@@ -4810,7 +4567,6 @@ fn healthz_by_hand(fixture: &Fixture, monitor: u16) -> String {
 /// its log and the supervisor's (each record there starts with its time in Unix milliseconds).
 fn nats_diagnostics(fixture: &Fixture, (client, monitor): (u16, u16), since: Instant, timeline: &[String]) -> String {
     let path = |name: &str| fixture.dir.path().join(name);
-    // Read before the check by hand adds its own answer.
     let served = fs::read_to_string(path("nats-healthz")).unwrap_or_default();
     let codes: Vec<&str> = served.lines().collect();
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
@@ -4893,8 +4649,6 @@ fn a_service_depending_on_a_preset_with_its_own_readiness_check_starts_once_it_i
     let ports = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
     let sick = fixture.dir.path().join("nats-unhealthy");
     fs::write(&sick, "").unwrap();
-    // The fake may time a lookup in the background once the monitor listens. A lookup
-    // on the startup path would otherwise take the whole readiness budget on some Macs.
     fs::write(fixture.dir.path().join("sitecustomize.py"), r#"
 import os, socket, threading
 from pathlib import Path
@@ -4910,8 +4664,6 @@ socket.getfqdn = lookup
     let up = fixture.command(&["up", "--timeout", "30s", "--json"])
         .env("PYTHONPATH", fixture.dir.path())
         .stdout(Stdio::piped()).spawn().unwrap();
-    // Its check answered 503 and it is still starting: api is not started.
-    // queue's (pid, status) each time it changed, for a failure to show.
     let timeline = std::cell::RefCell::new(Vec::<String>::new());
     let seen = std::cell::RefCell::new(None);
     let observe = || {
@@ -5011,20 +4763,16 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     );
     servers::install_nats(&fixture.dir.path().join("bin"));
     fixture.ok(&["compile"]);
-    // queue starts and passes its ready_port; api's setup fails, so api is not started.
     let out = fixture.command(&["up", "--timeout", "20s", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert!(!out.status.success(), "{result}");
     let queue = fixture.supervisor_state()["services"]["queue"]["process"]["pid"].clone();
     assert!(queue.is_u64() && fixture.supervisor_state()["services"].get("api").is_none(), "{result}");
-    // It failed at api's setup with queue ready and running, not by waiting for queue: so what
-    // holds api back below is the port checked again, not a queue still starting.
     assert_eq!(result["error"]["code"], "setup_failed", "{result}");
     let detail = &result["error"]["details"][0];
     assert_eq!((detail["service"].as_str(), detail["exit_code"].as_i64()), (Some("api"), Some(1)), "{result}");
     assert_eq!(supervised_status(&fixture, "queue").as_deref(), Some("running"), "{result}");
 
-    // queue still runs, but its ready_port no longer accepts.
     drop(listener);
     fs::write(fixture.dir.path().join("app/setup-ok"), "").unwrap();
     let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
@@ -5039,7 +4787,6 @@ fn up_again_holds_back_a_dependent_while_a_running_presets_ready_port_is_closed(
     fixture.ok(&["up", "--timeout", "20s"]);
     let api = fixture.supervisor_state()["services"]["api"]["process"]["pid"].clone();
     assert!(api.is_u64());
-    // Restarting api alone checks what it depends on first, the same way, and stops nothing.
     drop(listener);
     let out = fixture.command(&["restart", "api", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
@@ -5066,8 +4813,6 @@ fn up_again_starts_a_dependent_after_its_presets_readiness_recovers() {
     let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
     let result = json_result(&out);
     assert!(!out.status.success() && result.to_string().contains("\"not_started\":[\"api\"]"), "{result}{}", nats_diagnostics(&fixture, ports, spawned, &[]));
-    // Its check did answer 503 while it was starting (on a slow machine perhaps only after `up`
-    // gave up).
     wait_until("queue's check answered 503", || fixture.dir.path().join("nats-503-served").exists(), || nats_diagnostics(&fixture, ports, spawned, &[]));
     let before = queue_process(&fixture);
     assert!(before.0.is_some() && before.1.as_deref() == Some("starting"), "{}", nats_diagnostics(&fixture, ports, spawned, &[]));
@@ -5125,7 +4870,6 @@ fn a_wave_ready_only_after_ups_deadline_is_handled_alike_for_a_preset_and_a_read
         let spawned = Instant::now();
         let out = fixture.command(&["up", "--timeout", "3s", "--json"]).output().unwrap();
         let result = json_result(&out);
-        // What a failure below says about queue: for the preset, the fake's side of it too.
         let explain = || match kind {
             "preset" => nats_diagnostics(&fixture, nats_ports(&compiled), spawned, &[]),
             _ => format!(": {:?}", supervised(&fixture, "queue")),
@@ -5158,11 +4902,9 @@ fn up_again_still_checks_that_a_running_dependency_passes_its_readiness() {
     let app = fixture.dir.path().join("app");
     fs::write(app.join("db-ready"), "").unwrap();
     fixture.ok(&["up"]);
-    // Both still run and verify, so a second `up` has nothing to start.
     let again = json_result(&fixture.ok(&["up", "--json"]));
     assert!(again["data"]["checks"].as_array().unwrap().iter().all(|c| c["ready"] == true), "{again}");
 
-    // db still runs but no longer passes its ready_cmd: api must not be reported started on it.
     fs::remove_file(app.join("db-ready")).unwrap();
     let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
     let result = json_result(&out);
@@ -5186,8 +4928,6 @@ fn restarting_a_dependent_alone_first_checks_what_it_depends_on_and_changes_noth
     assert_eq!(log(), "setup\n");
     let pid = pid_of("api");
 
-    // db alive but failing its ready_cmd, then db stopped: `restart api` stops, sets up and
-    // starts nothing, and says why.
     let caller_path: std::cell::RefCell<Option<std::path::PathBuf>> = std::cell::RefCell::new(None);
     let refused = |case: &str| {
         let session = fs::read(app.join(".stack/session.json")).unwrap();
@@ -5209,11 +4949,8 @@ fn restarting_a_dependent_alone_first_checks_what_it_depends_on_and_changes_noth
     fs::remove_file(app.join("db-ready")).unwrap();
     let error = refused("db not ready");
     assert!(error.to_string().contains("ready_cmd"), "{error}");
-    // The same while db's ready_cmd cannot run at all (no `sh` on the stack's PATH): a check
-    // that answered nothing does not say db is ready, and why it did not run is reported.
     let no_shell = dir.join("no-shell");
     fs::create_dir(&no_shell).unwrap();
-    // Change only the caller's PATH so the running service configuration stays current.
     *caller_path.borrow_mut() = Some(no_shell.clone());
 
     let error = refused("db's ready_cmd cannot run");
@@ -5221,7 +4958,6 @@ fn restarting_a_dependent_alone_first_checks_what_it_depends_on_and_changes_noth
     assert!(error.to_string().contains("cannot run it through sh"), "{error}");
     *caller_path.borrow_mut() = None;
     fs::write(app.join("db-ready"), "").unwrap();
-    // db's process gone.
     let db = pid_of("db");
     unsafe { libc::kill(db as i32, libc::SIGKILL) };
     let gone = Instant::now() + Duration::from_secs(5);
@@ -5230,8 +4966,6 @@ fn restarting_a_dependent_alone_first_checks_what_it_depends_on_and_changes_noth
     }
     refused("db stopped");
 
-    // `up` starts db again and, since api depended on the dead one, sets api up and starts it
-    // after it; then the same restart as above sets api up and starts it anew.
     fixture.ok(&["up"]);
     assert_eq!(log(), "setup\nsetup\n");
     let pid = pid_of("api");
@@ -5267,7 +5001,6 @@ fn setup_waiting(app: &Path) -> u32 {
 #[test]
 fn a_signal_during_setup_cancels_the_start_however_the_setup_ends() {
     let mut sentinel = Command::new("sleep").arg("60").spawn().unwrap();
-    // A setup that exits 0 on SIGTERM, then one that ignores it until a second signal.
     for graceful in [true, false] {
         let fixture = cancellable_setup(graceful);
         let (dir, app) = (fixture.dir.path(), fixture.dir.path().join("app"));
@@ -5282,10 +5015,8 @@ fn a_signal_during_setup_cancels_the_start_however_the_setup_ends() {
         assert_eq!(error["code"], "cancelled", "graceful={graceful}: {result}");
         assert!(error["message"].as_str().unwrap().contains("web's setup"), "{result}");
         assert!(gone_soon(setup), "graceful={graceful}: setup {setup} outlived stack");
-        // Nothing after the cancelled setup ran: no other setup, no start request.
         assert!(!app.join("api-setup.log").exists(), "graceful={graceful}: api's setup ran after the cancel");
         assert!(!dir.join("start-requests.log").exists(), "graceful={graceful}: a service was requested after the cancel");
-        // The launch stays recorded, unverified, for `down`.
         let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
         assert_eq!(status["data"]["healthy"], false, "{status}");
         assert_eq!(status["data"]["session"]["launching"], true, "{status}");
@@ -5303,7 +5034,6 @@ fn a_signal_to_the_mcp_server_during_setup_cancels_the_start_and_ends_the_server
     let mut server = fixture.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stack_up","arguments":{"dir":app,"timeout_secs":60}}});
     use std::io::Write;
-    // Input stays open: only the signal may end the server.
     let mut input = server.stdin.take().unwrap();
     writeln!(input, "{call}").unwrap();
     let setup = setup_waiting(&app);
@@ -5325,7 +5055,6 @@ fn a_signal_to_the_mcp_server_during_setup_cancels_the_start_and_ends_the_server
 fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_is_kept() {
     let fixture = Fixture::with_bundle(WEB);
     fixture.postgres_web();
-    // Data kept for this path before markers existed is found and adopted.
     let data = fixture.earlier_data();
     let marker_file = ".stack-daemon-version";
     let marker = data.with_file_name("web.stack-checkout");
@@ -5340,12 +5069,10 @@ fn data_a_previous_checkout_at_this_path_left_is_moved_aside_and_this_checkouts_
     assert_eq!(owner["checkout"], token.as_str());
     fixture.ok(&["down"]);
 
-    // The same checkout keeps its data across restarts.
     let up = json_result(&fixture.ok(&["up", "--json"]));
     assert!(up["data"].get("warnings").is_none() && data.join("legacy").exists() && aside().is_empty(), "{up}");
     fixture.ok(&["down"]);
 
-    // Data another checkout at this path left is moved aside with its marker, and said so.
     fs::write(&marker, json!({ "checkout": "a-deleted-checkout" }).to_string()).unwrap();
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let warning = up["data"]["warnings"][0].as_str().unwrap_or_else(|| panic!("{up}"));
@@ -5367,8 +5094,6 @@ fn down_confirms_only_once_a_lost_service_is_gone_even_when_it_outlives_its_port
     let fixture = Fixture::with_bundle(WEB);
     let port = assigned_port(&fixture, "web");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
-    // Its listener closes the port on SIGTERM, keeps running, and is reparented once its
-    // wrapper dies: still the same process, so it is killed before anything is confirmed.
     let lost = lost_service_with(port, &token, OnTerm::ClosePort);
     let down = json_result(&fixture.ok(&["down", "--json"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
@@ -5380,7 +5105,6 @@ fn down_confirms_only_once_every_process_of_a_lost_service_is_gone() {
     let fixture = Fixture::with_bundle(WEB);
     let port = assigned_port(&fixture, "web");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
-    // A worker beside the listener ignores SIGTERM and holds no port.
     let lost = lost_service_with(port, &token, OnTerm::KeepWorker);
     let worker = lost.worker.unwrap();
     let down = json_result(&fixture.ok(&["down", "--json"]));
@@ -5395,7 +5119,6 @@ fn down_stops_a_process_a_lost_service_starts_while_it_stops() {
     let port = assigned_port(&fixture, "web");
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     let respawned = fixture.dir.path().join("respawned");
-    // Its listener starts a worker, carrying its environment, as SIGTERM ends it.
     let lost = lost_service_with(port, &token, OnTerm::Respawn(&respawned));
     let down = json_result(&fixture.ok(&["down", "--json"]));
     let worker: u32 = fs::read_to_string(&respawned).unwrap().trim().parse().unwrap();
@@ -5412,8 +5135,6 @@ fn down_stops_a_service_child_that_keeps_the_port_after_the_supervisor_stops_its
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     supervise_listener(&fixture, port);
     fixture.ok(&["up"]);
-    // The supervisor's process for the service is now a wrapper whose child holds the port;
-    // stopping the wrapper leaves the child listening.
     let tracked = fixture.dir.path().join("pf-tracked-pid");
     let old: i32 = fs::read_to_string(&tracked).unwrap().trim().parse().unwrap();
     unsafe { libc::kill(old, libc::SIGKILL) };
@@ -5442,7 +5163,6 @@ struct Lost {
 
 impl Drop for Lost {
     fn drop(&mut self) {
-        // SAFETY: the test's own processes: the session the wrapper leads, and its worker.
         unsafe { libc::kill(-(self.wrapper as i32), libc::SIGKILL) };
         if let Some(worker) = self.worker {
             unsafe { libc::kill(worker as i32, libc::SIGKILL) };
@@ -5517,8 +5237,6 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
     supervise_listener(&fixture, port);
 
-    // `up` stops it instead of refusing with port_conflict, and starts the service: while
-    // reconciling a missing launch record, or, with a record, before checking ports.
     let lost = lost_service(port, &token);
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let step = |up: &Value, name: &str| up["data"]["steps"].as_array().unwrap().iter().find(|s| s["step"] == name).unwrap().clone();
@@ -5527,7 +5245,6 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(!pid_alive(lost.wrapper) && !pid_alive(lost.listener), "the wrapper and its listener were both stopped");
     assert_eq!(up["data"]["checks"][0]["ready"], true, "{up}");
     let supervised: u32 = fs::read_to_string(fixture.dir.path().join("pf-tracked-pid")).unwrap().trim().parse().unwrap();
-    // The supervisor loses its process; another one of this checkout takes the port.
     unsafe { libc::kill(supervised as i32, libc::SIGKILL) };
     let gone = Instant::now() + Duration::from_secs(5);
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() && Instant::now() < gone {
@@ -5539,7 +5256,6 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(!pid_alive(lost.wrapper) && !pid_alive(lost.listener));
     fixture.ok(&["down"]);
 
-    // `down` stops it and confirms only once it is gone.
     let lost = lost_service(port, &token);
     let down = json_result(&fixture.ok(&["down", "--json"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
@@ -5548,7 +5264,6 @@ fn a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_
     assert!(down["data"].get("conflicts").is_none(), "{down}");
     assert!(!pid_alive(lost.wrapper) && !pid_alive(lost.listener));
 
-    // Another checkout's service is another program's: refused and reported, never stopped.
     let lost = lost_service(port, "another-checkout");
     let out = fixture.command(&["up", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "port_conflict");
@@ -5577,7 +5292,6 @@ fn a_foreign_listener_on_the_new_port_of_a_changed_generation_is_a_conflict_afte
     assert_eq!(result["error"]["details"][0]["port"], new);
     let steps = result["error"]["details"].as_array().unwrap().last().unwrap()["steps"].clone();
     assert!(steps.as_array().unwrap().iter().any(|s| s["step"] == "stop_previous" && s["status"] == "ok"), "{steps}");
-    // The old generation was stopped: its process is gone and its port closed.
     assert!(!pid_alive(pid), "old service survived the generation change");
     assert!(std::net::TcpStream::connect(("127.0.0.1", old)).is_err());
 }
@@ -5629,7 +5343,6 @@ fn a_pinned_port_held_by_another_program_points_at_the_override() {
 fn queue_with_pinned_client() -> (Fixture, u16, u16) {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
     let (client, monitor) = nats_ports(&json_result(&fixture.ok(&["compile", "--json"])));
-    // Pin just the client. The preset's monitoring port remains automatic.
     fs::write(
         fixture.dir.path().join("app/stack.toml"),
         format!("{}[[use]]\nbundle='path:../bundle'\n[override.services.queue]\npreset='nats'\nversion='2.10.1'\nport={client}\n", sandbox::lock_table()),
@@ -5664,7 +5377,6 @@ fn a_foreign_listener_on_a_preset_port_moves_only_that_reservation_on_request() 
     let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
     assert!(status["data"]["checks"][0]["reason"].as_str().unwrap().contains(&monitor.to_string()), "{status}");
 
-    // A conflict on the pin as well must block the whole move.
     let pinned = std::net::TcpListener::bind(("127.0.0.1", client)).unwrap();
     let blocked = json_result(&fixture.command(&["up", "--reassign-ports", "--json"]).output().unwrap());
     assert_eq!(blocked["error"]["code"], "port_conflict", "{blocked}");
@@ -5718,7 +5430,6 @@ fn recovering_a_preset_port_keeps_a_running_prerequisite() {
     );
     let before = json_result(&fixture.ok(&["compile", "--json"]));
     let (_, monitor) = nats_ports(&before);
-    // Leave web running while queue has yet to start.
     let failed = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
     assert_eq!(failed["error"]["code"], "setup_failed", "{failed}");
     let web = service_pid(&fixture);
@@ -5743,7 +5454,6 @@ fn stacks_own_running_service_on_its_port_is_not_a_conflict() {
     supervise_listener(&fixture, port);
     let first = json_result(&fixture.ok(&["up", "--json"]));
     assert_eq!(first["data"]["checks"][0]["ready"], true, "{first}");
-    // Same generation, daemon still running on the port: `up` reuses it rather than refusing.
     let second = json_result(&fixture.ok(&["up", "--json"]));
     assert_eq!(second["data"]["session"]["id"], first["data"]["session"]["id"]);
     assert_eq!(second["data"]["checks"][0]["pid"], first["data"]["checks"][0]["pid"], "the same process");
@@ -5753,8 +5463,6 @@ fn stacks_own_running_service_on_its_port_is_not_a_conflict() {
     assert!(down["data"]["conflicts"].is_null(), "{down}");
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "supervised listener survived down");
 }
-
-// ---- install and logs ----------------------------------------------------------------------
 
 #[test]
 fn install_puts_locked_tools_in_place_without_starting_or_recording_anything() {
@@ -5767,7 +5475,6 @@ fn install_puts_locked_tools_in_place_without_starting_or_recording_anything() {
     let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
     assert!(status["data"]["session"].is_null() && status["data"]["checks"][0]["ready"] == false, "{status}");
 
-    // Locked like `up`: a request stack.lock does not pin is refused, not resolved.
     fs::write(fixture.dir.path().join("bundle/bundle.toml"), format!("{WEB}[tools]\npython='3.13'\n")).unwrap();
     let out = fixture.command(&["install", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "lock_outdated");
@@ -5781,7 +5488,6 @@ fn logs_return_a_bounded_tail_of_what_the_supervisor_kept() {
     let out = fixture.command(&["logs", "nope", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "unknown_service");
 
-    // Started (it never listens, so `up` fails): what it wrote is kept.
     let _ = fixture.command(&["up", "--timeout", "2s"]).output().unwrap();
     let result = json_result(&fixture.ok(&["logs", "web", "--tail", "2", "--json"]));
     assert_eq!(result["data"]["lines"], json!(["two", "three"]), "{result}");
@@ -5796,8 +5502,6 @@ fn logs_return_a_bounded_tail_of_what_the_supervisor_kept() {
 #[test]
 fn status_of_a_checkout_never_compiled_here_says_to_start_it_without_asking_the_supervisor() {
     let fixture = Fixture::with_bundle(WEB);
-    // A fresh worktree has the committed stack.lock and nothing Stack recorded for it on this
-    // machine.
     let out = fixture.command(&["status", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "nothing started is not a failed check");
     let result = json_result(&out);
@@ -5832,8 +5536,6 @@ fn run_runs_a_declared_task_itself_never_through_another_runner() {
     let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[tasks.greet]\nrun=\"printf '[%s]'\"\n[tasks.fail]\nrun='exit 3'\n");
     let out = fixture.ok(&["run", "greet", "--", "a b", "it's", "--flag", "", "$HOME"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[a b][it's][--flag][][$HOME]", "arguments arrive intact");
-    // After the task's name every argument is the task's, even one stack would know; before it,
-    // stack's own options still apply.
     let out = fixture.ok(&["run", "--timeout", "1m", "greet", "--timeout", "3", "--json", "--", "x"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[--timeout][3][--json][--][x]", "forwarded");
 
@@ -5857,18 +5559,15 @@ fn tasks_get_the_real_session_or_none_and_a_declared_stack_session_is_refused_fi
             .find_map(|l| l.strip_prefix("STACK_SESSION=").map(str::to_string))
     };
 
-    // No session: neither exec nor a task receives one, and the task still runs.
     assert_eq!(String::from_utf8_lossy(&fixture.ok(&["exec", "--", "sh", "-c", show]).stdout), "unset");
     assert_eq!(session_of(&fixture.ok(&["run", "showenv"])), None);
 
-    // A session: both receive its id.
     let up = json_result(&fixture.ok(&["--json", "up"]));
     let id = up["data"]["session"]["id"].as_str().unwrap().to_string();
     assert_eq!(String::from_utf8_lossy(&fixture.ok(&["exec", "--", "sh", "-c", show]).stdout), id);
     assert_eq!(session_of(&fixture.ok(&["run", "showenv"])).as_deref(), Some(id.as_str()));
     fixture.ok(&["down"]);
 
-    // Declaring it is refused before anything runs.
     fs::write(
         fixture.dir.path().join("app/stack.toml"),
         "[[use]]\nbundle='path:../bundle'\n[env]\nSTACK_SESSION='fixture'\n",
@@ -5885,7 +5584,6 @@ fn tasks_get_the_real_session_or_none_and_a_declared_stack_session_is_refused_fi
 
 #[test]
 fn run_refuses_while_any_service_is_unverified() {
-    // Even a task that names no services: `stack run` requires every service to verify.
     let fixture = Fixture::with_bundle(
         "[bundle]\nname='test'\n[services.web]\nrun='true'\n[tasks.lint]\nrun='touch ran'\n",
     );
@@ -5911,7 +5609,6 @@ fn mcp_runs_tasks_and_can_reassign_ports() {
 
     let fixture = Fixture::with_bundle(WEB);
     let before = json_result(&fixture.ok(&["inspect", "--json"]))["data"]["ports"]["web"].clone();
-    // Another program takes the port, as in a port_conflict.
     let _held = std::net::TcpListener::bind(("127.0.0.1", before.as_u64().unwrap() as u16)).unwrap();
     let results = fixture.mcp(&[("stack_compile", json!({ "reassign_ports": true }))], &[]);
     let after = &results[0]["structuredContent"]["data"]["ports"]["web"];
@@ -5924,7 +5621,6 @@ fn an_ignored_hangup_stays_ignored_after_captured_commands() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     let mut command = fixture.command(&["mcp"]);
-    // As under `nohup`: SIGHUP is ignored when stack starts.
     unsafe {
         command.pre_exec(|| {
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -5990,7 +5686,6 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     let start = Instant::now();
     let out = fixture.command(&["up", "--timeout", "2s", "--json"]).output().unwrap();
     let took = start.elapsed();
-    // Readiness alone would have been waited for 90s.
     assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?}");
     assert_eq!(out.status.code(), Some(124));
     let result = json_result(&out);
@@ -6000,7 +5695,6 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     assert!(error["hint"].as_str().unwrap().contains("`stack down` stops them"), "{result}");
     assert_cut_short_verifying(error, "web");
 
-    // Nothing stopped the service, and its ownership is recorded as an incomplete launch.
     let service = service_pid(&fixture);
     assert!(pid_alive(service));
     for record in launch_records(&fixture) {
@@ -6011,12 +5705,10 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     assert_eq!(status["data"]["healthy"], false, "{status}");
     assert!(!fixture.command(&["exec", "--require", "web", "--", "true"]).output().unwrap().status.success());
 
-    // `down` stops it through the supervisor, and nothing is left for GC.
     fixture.ok(&["down"]);
     assert!(!pid_alive(service));
     assert_eq!(reclaimed(&json_result(&fixture.ok(&["gc", "--json"]))), json!([]));
 
-    // Once the service can become ready, the same command succeeds.
     let path = fixture.dir.path().join("bundle/bundle.toml");
     fs::write(&path, fs::read_to_string(&path).unwrap().replace(SLEEPER, LISTEN)).unwrap();
     fixture.ok(&["compile"]);
@@ -6043,8 +5735,6 @@ fn an_implicit_up_shares_the_command_deadline_but_the_next_queued_up_gets_its_ow
     assert_eq!(startup["code"], "timed_out", "{command}");
     let details = startup["details"][0]["cause"]["details"].as_array().unwrap();
     assert!(details.iter().any(|d| d["not_started"] == json!(["db", "api"])), "{command}");
-    // The second call spent more than its entire timeout in the queue. It still
-    // reaches setup with time left, so it reports the actual failure.
     let retry = &results[1]["structuredContent"]["error"];
     assert_eq!(retry["code"], "setup_failed", "{retry}");
     assert_eq!(retry["details"][0]["exit_code"], 42, "{retry}");
@@ -6133,7 +5823,6 @@ fn a_restart_cut_short_keeps_the_session_and_records_the_incomplete_launch() {
     }
     assert!(!fixture.command(&["exec", "--require", "web", "--", "true"]).output().unwrap().status.success());
 
-    // A retried `up` completes the launch; `down` then confirms cleanup.
     fs::remove_file(fixture.dir.path().join("slow-start")).unwrap();
     fixture.ok(&["up", "--timeout", "30s"]);
     fixture.ok(&["exec", "--require", "web", "--", "true"]);
@@ -6165,8 +5854,6 @@ fn startup_timeouts_are_checked_before_any_lifecycle_work() {
     assert_eq!(fixture.index_files(), 0);
 }
 
-// ---- doctor and the task shell ---------------------------------------------------------------
-
 #[test]
 fn doctor_names_another_stack_first_on_path_and_the_release_that_wrote_the_lock() {
     let fixture = Fixture::new();
@@ -6183,7 +5870,6 @@ fn doctor_names_another_stack_first_on_path_and_the_release_that_wrote_the_lock(
     assert!(detail.starts_with(&format!("stack {}", env!("CARGO_PKG_VERSION"))), "{found}");
     assert!(detail.contains("`stack` on PATH is") && detail.contains("(stack 0.0.9), not this one"), "{found}");
     assert_eq!(found["ok"], true, "a notice, not a failure: {found}");
-    // This very binary first on PATH: nothing to say about it.
     fs::remove_file(&other).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_stack"), &other).unwrap();
     let lock = fixture.dir.path().join("app/stack.lock");
@@ -6206,8 +5892,6 @@ fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_r
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
-    // An `sh` this user may not run (0644), ahead of one the fixture owns that it may: that
-    // one runs the task, whatever shells the developer's PATH holds after it.
     let plain = dir.join("plain");
     script(&plain.join("sh"), "#!/bin/sh\necho wrong-sh\n", 0o644);
     let runnable = dir.join("runnable");
@@ -6220,8 +5904,6 @@ fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_r
         };
         assert_eq!((data["exit_code"].clone(), data["stdout"].clone()), (json!(0), json!("via-runnable\ntask-ran\n")), "{route}: {data}");
     }
-    // A relative entry is found from the project root, where the task runs, not from the
-    // directory Stack was started in, which has a `tools/sh` of its own.
     script(&dir.join("app/tools/sh"), "#!/bin/sh\necho via-project-tools\nexec /bin/sh \"$@\"\n", 0o755);
     let started_in = dir.join("started-in");
     script(&started_in.join("tools/sh"), "#!/bin/sh\necho via-start-directory\nexec /bin/sh \"$@\"\n", 0o755);
@@ -6229,13 +5911,10 @@ fn a_tasks_shell_is_the_first_executable_sh_on_its_path_found_from_the_project_r
     let out = fixture.command(&["--json", "run", "which"]).current_dir(&started_in).output().unwrap();
     let data = json_result(&out)["data"].clone();
     assert_eq!(data["stdout"], "via-project-tools\ntask-ran\n", "{data}");
-    // No `sh` at all: not found, before anything runs.
     set_path(plain.display().to_string());
     let (envelope, text, _) = json_run(&fixture, &["run", "which"]);
     assert_eq!(envelope["error"]["code"], "command_not_found", "{text}");
 }
-
-// ---- secret grants -----------------------------------------------------------------------
 
 const DEPLOY_VALUE: &str = "leak-sentinel-deploy-0001";
 /// Every value the fake fnox can print, on any stream; none may reach a result or a file.
@@ -6314,7 +5993,6 @@ fn fnox_tool() -> sandbox::Tool {
 /// A project with fnox 1.39.0 in its tools, plus `extra` in stack.toml.
 fn secrets_fixture(extra: &str) -> Fixture {
     let fixture = Fixture::new();
-    // fnox in the store, downloaded from loopback and pinned in a version 4 lock.
     fs::write(
         fixture.dir.path().join("app/stack.toml"),
         format!("[[use]]\nbundle='path:../bundle'\n{}{extra}", fnox_tools()),
@@ -6382,12 +6060,10 @@ fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs()
     let project = fs::read_to_string(&manifest).unwrap();
     let task = |key: &str| format!("{project}[tasks.publish]\nrun='true'\nservices=[]\nsecrets=['{key}']\n");
 
-    // The grant is checked against the composed services, even when the task needs none.
     fs::write(&manifest, task("NATS_MONITORING_URL")).unwrap();
     let (compile, _, compile_out) = json_run(&fixture, &["compile", "--locked"]);
     assert!(!compile_out.status.success(), "{compile}");
     assert_eq!(compile["error"]["details"][0]["task"], "publish", "{compile}");
-    // A similar name that the preset does not export remains available.
     fs::write(&manifest, task("NATS_TOKEN")).unwrap();
     fixture.ok(&["compile", "--locked"]);
     let (exec, _, exec_out) = json_run(&fixture, &["exec", "--secret", "NATS_MONITORING_URL", "--", "true"]);
@@ -6399,8 +6075,6 @@ fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs()
         assert_eq!(detail["operation"], "declare");
         assert!(detail["reason"].as_str().unwrap().contains("service 'events'"), "{detail}");
     }
-    // A stored primary endpoint is still protected when the service came from a
-    // bundle. Drive the actual command planner, without a simulated exclusion list.
     let key = "NATS_URL";
     let value = "fake-nats-url-0119";
     let root = fixture.dir.path();
@@ -6415,8 +6089,6 @@ fn a_preset_export_is_refused_at_compile_and_command_planning_before_fnox_runs()
 
 #[test]
 fn a_secret_cannot_replace_a_variable_added_only_when_planning_the_command() {
-    // A path tool sets GOROOT in the planned environment. No preset, prefix or [env]
-    // protects it at compile time, so this exercises the resolver's environment check.
     let fixture = secrets_fixture("go = 'path:.'\n[tasks.deploy]\nrun = 'touch ran'\nsecrets = ['GOROOT']\n");
     assert!(compiled_env(&fixture).contains_key("GOROOT"));
     let root = fixture.dir.path();
@@ -6466,26 +6138,21 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     assert!(stdout.starts_with("[redacted:DEPLOY_KEY]\n"), "{stdout}");
     assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n"), "{stdout}");
     assert_eq!(data["stderr"], "x[redacted:DEPLOY_KEY]y\n");
-    // Unrequested keys and dependencies are dropped; fnox's removal applies where stack allows.
     for absent in ["SENTRY_DSN=", "SHORT_KEY=", "DEP=", "HIDDEN="] {
         assert!(!stdout.contains(&format!("\n{absent}")), "{absent} in {stdout}");
     }
-    // Protected variables keep what stack decided (withheld, poisoned, set) and are reported.
     assert!(stdout.contains("\nPATH=") && stdout.contains("\nSTACK_PROJECT="), "{stdout}");
     let warnings: Vec<&str> = data["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    // Without a Postgres service, fnox may remove DATABASE_URL.
     assert!(!stdout.contains("\nDATABASE_URL=") && !warnings.iter().any(|w| w.contains("DATABASE_URL")), "{stdout} {warnings:?}");
     for name in ["PGHOST", "PATH", "STACK_PROJECT"] {
         assert!(warnings.contains(&format!("fnox asked to remove {name}; kept").as_str()), "{name}: {warnings:?}");
     }
-    // Describe first, then only the granted keys; never interactive; in the project.
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let log = fnox_log(&fixture);
     assert_eq!(log.len(), 2, "{log:?}");
     assert_eq!(log[0], format!("--non-interactive --no-daemon env --json --describe|1|{}", app.display()));
     assert_eq!(log[1], format!("--non-interactive --no-daemon env --json --keys DEPLOY_KEY|1|{}", app.display()));
 
-    // A timed-out capture is redacted too, on the CLI and over MCP.
     let (envelope, text, out) = json_run(&fixture, &["exec", "--timeout", "1s", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"echo "$DEPLOY_KEY"; sleep 5"#]);
     assert_eq!(out.status.code(), Some(124), "{text}");
     assert_eq!(envelope["error"]["code"], "timed_out");
@@ -6512,7 +6179,6 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     assert_eq!(results[3]["structuredContent"]["error"]["code"], "usage");
     assert_eq!(results[4]["structuredContent"]["error"]["code"], "invalid_secret");
 
-    // On the terminal the command owns its output: nothing is captured, so nothing is redacted.
     let out = fixture.command(&["exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"printf %s "$DEPLOY_KEY""#]).output().unwrap();
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), DEPLOY_VALUE);
@@ -6520,7 +6186,6 @@ fn a_grant_reaches_only_its_command_and_is_redacted_from_captured_output() {
     assert!(stderr.contains("stack: fnox asked to remove PGHOST; kept"), "{stderr}");
     assert_no_leak(&stderr, "terminal stderr");
 
-    // Inherited variables still pass through byte for byte alongside a grant.
     use std::os::unix::ffi::OsStrExt;
     let raw: &[u8] = b"raw\xff\xfebytes";
     let out = fixture
@@ -6547,7 +6212,6 @@ fn tasks_get_exactly_their_declared_secrets() {
         assert!(!s.contains("SENTRY_DSN="), "{stream}: {s}");
     }
     assert_eq!(fnox_log(&fixture).len(), 2);
-    // A task without secrets runs as before: no fnox, no secrets fields.
     let (envelope, _, out) = json_run(&fixture, &["run", "plain"]);
     assert!(out.status.success());
     assert!(envelope["data"].get("secrets").is_none(), "{envelope}");
@@ -6568,7 +6232,6 @@ fn tasks_get_exactly_their_declared_secrets() {
     let (inspect, text, _) = json_run(&fixture, &["inspect"]);
     assert_eq!(inspect["data"]["stack"]["tasks"]["showenv"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
     assert_no_leak(&text, "inspect");
-    // Nothing written to disk carries the grant.
     assert_no_leak_on_disk(&fixture);
 }
 
@@ -6658,7 +6321,6 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
         assert_no_leak(&envelope.to_string(), context);
         let data = &envelope["data"];
         assert_eq!(envelope["ok"], true, "{context}: {envelope}");
-        // The grant is the definition that ran, not the one read before the lock was free.
         assert_eq!(data["secrets"], json!(["SENTRY_DSN"]), "{context}: {envelope}");
         let stdout = data["stdout"].as_str().unwrap();
         assert!(stdout.contains("\nSENTRY_DSN=[redacted:SENTRY_DSN]\n"), "{context}: {stdout}");
@@ -6675,7 +6337,6 @@ fn a_task_edited_while_its_run_waits_for_the_lock_runs_with_its_new_definition_a
 fn a_task_installs_its_missing_pinned_fnox_before_resolving_its_secrets() {
     let fixture = Fixture::new();
     let root = fixture.dir.path();
-    // Give each route an empty store so each has to install the locked release.
     let in_store = |route: &str| root.join(format!("data-{route}/store/fnox/1.39.0"));
     lock_fnox(&fixture);
 
@@ -6715,7 +6376,6 @@ fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_se
     for mcp in [false, true] {
         let context = if mcp { "MCP" } else { "CLI" };
 
-        // Deleted: refused as unknown, before the compile writes anything, fnox, or the task.
         fs::write(app.join("stack.toml"), &granted).unwrap();
         fixture.ok(&["compile"]);
         let config = fs::read_to_string(&generated).unwrap();
@@ -6727,7 +6387,6 @@ fn a_task_deleted_or_ungranted_while_its_run_waits_is_refused_or_runs_without_se
         assert_eq!(fs::read_to_string(&generated).unwrap(), config, "{context}: the refused run wrote the generated config");
         assert_eq!(fnox_log(&fixture).len(), fnox_before, "{context}");
 
-        // Ungranted: runs its new definition with no secrets and no fnox call.
         fs::write(app.join("stack.toml"), &granted).unwrap();
         fixture.ok(&["compile"]);
         let fnox_before = fnox_log(&fixture).len();
@@ -6783,8 +6442,6 @@ fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: 
         assert!(Instant::now() < deadline, "the task never reached the gate");
         thread::sleep(Duration::from_millis(20));
     }
-    // The script the planned run holds: one private directory, the definition it was planned
-    // from, and nothing granted.
     let scripts = task_scripts(fixture);
     assert_eq!(scripts.len(), 1, "{scripts:?}");
     assert_eq!(fs::metadata(&scripts[0]).unwrap().permissions().mode() & 0o777, 0o700);
@@ -6792,7 +6449,6 @@ fn run_gated_across_a_compile(fixture: &Fixture, task: &str, edited: &str, mcp: 
     let held = fs::read_to_string(scripts[0].join("script")).unwrap();
     assert!(held.contains("ran=old-definition"), "{held}");
     assert_no_leak(&held, "the task's script");
-    // The lock is free: an ordinary compile publishes the edit while the run waits.
     fs::write(app.join("stack.toml"), edited).unwrap();
     fixture.ok(&["compile"]);
     fs::remove_file(&gate).unwrap();
@@ -6823,8 +6479,6 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
             assert_no_leak(&envelope.to_string(), &context);
             assert_eq!(envelope["ok"], true, "{context}: {envelope}");
             let data = &envelope["data"];
-            // The body and the grant both come from the plan, not from the later compile, and
-            // it ran in the project root.
             let stdout = data["stdout"].as_str().unwrap();
             assert!(stdout.starts_with(&format!("ran=old-definition\ndir={}\n", app.display())), "{context}: {stdout}");
             assert_eq!(data["secrets"], json!(["DEPLOY_KEY"]), "{context}: {envelope}");
@@ -6832,7 +6486,6 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
             assert!(!stdout.contains("SENTRY_DSN="), "{context}: {stdout}");
             assert!(task_scripts(&fixture).is_empty(), "{context}: the script outlived its run");
 
-            // Planned after the compile: what it published.
             let (envelope, text, _) = json_run(&fixture, &["run", "showenv"]);
             assert_no_leak(&text, &context);
             if edit == "edited" {
@@ -6853,7 +6506,6 @@ fn a_planned_task_runs_the_definition_and_grant_it_was_planned_with_whatever_is_
 fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() {
     let fixture = secrets_fixture("[tasks.hang]\nrun = '''\n#!/bin/sh\nsleep 30\n'''\n[tasks.showenv]\nrun = '''\n#!/bin/sh\ntouch \"$REVIEW_FIXTURE/showenv-ran\"\nenv\n'''\nsecrets = ['DEPLOY_KEY']\n");
     let ran = fixture.dir.path().join("showenv-ran");
-    // Timed out: the run's process group is killed, then the script removed.
     let (envelope, text, out) = json_run(&fixture, &["run", "--timeout", "1s", "hang"]);
     assert_eq!(out.status.code(), Some(124), "{text}");
     assert_eq!(envelope["error"]["code"], "timed_out", "{text}");
@@ -6861,7 +6513,6 @@ fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() 
     let results = fixture.mcp(&[("stack_run", json!({ "task": "hang", "timeout_secs": 1 }))], &[]);
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "timed_out", "{}", results[0]);
     assert!(task_scripts(&fixture).is_empty(), "MCP timeout");
-    // Planning fails after the script was written: fnox cannot answer for the grant.
     fs::write(fixture.dir.path().join("fnox-keys-mode"), "exit").unwrap();
     let (envelope, text, _) = json_run(&fixture, &["run", "showenv"]);
     assert_eq!(envelope["ok"], false, "{text}");
@@ -6871,9 +6522,6 @@ fn a_tasks_script_is_removed_after_a_timeout_a_failed_plan_and_a_terminal_run() 
     assert!(!ran.exists(), "a failed plan runs nothing");
     assert!(task_scripts(&fixture).is_empty(), "failed plan");
     fs::remove_file(fixture.dir.path().join("fnox-keys-mode")).unwrap();
-    // On the terminal: the script is removed once the task exits, with one left by a run
-    // killed before it could clean up (its lock free). One whose lock is held is kept, by
-    // whatever process holds it, and so is anything not named as Stack names an entry.
     let scripts = fixture.dir.path().join("cache/tasks");
     let entry = |name: &str| {
         let dir = scripts.join(name);
@@ -6935,7 +6583,6 @@ fn a_redaction_marker_never_reproduces_a_granted_value() {
     let fixture = secrets_fixture("");
     let marker = fixture.dir.path().join("ran");
 
-    // The marker word: refused before the command runs, on the CLI and over MCP.
     answer_keys(&fixture, json!({ "DEPLOY_KEY": "redacted" }));
     let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "touch", marker.to_str().unwrap()]);
     assert_eq!(envelope["error"]["code"], "secret_unsupported", "{text}");
@@ -6944,13 +6591,10 @@ fn a_redaction_marker_never_reproduces_a_granted_value() {
     let results = fixture.mcp(&[("stack_exec", json!({ "command": ["touch", marker.to_str().unwrap()], "secrets": ["DEPLOY_KEY"] }))], &[]);
     assert_eq!(results[0]["structuredContent"]["error"]["code"], "secret_unsupported", "{}", results[0]);
     assert!(!marker.exists(), "the command ran");
-    // The terminal captures nothing, so the value is granted there.
     let out = fixture.command(&["exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"printf %s "$DEPLOY_KEY""#]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "redacted");
 
-    // SENTRY_DSN's value is what DEPLOY_KEY's labeled marker and the text after it would spell,
-    // and DEPLOY_KEY's value is its own name: neither key is shown, and neither value appears.
     let tail = "d:DEPLOY_KEY]-tail-0007";
     answer_keys(&fixture, json!({ "DEPLOY_KEY": DEPLOY_VALUE, "SENTRY_DSN": tail }));
     let script = r#"printf '%s-tail-0007\n' "$DEPLOY_KEY"; printf '%s-tail-0007\n' "$DEPLOY_KEY" >&2; printf '%s\n' "$SENTRY_DSN""#;
@@ -6976,15 +6620,12 @@ fn a_redaction_marker_never_reproduces_a_granted_value() {
     assert!(out.status.success(), "{text}");
     assert_eq!((envelope["data"]["stdout"].as_str(), envelope["data"]["stderr"].as_str()), (Some("[redacted]\n"), Some("[redacted]\n")));
 
-    // A dependency named after a granted value is replaced without its name.
     answer_keys(&fixture, json!({ "DEPLOY_KEY": "LEAKSENTINEL0008", "DEP_LEAKSENTINEL0008": "leak-sentinel-dependency-0003" }));
     let (envelope, text, out) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", r#"printf '%s leak-sentinel-dependency-0003\n' "$DEPLOY_KEY""#]);
     assert!(out.status.success(), "{text}");
     assert_eq!(envelope["data"]["stdout"], "[redacted:DEPLOY_KEY] [redacted]\n");
     assert_streams_clean(&envelope["data"], &["LEAKSENTINEL0008", "leak-sentinel-dependency-0003"], "dependency");
 
-    // The 64 KiB bound applies to the replaced stream: markers longer than the value they
-    // replace do not let it grow, and a cut through a marker spells nothing.
     answer_keys(&fixture, json!({ "DEPLOY_KEY": DEPLOY_VALUE, "SENTRY_DSN": tail }));
     let script = r#"i=0; while [ $i -lt 4000 ]; do printf '%s-tail-0007' "$DEPLOY_KEY"; i=$((i+1)); done"#;
     let (envelope, text, out) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--secret", "SENTRY_DSN", "--", "sh", "-c", script]);
@@ -7006,7 +6647,6 @@ fn fnox_failures_map_to_codes_and_nothing_fnox_printed_is_forwarded() {
         format!(r#"{{"schema":1,"fnox_version":"1.39.0","keys":[{keys}],"dynamic_leases":[{leases}]}}"#)
     };
     let ok_key = r#"{"key":"DEPLOY_KEY","kind":"secret","env":true,"as_file":false,"injectable":{"exec":true,"shell":true}}"#;
-    // (step, mode, answer file, expected code, detail field=value, fnox runs)
     type Case<'a> = (&'a str, &'a str, Option<String>, &'a str, &'a str, usize);
     let cases: Vec<Case> = vec![
         ("describe", "garbage", None, "secret_unavailable", "kind=protocol", 1),
@@ -7045,7 +6685,6 @@ fn fnox_failures_map_to_codes_and_nothing_fnox_printed_is_forwarded() {
         assert_no_leak(&text, &context);
         assert!(!marker.exists(), "{context}: the command ran");
         assert_eq!(fnox_log(&fixture).len(), runs, "{context}");
-        // People see the same error on stderr, equally clean.
         let out = fixture.command(&["exec", "--secret", "DEPLOY_KEY", "--", "touch", marker.to_str().unwrap()]).output().unwrap();
         let human = String::from_utf8_lossy(&out.stderr);
         assert!(human.contains(&format!("error[{code}]")), "{context}: {human}");
@@ -7059,14 +6698,12 @@ fn only_the_fnox_release_stack_lock_pins_is_run() {
     let fixture = secrets_fixture("");
     let root = fixture.dir.path().to_path_buf();
     let impostor = format!("#!/bin/sh\ntouch \"$REVIEW_FIXTURE/impostor-ran\"\n{}", FAKE_FNOX.trim_start_matches("#!/bin/sh\n"));
-    // Another fnox first on the stack's PATH: the store's pinned release answers instead.
     write_exe(&root.join("bin/fnox"), &impostor);
     let (envelope, text, out) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
     assert!(out.status.success(), "{text}");
     assert_eq!(envelope["data"]["secrets"], json!(["DEPLOY_KEY"]), "{text}");
     assert!(!root.join("impostor-ran").exists(), "the impostor ran");
     assert!(!fnox_log(&fixture).is_empty(), "the pinned fnox resolved the grant");
-    // The pinned release is not in the store: exec refuses before any secret is looked up.
     let calls = fnox_log(&fixture).len();
     fixture.set_data(root.join("empty-data"));
     let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
@@ -7089,7 +6726,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
     };
     let fnox = fnox_tools();
     let fnox = fnox.as_str();
-    // The project pins the fallback even if the bundle only declares names.
     let ok = compile(fnox, "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n");
     assert_eq!(ok["ok"], true, "{ok}");
     assert_eq!(ok["data"]["stack"]["tasks"]["deploy"]["value"]["secrets"], json!(["DEPLOY_KEY"]));
@@ -7107,8 +6743,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert_eq!(failed["error"]["details"][0]["key"], key, "{stack}{bundle}: {failed}");
         assert_eq!(failed["error"]["details"][0]["operation"], "declare");
     }
-    // An override cannot hide unsafe names in a fetched bundle. The diagnostic never
-    // repeats the untrusted token, even when it looks like an accidental assignment.
     for token in ["PORT", "STACK_SESSION", "API_KEY=fake-bundle-value"] {
         let bundle = format!("[services.api]\nrun='x'\nsecrets=[{}]\n", json!(token));
         let failed = compile(&format!("{fnox}[override.services.api]\nrun='y'\n"), &bundle);
@@ -7117,8 +6751,6 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         let message = failed["error"]["message"].as_str().unwrap();
         assert!(!message.contains("fake-bundle-value") && !message.chars().any(char::is_control), "{message:?}");
     }
-    // The bundle reader checks decoded labels before grant validation.
-    // A control character must not cause a pasted assignment to be echoed.
     for kind in ["services", "tasks"] {
         let bundle = format!("[{kind}.api]\nrun='x'\nsecrets=[{}]\n", json!("API_KEY=fake-bundle-value\u{1b}[31m"));
         let failed = compile(&format!("{fnox}[override.{kind}.api]\nrun='y'\n"), &bundle);
@@ -7127,18 +6759,14 @@ fn secret_declarations_are_checked_when_the_stack_compiles() {
         assert!(!failed.to_string().contains("fake-bundle-value"));
         assert!(!failed["error"]["message"].as_str().unwrap().chars().any(char::is_control));
     }
-    // Two layers that disagree on a task's secrets conflict, as on any other field.
     let conflict = compile(&format!("{fnox}[tasks.t]\nrun='x'\nsecrets=['A_KEY']\n"), "[tasks.t]\nrun='x'\nsecrets=['B_KEY']\n");
     assert_eq!(conflict["error"]["code"], "conflict", "{conflict}");
-    // A command's grant is checked before any provider call answers it.
     compile(fnox, "");
     for key in ["PATH", "bad", "STACK_PROJECT"] {
         let (envelope, _, _) = json_run(&fixture, &["exec", "--secret", key, "--", "true"]);
         assert_eq!(envelope["error"]["code"], "invalid_secret", "{key}: {envelope}");
     }
     assert!(!fixture.dir.path().join("fnox-ls.log").exists());
-    // Drop the pinned tool last. A bundle may declare both kinds of grant with only
-    // the built-in store, without resolving a new artifact or needing a provider.
     let builtin = compile("", "[tasks.deploy]\nrun = 'x'\nsecrets = ['DEPLOY_KEY']\n[services.api]\nrun = 'x'\nsecrets = ['API_KEY']\n");
     assert_eq!(builtin["ok"], true, "{builtin}");
     assert_eq!(builtin["data"]["stack"]["services"]["api"]["value"]["secrets"], json!(["API_KEY"]));
@@ -7176,7 +6804,6 @@ fn doctor_reports_fnox_from_its_value_free_description_only() {
     assert_eq!(check["ok"], false, "{text}");
     assert!(check["detail"].as_str().unwrap().contains("does not know DEPLOY_KEY"), "{check}");
 
-    // Pinned in the lock, missing from the store.
     fixture.set_data(fixture.dir.path().join("data-empty"));
 
     let (envelope, _, _) = json_run(&fixture, &["doctor"]);
@@ -7193,7 +6820,6 @@ fn templated_fnox_pins_never_reach_the_release_query() {
     let root = fixture.dir.path().to_path_buf();
     let marker = root.join("template-ran");
     let template = format!("{{{{ exec(command='touch {}') }}}}", marker.display());
-    // A stack.lock whose fnox pin was edited to a template is refused before any provider call.
     let lock_path = root.join("app/stack.lock");
     let lock = fs::read_to_string(&lock_path).unwrap();
     assert!(lock.contains("resolved = \"1.39.0\""), "{lock}");
@@ -7201,8 +6827,6 @@ fn templated_fnox_pins_never_reach_the_release_query() {
     let (envelope, text, _) = json_run(&fixture, &["exec", "--secret", "DEPLOY_KEY", "--", "true"]);
     assert_eq!(envelope["error"]["code"], "lock_invalid", "{text}");
     fs::write(&lock_path, &lock).unwrap();
-    // An option carrying a template is refused: `invalid_tool` at compile once tool options are
-    // checked for templates, and in any case never written into the fnox release query.
     fs::write(
         root.join("app/stack.toml"),
         format!("[[use]]\nbundle='path:../bundle'\n[tools]\nfnox = {{ version = \"1.39.0\", identity = {:?} }}\n", template),
@@ -7219,8 +6843,6 @@ fn templated_fnox_pins_never_reach_the_release_query() {
     assert!(fnox_log(&fixture).is_empty());
     assert!(!marker.exists());
 }
-
-// ---- artifact locking ----------------------------------------------------------------------
 
 /// A project pinning jq 1.7.1 (a verified artifact) whose download is
 /// served with other bytes than stack.lock records, plus `extra` in stack.toml. The tool as
@@ -7256,7 +6878,6 @@ fn lock_for(tools: &[sandbox::Tool], platform: &str) -> String {
             if line.starts_with("platforms = [") {
                 format!("platforms = [\"{platform}\"]")
             } else if line.trim_start().starts_with("url = \"https://fixture.invalid/") && !line.contains('{') {
-                // The URL its template gives for that platform (Go's names, as the fixture's).
                 let (os, arch) = platform.split_once('-').unwrap();
                 let os = if os == "macos" { "darwin" } else { os };
                 let arch = if arch.starts_with("x64") { "amd64" } else { "arm64" };
@@ -7360,13 +6981,10 @@ fn a_task_can_time_out_behind_another_checkouts_install_and_retry() {
 
 #[test]
 fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_install_failed() {
-    // The store's own refusal of a download that differs from stack.lock, and of one that
-    // cannot be had. (A verified artifact names no signer: there is no signer case.)
     let (fixture, locked) = mismatched_jq("");
     let out = fixture.command(&["install", "--json"]).output().unwrap();
     let e = &json_result(&out)["error"];
     assert_eq!(e["code"], "artifact_mismatch", "{e}");
-    // The URL stack.lock records: the store's identity keeps it, whatever origin served it.
     let url = locked.url();
     assert_eq!(e["details"][0], json!({ "url": url, "tool": "jq", "version": "1.7.1", "sha256": locked.payload.sha256(), "size": locked.payload.size() }), "{e}");
     let message = e["message"].as_str().unwrap();
@@ -7386,8 +7004,6 @@ fn refused_downloads_and_signers_are_artifact_mismatch_and_other_failures_instal
 
 #[test]
 fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing() {
-    // The pin is downloaded into the store from stack.lock before the task starts; a warm
-    // run downloads nothing.
     let fixture = served_jq_fixture("[tasks.q]\nrun='jq --version'\n");
     assert_eq!(fixture.served(), 0, "compile keeps the pin");
     let data = json_result(&fixture.command(&["--json", "run", "q"]).output().unwrap())["data"].clone();
@@ -7406,8 +7022,6 @@ fn a_tasks_missing_pins_install_before_it_runs_and_a_warm_run_installs_nothing()
 
 #[test]
 fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_planned_env() {
-    // Cold on each route (an empty store): the pin is installed from the project's own
-    // stack.lock, and the task gets the project's `[env]` (literal text).
     let fixture = served_jq_fixture("[tasks.q]\nrun='echo \"$TASK_ENV\"'\n");
     let dir = fixture.dir.path();
     for route in ["cli", "mcp", "terminal"] {
@@ -7428,7 +7042,6 @@ fn a_cold_tasks_install_loads_the_projects_configuration_and_the_task_gets_the_p
 
 #[test]
 fn a_task_whose_pins_the_store_refuses_fails_with_stacks_remedy_before_it_runs() {
-    // The store refuses the task's download that differs from stack.lock.
     let (fixture, _) = mismatched_jq("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
     let cli = fixture.command(&["--json", "run", "q"]).output().unwrap();
     let mcp = fixture.mcp(&[("stack_run", json!({ "task": "q" }))], &[])[0]["structuredContent"].clone();
@@ -7447,9 +7060,6 @@ fn a_task_whose_pins_the_store_refuses_fails_with_stacks_remedy_before_it_runs()
 
 #[test]
 fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_runs() {
-    // The download stalls (a loopback server that answers nothing); the run's timeout cuts
-    // the install short, the connection is dropped, and the next call (from the server
-    // that answers) installs and runs.
     let fixture = served_jq_fixture("[tasks.q]\nrun='touch \"$REVIEW_FIXTURE/q-ran\"; jq --version'\n");
     let dir = fixture.dir.path();
     let stall = Stall::start();
@@ -7460,7 +7070,6 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
     };
     let ran = || dir.join("q-ran").exists();
     for route in ["cli", "terminal", "mcp"] {
-        // Cold: an empty store.
         fixture.set_data(dir.join(format!("data-{route}")));
         let _ = fs::remove_file(dir.join("q-ran"));
         let asked = stall.accepted();
@@ -7478,7 +7087,6 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
                 json!({ "code": "timed_out", "details": [{ "cause": {} }] })
             }
             _ => {
-                // The same server answers the next call once the stalled one gave up.
                 let results = fixture.mcp_with(stalled(&["mcp"]), &[("stack_run", json!({ "task": "q", "timeout_secs": 2 })), ("stack_status", json!({}))]);
                 assert_eq!(results[1]["structuredContent"]["ok"], true, "{route}: {}", results[1]);
                 results[0]["structuredContent"]["error"].clone()
@@ -7490,15 +7098,12 @@ fn a_stalled_cold_install_is_cut_short_by_the_runs_timeout_and_the_next_call_run
         assert!(stall.accepted() > asked, "{route}: the download was asked for");
         assert!(stall.all_closed(), "{route}: the stalled download is dropped");
         assert!(!ran(), "{route}: the task never started");
-        // Nothing half-installed: no entry or stage for the pin (only its lock file), and no
-        // download left in the store's scratch.
         let store = dir.join(format!("data-{route}/store"));
         let names = |sub: &str| -> Vec<String> {
             fs::read_dir(store.join(sub)).map_or(Vec::new(), |d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with(".lock-")).collect())
         };
         assert_eq!(names("jq/1.7.1"), Vec::<String>::new(), "{route}: an entry was left");
         assert_eq!(names("tmp"), Vec::<String>::new(), "{route}: a download was left");
-        // Nothing is held: a call that can download installs and runs.
         let data = json_result(&fixture.command(&["--json", "run", "--timeout", "30s", "q"]).output().unwrap())["data"].clone();
         assert_eq!(data["exit_code"], 0, "{route}: {data}");
         assert!(ran(), "{route}");
@@ -7539,14 +7144,11 @@ fn snapshot(fixture: &Fixture) -> std::collections::BTreeMap<String, Option<Vec<
 #[test]
 fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordinary_compile_does_not() {
     let other = if stack::runtime::platform::current_platform() == "linux-x64" { "linux-arm64" } else { "linux-x64" };
-    // Native compile resolves a new release over the network, which no test reaches: the
-    // lock is made as on another machine, jq a loopback artifact built for `other` alone.
     let jq = served_jq();
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), std::slice::from_ref(&jq));
     fs::write(fixture.dir.path().join("app/stack.lock"), lock_for(&[jq], other)).unwrap();
 
     fs::write(fixture.dir.path().join("app/stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms=['{other}']\nartifacts='required'\n")).unwrap();
-    // Locking for another platform is ordinary compile's job, from any machine.
     let compiled = json_result(&fixture.ok(&["compile", "--json"]));
     let jq = compiled["data"]["versions"].as_array().unwrap().iter().find(|v| v["name"] == "jq").unwrap().clone();
     assert_pinned_for(&fixture, &jq, other);
@@ -7598,7 +7200,6 @@ fn every_locked_operation_refuses_an_unlisted_platform_under_required_and_ordina
 #[test]
 fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pin_checked() {
     let platform = stack::runtime::platform::current_platform();
-    // jq a loopback artifact pinned for this machine.
     let jq = served_jq();
     let fixture = Fixture::with_pins(&format!("[bundle]\nname='test'\n[tools]\n{}[tasks.lint]\nrun='true'\n", jq.declaration()), &[jq]);
     fs::write(fixture.dir.path().join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n[lock]\nplatforms=['current']\nartifacts='required'\n").unwrap();
@@ -7637,14 +7238,11 @@ fn every_locked_operation_runs_under_required_on_a_listed_platform_with_every_pi
         assert_ne!(result["isError"], true, "{i}: {result}");
     }
     assert!(fixture.dir.path().join("app/ran").exists(), "the MCP command ran");
-    // Installed once, from the lock, into the store.
     assert_eq!(fixture.served(), 1);
     assert!(fixture.dir.path().join("data/store/jq/1.7.1").is_dir());
 
     assert_eq!(fs::read(fixture.dir.path().join("app/stack.lock")).unwrap(), lock, "no locked operation rewrites stack.lock");
 }
-
-// ---- machine-wide commands -------------------------------------------------------------------
 
 /// `web`, a Postgres preset, started by Stack's supervisor with the data directory an earlier
 /// Stack kept for this checkout (see [`Fixture::earlier_data`]), holding `bytes` bytes; `up`
@@ -7662,9 +7260,7 @@ fn ps_lists_every_checkout_without_a_lock_or_a_stack_toml() {
     let dir = fixture.dir.path();
     let app = dir.join("app").canonicalize().unwrap();
     let (port, data) = up_with_data(&fixture, &["--ttl", "30m"], 8192);
-    // Another checkout, deleted while its session is still recorded.
     let gone = dir.canonicalize().unwrap().join("deleted");
-    // Recorded as `up` records it, with the directory and the mount it was on.
     fs::create_dir(&gone).unwrap();
     let (dev, ino) = stack::session::dir_id(&gone).unwrap();
     let location = stack::checkout::location(&gone);
@@ -7681,7 +7277,6 @@ fn ps_lists_every_checkout_without_a_lock_or_a_stack_toml() {
     let row = |report: &Value, path: &Path| -> Value {
         report["checkouts"].as_array().unwrap().iter().find(|c| Path::new(c["path"].as_str().unwrap()) == path).cloned().unwrap_or_else(|| panic!("{path:?} in {report}"))
     };
-    // From a directory without stack.toml, while `up` would hold the project's lock.
     let held = stack::state::project_lock(&dir.join("state"), &app).unwrap();
     let started = Instant::now();
     let report = ps(&[]);
@@ -7709,7 +7304,6 @@ fn ps_lists_every_checkout_without_a_lock_or_a_stack_toml() {
     let mcp = fixture.mcp(&[("stack_ps", json!({ "no_size": true }))], &[]);
     assert_eq!(mcp[0]["structuredContent"]["data"]["totals"]["checkouts"], 2, "{}", mcp[0]);
 
-    // Stopped and removed: what `gc` would reclaim, its data included.
     fixture.ok(&["down"]);
     fs::remove_dir_all(dir.join("app")).unwrap();
     let report = ps(&[]);
@@ -7730,16 +7324,13 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     let app = dir.join("app").canonicalize().unwrap();
     let supervisor = dir.join("state/supervisors").join(stack::state::project_key(&app));
     assert!(supervisor.join("state.json").exists(), "the stopped supervisor's record stays until the checkout moves");
-    // An identity token, as a compile gives a service with an identity probe.
     let token = "stack-0123456789abcdef0123456789abcdef";
     fs::write(dir.join("state/identities.json"), json!({ "tokens": [{ "project": app, "service": "web", "token": token }] }).to_string()).unwrap();
     let tokens = || -> Value { serde_json::from_slice(&fs::read(dir.join("state/identities.json")).unwrap()).unwrap() };
     let moved = dir.canonicalize().unwrap().join("moved");
     fs::rename(&app, &moved).unwrap();
-    // Where Stack keeps a checkout's data at the new path.
     let new_data = dir.join("state/data").join(stack::state::project_key(&moved)).join("web");
 
-    // Relative paths, from the parent directory.
     let out = fixture.command_at(dir, &["mv", "app", "moved", "--json"]).current_dir(dir).output().unwrap();
     let result = json_result(&out);
     assert!(out.status.success(), "{result}");
@@ -7750,7 +7341,6 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     assert_eq!(fs::read(new_data.join("rows")).unwrap().len(), 8192);
     assert!(!data.exists() && !data.with_file_name("web.stack-checkout").exists(), "the old directory and marker are gone");
     assert!(!supervisor.exists(), "the supervisor directory of the old path is forgotten");
-    // Marked and recorded as the checkout's under the token its new path gives it.
     let new_token = stack::checkout::token(&moved).unwrap();
     let marker: Value = serde_json::from_slice(&fs::read(new_data.with_file_name("web.stack-checkout")).unwrap()).unwrap();
     assert_eq!(marker["checkout"], new_token.as_str());
@@ -7763,7 +7353,6 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     assert!(entries[0]["identity"].is_array(), "{ledger}");
     assert_eq!(tokens()["tokens"][0]["token"], token);
     assert_eq!(tokens()["tokens"][0]["project"].as_str(), moved.to_str());
-    // The checkout compiles at its new path with its old port, and gc leaves it alone.
     let inspect = json_result(&fixture.command_at(&moved, &["inspect", "--json"]).output().unwrap());
     assert_eq!(inspect["data"]["ports"]["web"].as_u64(), Some(u64::from(port)), "{inspect}");
     let gc = json_result(&fixture.command_at(dir, &["gc", "--reclaim-data", "--json"]).output().unwrap());
@@ -7780,20 +7369,17 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     let ports = || fs::read_to_string(dir.join("state/ports.json")).unwrap();
     let mv = |args: &[&str]| json_result(&fixture.command_at(dir, &[&["mv"], args, &["--json"]].concat()).current_dir(dir).output().unwrap());
 
-    // The old path still exists: a copy, not a move.
     fs::create_dir(dir.join("copy")).unwrap();
     assert_eq!(mv(&["app", "copy"])["error"]["code"], "mv_source_exists");
     let r = mv(&["never-there", "copy"]);
     assert_eq!(r["error"]["code"], "mv_nothing_recorded", "{r}");
     assert!(r["error"]["hint"].as_str().unwrap().contains("stack ps"), "{r}");
     assert_eq!(mv(&["app", "nowhere"])["error"]["code"], "mv_target_missing");
-    // Over MCP; a missing argument is a usage error.
     let copy = dir.canonicalize().unwrap().join("copy");
     let mcp = fixture.mcp(&[("stack_mv", json!({ "from": app, "to": copy })), ("stack_mv", json!({ "from": app }))], &[]);
     assert_eq!(mcp[0]["structuredContent"]["error"]["code"], "mv_source_exists", "{}", mcp[0]);
     assert_eq!(mcp[1]["structuredContent"]["error"]["code"], "usage", "{}", mcp[1]);
 
-    // Services may still run: a live recorded pid.
     let mut live = Command::new("sleep").arg("60").spawn().unwrap();
     let index = dir.join(format!("state/sessions/{}.json", stack::state::project_key(&app)));
     fs::create_dir_all(index.parent().unwrap()).unwrap();
@@ -7806,7 +7392,6 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     assert!(r["error"]["hint"].as_str().unwrap().contains("down"), "{r}");
     assert!(ports().contains(app.to_str().unwrap()) && index.exists(), "nothing changed");
 
-    // The moved checkout points at `stack mv` when the record that came with it is in the way.
     fs::create_dir_all(moved.join(".stack")).unwrap();
     fs::rename(&index, moved.join(".stack/session.json")).unwrap();
     let r = json_result(&fixture.command_at(&moved, &["status", "--json"]).output().unwrap());
@@ -7815,14 +7400,12 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     let _ = live.kill();
     let _ = live.wait();
 
-    // The new path has a session of its own.
     let other = dir.canonicalize().unwrap().join("other");
     fs::create_dir(&other).unwrap();
     let theirs = dir.join(format!("state/sessions/{}.json", stack::state::project_key(&other)));
     fs::write(&theirs, json!({ "id": "other1234567", "project": other, "lock_digest": "", "started_at": 1, "services": {} }).to_string()).unwrap();
     assert_eq!(mv(&["app", "other"])["error"]["code"], "mv_target_has_state");
 
-    // Data recorded for the checkout that cannot be confirmed to be its own refuses the move.
     let data = dir.join("old-state/daemons/0123/data/web");
     fs::create_dir_all(&data).unwrap();
     let token = stack::checkout::token_as(&app, &moved).unwrap();
@@ -7833,7 +7416,6 @@ fn mv_refuses_what_it_cannot_do_safely_and_changes_nothing() {
     assert!(ports().contains(app.to_str().unwrap()), "nothing changed");
     fs::remove_file(dir.join("state/data.json")).unwrap();
 
-    // With the service stopped, the record that came with the directory is enough to move it.
     let r = mv(&["app", "moved"]);
     assert_eq!(r["data"]["session"], "sess12345678", "{r}");
     assert!(dir.join(format!("state/sessions/{}.json", stack::state::project_key(&moved))).exists());
@@ -7855,12 +7437,6 @@ fn down_purge_removes_the_data_up_recorded_only_where_gc_would_and_releases_port
         result["data"]["purge"].clone()
     };
 
-    // The supervisor the record names does not report the service stopped: the data is kept.
-    // (Stack's supervisor reports nothing running once `down` confirmed the stop; data whose
-    // recorded supervisor reports its service running is kept: see
-    // `gc_releases_a_removed_checkouts_ports_and_removes_its_data_only_when_asked_and_safe`.)
-
-    // Confirmed: removed with its marker, and nothing beside it; the record is settled.
     let p = purge(&[]);
     assert_eq!(p["complete"], true, "{p}");
     assert_eq!(p["data"][0]["kept"], false, "{p}");
@@ -7871,7 +7447,6 @@ fn down_purge_removes_the_data_up_recorded_only_where_gc_would_and_releases_port
     assert_eq!(ledger["entries"], json!([]), "{ledger}");
     assert!(!fs::read_to_string(dir.join("state/ports.json")).unwrap().contains("\"web\""));
 
-    // Nothing left: purging again is safe, over MCP too.
     let mcp = fixture.mcp(&[("stack_down", json!({ "purge": true }))], &[]);
     let p = &mcp[0]["structuredContent"]["data"]["purge"];
     assert_eq!((p["complete"].clone(), p["data"].clone()), (json!(true), json!([])), "{}", mcp[0]);
@@ -7931,7 +7506,6 @@ fn status_of_a_checkout_with_nothing_started_exits_0_and_says_so() {
     let status = json_result(&fixture.ok(&["status", "--json"]));
     assert_eq!((&status["passed"], &status["data"]["started"], &status["data"]["healthy"]), (&json!(true), &json!(true), &json!(true)), "{status}");
 
-    // A service of the session stopped: started, not healthy, exit 1.
     let pid: i32 = fs::read_to_string(fixture.dir.path().join("pf-tracked-pid")).unwrap().trim().parse().unwrap();
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -7950,7 +7524,6 @@ fn status_of_a_checkout_with_nothing_started_exits_0_and_says_so() {
     let content = &results[0]["structuredContent"];
     assert_eq!((&content["ok"], &content["passed"], &content["data"]["started"]), (&json!(true), &json!(false), &json!(true)), "{content}");
 
-    // After a confirmed `down` there is no session again, and nothing runs: as never started.
     fixture.ok(&["down"]);
     not_started("after a confirmed down");
 }
@@ -8094,7 +7667,6 @@ fn an_unconfirmed_down_marker_keeps_status_started_and_up_warns() {
     assert!(marker.exists(), "up leaves it to the next down");
     fixture.ok(&["down"]);
     assert!(!marker.exists(), "a confirmed down removes it");
-    // One that cannot be read proves nothing either.
     fs::write(&marker, "{ not json").unwrap();
     let out = fixture.command(&["status", "--json"]).output().unwrap();
     let status = json_result(&out);
@@ -8123,7 +7695,6 @@ fn every_envelope_describes_itself_and_says_whether_it_passed() {
     let result = json_result(&fixture.ok(&["--json", "exec", "--", "true"]));
     assert_eq!((result["ok"].as_bool(), result["passed"].as_bool()), (Some(true), Some(true)), "{result}");
 
-    // Stack's own failure, and an argument clap refused, name the command too.
     let out = fixture.command(&["--json", "restart"]).output().unwrap();
     assert_eq!(out.status.code(), Some(70), "a Stack error exits 70");
     let result = json_result(&out);
@@ -8135,8 +7706,6 @@ fn every_envelope_describes_itself_and_says_whether_it_passed() {
     assert_self_described(&result, "logs");
     assert_eq!(result["error"]["code"], "usage", "{result}");
 
-    // A status of a checkout with nothing started passed (an unhealthy started one does not:
-    // `status_of_a_checkout_with_nothing_started_exits_0_and_says_so`).
     let fixture = Fixture::with_bundle(WEB);
     let result = json_result(&fixture.command(&["--json", "status"]).output().unwrap());
     assert_self_described(&result, "status");
@@ -8158,7 +7727,6 @@ fn every_error_code_is_registered_with_a_hint_a_retry_flag_and_next_steps() {
     assert!(no_session["hint"].as_str().is_some_and(|h| h.contains("stack up")), "{no_session}");
     assert_eq!(fixture.ok(&["errors", "--markdown"]).stdout, fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/user/errors.md")).unwrap());
 
-    // A failure names the operation that fixes it, in this checkout, for the CLI and for MCP.
     let failed = json_result(&fixture.command(&["--json", "restart"]).output().unwrap());
     let app = fixture.dir.path().join("app").canonicalize().unwrap().display().to_string();
     assert_eq!(failed["error"]["code"], "no_session", "{failed}");
@@ -8168,8 +7736,6 @@ fn every_error_code_is_registered_with_a_hint_a_retry_flag_and_next_steps() {
     assert_eq!(results[0]["structuredContent"]["error"]["next"], failed["error"]["next"], "{}", results[0]);
     assert_eq!(results[1]["structuredContent"]["data"], listed["data"], "{}", results[1]);
 }
-
-// ---- Stack's own supervisor -----------------------------------------------------------------
 
 /// The supervisor of the checkout killed outright: its service runs on unsupervised, so it is
 /// no longer verified (its endpoints withheld); `down` stops it from the recorded pid, start
@@ -8188,20 +7754,17 @@ fn a_killed_supervisor_leaves_nothing_down_cannot_stop_and_up_replaces_it() {
     }
     thread::sleep(Duration::from_millis(200));
     if pid_alive(service) {
-        // macOS: nothing stops it on its own.
         let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
         assert_eq!(status["data"]["checks"][0]["ready"], false, "{status}");
         assert!(status["data"]["checks"][0]["reason"].as_str().unwrap().contains("orphaned"), "{status}");
         let out = fixture.ok(&["exec", "--", "sh", "-c", PRINT_ENDPOINTS]);
         assert_eq!(printed(&String::from_utf8_lossy(&out.stdout))["STACK_UNVERIFIED"], "web");
     }
-    // `up` stops the orphan (if any) and starts the service again under a new supervisor.
     let up = json_result(&fixture.ok(&["up", "--json"]));
     assert_eq!(up["data"]["checks"][0]["ready"], true, "{up}");
     assert!(!pid_alive(service));
     let replacement = fixture.session()["services"]["web"]["pid"].as_u64().unwrap() as u32;
     assert_ne!(replacement, service);
-    // Killed again, `down` alone stops what it left and confirms.
     let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
     unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
     thread::sleep(Duration::from_millis(200));
@@ -8215,11 +7778,6 @@ fn a_killed_supervisor_leaves_nothing_down_cannot_stop_and_up_replaces_it() {
 /// what it depends on verified and is ready, and services of one wave start together.
 #[test]
 fn up_starts_each_wave_once_the_one_before_is_ready_and_a_wave_at_once() {
-    // Each service of the first wave marks that it started, and listens only once the other
-    // started too. Started one at a time, the first would wait alone: it gives up after roughly
-    // ten seconds (200 polls) and leaves a marker that says so. db then sleeps a second before
-    // listening so an api started before wave 0 is ready probes an unready port even if api's
-    // probe is briefly delayed.
     let together = |me: &str, other: &str, after: &str| {
         format!(
             r#"touch "$REVIEW_FIXTURE/started-{me}"; n=0; while ! test -f "$REVIEW_FIXTURE/started-{other}"; do if test $n -ge 200; then echo "{other} did not start with {me}" >&2; touch "$REVIEW_FIXTURE/alone-{me}"; exit 1; fi; sleep 0.05; n=$((n + 1)); done; {after}{LISTEN}"#
@@ -8253,8 +7811,6 @@ fn up_starts_each_wave_once_the_one_before_is_ready_and_a_wave_at_once() {
     fixture.ok(&["down"]);
 }
 
-// ---- review fixes ---------------------------------------------------------------------------
-
 impl Fixture {
     fn remove_session_records(&self) {
         let _ = fs::remove_file(self.dir.path().join("app/.stack/session.json"));
@@ -8282,8 +7838,6 @@ impl Fixture {
 
 #[test]
 fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
-    // Start a real supervisor through the CLI. Use the snapshot operation's callback
-    // to spend its internal budget deterministically, without a ten-minute copy.
     let run = format!(r#"export REVIEW_FIXTURE=. REVIEW_PYTHON="{}"; {LISTEN}"#, python::python().display());
     let fixture = Fixture::with_bundle(&format!(
         "[bundle]\nname='test'\n[services.db]\nrun='''{run}'''\n[services.api]\nrun='''{run}'''\ndepends_on=['db']\n"
@@ -8308,7 +7862,6 @@ fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
                 assert!(!process.alive(), "{outcome}: {name} still runs at copy time");
                 assert!(!accepts(*port), "{outcome}: {name}'s port is still open at copy time");
             }
-            // Replace the copy's deadline until with_stopped restores its caller's.
             std::mem::forget(stack::process::deadline_scope(Some(Instant::now())));
             match outcome {
                 "ok" => Ok(json!({})),
@@ -8332,8 +7885,6 @@ fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
             for name in names {
                 assert!(!spec.services[name].want, "{name} was requested after an incomplete restore");
             }
-            // Both processes must be gone at copy time. The supervisor can still be
-            // draining their output after reaping them, before it publishes stopped.
             wait_until("the supervisor publishes both stops", || {
                 let current = state();
                 let mut pending = false;
@@ -8369,9 +7920,6 @@ fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() 
     fixture.ok(&["snapshot", "save", "base"]);
     fs::write(data.join("rows"), "after").unwrap();
     let server = fixture.session()["services"]["web"]["pid"].as_u64().unwrap() as u32;
-    // On Linux, PR_SET_PDEATHSIG can fire once per reparenting as the supervisor's threads exit;
-    // keep the stand-in alive across all of them until `down` so this test exercises a server
-    // that survived its supervisor's crash.
     #[cfg(target_os = "linux")]
     let keep = {
         let p = fixture.dir.path().join("ignore-signals");
@@ -8400,8 +7948,6 @@ fn each_preset_service_runs_its_own_pinned_release() {
         servers::install(&bin);
         let (dp, dother) = (servers::postgres_release(fixture.dir.path(), &bin, pinned), servers::postgres_release(fixture.dir.path(), &bin, other));
         let path = format!("{}:{}:{}:{}", dother.display(), dp.display(), bin.display(), std::env::var("PATH").unwrap());
-        // Which release started is the question, not whether this fixture's environment
-        // lets it verify.
         let mut up = fixture.command(&["up", "--timeout", "6s"]);
         up.env("PATH", &path);
 
@@ -8427,7 +7973,6 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     let other = fixture.dir.path().join("app2");
     fs::create_dir(&other).unwrap();
     fs::copy(fixture.dir.path().join("app/stack.toml"), other.join("stack.toml")).unwrap();
-    // The other checkout of the same commit: its stack.lock pins the same server.
     fs::copy(fixture.dir.path().join("app/stack.lock"), other.join("stack.lock")).unwrap();
 
     fixture.ok(&["compile"]);
@@ -8546,7 +8091,6 @@ fn a_launched_but_unrecorded_service_is_stopped_by_up_and_replaced() {
     supervise_listener(&fixture, port);
     fixture.ok(&["up"]);
     let first = service_pid(&fixture);
-    // Its supervisor dies and the record of the service is lost.
     fixture.kill_supervisor();
     fs::remove_file(fixture.supervisor_dir().join("state.json")).unwrap();
     fixture.remove_session_records();
@@ -8555,8 +8099,6 @@ fn a_launched_but_unrecorded_service_is_stopped_by_up_and_replaced() {
     assert_eq!(up["data"]["checks"][0]["ready"], true, "{up}");
     fixture.ok(&["down"]);
 }
-
-// ---- unreadable session records ----------------------------------------------------------
 
 fn index_record(fixture: &Fixture) -> std::path::PathBuf {
     fs::read_dir(fixture.dir.path().join("state/sessions")).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "json")).unwrap()
@@ -8588,16 +8130,13 @@ fn an_unreadable_session_record_stops_every_command_but_down_which_recovers_it()
     fixture.ok(&["up"]);
     let pid = running_pid(&fixture);
     let ports_before = fs::read_to_string(fixture.dir.path().join("state/ports.json")).unwrap();
-    // A machine crash left the index record empty.
     let index = index_record(&fixture);
     fs::write(&index, "").unwrap();
     for args in [&["status"][..], &["exec", "--", "true"], &["env"], &["up"], &["restart"]] {
         refused_unreadable(&fixture, args);
     }
-    // Nothing was started beside the running service, or stopped.
     assert!(pid_alive(pid));
     assert_eq!(running_pid(&fixture), pid, "another instance was started");
-    // `gc` reports it, and stops, reclaims and releases nothing of it.
     let out = fixture.command(&["--json", "gc"]).output().unwrap();
     let gc = json_result(&out);
     assert_eq!(gc["error"]["code"], "gc_incomplete", "{gc}");
@@ -8606,7 +8145,6 @@ fn an_unreadable_session_record_stops_every_command_but_down_which_recovers_it()
     assert!(pid_alive(pid));
     assert_eq!(fs::read_to_string(&index).unwrap(), "", "gc touched the record");
     assert_eq!(fs::read_to_string(fixture.dir.path().join("state/ports.json")).unwrap(), ports_before);
-    // `down` stops what the supervisor recorded and only then removes the record.
     let down = json_result(&fixture.ok(&["--json", "down"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
     assert!(down["data"]["removed_unreadable"].to_string().contains(index.file_name().unwrap().to_str().unwrap()), "{down}");
@@ -8640,14 +8178,11 @@ fn an_unreadable_project_copy_is_not_overridden_by_a_readable_index_nor_reclaime
     let copy = fixture.dir.path().join("app/.stack/session.json");
     fs::write(&copy, "{\"id\":").unwrap();
     refused_unreadable(&fixture, &["status"]);
-    // The lease expired: still nothing is reclaimed while the record cannot be read.
     thread::sleep(Duration::from_millis(2200));
     let gc = json_result(&fixture.command(&["--json", "gc"]).output().unwrap());
     assert!(gc["error"]["details"].to_string().contains("session record unreadable"), "{gc}");
     assert!(pid_alive(pid), "gc stopped a checkout whose record it could not read");
     assert!(index_record(&fixture).exists());
-    // The pass inside another `up` leaves it alone too (and says so); this checkout's own `up`
-    // refuses.
     refused_unreadable(&fixture, &["up"]);
     assert!(pid_alive(pid));
     fixture.ok(&["down"]);
@@ -8664,7 +8199,6 @@ fn down_without_the_supervisors_own_record_of_this_checkout_keeps_everything() {
     fs::write(&index, "").unwrap();
     let dir = supervisor_record_dir(&fixture);
     let spec = fs::read(dir.join("spec.json")).unwrap();
-    // Unreadable, then naming another checkout: refused, nothing stopped or removed.
     fs::write(dir.join("spec.json"), "{").unwrap();
     let result = json_result(&fixture.command(&["--json", "down"]).output().unwrap());
     assert_eq!(result["error"]["code"], "state_invalid", "{result}");
@@ -8678,7 +8212,6 @@ fn down_without_the_supervisors_own_record_of_this_checkout_keeps_everything() {
     assert!(result["error"]["message"].as_str().unwrap().contains("not this checkout's"), "{result}");
     assert!(pid_alive(pid));
     assert!(index.exists() && fs::read(&index).unwrap().is_empty());
-    // With its own record back, `down` recovers.
     fs::write(dir.join("spec.json"), &spec).unwrap();
     fixture.ok(&["down"]);
     assert!(!index.exists());
@@ -8692,8 +8225,6 @@ fn down_recovering_an_unreadable_record_never_signals_a_process_the_supervisor_r
     let service = running_pid(&fixture);
     let index = index_record(&fixture);
     fs::write(&index, "").unwrap();
-    // The supervisor dies; its record now names, by pid only, an unrelated process (the
-    // recorded start time is the service's, not this process's).
     let dir = supervisor_record_dir(&fixture);
     let mut state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
     let supervisor = state["supervisor"]["pid"].as_u64().unwrap() as i32;
@@ -8710,8 +8241,6 @@ fn down_recovering_an_unreadable_record_never_signals_a_process_the_supervisor_r
     let _ = bystander.kill();
     let _ = bystander.wait();
     assert!(bystander_alive, "down signalled a process its record did not match: {}", String::from_utf8_lossy(&out.stdout));
-    // The service itself (carrying the checkout's token) was stopped, and only then the record
-    // removed.
     assert_eq!(json_result(&out)["data"]["confirmed"], true, "{}", String::from_utf8_lossy(&out.stdout));
     assert!(!pid_alive(service));
     assert!(!index.exists());
@@ -8748,17 +8277,14 @@ fn recovery_needs_a_supervisor_state_that_accounts_for_every_service() {
     let (fixture, index) = unreadable_with_service();
     let pid = running_pid(&fixture);
     let state = supervisor_record_dir(&fixture).join("state.json");
-    // `{}` parses, and is no evidence of anything.
     let original = fs::read(&state).unwrap();
     fs::write(&state, "{}").unwrap();
     down_refused(&fixture, "records no request");
-    // A state that does not record a service the spec names.
     fs::write(&state, &original).unwrap();
     edit_state(&fixture, |s| {
         s["services"].as_object_mut().unwrap().remove("web");
     });
     down_refused(&fixture, "records nothing of web");
-    // A process recorded without its boot.
     fs::write(&state, &original).unwrap();
     edit_state(&fixture, |s| {
         s["services"]["web"]["process"].as_object_mut().unwrap().remove("boot");
@@ -8766,7 +8292,6 @@ fn recovery_needs_a_supervisor_state_that_accounts_for_every_service() {
     down_refused(&fixture, "without the boot");
     assert!(pid_alive(pid), "a refused recovery stopped something");
     assert!(fs::read(&index).unwrap().is_empty());
-    // With the evidence back, it recovers.
     fs::write(&state, &original).unwrap();
     fixture.ok(&["down"]);
     assert!(!index.exists() && !pid_alive(pid));
@@ -8775,8 +8300,6 @@ fn recovery_needs_a_supervisor_state_that_accounts_for_every_service() {
 #[test]
 fn recovery_after_a_reboot_takes_an_earlier_boots_record_as_proof_its_processes_are_gone() {
     let (fixture, index) = unreadable_with_service();
-    // The machine went down: nothing of the checkout runs, and the supervisor's record is of
-    // the boot before.
     let service = running_pid(&fixture);
     let supervisor = supervisor_pid(&fixture);
     for pid in [supervisor, service] {
@@ -8825,8 +8348,6 @@ fn an_unreadable_project_copy_is_reported_by_gc_and_its_dry_run_alike_before_and
 fn an_unreadable_record_names_its_checkout_where_another_record_does() {
     let (fixture, index) = unreadable_with_service();
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
-    // gc and ps name the checkout (from the supervisor's spec and the port registry), not the
-    // record file; ps lists it as unreadable instead of failing.
     let (_, gc) = fixture.gc(&[]);
     assert_eq!(gc["error"]["details"][0]["project"], json!(app), "{gc}");
     assert!(gc["error"]["details"][0]["error"].as_str().unwrap().contains(&format!("checkout {}", app.display())), "{gc}");
@@ -8845,7 +8366,6 @@ fn a_tools_only_checkouts_unreadable_record_is_cleared_by_down_and_listed_by_ps(
     fs::write(&index, "").unwrap();
     let ps = json_result(&fixture.ok(&["--json", "ps", "--no-size"]));
     assert!(ps["data"]["checkouts"].as_array().unwrap().iter().any(|c| c["state"] == "unreadable"), "{ps}");
-    // No supervisor ever ran for it and no port is reserved for it: nothing of it can run.
     assert!(!fixture.dir.path().join("state/supervisors").exists());
     let down = json_result(&fixture.ok(&["--json", "down"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
@@ -8900,8 +8420,6 @@ fn records_a_live_supervisor_of_an_older_stack_wrote_are_read_as_before() {
         let record: Value = serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap();
         assert_eq!(record["schema_version"], 1, "{file}: {record}");
     }
-    // The running supervisor's state as one of Stack 0.1.24 writes it: no schema_version (it
-    // rewrites the file only when something changes).
     let mut state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
     state.as_object_mut().unwrap().remove("schema_version");
     fs::write(dir.join("state.json"), state.to_string()).unwrap();
@@ -8932,7 +8450,6 @@ fn a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is() {
     }
     let human = fixture.command(&["down"]).output().unwrap();
     assert!(String::from_utf8_lossy(&human.stderr).contains("newer Stack"), "{}", String::from_utf8_lossy(&human.stderr));
-    // As the release that wrote it would leave it again: stopping works.
     fs::write(&state_file, &written).unwrap();
     fixture.ok(&["down"]);
 }

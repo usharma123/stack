@@ -185,12 +185,8 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        // A supervisor whose spec is gone stops everything and exits.
         let _ = fs::remove_file(self.path().join("spec.json"));
         self.wake();
-        // Let it finish publishing its shutdown state before the directory is removed, so a
-        // failed test leaves nothing behind. Bounded, and silent (it may run while a failed
-        // test unwinds): no lock to open means no supervisor ever took it.
         if let Ok(lock) = fs::File::open(self.path().join("lock")) {
             let _ = unlocked_within(&lock, Duration::from_secs(20));
         }
@@ -201,7 +197,6 @@ impl Drop for Supervisor {
 fn unlocked_within(lock: &fs::File, limit: Duration) -> bool {
     use std::os::fd::AsRawFd;
     let deadline = Instant::now() + limit;
-    // SAFETY: flock on a descriptor the caller owns.
     while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         if Instant::now() >= deadline {
             return false;
@@ -212,7 +207,6 @@ fn unlocked_within(lock: &fs::File, limit: Duration) -> bool {
 }
 
 fn alive(pid: u32) -> bool {
-    // A zombie is gone too.
     stack::procinfo::process(pid).is_some()
 }
 
@@ -230,7 +224,6 @@ fn gone_soon(pid: u32) -> bool {
 #[test]
 fn services_start_together_and_the_state_names_each_process_by_pid_and_start_time() {
     let sup = Supervisor::new();
-    // Each takes a second to become itself; started one after another they would take three.
     let slow = |name: &str| sup.service(&format!("sleep 1; echo {name} >\"$OUT/{name}\"; exec sleep 600"));
     sup.spec(json!({ "a": slow("a"), "b": slow("b"), "c": slow("c") }), false);
     let started = Instant::now();
@@ -248,7 +241,6 @@ fn services_start_together_and_the_state_names_each_process_by_pid_and_start_tim
         assert_eq!(s["status"], "running", "{state}");
         let pid = s["process"]["pid"].as_u64().unwrap() as u32;
         assert_eq!(s["process"]["started"], stack::procinfo::process(pid).unwrap().started, "{state}");
-        // Each leads its own process group.
         assert_eq!(s["group"], pid, "{state}");
     }
     sup.shutdown();
@@ -258,10 +250,8 @@ fn services_start_together_and_the_state_names_each_process_by_pid_and_start_tim
 #[test]
 fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     let sup = Supervisor::new();
-    // A Postgres-like service: stops on SIGINT only, and has a child in its group.
     let mut pg = sup.service(r#"trap 'echo int >"$OUT/int"; exit 0' INT; trap '' TERM; sleep 600 & echo $! >"$OUT/child"; while :; do sleep 0.05; done"#);
     pg["stop_signal"] = json!(libc::SIGINT);
-    // A service that ignores its stop signal.
     let stubborn = sup.service(r#"trap '' TERM INT; echo ready >"$OUT/stubborn.ready"; while :; do sleep 0.05; done"#);
     sup.spec(json!({ "pg": pg, "stubborn": stubborn }), false);
     sup.start();
@@ -284,7 +274,6 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
 #[test]
 fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
     let sup = Supervisor::new();
-    // Fails at once every time, counting its runs.
     let flaky = |retries: u32| {
         let mut s = sup.service("echo run >>\"$OUT/runs\"; exit 3");
         s["retries"] = json!(retries);
@@ -292,13 +281,10 @@ fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
     };
     sup.spec(json!({ "flaky": flaky(2) }), false);
     sup.start();
-    // Runs once, then twice more after growing delays (1s, 2s), then stays failed.
     let state = sup.until(15, "retries used up", |s| s["services"]["flaky"]["restarts"] == 2 && s["services"]["flaky"]["status"] == "failed");
     assert_eq!(state["services"]["flaky"]["exit"], "exit code 3", "{state}");
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(fs::read_to_string(sup.dir.path().join("runs")).unwrap().lines().count(), 3, "no fourth run");
-    // Without retries (Stack's default), a failed service stays failed through later changes
-    // of the spec, until a command asks for it again.
     let mut once = sup.service("echo once >>\"$OUT/once\"; exit 1");
     sup.spec(json!({ "flaky": flaky(2), "once": once.clone() }), false);
     sup.until(5, "once ran", |s| s["services"]["once"]["status"] == "failed");
@@ -346,12 +332,9 @@ fn services_a_killed_supervisor_left_are_stopped_by_the_next_one_by_pid_start_ti
     let a = sup.pid("a").unwrap();
     unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
     assert!(gone_soon(supervisor));
-    // On Linux the kernel gives the service its stop signal when the supervisor dies; on macOS
-    // it is left running, recorded.
     thread::sleep(Duration::from_millis(200));
     let orphaned = alive(a);
     assert!(orphaned || cfg!(target_os = "linux"), "only Linux stops it on its own");
-    // The next supervisor stops what the last one left before it starts anything.
     sup.start();
     let state = sup.until(15, "a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(a)));
     assert!(!alive(a), "the orphan was stopped");
@@ -362,8 +345,6 @@ fn services_a_killed_supervisor_left_are_stopped_by_the_next_one_by_pid_start_ti
 #[test]
 fn a_stale_state_naming_another_process_is_never_signalled() {
     let sup = Supervisor::new();
-    // A record from a crash long ago: the pid now names this test's own process, which started
-    // at another time than recorded, and a supervisor pid nobody runs.
     let me = stack::procinfo::process(std::process::id()).unwrap();
     fs::create_dir_all(sup.path()).unwrap();
     let stale = json!({
@@ -376,7 +357,6 @@ fn a_stale_state_naming_another_process_is_never_signalled() {
     sup.start();
     let state = sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(me.pid)));
     assert_ne!(state["supervisor"]["pid"].as_u64().unwrap() as u32, me.pid);
-    // This test is still alive, unsignalled.
     sup.shutdown();
 }
 
@@ -387,13 +367,10 @@ fn one_supervisor_per_directory_and_it_exits_when_its_directory_goes() {
     sup.start();
     let state = sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
     let first = state["supervisor"]["pid"].as_u64().unwrap() as u32;
-    // A second one finds the first holding the directory's lock and leaves.
     sup.start();
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(sup.state()["supervisor"]["pid"].as_u64().unwrap() as u32, first);
     let a = sup.pid("a").unwrap();
-    // Its state directory removed (Stack's state reset, a test's temporary directory): it stops
-    // its services and exits.
     fs::remove_dir_all(sup.path()).unwrap();
     assert!(gone_soon(first) && gone_soon(a));
 }
@@ -406,7 +383,6 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
     sup.start();
     let log = sup.path().join("logs/talk.log");
     let deadline = Instant::now() + Duration::from_secs(5);
-    // The file begins with its header (its generation), then a record per line.
     while fs::read_to_string(&log).map_or(true, |t| t.lines().count() < 3) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
@@ -475,8 +451,6 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
 #[test]
 fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
     let sup = Supervisor::new();
-    // Let every helper detach before any service exits. A slow Python startup
-    // otherwise leaves it in the service group when the supervisor reaps it.
     let gate = r#"exec "$PY" -c 'import os,sys,time
 while not os.path.exists(os.environ["OUT"]+"/exit-now"):
     time.sleep(0.01)
@@ -542,7 +516,6 @@ fn an_exit_during_another_services_stop_is_recorded_after_its_output() {
 fn one_held_pipe_does_not_cost_another_exit_its_output() {
     let sup = Supervisor::new();
     let a = format!(r#"{HELPER} 0 & exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGUSR1, lambda *_: sys.exit(1)); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#);
-    // Its own child, in its group, holds its output until the group is killed at the reaping.
     let b = r#"exec "$PY" -c 'import signal, subprocess, sys; child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); signal.signal(signal.SIGUSR1, lambda *_: (print("why-b-exited", end="", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
     sup.spec(json!({ "a": sup.service(&a), "b": sup.service(b) }), false);
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
@@ -552,7 +525,6 @@ fn one_held_pipe_does_not_cost_another_exit_its_output() {
     let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
     let pid = |s: &str| state["services"][s]["process"]["pid"].as_u64().unwrap() as i32;
     let supervisor = sup.supervisor_pid() as i32;
-    // Both exit while the supervisor is paused, so it reaps them in one pass.
     unsafe {
         libc::kill(supervisor, libc::SIGSTOP);
         libc::kill(pid("a"), libc::SIGUSR1);
@@ -582,8 +554,6 @@ impl Drop for Survivor {
     }
 }
 
-// ---- recovery after the supervisor was killed (council item 1) ----------------------------
-
 /// A child that ignores SIGTERM and records its pid in `$OUT/child`. Python, not a platform
 /// binary such as `sleep`, whose environment macOS shows nobody.
 const STUBBORN: &str = r#""$PY" -c 'import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(os.environ["OUT"]+"/child","w").write(str(os.getpid())); time.sleep(600)'"#;
@@ -591,14 +561,12 @@ const STUBBORN: &str = r#""$PY" -c 'import os,signal,time; signal.signal(signal.
 #[test]
 fn recovery_stops_a_term_ignoring_member_of_a_group_whose_leader_still_runs() {
     let sup = Supervisor::new();
-    // The leader exits on SIGTERM; its child ignores it and stays in the group.
     sup.spec(json!({ "a": sup.service(&format!("trap 'exit 0' TERM; {STUBBORN} & wait")) }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
     let child = sup.file_pid("child");
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
-    // A new supervisor told to stop everything recovers what the dead one left first.
     sup.spec(json!({ "a": sup.service("true") }), true);
     let started = Instant::now();
     sup.start();
@@ -616,7 +584,6 @@ fn recovery_with_the_leader_already_gone_stops_the_groups_verified_members_by_pi
     let child = sup.file_pid("child");
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
-    // The leader goes too, before anything recovers: only its child is left in the group.
     end(leader);
     assert!(gone_soon(leader));
     sup.spec(json!({ "a": sup.service("true") }), true);
@@ -628,7 +595,6 @@ fn recovery_with_the_leader_already_gone_stops_the_groups_verified_members_by_pi
 #[test]
 fn recovery_never_signals_a_group_member_it_cannot_show_is_the_checkouts_and_starts_nothing() {
     let sup = Supervisor::new();
-    // The child drops the checkout's token: nothing shows it is this checkout's.
     sup.spec(json!({ "a": sup.service(&format!("env -u STACK_CHECKOUT_TOKEN {STUBBORN} & exec sleep 600")) }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
@@ -647,8 +613,6 @@ fn recovery_never_signals_a_group_member_it_cannot_show_is_the_checkouts_and_sta
     assert!(log.contains("could not be confirmed stopped") && !log.contains("panicked"), "{log}");
 }
 
-// ---- readiness probes (council item 2) ------------------------------------------------------
-
 #[test]
 fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdown_waits_for_it() {
     let sup = Supervisor::new();
@@ -656,7 +620,6 @@ fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdow
     a["ready"] = json!({ "kind": "command", "command": "echo $$ >\"$OUT/probe\"; sh -c 'echo $$ >\"$OUT/probe-child\"; exec sleep 600' & exec sleep 600" });
     sup.spec(json!({ "a": a }), false);
     sup.start();
-    // The probe can write both files before the first state is published.
     sup.until(10, "the service is starting", |s| s["applied"] == sup.revision.get() && s["services"]["a"]["status"] == "starting");
     let probe = Survivor(stack::procinfo::process(sup.file_pid("probe")).expect("running probe"));
     let child = Survivor(stack::procinfo::process(sup.file_pid("probe-child")).expect("running child"));
@@ -665,15 +628,12 @@ fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdow
     sup.spec(json!({}), true);
     let stopped = sup.until_shutdown(15);
     assert!(stopped["unconfirmed_probe_groups"].is_null(), "{stopped}");
-    // Check at publication, without giving either process extra time to exit.
     assert_eq!(probe.0.current(), None, "the probe outlived shutdown");
     assert_eq!(child.0.current(), None, "the probe's child outlived shutdown");
     let left = stack::procinfo::in_group(probe.0.pid);
     assert!(left.is_empty(), "live members left in the probe group: {left:?}");
     sup.until_no_supervisor();
 }
-
-// ---- publishing the state (council item 3) ---------------------------------------------------
 
 /// Make the running supervisor's next publication fail, once it started over a valid record and
 /// published its own: a directory replaces `state.json` (a rename cannot replace one), and a
@@ -683,7 +643,6 @@ fn fail_publication(sup: &Supervisor, services: Value) -> u32 {
     let state = sup.path().join("state.json");
     fs::remove_file(&state).unwrap();
     fs::create_dir(&state).unwrap();
-    // `spec` tells only the supervisor a state names, and none does now.
     sup.spec(services, false);
     unsafe { libc::kill(supervisor as i32, libc::SIGHUP) };
     supervisor
@@ -700,7 +659,6 @@ fn services_are_stopped_when_their_record_cannot_be_published() {
     assert_eq!(state["services"]["a"]["process"]["pid"].as_u64(), Some(u64::from(a)));
     let supervisor = fail_publication(&sup, services);
     sup.until_logged(5, "cannot write");
-    // Nothing may run that no record names for long.
     assert!(gone_soon(a), "a service ran with no record of it");
     assert!(gone_soon(supervisor), "the supervisor outlived its services");
     let log = sup.log();
@@ -767,8 +725,6 @@ fn a_supervisor_starts_nothing_over_a_record_that_is_not_a_regular_file() {
             let sup = Supervisor::new();
             sup.spec(json!({ "a": sup.service("echo started > \"$OUT/a.ran\"; exec sleep 600") }), false);
             let path = sup.path().join(record);
-            // What a link points to is a record this Stack reads (the spec asking for `a`, or a
-            // state naming nothing): only not following it keeps it from being taken.
             let elsewhere = sup.dir.path().join("elsewhere.json");
             if record == "spec.json" {
                 fs::copy(&path, &elsewhere).unwrap();
@@ -785,7 +741,6 @@ fn a_supervisor_starts_nothing_over_a_record_that_is_not_a_regular_file() {
             if record == "spec.json" {
                 assert_eq!(kind_at(&sup.path().join("state.json")), None, "{what}: a state was written");
             }
-            // Nothing but its lock, its (empty) log directory and its log was made.
             let mut made: Vec<String> = fs::read_dir(sup.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "spec.json" && n != "state.json").collect();
             made.sort();
             assert_eq!(made, ["lock", "logs", "supervisor.log"], "{what}");
@@ -803,7 +758,6 @@ fn a_spec_replaced_by_what_is_not_a_regular_file_while_services_run_is_not_read_
         sup.start_logged();
         sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
         let (supervisor, a) = (sup.supervisor_pid(), sup.pid("a").unwrap());
-        // A link points to a shutdown, which would stop `a` were it followed.
         let elsewhere = sup.dir.path().join("elsewhere.json");
         fs::write(&elsewhere, json!({ "revision": 9, "shutdown": true, "token": sup.token(), "services": {} }).to_string()).unwrap();
         let path = sup.path().join("spec.json");
@@ -813,15 +767,12 @@ fn a_spec_replaced_by_what_is_not_a_regular_file_while_services_run_is_not_read_
         thread::sleep(Duration::from_millis(300));
         assert!(alive(a) && alive(supervisor), "{kind}: stopped on what it could not read");
         assert_eq!(sup.state()["services"]["a"]["status"], "running", "{kind}");
-        // Still answering: a readable shutdown stops everything.
         plant(&path, "directory", &elsewhere);
         fs::remove_dir(&path).unwrap();
         sup.shutdown();
         assert!(!alive(a), "{kind}");
     }
 }
-
-// ---- start requests a running service satisfied (council item 5) ---------------------------
 
 #[test]
 fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
@@ -835,7 +786,6 @@ fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
         assert!(Instant::now() < deadline, "a never recorded its initial run");
         thread::sleep(Duration::from_millis(10));
     }
-    // Asked again while it runs (a later `up`): satisfied by the running instance.
     a["start_seq"] = json!(2);
     sup.spec(json!({ "a": a }), false);
     sup.until(5, "applied", |s| s["applied"] == 2);
@@ -853,14 +803,12 @@ fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
 #[test]
 fn a_start_asked_while_the_service_is_stopping_starts_it_once_the_stop_completed() {
     let sup = Supervisor::new();
-    // Only the first instance must resist TERM. The replacement can stop normally at cleanup.
     let mut a = sup.service(r#"if [ ! -s "$OUT/runs" ]; then trap '' TERM; fi
 echo run >>"$OUT/runs"; exec "$PY" -c 'import time; time.sleep(600)'"#);
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
     let first = sup.pid("a").unwrap();
-    // Once it ignores SIGTERM.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fs::read_to_string(sup.dir.path().join("runs")).is_ok_and(|r| r.lines().count() == 1) {
         assert!(Instant::now() < deadline, "never ran");
@@ -874,7 +822,6 @@ echo run >>"$OUT/runs"; exec "$PY" -c 'import time; time.sleep(600)'"#);
     sup.spec(json!({ "a": a }), false);
     let queued = sup.until(5, "applied", |s| s["applied"] == 3);
     assert_eq!(queued["services"]["a"]["status"], "stopping", "{queued}");
-    // It ignores SIGTERM, so the stop ends with the kill after the grace.
     let state = sup.until(20, "a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(first)));
     assert!(!alive(first), "{state}");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -898,8 +845,6 @@ fn the_supervisors_own_log_is_cut_while_it_runs() {
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
     let supervisor = sup.supervisor_pid();
     let log = sup.path().join("supervisor.log");
-    // Nearly a full log already (as from a long life), then diagnostics: an unreadable spec,
-    // each time it is told to read it.
     let line = "an earlier diagnostic of this supervisor\n";
     fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(line.repeat(1024 * 1024 / line.len()).as_bytes()).unwrap();
     for _ in 0..20 {
@@ -922,16 +867,12 @@ fn the_supervisors_own_log_is_cut_while_it_runs() {
     sup.shutdown();
 }
 
-// ---- acknowledgments (council item 7) ------------------------------------------------------
-
 #[test]
 fn an_acknowledgment_comes_only_from_a_supervisor_that_read_the_request() {
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
     sup.start();
     sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
-    // The spec is lost and rewritten from nothing (revision 0) while the state still says 1;
-    // the supervisor is held so it cannot act.
     let mut reset: Value = serde_json::from_slice(&fs::read(sup.path().join("spec.json")).unwrap()).unwrap();
     reset["revision"] = json!(0);
     fs::write(sup.path().join("spec.json"), reset.to_string()).unwrap();
@@ -958,12 +899,9 @@ fn a_spec_that_exists_but_cannot_be_read_is_an_error_not_a_fresh_start() {
     assert_eq!(fs::read_to_string(sup.path().join("spec.json")).unwrap(), "{ not json", "left as it was");
 }
 
-// ---- logs ------------------------------------------------------------------------------------
-
 #[test]
 fn one_writer_rotates_a_services_log_and_keeps_the_older_file() {
     let sup = Supervisor::new();
-    // About 20 MB of output, then quiet.
     sup.spec(json!({ "loud": sup.service(r#""$PY" -c 'import sys; [sys.stdout.write("x" * 1000 + "\n") for _ in range(20000)]; sys.stdout.flush()'; echo done; exec sleep 600"#) }), false);
     sup.start();
     let log = sup.path().join("logs/loud.log");
@@ -975,7 +913,6 @@ fn one_writer_rotates_a_services_log_and_keeps_the_older_file() {
     let older = sup.path().join("logs/loud.log.1");
     let (now, before) = (fs::metadata(&log).unwrap().len(), fs::metadata(&older).unwrap().len());
     assert!(before > 16 * 1024 * 1024 && now < before, "{now} {before}");
-    // Every line went to one of the two files, none twice, each file under a header of its own.
     let (text, older_text) = (fs::read_to_string(&log).unwrap(), fs::read_to_string(&older).unwrap());
     let header = |t: &str| t.lines().next().filter(|h| h.starts_with("# stack log ")).map(str::to_string);
     assert!(header(&text).is_some() && header(&older_text).is_some() && header(&text) != header(&older_text));
@@ -986,15 +923,12 @@ fn one_writer_rotates_a_services_log_and_keeps_the_older_file() {
 #[test]
 fn a_cursor_reads_a_flooding_rotating_log_once_through_repeats_included() {
     let sup = Supervisor::new();
-    // About 30 MB, one rotation: each line twice (the same text), numbered by pair.
     sup.spec(json!({ "loud": sup.service(r#""$PY" -c 'import sys; [sys.stdout.write("%06d" % (i // 2) + "x" * 994 + "\n") for i in range(30000)]; sys.stdout.flush()'; echo done; exec sleep 600"#) }), false);
     sup.start();
     let log = sup.path().join("logs/loud.log");
     let deadline = Instant::now() + Duration::from_secs(60);
-    // A cursor at the start of the first file, as soon as there is one.
     let mut pos = loop {
         assert!(Instant::now() < deadline, "no log");
-        // Already rotated (a slow machine): its first file is the older one.
         if let Some(p) = stack::supervisor::log_start(&sup.path(), "loud").unwrap() {
             break p;
         }
@@ -1039,8 +973,6 @@ fn a_service_that_writes_after_its_supervisor_died_gets_sigpipe() {
     assert!(gone_soon(talk), "it kept running without anyone reading its output");
 }
 
-// ---- waiting -------------------------------------------------------------------------------
-
 /// Seconds of CPU `pid` used so far, as `ps` reports it (`M:SS.ss` on macOS, `[[DD-]HH:]MM:SS`
 /// on Linux).
 fn cpu_seconds(pid: u32) -> f64 {
@@ -1062,7 +994,6 @@ fn a_service_that_never_becomes_ready_costs_the_supervisor_little() {
     let before = cpu_seconds(pid);
     thread::sleep(Duration::from_secs(5));
     let used = cpu_seconds(pid) - before;
-    // Backed off to one check a second: nothing like the 5% of a core of a 10 ms loop.
     assert!(used < 0.1, "{used}s of CPU in 5s of waiting");
     sup.shutdown();
 }
@@ -1114,7 +1045,6 @@ time.sleep(600)
     sup.shutdown();
     let took = started.elapsed();
     assert!(took < Duration::from_secs(5), "shutdown hung on detached descendant: {took:?}");
-    // A subsequent supervisor starts cleanly without hitting the flock timeout.
     sup.spec(json!({ "after": sup.service("exec sleep 600") }), false);
     sup.start();
     sup.until(5, "after runs", |s| s["services"]["after"]["status"] == "running");
@@ -1138,7 +1068,6 @@ fn a_supervisor_never_starts_over_a_state_a_newer_stack_wrote() {
 
 #[test]
 fn a_supervisor_never_starts_over_a_state_it_may_not_read() {
-    // Root reads a file whatever its mode: nothing to show there.
     if unsafe { libc::geteuid() } == 0 {
         return;
     }

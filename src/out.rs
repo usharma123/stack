@@ -39,10 +39,8 @@ fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
     if bytes.is_empty() {
         return Ok(0);
     }
-    // Darwin refuses a single write of more than INT_MAX bytes.
     let len = bytes.len().min(i32::MAX as usize - 1);
     loop {
-        // SAFETY: bytes is readable for len bytes and write only reads them.
         match unsafe { libc::write(fd, bytes.as_ptr().cast(), len) } {
             n if n > 0 => return Ok(n as usize),
             0 => return Err(io::ErrorKind::WriteZero.into()),
@@ -90,7 +88,6 @@ impl Raw {
 
 impl Write for Raw {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // The latch sits below LineWriter. Even a flush on drop cannot resubmit a prefix.
         self.check()?;
         write_text(self.fd, buf).inspect_err(|e| {
             self.failure = Some(copy_error(e));

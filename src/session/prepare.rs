@@ -52,8 +52,6 @@ pub struct ReassignedPort {
 
 /// [`super::up`] with [`UpOptions`]: all within `timeout`.
 pub fn up_with(ctx: &Ctx, lease: LeaseOptions, timeout: Duration, opts: UpOptions) -> Result<UpReport> {
-    // An implicit up gets the remaining duration of exec or run. Keep its absolute
-    // deadline too, in case we were descheduled after measuring that duration.
     let at = startup_deadline(timeout)?;
     let at = crate::process::deadline().map_or(at, |outer| outer.min(at));
     let _deadline = crate::process::deadline_scope(Some(at));
@@ -68,7 +66,6 @@ fn up_reassigning(ctx: &Ctx, lease: LeaseOptions, opts: UpOptions) -> Result<UpR
         Err(e) if opts.reassign_ports && e.code == "port_conflict" && failed_step(&e) == Some("ports") => e,
         other => return other,
     };
-    // Only ports Stack assigned can move; a pinned one keeps the error and its hint.
     let Some(services) = error.movable_ports() else { return Err(error) };
     let moved = {
         let _guard = crate::state::project_lock(&ctx.state, &ctx.root)?;
@@ -154,7 +151,6 @@ impl Prepare {
                             .hint("run `stack status` to check the session before retrying"));
                     }
                     prepared.push(start(ctx, self, &reason)?);
-                    // An edit after the replacement must be reported, never retried.
                     self.replace_stale = false;
                     started = true;
                 }
@@ -194,15 +190,11 @@ impl Prepare {
             }
         }
         let command = matches!(target, Target::Command { .. });
-        // A plain exec needs every pin now. With --up a failed service check
-        // can instead lead to startup, which installs missing pins first.
         if command && !self.up {
             releases.require_command_tools()?;
         }
         loop {
             let (env, checks) = releases.check(session, timings)?;
-            // Init itself plans commands. Don't check or warn about the very
-            // markers those tasks are updating.
             let internal = matches!(target, Target::Task { init: Some(_), .. });
             let needed = checks.iter().filter(|c| !internal && (self.up || required.contains(&&c.service)));
             let mut init_warnings = Vec::new();
@@ -231,8 +223,6 @@ impl Prepare {
             if let Some(e) = super::unavailable_error(&checks, required) {
                 return Err(e);
             }
-            // A task with unavailable requirements installs nothing. Under its
-            // exclusive lock the first install fills every remaining row.
             if command || releases.install_missing(native::Trust::Lookup)?.is_empty() {
                 return Ok(ControlFlow::Continue(Environment { env, checks, releases, init_warnings }));
             }
@@ -323,18 +313,13 @@ mod tests {
         let resolved = |ttl: Option<u64>, previous: Option<&Lease>, project: Option<u64>| {
             prepared_lease(ttl).resolve_with_previous(project, previous, |pid| pid == 7)
         };
-        // No session, or one without a lease: the project's default, else 30 minutes, never a
-        // session that outlives the call forever.
         assert_eq!(resolved(None, None, None), (Some(DEFAULT_PREPARED_TTL), None));
         assert_eq!(DEFAULT_PREPARED_TTL, 1800);
         assert_eq!(resolved(None, None, Some(600)), (Some(600), None));
-        // An owner that exited leaves no lease to keep.
         assert_eq!(resolved(None, Some(&lease(None, Some(8))), None), (Some(1800), None));
-        // A session's lease is kept, over the project's default.
         assert_eq!(resolved(None, Some(&lease(Some(300), None)), Some(600)), (Some(300), None));
         assert_eq!(resolved(None, Some(&lease(None, Some(7))), Some(600)), (None, Some(7)));
         assert_eq!(resolved(None, Some(&lease(Some(300), Some(7))), None), (Some(300), Some(7)));
-        // --ttl replaces whatever the session had.
         assert_eq!(resolved(Some(90), Some(&lease(Some(300), Some(7))), Some(600)), (Some(90), None));
         assert_eq!(resolved(Some(90), None, None), (Some(90), None));
     }

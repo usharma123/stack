@@ -87,8 +87,6 @@ fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Ve
         let platform = host_key(pin, &report.host);
         let tool = pin.tool.as_deref().unwrap_or(&pin.name);
         let version = &pin.resolved;
-        // Preview already rejected an outdated lock. A recorded miss can still pass under
-        // best-effort locking, but this machine cannot install that release.
         let Some(target) = pin.target(&platform) else {
             checks.push(check(
                 false,
@@ -270,8 +268,6 @@ fn storage(root: &Path, state: &Path, opened: &std::io::Result<ProbeDir>) -> Che
             (e.service, dir, dev)
         })
         .collect();
-    // Only a missing component lets us try the parent. A dangling link, a file
-    // or an unreadable entry at the store must not give a result for its parent.
     let store = crate::snapshot::store_dir(state, root);
     let probed = store.ancestors()
         .take_while(|p| p.starts_with(state))
@@ -388,7 +384,6 @@ mod tests {
         assert!(c.ok && c.hint.is_some(), "{c:?}");
         assert_eq!(c.storage.unwrap().cross_volume, vec![CrossVolume { service: "cache".into(), data_dir: "/other/cache".into() }]);
         assert!(c.detail.contains("cache's data at /other/cache is on another volume"), "{}", c.detail);
-        // A store whose device cannot be read flags nothing.
         let unread = storage_check(Path::new("/state"), Support::Yes("clonefile"), None, &dirs);
         assert!(unread.storage.unwrap().cross_volume.is_empty());
     }
@@ -425,10 +420,8 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let store = crate::snapshot::store_dir(&state, &root);
-        // The first directory under the state directory on the way to the store.
         let link = store.ancestors().find(|p| p.parent() == Some(state.as_path())).unwrap();
         std::os::unix::fs::symlink(&outside, link).unwrap();
-        // Containment must be checked before probing access to the destination.
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
         let c = storage(&root, &state);
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
@@ -437,7 +430,6 @@ mod tests {
         assert!(c.detail.contains("outside the state directory") && !c.detail.contains("cannot write"), "{}", c.detail);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
-        // A state directory that is itself reached through a link is probed where it is.
         let alias = dir.path().join("alias");
         std::fs::remove_file(link).unwrap();
         std::os::unix::fs::symlink(&state, &alias).unwrap();
@@ -474,7 +466,6 @@ mod tests {
         let (write, opened) = writable(&state);
         let c = super::storage(tmp.path(), &state, &opened);
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
-        // Root and some shared filesystems can write through a read-only mode.
         let can_write = fs::File::create_new(state.join("fixture")).is_ok();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(opened.is_ok(), "{write:?}");
@@ -546,7 +537,6 @@ mod tests {
             assert_eq!(json["storage"]["probed"], "/tmp/st\u{fffd}ate", "{json}");
             assert_eq!(json["storage"]["cross_volume"][0]["data_dir"], "/tmp/data\u{fffd}", "{json}");
         }
-        // The real checks, on a state directory with such a name: made or refused, never a panic.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
         for c in [writable(&state).0, storage(dir.path(), &state)] {

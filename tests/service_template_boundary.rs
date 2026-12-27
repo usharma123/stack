@@ -141,8 +141,6 @@ const DELIMITERS: [&str; 3] = ["{{", "{%", "{#"];
 fn templated_service_versions_are_refused_before_anything_runs_or_is_written() {
     for (origin, project, bundle) in DECLARATIONS {
         for open in DELIMITERS {
-            // Locked commands need a stack.lock, so the project first compiles at a literal
-            // version and then changes to the templated one.
             let f = Fixture::new(&project.replace("@V@", "17"), bundle.map(|b| b.replace("@V@", "17")).as_deref(), vec![postgres_17()]);
             assert_eq!(f.json(&["compile"])["ok"], true);
             let payload = f.payload(open);
@@ -158,8 +156,6 @@ fn templated_service_versions_are_refused_before_anything_runs_or_is_written() {
                 let v = f.json(command);
                 let message = v["error"]["message"].as_str().unwrap();
                 if origin.starts_with("bundle:") && command[0] != "compile" {
-                    // Locked commands refuse a bundle that changed since stack.lock before
-                    // they read it.
                     assert_eq!(v["error"]["code"], "lock_outdated", "{context}: {v}");
                 } else {
                     assert_eq!(v["error"]["code"], "invalid_service", "{context}: {v}");
@@ -179,7 +175,6 @@ fn templated_service_versions_are_refused_before_anything_runs_or_is_written() {
 #[test]
 fn templated_pins_in_an_edited_lock_are_never_evaluated() {
     let project = "[tools]\njq = \"1.7\"\n\n[services.db]\npreset = \"postgres\"\nversion = \"17\"\n";
-    // The lock pins Stack's 17.12 build.
     for (pinned, quoted) in [("17.12", "\"17.12\""), ("1.7.1", "\"1.7.1\"")] {
         for open in DELIMITERS {
             let f = Fixture::new(project, None, vec![jq_1_7(), postgres_17()]);
