@@ -786,6 +786,77 @@ fn expiry_does_not_prevent_publishing_a_shutdown() {
     assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 2);
 }
 
+/// Shut `/checkouts/mine` down (`accounted`: recovering it), with `action` done the second time
+/// the answer is looked for.
+fn shutdown_with(dir: &Path, accounted: bool, action: impl FnOnce() + 'static) -> Result<()> {
+    let (asked, project) = mine();
+    let at = if accounted { "ack_poll" } else { "apply_poll" };
+    at_seam(at, 2, action, || match accounted {
+        true => shutdown_accounted(dir, &Expected { project: &project, token: "mine-token", asked: &asked }),
+        false => shutdown(dir),
+    })
+}
+
+fn kill_and_wait(pid: u32) {
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    while !has_exited(pid) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn what_a_supervisor_killed_before_it_answers_a_shutdown_left_is_stopped_and_recorded() {
+    for (accounted, one_stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (supervisor, web, api) = (child(true), child(false), child(false));
+        let (mut spec, mut state) = record("/checkouts/mine", "mine-token", Proc::observe(web.id()), Proc::observe(supervisor.id()), 1);
+        spec.services.insert("api".into(), spec.services["web"].clone());
+        let instance = Instance { process: Proc::observe(api.id()), group: Some(api.id()), ..state.services["web"].clone() };
+        state.services.insert("api".into(), instance);
+        write(dir.path(), &(spec, state.clone()));
+        let (target, supervisor_pid, web_pid) = (state_path(dir.path()), supervisor.id(), web.id());
+        let killed = move || {
+            if one_stopped {
+                kill_and_wait(web_pid);
+                let ended = Instance { status: "stopped".into(), process: None, group: None, exit: Some("signal 9".into()), ..state.services["web"].clone() };
+                state.services.insert("web".into(), ended);
+                replace(&target, &serde_json::to_vec(&state).unwrap());
+            }
+            kill_and_wait(supervisor_pid);
+        };
+        let result = shutdown_with(dir.path(), accounted, killed);
+        let left = [stop(supervisor), stop(web), stop(api)];
+        result.unwrap();
+        assert_eq!(left, [false; 3], "accounted {accounted}, one stopped {one_stopped}: still running");
+        let state = read_state(dir.path()).unwrap().unwrap();
+        assert_eq!((&state.supervisor, state.applied), (&None, 2));
+        assert_eq!((state.project.as_deref(), state.token.as_deref()), (Some(Path::new("/checkouts/mine")), Some("mine-token")));
+        assert!(state.services.len() == 2 && state.services.values().all(|i| i.status == "stopped" && i.process.is_none() && i.group.is_none()), "{state:?}");
+        assert_eq!(state.services["web"].exit.is_some(), one_stopped);
+    }
+}
+
+#[test]
+fn a_replacing_supervisors_answer_to_an_earlier_request_does_not_answer_a_shutdown() {
+    for accounted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, next, web) = (child(true), child(true), child(false));
+        write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(web.id()), Proc::observe(first.id()), 1));
+        let (target, first_pid) = (state_path(dir.path()), first.id());
+        let earlier = serde_json::to_vec(&record("/checkouts/mine", "mine-token", None, Proc::observe(next.id()), 1).1).unwrap();
+        let answer = earlier.clone();
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(300)));
+        let result = shutdown_with(dir.path(), accounted, move || {
+            kill_and_wait(first_pid);
+            replace(&target, &answer);
+        });
+        let left = [stop(first), stop(next), stop(web)];
+        assert_eq!(result.unwrap_err().code, "timed_out", "accounted {accounted}");
+        assert_eq!(left, [false, true, true], "accounted {accounted}: signalled");
+        assert_eq!(files(dir.path()).1, earlier, "accounted {accounted}: the record was settled over");
+    }
+}
+
 #[test]
 fn a_state_that_becomes_unreadable_while_a_change_is_applied_is_never_taken_for_a_dead_supervisor() {
     for (kind, bad, code) in unreadable() {
