@@ -1537,8 +1537,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     }
     let previous = previous;
     steps.at("recover_prepared", false);
-    steps.stopped |= crate::snapshot::prepared::Pending::read(ctx)?.is_some();
-    recover_preparation(ctx, previous.as_ref())?;
+    recover_preparation(ctx, previous.as_ref(), steps)?;
     steps.begin("compile", false);
     let mut report = ctx.compile_locked(true)?;
     report.clean_env |= opts.clean_env;
@@ -2480,8 +2479,9 @@ fn confirm_preparation_stopped(ctx: &Ctx, statuses: &[DaemonStatus], names: &[St
 
 /// The checkout lock is free, so this builder died or failed before the
 /// stopped copy. Its supervisor may still be serving the temporary data.
-fn recover_preparation(ctx: &Ctx, session: Option<&Session>) -> Result<()> {
+fn recover_preparation(ctx: &Ctx, session: Option<&Session>, steps: &mut Steps) -> Result<()> {
     let Some(pending) = crate::snapshot::prepared::Pending::read(ctx)? else { return Ok(()) };
+    steps.stopped = true;
     stop_and_wait(ctx, &pending.services, session)?;
     let statuses = supervisor::daemons(&supervisor_dir(ctx), &[]);
     confirm_preparation_stopped(ctx, &statuses, &pending.services)?;
