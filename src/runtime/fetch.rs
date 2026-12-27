@@ -160,8 +160,9 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
 }
 
 /// The response to `request` at `url` and the URL that gave it, after up to `max` checked
-/// redirects, all by `deadline`; a redirect past those is returned as it is. Each redirect
-/// response is dropped unread. `no_location` is the error for a redirect that names no target.
+/// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
+/// no connection in time is made once more. Each redirect response is dropped unread. `no_location`
+/// is the error for a redirect that names no target.
 pub(super) fn follow(
     request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     url: &str,
@@ -172,15 +173,15 @@ pub(super) fn follow(
     let mut target = url::Url::parse(url).map_err(|_| BAD_REDIRECT)?;
     let mut redirects = 0;
     loop {
-        let remaining = hop_timeout(deadline)?;
-        let resp = request(target.as_str())
-            .config()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(remaining)
-            .build()
-            .call()
-            .map_err(download_err)?;
+        let send = || {
+            let remaining = hop_timeout(deadline)?;
+            Ok::<_, String>(request(target.as_str()).config().max_redirects(0).http_status_as_error(false).timeout_global(remaining).build().call())
+        };
+        let resp = match send()? {
+            Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send()?,
+            result => result,
+        }
+        .map_err(download_err)?;
         let status = resp.status();
         if !status.is_redirection() || status == 304 || redirects == max {
             return Ok((resp, target));

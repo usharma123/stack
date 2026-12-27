@@ -494,6 +494,51 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
     );
 }
 
+/// A configuration that gives up on a connection after `connect`.
+fn connecting_within(connect: Duration, proxy: Option<ureq::Proxy>) -> ureq::config::Config {
+    ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).timeout_connect(Some(connect)).proxy(proxy).build()
+}
+
+#[test]
+fn a_request_that_found_no_connection_in_time_is_made_once_more() {
+    let stalled = std::sync::OnceLock::new();
+    let proxy = RedirectFixture::spawn(move |n, mut stream, _| {
+        if n == 0 {
+            let _ = stalled.set(stream);
+            return;
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let _ = stream.read(&mut [0; 1024]);
+        let _ = stream.write_all(&ok(b"payload"));
+    });
+    let through = ureq::Proxy::new(&format!("http://{}", proxy.addr)).unwrap();
+    let result = download_with("http://example.invalid/tool", connecting_within(Duration::from_secs(3), Some(through)));
+    assert_eq!(result.unwrap(), b"payload");
+    assert_eq!(proxy.served(), 2);
+}
+
+#[test]
+fn a_request_that_never_finds_a_connection_is_made_twice_and_once_when_cancelled() {
+    for (cancelled, connections, error) in [(false, 2, "timeout: connect"), (true, 1, "timeout: global")] {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/tool", silent.local_addr().unwrap());
+        let cancel = crate::process::Cancel::new();
+        let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
+        let accepting = std::thread::spawn(move || {
+            let first = silent.accept().unwrap();
+            if cancelled {
+                cancel.cancel();
+            }
+            (silent, first)
+        });
+        let result = download_with(&url, connecting_within(Duration::from_secs(1), None));
+        assert_eq!(result.unwrap_err().to_string(), error);
+        let (silent, _first) = accepting.join().unwrap();
+        silent.set_nonblocking(true).unwrap();
+        assert_eq!(1 + silent.incoming().take_while(Result::is_ok).count(), connections);
+    }
+}
+
 /// A body no compressor shrinks, so its digest depends on every byte.
 fn noise(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
