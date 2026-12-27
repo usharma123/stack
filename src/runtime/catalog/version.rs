@@ -7,7 +7,6 @@
 //! `1.20.14`, not the release once named `go1.20`. The selector forms 0.1.x took (`prefix:`, `ref:`,
 //! `sub-1:`) are unsupported. Only Node accepts npm ranges, from `engines.node` or a tool pin.
 
-use crate::error::shown_archive_text as shown;
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]
@@ -27,10 +26,10 @@ impl Spec {
             return Ok(());
         }
         if text.is_empty() || text.contains(':') || !text.starts_with(|c: char| c.is_ascii_digit()) {
-            return Err(format!("\"{}\" is not a version: write an exact version, a prefix such as 3.13, or latest", shown(text)));
+            return Err(format!("{text:?} is not a version: write an exact version, a prefix such as 3.13, or latest"));
         }
         if !text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_')) {
-            return Err(format!("\"{}\" is not a version", shown(text)));
+            return Err(format!("{text:?} is not a version"));
         }
         Ok(())
     }
@@ -56,7 +55,7 @@ impl Spec {
         {
             return Self::parse(text);
         }
-        let range = js_semver::Range::parse(text).map_err(|_| format!("\"{}\" is not a Node version or npm range", shown(text)))?;
+        let range = js_semver::Range::parse(text).map_err(|_| format!("{text:?} is not a Node version or npm range"))?;
         Ok(Self::NodeRange { text: text.to_string(), range })
     }
 

@@ -156,27 +156,59 @@ fn text_from_a_bundle_is_shown_without_its_control_characters_and_bounded() {
     assert_eq!(json["data"]["versions"][0]["requested"], "path:missing\u{1b}[31mMARK", "{json}");
 
     let long = "9".repeat(500);
-    for rest in [
-        format!("[tools]\njq = 'ref:{long}'\n"),
-        format!("[tools]\njq = 'sub-{long}:1'\n"),
-        format!("[tools]\njq = 'x{long}'\n"),
-        format!("[tools]\nt = {{ version = '1', github = '{long}', asset = 't' }}\n"),
-        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}/' }}\n"),
-        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}{{x}}' }}\n"),
-        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}.7z' }}\n"),
-        format!("[tools]\nt = {{ version = '1', url = '{long}' }}\n"),
-        format!("[tools]\nt = {{ version = '1', url = 'https://x/t', bin = ['../{long}'] }}\n"),
-        format!("[tools]\nt = {{ version = 'x{long}', url = 'https://x/t' }}\n"),
-        format!("[services.db]\npreset = '{long}'\n"),
-        format!("[services.db]\npreset = 'redis'\nversion = '{long}'\n"),
-        format!("[services.db]\npreset = 'postgres'\nversion = 'x{long}'\n"),
-        format!("[services.db]\nrun = 'true'\nport = '{long}'\n"),
-        format!("[services.db]\nrun = 'true'\nport = ['{long}']\n"),
-        format!("[services.db]\nrun = 'true'\nidentity = {{ command = 'true', timeout = '{long}x' }}\n"),
+    for (rest, why) in [
+        (format!("[tools]\njq = 'ref:{long}'\n"), "uses the `ref:` selector"),
+        (format!("[tools]\njq = 'sub-{long}:1'\n"), "which Stack's own runtime does not support"),
+        (format!("[tools]\njq = 'x{long}'\n"), "is not a version: write an exact version"),
+        (format!("[tools]\nt = {{ version = '1', github = '{long}', asset = 't' }}\n"), "is not owner/repo"),
+        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}/' }}\n"), "is not a file name"),
+        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}{{x}}' }}\n"), "uses a placeholder other than"),
+        (format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}.7z' }}\n"), "is packed in a format"),
+        (format!("[tools]\nt = {{ version = '1', url = '{long}' }}\n"), "is not an https URL"),
+        (format!("[tools]\nt = {{ version = '1', url = 'https://x/t', bin = ['../{long}'] }}\n"), "must not have empty"),
+        (format!("[tools]\nt = {{ version = 'x{long}', url = 'https://x/t' }}\n"), "is not a version"),
+        (format!("[services.db]\npreset = '{long}'\n"), "is longer than 200 characters"),
+        (format!("[services.db]\npreset = 'redis'\nversion = '{long}'\n"), "is not available"),
+        (format!("[services.db]\npreset = 'postgres'\nversion = 'x{long}'\n"), "is not a version"),
+        (format!("[services.db]\nrun = 'true'\nport = '{long}'\n"), "use \"auto\" or 1-65535"),
+        (format!("[services.db]\nrun = 'true'\nport = ['{long}']\n"), "use \"auto\" or 1-65535"),
+        (format!("[services.db]\nrun = 'true'\nidentity = {{ command = 'true', timeout = '{long}x' }}\n"), "invalid duration"),
     ] {
+        let out = show(&rest, &["inspect"]);
+        let human = String::from_utf8(out.stderr).unwrap();
         let error = json_result(&show(&rest, &["inspect", "--json"]))["error"].clone();
-        let message = error["message"].as_str().unwrap_or_else(|| panic!("{rest}: {error}"));
-        assert!(message.contains("...") && !message.contains(&"9".repeat(201)), "{rest}: {error}");
+        for text in [&human, error["message"].as_str().unwrap()] {
+            assert!(text.contains("...") && text.contains(why) && !text.contains(&"9".repeat(201)), "{rest}: {text}");
+        }
+        if rest.contains("version") && rest.contains("preset") {
+            assert!(error["details"][0]["requested"].as_str().unwrap().contains(&long), "{rest}: {error}");
+        }
+    }
+    let error = json_result(&show("[services.db]\nrun = 'true'\nport = ['abc']\n", &["inspect", "--json"]))["error"].clone();
+    assert_eq!(error["message"], "service 'db' in bundle:test has port [\"abc\"]; use \"auto\" or 1-65535");
+}
+
+#[test]
+fn an_error_quotes_the_projects_own_text_whole_and_once() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    let text = "a\r\n\"b\\c";
+    let url = format!("https://example.com/{}#badEND", "u".repeat(210));
+    let long = "9".repeat(500);
+    for (manifest, message) in [
+        (format!("[tools]\njq = {:?}\n", format!("ref:{text}")), format!("tools.jq (project) = {:?} uses the `ref:` selector, which Stack's own runtime does not support", format!("ref:{text}"))),
+        (format!("[override.tools]\njq = {text:?}\n"), format!("tools.jq (override) = {text:?}: {text:?} is not a version: write an exact version, a prefix such as 3.13, or latest")),
+        (format!("[tools]\njq = 'x{long}'\n"), format!("tools.jq (project) = \"x{long}\": \"x{long}\" is not a version: write an exact version, a prefix such as 3.13, or latest")),
+        (format!("[services.db]\npreset = 'redis'\nversion = {text:?}\n"), format!("services.db (project): version = {text:?} is not available")),
+        (format!("[tools]\nt = {{ version = '1', url = '{url}' }}\n"), format!("tools.t in project: tools.t: url = \"{url}\" may not hold #, spaces or control characters")),
+        ("[services.db]\nrun = 'true'\nport = ['abc']\n".into(), "service 'db' in project has port [\"abc\"]; use \"auto\" or 1-65535".into()),
+        ("[services.db]\nrun = 'true'\nidentity = { command = 'true', timeout = \"it's\" }\n".into(), "service 'db' in project: identity timeout: invalid duration 'it's'".into()),
+    ] {
+        fs::write(fixture.app().join("stack.toml"), &manifest).unwrap();
+        let out = fixture.command_in(&fixture.app(), &["inspect", "--json"]).output().unwrap();
+        assert_eq!(json_result(&out)["error"]["message"], message, "{manifest}");
+        let out = fixture.command_in(&fixture.app(), &["inspect"]).output().unwrap();
+        let human = String::from_utf8(out.stderr).unwrap();
+        assert!(human.lines().next().unwrap().ends_with(&message), "{manifest}: {human}");
     }
 }
 

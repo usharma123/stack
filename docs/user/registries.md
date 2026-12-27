@@ -94,8 +94,10 @@ Errors about a bundle layer show at most 200 characters of an entry name or arch
 counted after escaping control characters, ending in `...` when cut. The same holds for a path
 inside a pulled bundle when it is later hashed, checked for `.git` or `.stack`, or named by
 `paths.bin` (an error naming two such paths shows at most 200 characters of both together), and
-for an invalid manifest name, an unsupported tool option, a refused version or preset, a verified
-artifact's fields and an invalid port or identity timeout a bundle sets.
+for an invalid manifest name or an unsupported tool option a bundle sets. The message about any
+other refused tool or service of a bundle has control characters escaped and, past 400
+characters, its middle replaced by `...`. The text output cuts long values in the details the same
+way, and `--json` gives them in full.
 
 When `bundle.toml` fails to parse, Stack quotes at most 100 characters of the line after
 escaping control characters. The caret points at the reported line and column. If the parser's

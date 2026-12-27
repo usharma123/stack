@@ -118,11 +118,11 @@ pub fn print(args: std::fmt::Arguments<'_>) {
     let _ = with_stdout(|out| out.write_fmt(args));
 }
 
-/// `line` and a newline as people see it: each control character but newline and tab is escaped.
-pub fn shown(line: std::fmt::Arguments<'_>) -> String {
+/// `text` with each control character that is not one of `kept` escaped.
+pub fn shown(text: impl std::fmt::Display, kept: &[char]) -> String {
     let mut shown = String::new();
-    for c in format!("{line}\n").chars() {
-        if c.is_control() && !matches!(c, '\n' | '\t') {
+    for c in text.to_string().chars() {
+        if c.is_control() && !kept.contains(&c) {
             shown.extend(c.escape_debug());
         } else {
             shown.push(c);
@@ -152,11 +152,11 @@ impl Write for Completions {
     }
 }
 
-/// A line of human-readable output on stdout (see [`shown`]).
+/// A line of human-readable output on stdout, its control characters but newline and tab escaped.
 #[macro_export]
 macro_rules! outln {
     ($($arg:tt)*) => {
-        $crate::out::print(format_args!("{}", $crate::out::shown(format_args!($($arg)*))))
+        $crate::out::print(format_args!("{}\n", $crate::out::shown(format_args!($($arg)*), &['\n', '\t'])))
     };
 }
 

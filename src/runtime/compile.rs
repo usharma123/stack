@@ -34,7 +34,6 @@ use crate::runtime::platform::Host;
 use crate::runtime::preset::Preset;
 use crate::runtime::resolve::{self, Fetch, Session, Step, Update, Wanted};
 use crate::source::{Mode, Source};
-use crate::tool::shown;
 use indexmap::IndexMap;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -406,7 +405,7 @@ fn older_lock(version: u32) -> StackError {
 }
 
 fn take_artifacts(tools: &mut IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, Option<ArtifactSpec>>> {
-    tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin)?))).collect()
+    tools.iter_mut().map(|(name, value)| Ok((name.clone(), crate::tool::take_artifact(name, value, origin).map_err(|e| e.about("tool", name, origin))?))).collect()
 }
 
 /// Each composed tool's verified artifact declaration, composed by the rule `compose` applies
@@ -466,7 +465,7 @@ fn check_redis_version(name: &str, version: &str, origin: &str) -> Result<()> {
     if REDIS_VERSIONS.contains(&version) {
         return Ok(());
     }
-    Err(StackError::new("version_unavailable", format!("services.{name} ({origin}): version = \"{}\" is not available", shown(version, origin)))
+    Err(StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available"))
         .hint(format!(
             "the redis preset runs Valkey {}.x, and accepts only \"7\", \"8\", \"latest\" or no version (all select Valkey {}.x); use one of those, or omit version",
             catalog::binaries::VALKEY_LINE,
@@ -484,7 +483,7 @@ fn check_preset_version(name: &str, preset: Preset, version: &str, origin: &str)
     }
     let refused = |why: String| {
         let preset = preset.name();
-        StackError::new("version_unavailable", format!("services.{name} ({origin}): version = \"{}\" is not available: {why}", shown(version, origin)))
+        StackError::new("version_unavailable", format!("services.{name} ({origin}): version = {version:?} is not available: {why}"))
             .hint(format!("use a version the {preset} preset accepts, as the message says, or omit version"))
             .with_detail(json!({ "service": name, "origin": origin, "preset": preset, "requested": version }))
     };
@@ -497,7 +496,7 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>) -> 
     for (name, e) in &stack.tools {
         let artifact = artifacts.remove(name);
         if let Err(error) = crate::tool::check_native(name, &e.value, &e.origin, artifact.is_some()) {
-            errors.push(error);
+            errors.push(error.about("tool", name, &e.origin));
             continue;
         }
         out.push(match artifact {
@@ -515,14 +514,14 @@ fn requests(stack: &Composed, mut artifacts: BTreeMap<String, ArtifactSpec>) -> 
         }
         let Some(preset) = Preset::find(preset) else {
             let known = Preset::ALL.map(Preset::name);
-            errors.push(StackError::new("unlocked_service", format!("services.{name} ({}) uses preset \"{}\", which Stack does not know", e.origin, shown(preset, &e.origin)))
+            errors.push(StackError::new("unlocked_service", format!("services.{name} ({}) uses preset {preset:?}, which Stack does not know", e.origin))
                 .hint(format!("{}use {}, or give the service a `run` command", crate::error::did_you_mean(preset, &known), known.join(", ")))
                 .with_detail(json!({ "service": name, "origin": e.origin, "preset": preset })));
             continue;
         };
         let version = e.value.version.as_deref().unwrap_or("latest");
         if let Err(error) = check_preset_version(name, preset, version, &e.origin) {
-            errors.push(error);
+            errors.push(error.about("service", name, &e.origin));
             continue;
         }
         out.push(Wanted::service(name, preset.recipe().name(), version));

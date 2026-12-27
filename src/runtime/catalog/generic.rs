@@ -18,7 +18,6 @@
 use super::github;
 use super::version::Spec;
 use super::{Digest, Download, Plan, Planned, Platform};
-use crate::error::shown_archive_text as shown;
 use crate::runtime::lock::{rel_path, ArtifactSpec, Format};
 use crate::runtime::resolve::{Error, Session};
 
@@ -33,29 +32,29 @@ pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
             let ok = repo.split('/').count() == 2
                 && repo.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')));
             if !ok {
-                return bad(format!("github = \"{}\" is not owner/repo", shown(repo)));
+                return bad(format!("github = {repo:?} is not owner/repo"));
             }
             match &spec.asset {
                 None => return bad("github needs an asset".into()),
                 Some(a) if a.is_empty() || a.contains(['/', '?', '#', '\\']) || a.chars().any(char::is_control) => {
-                    return bad(format!("asset = \"{}\" is not a file name (no /, ?, # or control characters)", shown(a)))
+                    return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"))
                 }
                 Some(_) => {}
             }
         }
         (None, Some(url)) => {
             if url.contains('#') || url.chars().any(|c| c.is_control() || c == ' ') {
-                return bad(format!("url = \"{}\" may not hold #, spaces or control characters", shown(url)));
+                return bad(format!("url = {url:?} may not hold #, spaces or control characters"));
             }
             if let Some(a) = &spec.asset {
                 if a.is_empty() || a.contains(['/', '?', '#', '\\']) || a.chars().any(char::is_control) {
-                    return bad(format!("asset = \"{}\" is not a file name (no /, ?, # or control characters)", shown(a)));
+                    return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"));
                 }
             }
             let probe = url.replace("{version}", "1.0.0").replace("{os}", "linux").replace("{arch}", "amd64").replace("{triple}", "x86_64-unknown-linux-gnu");
             match url::Url::parse(&probe) {
                 Ok(u) if u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() => {}
-                _ => return bad(format!("url = \"{}\" is not an https URL", shown(url))),
+                _ => return bad(format!("url = {url:?} is not an https URL")),
             }
         }
         _ => return bad("declare exactly one of github and url".into()),
@@ -64,7 +63,7 @@ pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
         placeholders(t).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))?;
     }
     for b in &spec.bin {
-        rel_path(b, true).map_err(|why| Error::Invalid(format!("tools.{name}: bin \"{}\" {why}", shown(b))))?;
+        rel_path(b, true).map_err(|why| Error::Invalid(format!("tools.{name}: bin {b:?} {why}")))?;
     }
     format_of(&file_name(spec)).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))?;
     Ok(())
@@ -75,7 +74,7 @@ fn placeholders(template: &str) -> Result<(), String> {
     while let Some(i) = rest.find(['{', '}']) {
         let tail = &rest[i..];
         let Some(p) = PLACEHOLDERS.iter().find(|p| tail.starts_with(**p)) else {
-            return Err(format!("\"{}\" uses a placeholder other than {}", shown(template), PLACEHOLDERS.join(", ")));
+            return Err(format!("{template:?} uses a placeholder other than {}", PLACEHOLDERS.join(", ")));
         };
         rest = &tail[p.len()..];
     }
@@ -85,7 +84,7 @@ fn placeholders(template: &str) -> Result<(), String> {
 /// The exact version a generic artifact names: it is never looked up.
 pub(crate) fn version(name: &str, requested: &str) -> Result<String, Error> {
     match Spec::parse(requested).map_err(|why| Error::Invalid(format!("tools.{name}: {why}")))? {
-        Spec::Latest | Spec::NodeRange { .. } => Err(Error::Invalid(format!("tools.{name}: a verified artifact needs an exact version, not {}", shown(requested)))),
+        Spec::Latest | Spec::NodeRange { .. } => Err(Error::Invalid(format!("tools.{name}: a verified artifact needs an exact version, not {requested}"))),
         Spec::Numeric { text, .. } | Spec::Exact(text) => Ok(text),
     }
 }
@@ -171,7 +170,7 @@ fn format_of(file: &str) -> Result<Format, String> {
     } else if lower.ends_with(".zip") {
         Ok(Format::Zip)
     } else if [".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tar", ".7z", ".gz", ".xz"].iter().any(|ext| lower.ends_with(ext)) {
-        Err(format!("\"{}\" is packed in a format Stack does not unpack (use .tar.gz, .zip or a raw executable)", shown(file)))
+        Err(format!("{file:?} is packed in a format Stack does not unpack (use .tar.gz, .zip or a raw executable)"))
     } else {
         Ok(Format::Bin)
     }

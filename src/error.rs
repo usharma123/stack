@@ -42,8 +42,10 @@ impl StackError {
         self
     }
 
-    /// Name the `kind` (`service`, `task`) entry `name` that `origin` defines, unless details already say more.
-    pub(crate) fn about(self, kind: &str, name: &str, origin: &str) -> Self {
+    /// The error of the `kind` (`service`, `tool`) entry `name` that `origin` defines: its message as
+    /// [`shown_from`] shows it, and a detail naming the entry unless details already say more.
+    pub(crate) fn about(mut self, kind: &str, name: &str, origin: &str) -> Self {
+        self.message = shown_from(origin, &self.message);
         if !self.details.is_empty() {
             return self;
         }
@@ -141,6 +143,19 @@ pub type Result<T> = std::result::Result<T, StackError>;
 
 /// Most characters an error shows of archive-controlled text, counted after escaping.
 pub const MAX_SHOWN_ARCHIVE_TEXT: usize = 200;
+
+/// `text` of an entry `origin` defines. A bundle's has its control characters escaped and, past
+/// twice [`MAX_SHOWN_ARCHIVE_TEXT`] characters, its middle cut to `...`; other text is unchanged.
+pub fn shown_from(origin: &str, text: &str) -> String {
+    if !origin.starts_with("bundle:") {
+        return text.into();
+    }
+    let mut shown: Vec<char> = crate::out::shown(text, &[]).chars().collect();
+    if shown.len() > 2 * MAX_SHOWN_ARCHIVE_TEXT {
+        shown.splice(MAX_SHOWN_ARCHIVE_TEXT..shown.len() - MAX_SHOWN_ARCHIVE_TEXT, "...".chars());
+    }
+    shown.into_iter().collect()
+}
 
 /// Archive-controlled `text` (an entry name, a path inside an extracted bundle, a tar error) as
 /// an error shows it: each character
