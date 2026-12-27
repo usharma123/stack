@@ -366,8 +366,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
         "stack_env" => crate::shell::plan(ctx).map(to_value),
         "stack_renew" => session::renew_with(ctx, seconds(args, "ttl")?).map(to_value),
         "stack_down" => match fleet_filter(args, ctx)? {
-            fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
-            _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
+            fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["purge"] == true).map(to_value),
+            _ => session::down(ctx, &session::DownOptions { purge: args["purge"] == true, forget_unrecorded: args["forget_unrecorded"] == true, ..Default::default() }).map(to_value),
         },
         "stack_gc" if args["dry_run"] == true => session::gc_plan(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),
         "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),

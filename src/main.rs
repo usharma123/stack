@@ -12,7 +12,7 @@ use stack::project::{Ctx, Report};
 use stack::compose::LoadedBundle;
 use stack::contract::{self, Call};
 use stack::secrets::Grant;
-use stack::session::{self, LeaseOptions, Require};
+use stack::session::{self, DownOptions, LeaseOptions, Require};
 use stack::source::Mode;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -824,13 +824,13 @@ fn dispatch(cli: Cli) -> ExitCode {
                 prepare.task(&ctx, task, args, captured)
             })
         }),
-        Cmd::Down { keep_supervisor, purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
-            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, !*keep_supervisor, *purge))
+        Cmd::Down { purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
+            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, *purge))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));
                 if r.failed == 0 { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
             }),
-        Cmd::Down { keep_supervisor, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down_forgetting(&ctx, !*keep_supervisor, *purge, *forget_unrecorded).map(|r| {
+        Cmd::Down { keep_supervisor: _, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down(&ctx, &DownOptions { purge: *purge, forget_unrecorded: *forget_unrecorded, ..DownOptions::default() }).map(|r| {
             emit(cli.json, &r, || {
                 if r.forgotten_unrecorded > 0 {
                     outln!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);

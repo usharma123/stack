@@ -3721,7 +3721,7 @@ fn record_of(check: &Check, started_at_ms: Option<u64>) -> ServiceRecord {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct DownReport {
     pub stopped: Vec<Value>,
     pub confirmed: bool,
@@ -3792,48 +3792,31 @@ pub struct PortConflict {
     pub holder: Option<ports::Holder>,
 }
 
-/// Stop this checkout's services and wait for the supervisor to exit.
-/// With `purge`, once every service is confirmed stopped, also remove the data
-/// directories `up` recorded for this checkout and release its ports and identity tokens (see
-/// [`purge_locked`]), under the same project lock.
-pub fn down_purging(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<DownReport> {
-    down_forgetting(ctx, stop_supervisor, purge, false)
+/// What `down` does besides stopping, and what it must find to stop anything.
+#[derive(Default)]
+pub struct DownOptions<'a> {
+    /// Once every service is confirmed stopped, also remove the data directories `up` recorded
+    /// for this checkout and release its ports and identity tokens (see [`purge_locked`]),
+    /// under the same project lock.
+    pub purge: bool,
+    /// First remove the checkout's command registry entries whose process was never recorded
+    /// and whose Stack process is gone (see `crate::commands`), which otherwise keep every
+    /// `down` unconfirmed. Nothing else in the registry is touched.
+    pub forget_unrecorded: bool,
+    /// Labels the checkout's current session (or unconfirmed-down marker) must still have. This
+    /// and `session_id` are checked under the project lock before anything is stopped, so a
+    /// concurrent `up --label` is not stopped under a stale fleet selection.
+    pub labels: Option<&'a crate::labels::Labels>,
+    /// The id a session recorded here must still have.
+    pub session_id: Option<&'a str>,
 }
 
-/// [`down_purging`]; with `forget_unrecorded`, first remove the checkout's command registry
-/// entries whose process was never recorded and whose Stack process is gone (see
-/// `crate::commands`), which otherwise keep every `down` unconfirmed. Nothing else in the
-/// registry is touched.
+/// Stop this checkout's services and wait for the supervisor to exit.
 ///
 /// A `down` that ends without confirming (for any reason, once it holds the lock) leaves a
 /// marker for the checkout (see [`unconfirmed_marker`]), which only `status` reads: without a
 /// session it keeps the checkout started until a `down` confirms, which removes it.
-pub fn down_forgetting(ctx: &Ctx, stop_supervisor: bool, purge: bool, forget_unrecorded: bool) -> Result<DownReport> {
-    down_inner(ctx, stop_supervisor, purge, forget_unrecorded, None, None)
-}
-
-/// Like [`down_purging`], but re-verifies under the project lock that the checkout's current
-/// session (or unconfirmed-down marker) still matches `required_labels` and `expected_session_id`
-/// before stopping or purging anything, preventing a concurrent `up --label` from being stopped
-/// under a stale fleet selection.
-pub(crate) fn down_matching(
-    ctx: &Ctx,
-    stop_supervisor: bool,
-    purge: bool,
-    required_labels: &crate::labels::Labels,
-    expected_session_id: Option<&str>,
-) -> Result<DownReport> {
-    down_inner(ctx, stop_supervisor, purge, false, Some(required_labels), expected_session_id)
-}
-
-fn down_inner(
-    ctx: &Ctx,
-    _stop_supervisor: bool,
-    purge: bool,
-    forget_unrecorded: bool,
-    required_labels: Option<&crate::labels::Labels>,
-    expected_session_id: Option<&str>,
-) -> Result<DownReport> {
+pub fn down(ctx: &Ctx, options: &DownOptions) -> Result<DownReport> {
     crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     crate::snapshot::prepared::require_idle(ctx)?;
@@ -3843,29 +3826,25 @@ fn down_inner(
         .map(|s| s.labels.clone())
         .or_else(|| unconfirmed_labels(&ctx.state, &ctx.root))
         .unwrap_or_default();
-    if let Some(expected) = expected_session_id {
-        if let Some(current) = existing.as_ref() {
-            if current.id != expected {
-                return Err(StackError::new(
-                    "session_conflict",
-                    format!("checkout session changed from {expected} to {} while waiting to stop", current.id),
-                )
-                .hint("re-run the fleet `stack down` command so selection reflects the current session"));
-            }
-        }
-    }
-    if let Some(required) = required_labels.filter(|l| !l.is_empty()) {
-        if !crate::labels::matches(&existing_labels, required) {
+    if let (Some(expected), Some(current)) = (options.session_id, &existing) {
+        if current.id != expected {
             return Err(StackError::new(
                 "session_conflict",
-                "checkout labels changed while waiting to stop; refusing to stop a non-matching session",
+                format!("checkout session changed from {expected} to {} while waiting to stop", current.id),
             )
-            .hint("re-run `stack down` with the labels you want to stop"));
+            .hint("re-run the fleet `stack down` command so selection reflects the current session"));
         }
     }
+    if options.labels.is_some_and(|required| !crate::labels::matches(&existing_labels, required)) {
+        return Err(StackError::new(
+            "session_conflict",
+            "checkout labels changed while waiting to stop; refusing to stop a non-matching session",
+        )
+        .hint("re-run `stack down` with the labels you want to stop"));
+    }
     let result = (|| {
-        let forgotten = if forget_unrecorded { commands::forget_unrecorded(&ctx.state, &ctx.root)? } else { 0 };
-        let mut report = down_unforgetting(ctx, purge)?;
+        let forgotten = if options.forget_unrecorded { commands::forget_unrecorded(&ctx.state, &ctx.root)? } else { 0 };
+        let mut report = down_unforgetting(ctx, options.purge)?;
         report.forgotten_unrecorded = forgotten;
         Ok(report)
     })();
@@ -3951,7 +3930,7 @@ fn unconfirmed_down(ctx: &Ctx) -> Option<String> {
     }
 }
 
-/// [`down_forgetting`] under the project lock, without forgetting anything.
+/// [`down`] under the project lock, without forgetting anything.
 fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
     let copies = [RecordCopy::capture(&ctx.index_file()), RecordCopy::capture(&ctx.session_file())];
     if copies.iter().any(RecordCopy::unreadable) {
@@ -4166,12 +4145,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
             .collect(),
         confirmed: true,
         conflicts,
-        supervisor: None,
-        purge: None,
-        removed_unreadable: Vec::new(),
-        recovery_checked: None,
-        forgotten_unrecorded: 0,
-        warnings: Vec::new(),
+        ..DownReport::default()
     })
 }
 
@@ -5998,15 +5972,10 @@ fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Resul
             forget_project_completions(&ctx.state, &ctx.root);
             commands::confirm(0, commands::after_down(&ctx.state, &ctx.root, &[], &exempt))?;
             let mut report = DownReport {
-                stopped: Vec::new(),
                 confirmed: true,
-                conflicts: Vec::new(),
-                supervisor: None,
-                purge: None,
                 removed_unreadable: removed(),
                 recovery_checked: Some(TOOLS_ONLY_CHECKED.into()),
-                forgotten_unrecorded: 0,
-                warnings: Vec::new(),
+                ..DownReport::default()
             };
             if purge {
                 report.purge = Some(purge_locked(ctx)?);

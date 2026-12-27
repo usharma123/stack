@@ -17,7 +17,7 @@ use crate::lease::LeaseSummary;
 use crate::manifest::{self, ProjectManifest};
 use crate::ports;
 use crate::project::Ctx;
-use crate::session::{self, DownReport, Session, StatusReport};
+use crate::session::{self, DownOptions, DownReport, Session, StatusReport};
 use crate::state::{now, pid_alive, project_key, project_lock, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -806,16 +806,11 @@ pub struct FleetDownReport {
 
 /// `down` of every checkout `filter` selects, one after another; one that fails does not keep
 /// the others from stopping.
-pub fn down(base: &Ctx, filter: &FleetFilter, stop_supervisor: bool, purge: bool) -> Result<FleetDownReport> {
+pub fn down(base: &Ctx, filter: &FleetFilter, purge: bool) -> Result<FleetDownReport> {
     let mut checkouts = Vec::new();
     for target in select(&base.state, filter, false)? {
-        let (down, error) = match session::down_matching(
-            &ctx_for(base, &target),
-            stop_supervisor,
-            purge,
-            &filter.labels,
-            target.session_id.as_deref(),
-        ) {
+        let options = DownOptions { purge, forget_unrecorded: false, labels: Some(&filter.labels), session_id: target.session_id.as_deref() };
+        let (down, error) = match session::down(&ctx_for(base, &target), &options) {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e)),
         };

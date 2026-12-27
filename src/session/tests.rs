@@ -295,7 +295,7 @@ fn recovering_with(during: impl FnOnce(&Path, &Path) + 'static) -> (tempfile::Te
     fs::write(ctx.session_file(), serde_json::to_vec(&session).unwrap()).unwrap();
     let (index, copy) = (ctx.index_file(), ctx.session_file());
     BEFORE_REMOVAL.with(|h| *h.borrow_mut() = Some(Box::new(move || during(&index, &copy))));
-    let result = down_purging(&ctx, true, false);
+    let result = down(&ctx, &DownOptions::default());
     BEFORE_REMOVAL.with(|h| h.borrow_mut().take());
     (dir, ctx, result)
 }
@@ -356,7 +356,7 @@ fn recovery_without_a_supervisor_clears_a_record_only_when_no_port_is_reserved()
     let (_dir, ctx, _) = recovering_with(|_, _| {});
     fs::write(ctx.index_file(), "").unwrap();
     crate::ports::assign(&ctx.state, &ctx.root, &[crate::ports::Request { service: "db".into(), fixed: None }], false, |_| false).unwrap();
-    let e = down_purging(&ctx, true, false).unwrap_err();
+    let e = down(&ctx, &DownOptions::default()).unwrap_err();
     assert_eq!(e.code, "state_invalid");
     assert!(e.message.contains("ports are reserved") && e.message.contains("every record was kept"), "{e:?}");
     assert!(ctx.index_file().exists());
