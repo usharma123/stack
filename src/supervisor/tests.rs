@@ -975,7 +975,7 @@ fn a_supervisor_slow_to_record_what_it_started_is_waited_for_and_its_service_not
 #[test]
 fn a_supervisor_started_after_a_slow_stop_still_has_its_time_to_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let mut left = std::process::Command::new("sh").args(["-c", "trap '' TERM; echo; while :; do sleep 1; done"]).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+    let mut left = std::process::Command::new("sh").args(["-c", "trap '' TERM; echo; exec sleep 60"]).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(left.stdout.take().unwrap()), &mut String::new()).unwrap();
     write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(left.id()), None, 1));
     let target = state_path(dir.path());
