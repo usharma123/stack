@@ -326,6 +326,8 @@ def _(box):
     manifest = path / "stack.toml"
     changed = manifest.read_text().replace('"a"', '"b"')
     receipt(run(box, path, during=write(manifest, changed)), "environment_changed", configuration=True, code=None)
+    changed = changed.replace("; true", "; :")
+    receipt(run(box, path, during=write(manifest, changed)), "environment_changed", configuration=True, code=None)
 
 
 @case("receipt.repository_layouts")
@@ -348,6 +350,130 @@ def _(box):
     receipt(run(box, app, during=write(top / "vendored/lib.py", "l2\n")), "code_changed", code=["vendored/lib.py"])
     box.git(top, "worktree", "add", "-q", "--detach", "beside")
     receipt(run(box, app, during=write(top / "beside/shared.py", "s3\n")), "passed")
+
+
+def git_that(box, fails):
+    """Put a Git first on PATH that fails or hangs when asked for `ls-files`; `fails` is what it does then."""
+    folder = box.root / f"git{time.monotonic_ns()}"
+    box.write(folder, {"git.sh": f"#!/bin/sh\ncase \" $* \" in *\" ls-files \"*) {fails};; esac\nexec {shutil.which('git', path=box.env['PATH'])} \"$@\"\n"})
+    (folder / "git.sh").rename(folder / "git")
+    return {**box.env, "PATH": f"{folder}:{box.env['PATH']}"}
+
+
+@case("receipt.unseen_code_is_not_unchanged_code")
+def _(box):
+    """When Git cannot list the code, before the command or after it, the outcome is unknown, and the run is not held up."""
+    path = project(box, task("edits", "echo x = 2 >app.py") + task("fails", "exit 3") + task("breaks", "touch broken.log; exit 3"))
+    ordinary, marked = box.env, f"[ -e {path}/broken.log ] && exit 1"
+    run(box, path, "fails")
+    for name, does, code in (("edits", "exit 1", 0), ("breaks", marked, 3), ("fails", "exec sleep 60", 3)):
+        box.env = git_that(box, does)
+        (path / "new").mkdir(exist_ok=True)
+        box.write(path, {f"new/{name}.txt": "n\n"})
+        began = time.monotonic()
+        data = run(box, path, name)
+        check(time.monotonic() - began < 15 and data["exit_code"] == code, f"{name}: held up or changed: {data}")
+        found = data["receipt"]
+        check((found["outcome"], found["changed"]["code"], found["tree"]) == (None, None, None), f"{name}: {found}")
+        box.env = ordinary
+
+
+@case("receipt.never_blocks_a_run")
+def _(box):
+    """Pipes where Stack or Git expects a file neither stop the command from starting nor hold its result for long."""
+    path = project(box, task("good", "echo ran") + task("pipes", "mkdir fresh; mkfifo fresh/.gitignore; echo ran"))
+    os.mkfifo(path / ".git/stack-receipt")
+    for name in ("good", "pipes"):
+        result = box.stack("run", "--json", "--timeout", "2s", name, cwd=path, timeout=20)
+        check(said(result)["data"]["stdout"] == "ran\n", f"{name}: {result.brief}")
+
+
+@case("receipt.hides_granted_secrets")
+def _(box):
+    """A changed file whose name holds a granted value is named with the value redacted, as output is."""
+    path = project(box, task("one", 'touch "report-$API_KEY.txt"', extra='secrets = ["API_KEY"]\n'))
+    box.stack("secrets", "set", "API_KEY", cwd=path, input="placeholder-value").ok()
+    result = box.stack("run", "--json", "one", cwd=path)
+    check("placeholder-value" not in result.out, result.out)
+    receipt(said(result)["data"], "code_changed", code=["report-[redacted:API_KEY].txt"])
+
+
+@case("receipt.service_stops_answering")
+def _(box):
+    """A service whose process stays but whose port closes during the run has changed."""
+    server = """import os, socket, time
+listener = socket.create_server(("127.0.0.1", int(os.environ["PORT"])))
+while not os.path.exists("close.log"): time.sleep(0.01)
+listener.close()
+open("closed.log", "w").close()
+time.sleep(60)
+"""
+    web = '[services.web]\nrun = "exec python3 server.py"\nport = "auto"\n'
+    path = project(box, web + task("probe", "touch close.log; while [ ! -e closed.log ]; do sleep 0.01; done; exit 7", '["web"]'), {"server.py": server})
+    up(box, path)
+    receipt(run(box, path, "probe"), "environment_changed", services=["web"])
+
+
+@case("receipt.sparse_checkout")
+def _(box):
+    """Another commit is another tree also where only files outside a sparse checkout differ."""
+    path = project(box, HELD, {"inside/a": "a\n", "outside/b": "b\n"})
+    box.write(path, {"outside/b": "new\n"})
+    box.commit(path)
+    box.git(path, "sparse-checkout", "set", "inside")
+    trees = [box.git(path, "rev-parse", f"{commit}^{{tree}}").strip() for commit in ("HEAD", "HEAD~1")]
+    check(receipt(run(box, path), "passed")["tree"] == trees[0], "the tree")
+    receipt(run(box, path, during=lambda: box.git(path, "switch", "-q", "--detach", "HEAD~1")), "code_changed", code=["outside/b"])
+    check(receipt(run(box, path), "passed")["tree"] == trees[1], "the tree of the other commit")
+
+
+@case("receipt.submodule_commit")
+def _(box):
+    """A new commit in a submodule changes the code though none of its files changed."""
+    library = box.project("lib", files={"lib.py": "x\n"})
+    path = project(box, HELD)
+    box.git(path, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "vendored")
+    box.commit(path)
+    receipt(run(box, path), "passed")
+    receipt(run(box, path, during=lambda: box.git(path / "vendored", "commit", "-q", "--allow-empty", "-m", "next")), "code_changed", code=["vendored"])
+    check(receipt(run(box, path), "passed")["tree"] == worktree_id(box, path), "the tree")
+
+
+@case("receipt.git_settings")
+def _(box):
+    """Ignore files, attributes and names that Git reads in its own way are read the same way."""
+    path = project(box, HELD, {"crlf.txt": "tracked\n"})
+    box.write(path, {"extra.py": "x\n", "spaced/.gitignore": " *\n", "spaced/kept.py": "x\n", "venv/.gitignore": "# made by a tool\n*\n", "venv/lib.py": "x\n"})
+    (path / "new.txt").write_bytes(b"a\r\n")
+    (path / '"app.py"').write_text("quoted\n")
+    excludes = box.home / "excludes"
+    excludes.write_text("extra.py\n")
+    box.git(path, "config", "core.excludesFile", "~/excludes")
+    same = lambda: check(receipt(run(box, path), "passed")["tree"] == worktree_id(box, path), "not the tree Git records")
+    same()
+    receipt(run(box, path, during=write(path / "venv/lib.py", "y\n")), "passed")
+    receipt(run(box, path, during=write(path / "spaced/kept.py", "y\n")), "code_changed", code=["spaced/kept.py"])
+    excludes.write_text("")
+    receipt(run(box, path, during=write(path / "extra.py", "y\n")), "code_changed", code=["extra.py"])
+    time.sleep(0.05)
+    same()
+    box.write(path, {".gitattributes": "*.txt text\n"})
+    same()
+    box.git(path, "config", "core.filemode", "false")
+    (path / "app.py").chmod(0o755)
+    tree = run(box, path)["receipt"]["tree"]
+    check(tree in (None, worktree_id(box, path)), "a tree Git would not record")
+
+
+@case("receipt.damaged_listing")
+def _(box):
+    """A stored listing that was cut short is not used."""
+    path = project(box, HELD)
+    time.sleep(0.05)
+    run(box, path)
+    stored = path / ".git/stack-receipt"
+    stored.write_bytes(stored.read_bytes().split(b"file ")[0])
+    receipt(run(box, path, during=write(path / "app.py", "x = 2\n")), "code_changed", code=["app.py"])
 
 
 @case("receipt.large_repository")
