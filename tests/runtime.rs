@@ -7449,6 +7449,49 @@ fn down_purge_removes_the_data_up_recorded_only_where_gc_would_and_releases_port
 }
 
 #[test]
+fn down_purge_says_what_it_left_and_keeps_its_record() {
+    let fixture = Fixture::with_bundle(WEB);
+    let (_port, data) = up_with_data(&fixture, &[], 8192);
+    let ledger = fixture.dir.path().join("state/data.json");
+    let marker = data.with_file_name("web.stack-checkout");
+    let purge = || json_result(&fixture.ok(&["down", "--purge", "--json"]))["data"]["purge"].clone();
+    let left = |why: &str| {
+        for _ in 0..2 {
+            let p = purge();
+            assert_eq!((&p["complete"], &p["data"][0]["kept"]), (&json!(false), &json!(true)), "{why}: {p}");
+            assert!(p["data"][0]["outcome"].as_str().unwrap().contains(why), "{p}");
+            assert_eq!(fs::read(data.join("rows")).unwrap().len(), 8192, "{why}");
+        }
+    };
+
+    let aside = data.with_file_name("aside");
+    fs::rename(&data, &aside).unwrap();
+    fs::create_dir(&data).unwrap();
+    fs::copy(aside.join("rows"), data.join("rows")).unwrap();
+    left("is not the directory Stack recorded");
+    fs::remove_dir_all(&data).unwrap();
+    std::os::unix::fs::symlink(&aside, &data).unwrap();
+    left("is now a link");
+    fs::remove_file(&data).unwrap();
+    fs::rename(&aside, &data).unwrap();
+
+    let owner = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    left("no longer carries this checkout's marker");
+    fs::write(&marker, owner).unwrap();
+
+    let recorded = fs::read_to_string(&ledger).unwrap();
+    let token = stack::checkout::token(&fixture.dir.path().join("app")).unwrap();
+    fs::write(&ledger, recorded.replace(&token, &"0".repeat(32))).unwrap();
+    left("an earlier directory at this checkout's path");
+    fs::write(&ledger, recorded).unwrap();
+
+    let p = purge();
+    assert_eq!((&p["complete"], &p["data"][0]["kept"]), (&json!(true), &json!(false)), "{p}");
+    assert!(!data.exists() && !marker.exists());
+}
+
+#[test]
 fn exec_reports_truncation_and_full_size_of_each_stream() {
     let fixture = Fixture::new();
     let script = "head -c 70000 /dev/zero | tr '\\0' a; printf 0123456789 >&2";

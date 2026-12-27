@@ -971,7 +971,9 @@ only the data directories `up` recorded for this very checkout, and only as [`gc
 link on the way, its `.stack-checkout` marker naming this checkout, the recorded supervisor
 confirming the service is not running and no process carrying the checkout's token. Anything
 else is kept, `purge.data[].kept` is true with the reason in `outcome`, and `purge.complete` is
-false; `down` itself still succeeds. Data Stack never recorded, and data of an earlier
+false; `down` itself still succeeds. That includes something other than the recorded directory
+found in its place (a copy, say). What is kept stays recorded, so the next `down --purge`
+reports it again. Data Stack never recorded, and data of an earlier
 directory at the same path (moved aside by `up` as `.replaced-<time>`), is never removed.
 
 ## renew

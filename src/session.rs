@@ -3693,10 +3693,10 @@ fn is_zero(n: &usize) -> bool {
 /// What `down --purge` did with this checkout's recorded data, ports and identity tokens.
 #[derive(Debug, Serialize)]
 pub struct PurgeReport {
-    /// Each data directory `up` recorded for this checkout, and what became of it.
+    /// Each data directory `up` recorded at this checkout's path, and what became of it.
     pub data: Vec<PurgedData>,
-    /// Every recorded data directory was removed, or found no longer to be this checkout's.
-    /// When false, `data` says what was kept and why.
+    /// Nothing is left of any recorded data directory. When false, `data` says what was kept
+    /// and why.
     pub complete: bool,
     pub released_ports: Vec<Value>,
     pub released_identities: usize,
@@ -3707,7 +3707,7 @@ pub struct PurgedData {
     pub service: String,
     pub dir: PathBuf,
     pub outcome: String,
-    /// Kept because Stack could not confirm it is safe to remove; `outcome` says why.
+    /// Something is left at its place, not shown to be safe to remove; `outcome` says why.
     pub kept: bool,
 }
 
@@ -5220,11 +5220,11 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
         if !entry.checkout_gone() {
             continue;
         }
-        let (outcome, done) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, false),
+        let (outcome, left) = match legacy_kept(&entry.dir) {
+            Some(kept) => (kept, Left::Kept),
             None => reclaim_data(&entry, remove_data),
         };
-        if done {
+        if left != Left::Kept {
             settled.push(entry.clone());
         }
         note(&entry.project, &entry.service, outcome);
@@ -5281,15 +5281,19 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
     let mut data = Vec::new();
     let mut settled = Vec::new();
     for entry in crate::datadirs::entries(&ctx.state)? {
-        if entry.project != ctx.root || token.as_deref() != Some(entry.checkout.as_str()) {
+        if entry.project != ctx.root {
             continue;
         }
-        let (outcome, done) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, false),
+        let (outcome, left) = match legacy_kept(&entry.dir) {
+            Some(kept) => (kept, Left::Kept),
+            None if token.as_deref() != Some(entry.checkout.as_str()) && entry.dir.exists() => {
+                (format!("data in {} left alone: it was recorded for an earlier directory at this checkout's path", entry.dir.display()), Left::Disowned)
+            }
             None => reclaim_data(&entry, true),
         };
-        data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept: !done });
-        if done {
+        let kept = left != Left::Nothing;
+        data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept });
+        if !kept {
             settled.push(entry);
         }
     }
@@ -5309,8 +5313,18 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
     })
 }
 
-/// One deleted checkout's recorded data directory: what happened to it, and whether its record
-/// is settled (removed now, gone already, or no longer that checkout's).
+/// What is left at a recorded data directory's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nothing: removed now, or gone already.
+    Nothing,
+    /// Something no longer shown to be that checkout's, left alone.
+    Disowned,
+    /// The checkout's data.
+    Kept,
+}
+
+/// One recorded data directory: what happened to it, for a person, and what is left there.
 ///
 /// The directory is only ever the one `up` recorded, reached by its recorded location with no
 /// link followed (see [`crate::datadirs::hold`]); its marker is read, and it is removed, through
@@ -5318,41 +5332,41 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
 ///
 /// Nothing on another mount is removed: a data directory that is a mount point, or holds one, is
 /// kept and reported (see [`crate::datadirs::Held::remove`]).
-fn reclaim_data(entry: &crate::datadirs::Entry, remove: bool) -> (String, bool) {
+fn reclaim_data(entry: &crate::datadirs::Entry, remove: bool) -> (String, Left) {
     reclaim_data_with(entry, remove, |held| held.remove(MARKER_SUFFIX))
 }
 
-fn reclaim_data_with(entry: &crate::datadirs::Entry, remove: bool, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, bool) {
+fn reclaim_data_with(entry: &crate::datadirs::Entry, remove: bool, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, Left) {
     use crate::datadirs::Found;
     let dir = &entry.dir;
     let shown = dir.display();
     let held = match crate::datadirs::hold(entry) {
         Found::Held(held) => held,
-        Found::Gone => return (format!("data directory {shown} is already gone"), true),
-        Found::Other(why) => return (format!("data in {shown} left alone: {why}"), true),
+        Found::Gone => return (format!("data directory {shown} is already gone"), Left::Nothing),
+        Found::Other(why) => return (format!("data in {shown} left alone: {why}"), Left::Disowned),
         Found::Unbound(why) => {
-            return (format!("data kept in {shown}: {why}; check it and remove it by hand if it is no longer needed"), false);
+            return (format!("data kept in {shown}: {why}; check it and remove it by hand if it is no longer needed"), Left::Kept);
         }
     };
     if held.beside(MARKER_SUFFIX).as_deref().and_then(marker_owner).as_deref() != Some(entry.checkout.as_str()) {
-        return (format!("data in {shown} no longer carries this checkout's marker; left alone"), true);
+        return (format!("data in {shown} no longer carries this checkout's marker; left alone"), Left::Disowned);
     }
     let Some(supervisor) = &entry.supervisor else {
-        return (format!("data kept in {shown}: no supervisor identity was recorded to confirm its service stopped"), false);
+        return (format!("data kept in {shown}: no supervisor identity was recorded to confirm its service stopped"), Left::Kept);
     };
     if let Err(why) = service_stopped(supervisor) {
-        return (format!("data kept in {shown}: {why}"), false);
+        return (format!("data kept in {shown}: {why}"), Left::Kept);
     }
     let running: Vec<u32> = crate::procinfo::carrying(crate::checkout::TOKEN_VAR, &entry.checkout).iter().map(|p| p.pid).collect();
     if !running.is_empty() {
-        return (format!("data kept in {shown}: process {running:?} of the deleted checkout still runs; stop it, then run `stack gc` again"), false);
+        return (format!("data kept in {shown}: process {running:?} of the deleted checkout still runs; stop it, then run `stack gc` again"), Left::Kept);
     }
     if !remove {
-        return (format!("data kept in {shown} ({} bytes); `stack gc --reclaim-data` removes it", held.size()), false);
+        return (format!("data kept in {shown} ({} bytes); `stack gc --reclaim-data` removes it", held.size()), Left::Kept);
     }
     match removal(held) {
-        Ok(bytes) => (format!("data in {shown} removed ({bytes} bytes)"), true),
-        Err(e) => (format!("data in {shown} could not be removed: {e}"), false),
+        Ok(bytes) => (format!("data in {shown} removed ({bytes} bytes)"), Left::Nothing),
+        Err(e) => (format!("data in {shown} could not be removed: {e}"), Left::Kept),
     }
 }
 
