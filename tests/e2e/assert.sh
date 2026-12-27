@@ -60,17 +60,18 @@ halt() {
     fi
     shift 2
   done
-  for ((tenths = 0; tenths < 20; tenths++)); do
+  for ((tenths = 0; tenths < 40; tenths++)); do
     running=0
     for ((i = 0; i < ${#args[@]}; i += 2)); do
       [[ -n "${args[i + 1]}" ]] || continue
-      if kill -0 "${args[i]}" 2>/dev/null; then running=1; else args[i + 1]=''; fi
+      if ! kill -0 "${args[i]}" 2>/dev/null; then args[i + 1]=''; continue; fi
+      if ((tenths == 20)); then
+        if alive "${args[i]}" "${args[i + 1]}"; then kill -KILL "${args[i]}" 2>/dev/null || true; else args[i + 1]=''; continue; fi
+      fi
+      running=1
     done
     ((running)) || return 0
     sleep 0.1
-  done
-  for ((i = 0; i < ${#args[@]}; i += 2)); do
-    if alive "${args[i]}" "${args[i + 1]}"; then kill -KILL "${args[i]}" 2>/dev/null || true; fi
   done
 }
 tracked() { cat "$E2E_TRACKED/$1" 2>/dev/null || true; }

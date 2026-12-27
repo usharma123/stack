@@ -386,7 +386,7 @@ test('cleanup signals a recorded PID only while the same process holds it', asyn
   }
 });
 
-test('cleanup checks identity before both signals and never revisits a PID it saw exit', async () => {
+test('cleanup checks identity before both signals, never revisits a PID it saw exit and waits for one it killed', async () => {
   const { dir, env } = e2eFixture('exit 0');
   try {
     const result = await probeIn(env, `
@@ -394,14 +394,17 @@ test('cleanup checks identity before both signals and never revisits a PID it sa
         echo "$1" >>"$T/inspected"
         if [[ "$1" == reused && -e "$T/ticks" ]]; then echo new; else echo old; fi
       }
+      dying=0
       kill() {
-        if [[ "$1" == -0 ]]; then [[ "$2" != gone ]]; else echo "$*"; fi
+        if [[ "$1" != -0 ]]; then echo "$*"; if [[ "$1" == -KILL ]]; then dying=3; fi
+        elif [[ "$2" == stubborn ]] && ((dying)); then ((--dying))
+        else [[ "$2" != gone ]]; fi
       }
       sleep() { echo "$1" >>"$T/ticks"; }
       halt stale earlier gone old reused old stubborn old`);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, '-TERM gone\n-TERM reused\n-TERM stubborn\n-KILL stubborn\n');
-    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'ticks'), 'utf8'), '0.1\n'.repeat(20));
+    assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'ticks'), 'utf8'), '0.1\n'.repeat(23));
     assert.equal(readFileSync(path.join(env.STACK_E2E_TMP, 'inspected'), 'utf8'), 'stale\ngone\nreused\nstubborn\nreused\nstubborn\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
