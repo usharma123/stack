@@ -210,7 +210,7 @@ impl Writer {
             let st = sys::statat(dir, item, sys::AtFlags::SYMLINK_NOFOLLOW)?;
             let mode = (st.st_mode & 0o7777) as _;
             if sys::FileType::from_raw_mode(st.st_mode) == sys::FileType::Directory {
-                let sub = manifest::with_boundary(|b| datadirs::open_child_dir(dir, item, b))?;
+                let sub = datadirs::open_child_dir(dir, item)?;
                 entries.push(Entry {
                     name,
                     depth,
@@ -220,7 +220,7 @@ impl Writer {
                 });
                 self.walk(&sub, depth + 1, entries)?;
             } else {
-                let file = manifest::with_boundary(|b| datadirs::open_regular(dir, item, b))?;
+                let file = datadirs::open_regular(dir, item)?;
                 let size = file.metadata()?.len();
                 let ranges = self.ranges(&file, size)?;
                 entries.push(Entry {
@@ -239,7 +239,7 @@ impl Writer {
 pub(super) fn seal(dir: &Path, meta: &mut Meta) -> Result<()> {
     let build = || -> io::Result<Vec<u8>> {
         let held = open_generation(dir)?.into();
-        let data = manifest::with_boundary(|b| datadirs::open_child_dir(&held, c"data", b))?;
+        let data = datadirs::open_child_dir(&held, c"data")?;
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -253,7 +253,7 @@ pub(super) fn seal(dir: &Path, meta: &mut Meta) -> Result<()> {
         let mut services = IndexMap::new();
         for name in meta.services.keys() {
             let child = CString::new(name.as_bytes())?;
-            let root = manifest::with_boundary(|b| datadirs::open_child_dir(&data, &child, b))?;
+            let root = datadirs::open_child_dir(&data, &child)?;
             let mut tree = Tree {
                 mode: File::from(root.try_clone()?).metadata()?.mode() & 0o7777,
                 start: writer.written,
@@ -328,7 +328,7 @@ impl Image {
 
     fn read(root: &OwnedFd, meta: &Meta) -> Result<Self> {
         let mut bytes = Vec::new();
-        manifest::with_boundary(|b| datadirs::open_regular(root, c"manifest.json", b))
+        datadirs::open_regular(root, c"manifest.json")
             .and_then(|f| f.take(MAX_INDEX as u64 + 1).read_to_end(&mut bytes))
             .map_err(bad_image)?;
         if bytes.len() > MAX_INDEX
@@ -338,8 +338,7 @@ impl Image {
         }
         let index: Index = serde_json::from_slice(&bytes).map_err(|e| bad_image(e.into()))?;
         index.validate(meta).map_err(bad_image)?;
-        let payload = manifest::with_boundary(|b| datadirs::open_regular(root, c"image", b))
-            .map_err(bad_image)?;
+        let payload = datadirs::open_regular(root, c"image").map_err(bad_image)?;
         if identity(&payload).map_err(bad_image)? != index.identity {
             return Err(bad_image(invalid()));
         }
@@ -351,8 +350,7 @@ impl Image {
     }
 
     pub(super) fn check(&self) -> Result<()> {
-        let current = manifest::with_boundary(|b| datadirs::open_regular(&self.root, c"image", b))
-            .map_err(bad_image)?;
+        let current = datadirs::open_regular(&self.root, c"image").map_err(bad_image)?;
         if identity(&current).map_err(bad_image)? != self.index.identity
             || identity(&self.payload).map_err(bad_image)? != self.index.identity
         {
@@ -427,8 +425,7 @@ impl Image {
                 logical += size;
             } else {
                 sys::mkdirat(parent, name.as_c_str(), Mode::from_raw_mode(0o700))?;
-                let child =
-                    manifest::with_boundary(|b| datadirs::open_child_dir(parent, &name, b))?;
+                let child = datadirs::open_child_dir(parent, &name)?;
                 dirs.push((child, entry.mode));
             }
         }

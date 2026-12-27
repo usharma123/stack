@@ -821,12 +821,6 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<Copied> {
     })
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests answer which mount each directory is on in place of the kernel.
-    static BOUNDARY: std::cell::RefCell<Option<std::rc::Rc<dyn datadirs::imp_boundary::Boundary>>> = const { std::cell::RefCell::new(None) };
-}
-
 /// A tree a snapshot copies, and the mount it must be on.
 #[derive(Clone, Copy)]
 enum Tree<'a> {
@@ -849,13 +843,6 @@ impl Tree<'_> {
     /// The first entry on another mount than the tree's own (see [`datadirs::Held::nested_mount`]),
     /// below [`Tree::root`].
     fn nested_mount(&self) -> std::io::Result<Option<datadirs::Nested>> {
-        #[cfg(test)]
-        if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
-            return match self {
-                Tree::Held(_, held) => held.nested_mount_within(&*boundary),
-                Tree::Stored(generation, service) => datadirs::nested_mount_below_within(generation, &Path::new("data").join(service), &*boundary),
-            };
-        }
         match self {
             Tree::Held(_, held) => held.nested_mount(),
             Tree::Stored(generation, service) => datadirs::nested_mount_below(generation, &Path::new("data").join(service)),
@@ -869,15 +856,6 @@ impl Tree<'_> {
             Tree::Stored(generation, _) => generation,
         }
     }
-}
-
-/// How `held`'s mount differs from its parent's when it is a mount point itself.
-fn mount_point(held: &datadirs::Held) -> std::io::Result<Option<String>> {
-    #[cfg(test)]
-    if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
-        return held.mount_point_within(&*boundary);
-    }
-    held.mount_point()
 }
 
 /// Nothing in `tree` is on another mount than its own: `snapshot_unsupported` naming the first
@@ -948,7 +926,7 @@ pub fn stored_on_one_mount(generation: &Path, service: &str) -> Result<()> {
 #[doc(hidden)]
 pub fn replaceable(service: &str, location: &Path, held: &datadirs::Held) -> Result<()> {
     let refused = |message: String| StackError::new("snapshot_unsupported", message).hint("unmount it before restoring");
-    match mount_point(held) {
+    match held.mount_point() {
         Ok(None) => {}
         Ok(Some(differs)) => return Err(refused(format!("{service}'s data directory {} is a mount point ({differs}); Stack never replaces a mount", location.display()))),
         Err(e) => return Err(io_error(format!("which mount {} is on cannot be told", location.display()), e)),
@@ -982,7 +960,7 @@ fn all_replaceable(plan: &[(String, SnapService, DataDir)]) -> Result<()> {
     plan.iter().try_for_each(|(service, _, data)| match data.held.as_ref() {
         Some(held) => replaceable(service, &data.location, held),
         None if fs::symlink_metadata(&data.location).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(()),
-        None => match named_mount_point(&data.location) {
+        None => match datadirs::named_mount_point(&data.location) {
             Ok(Some(differs)) => Err(StackError::new(
                 "snapshot_unsupported",
                 format!("{service}'s data directory {} is a mount point ({differs}) put there since it was checked; Stack never replaces a mount", data.location.display()),
@@ -991,15 +969,6 @@ fn all_replaceable(plan: &[(String, SnapService, DataDir)]) -> Result<()> {
             _ => Err(StackError::new("snapshot_failed", format!("something was put at {} since it was checked; nothing was replaced", data.location.display()))),
         },
     })
-}
-
-/// How what is at `path` is mounted differently from its parent (see [`datadirs::named_mount_point`]).
-fn named_mount_point(path: &Path) -> std::io::Result<Option<String>> {
-    #[cfg(test)]
-    if let Some(boundary) = BOUNDARY.with(|b| b.borrow().clone()) {
-        return datadirs::named_mount_point_within(path, &*boundary);
-    }
-    datadirs::named_mount_point(path)
 }
 
 /// A restore that changed nothing (see [`unchanged`]), keeping a refusal's own code: what the

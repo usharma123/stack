@@ -286,12 +286,11 @@ pub fn hold(entry: &Entry) -> Found {
 pub use imp::{exchange, named_mount_point, nested_mount_below, remove_tree, Held, Nested, Swapped};
 pub(crate) use imp::{inspect_below, open_child_dir, open_regular};
 #[cfg(test)]
-pub(crate) use imp::{named_mount_point_within, nested_mount_below_within, NO_EXCHANGE};
+pub(crate) use imp::NO_EXCHANGE;
 /// How data walks learn which mount an entry is on.
+#[cfg(test)]
 pub(crate) mod imp_boundary {
-    pub(crate) use super::imp::{Boundary, Kernel};
-    #[cfg(test)]
-    pub(crate) use super::imp::Mount;
+    pub(crate) use super::imp::{Boundary, Kernel, Mount};
 }
 
 mod imp {
@@ -444,14 +443,8 @@ mod imp {
         /// Bytes of regular files in the directory, never following links, nor counting what a
         /// mount inside it holds.
         pub fn size(&self) -> u64 {
-            self.size_within(&Kernel)
-        }
-
-        /// [`Held::size`], learning which mount each directory is on from `boundary`.
-        pub(crate) fn size_within(&self, boundary: &dyn Boundary) -> u64 {
-            let Ok(st) = fstat(&self.dir) else { return 0 };
-            let Ok(mount) = boundary.mount(&self.dir, &st) else { return 0 };
-            walk(&self.dir, Walk::Size, &Within { mount, boundary }, Path::new(""), None, None).unwrap_or(0)
+            let Ok(mount) = mount(&self.dir) else { return 0 };
+            walk(&self.dir, Walk::Size, &mount, Path::new(""), None, None).unwrap_or(0)
         }
 
         /// Remove everything in the held directory, then the directory and the `suffix` file
@@ -468,24 +461,22 @@ mod imp {
         /// cannot be checked, refuses the removal before anything is removed: nothing is removed
         /// after a check that did not finish. A link is removed itself, never followed.
         pub fn remove(self, suffix: &str) -> io::Result<u64> {
-            self.remove_within(Some(suffix), &Kernel)
+            let bytes = self.remove_dir()?;
+            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0).map(|()| bytes)
         }
 
-        /// [`Held::remove`], learning which mount each directory is on from `boundary`, and
-        /// removing the `suffix` file beside it when there is one.
-        pub(crate) fn remove_within(self, suffix: Option<&str>, boundary: &dyn Boundary) -> io::Result<u64> {
-            let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
-            let parent = boundary.mount(&self.parent, &fstat(&self.parent)?)?;
+        /// [`Held::remove`], leaving what is beside the directory.
+        fn remove_dir(&self) -> io::Result<u64> {
+            let (mount, parent) = self.mounts()?;
             if !mount.same(&parent) {
                 return Err(io::Error::other(format!(
                     "it is a mount point ({}); Stack never removes what a mount holds, and nothing was removed",
                     mount.differs(&parent)
                 )));
             }
-            let within = Within { mount, boundary };
             let root = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity };
-            walk(&self.dir, Walk::Check, &within, Path::new(""), Some(root), None)?;
-            let bytes = walk(&self.dir, Walk::Remove, &within, Path::new(""), Some(root), None)?;
+            walk(&self.dir, Walk::Check, &mount, Path::new(""), Some(root), None)?;
+            let bytes = walk(&self.dir, Walk::Remove, &mount, Path::new(""), Some(root), None)?;
             let now = stat_at(&self.parent, &self.name)?;
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced while it was being removed; what replaced it is left alone"));
@@ -493,8 +484,7 @@ mod imp {
             if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let Some(suffix) = suffix else { return Ok(bytes) };
-            unlink_if_there(&self.parent, &self.sidecar(suffix)?, 0).map(|()| bytes)
+            Ok(bytes)
         }
     }
 
@@ -505,10 +495,6 @@ mod imp {
     /// anything when it or anything under it is on another mount than the directory holding it.
     /// A path that names another directory now (a stale record of one) is left alone.
     pub fn remove_tree(path: &Path, identity: [u64; 2]) -> io::Result<u64> {
-        remove_tree_within(path, identity, &Kernel)
-    }
-
-    pub(crate) fn remove_tree_within(path: &Path, identity: [u64; 2], boundary: &dyn Boundary) -> io::Result<u64> {
         let (parent, name, dir) = match open_path(path) {
             Ok(Some(held)) => held,
             Ok(None) => return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", path.display()))),
@@ -517,7 +503,7 @@ mod imp {
         if id(&fstat(&dir)?) != identity {
             return Err(io::Error::other(format!("{} is not the directory to remove (it was replaced); left alone", path.display())));
         }
-        Held { parent, name, dir, identity }.remove_within(None, boundary)
+        Held { parent, name, dir, identity }.remove_dir()
     }
 
     impl Held {
@@ -597,7 +583,12 @@ mod imp {
         /// Whether the held directory is on its parent's mount (no mount point itself), as
         /// [`Held::remove`] requires before it removes anything.
         pub fn on_parent_mount(&self) -> io::Result<bool> {
-            Ok(Kernel.mount(&self.dir, &fstat(&self.dir)?)?.same(&Kernel.mount(&self.parent, &fstat(&self.parent)?)?))
+            self.mounts().map(|(mount, parent)| mount.same(&parent))
+        }
+
+        /// The mounts of the held directory and of its parent.
+        fn mounts(&self) -> io::Result<(Mount, Mount)> {
+            Ok((mount(&self.dir)?, mount(&self.parent)?))
         }
 
         /// How the held directory's mount differs from its parent's when it is a mount point
@@ -605,17 +596,11 @@ mod imp {
         /// put at the name since it was opened, even of the directory itself); `None` when it is
         /// on its parent's mount. An error when the name no longer is the held directory.
         pub fn mount_point(&self) -> io::Result<Option<String>> {
-            self.mount_point_within(&Kernel)
-        }
-
-        /// [`Held::mount_point`], learning which mount each directory is on from `boundary`.
-        pub(crate) fn mount_point_within(&self, boundary: &dyn Boundary) -> io::Result<Option<String>> {
-            let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
-            let parent = boundary.mount(&self.parent, &fstat(&self.parent)?)?;
+            let (mount, parent) = self.mounts()?;
             if !mount.same(&parent) {
                 return Ok(Some(mount.differs(&parent)));
             }
-            let named = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity }.mount(boundary)?;
+            let named = NamedDir { parent: &self.parent, name: &self.name, identity: self.identity }.mount()?;
             Ok((!named.same(&parent)).then(|| named.differs(&parent)))
         }
 
@@ -625,13 +610,7 @@ mod imp {
         /// a directory that cannot be listed or opened, or that changes while it is checked.
         /// Metadata only: no file is read.
         pub fn nested_mount(&self) -> io::Result<Option<Nested>> {
-            self.nested_mount_within(&Kernel)
-        }
-
-        /// [`Held::nested_mount`], learning which mount each directory is on from `boundary`.
-        pub(crate) fn nested_mount_within(&self, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
-            let mount = boundary.mount(&self.dir, &fstat(&self.dir)?)?;
-            nested(&self.dir, &Within { mount, boundary }, Path::new(""), None)
+            nested(&self.dir, &mount(&self.dir)?, Path::new(""), None)
         }
 
         /// Whether `location`, reached from the root with no link followed, still names the
@@ -682,17 +661,13 @@ mod imp {
     /// holding it, judged as named there; `None` when on that directory's mount. An error when
     /// nothing is there or it cannot be told.
     pub fn named_mount_point(path: &Path) -> io::Result<Option<String>> {
-        named_mount_point_within(path, &Kernel)
-    }
-
-    pub(crate) fn named_mount_point_within(path: &Path, boundary: &dyn Boundary) -> io::Result<Option<String>> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} names nothing", path.display())));
         };
         let parent = open_at(None, &cstring(parent.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY)?;
         let name = cstring(name)?;
         let st = stat_at(&parent, &name)?;
-        let (at, holding) = (boundary.entry_mount(&parent, &name, &st)?, boundary.mount(&parent, &fstat(&parent)?)?);
+        let (at, holding) = (boundary().entry_mount(&parent, &name, &st)?, mount(&parent)?);
         Ok((!at.same(&holding)).then(|| at.differs(&holding)))
     }
 
@@ -701,37 +676,33 @@ mod imp {
     /// that directory itself, or anything under it, as [`Held::nested_mount`] checks; `at` is
     /// below `root`. A link or anything but a directory on the way is an error.
     pub fn nested_mount_below(root: &Path, below: &Path) -> io::Result<Option<Nested>> {
-        nested_mount_below_within(root, below, &Kernel)
-    }
-
-    pub(crate) fn nested_mount_below_within(root: &Path, below: &Path, boundary: &dyn Boundary) -> io::Result<Option<Nested>> {
         let dir = open_at(None, &cstring(root.as_os_str())?, libc::O_RDONLY | libc::O_DIRECTORY).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be opened ({e})", root.display())))?;
-        inspect_below(dir, root, below, boundary, None)
+        inspect_below(dir, root, below, None)
     }
 
     /// Open a regular file named directly in a held directory, on that directory's mount.
     /// Check before opening (a device or FIFO must not be read), and again as opened.
-    pub(crate) fn open_regular(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary) -> io::Result<std::fs::File> {
-        open_child(dir, name, boundary, libc::S_IFREG, 0).map(Into::into)
+    pub(crate) fn open_regular(dir: &OwnedFd, name: &CStr) -> io::Result<std::fs::File> {
+        open_child(dir, name, libc::S_IFREG, 0).map(Into::into)
     }
 
-    pub(crate) fn open_child_dir(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary) -> io::Result<OwnedFd> {
-        open_child(dir, name, boundary, libc::S_IFDIR, libc::O_DIRECTORY)
+    pub(crate) fn open_child_dir(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+        open_child(dir, name, libc::S_IFDIR, libc::O_DIRECTORY)
     }
 
-    fn open_child(dir: &OwnedFd, name: &CStr, boundary: &dyn Boundary, kind: libc::mode_t, flags: libc::c_int) -> io::Result<OwnedFd> {
+    fn open_child(dir: &OwnedFd, name: &CStr, kind: libc::mode_t, flags: libc::c_int) -> io::Result<OwnedFd> {
         if matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a single snapshot entry name"));
         }
-        let mount = boundary.mount(dir, &fstat(dir)?)?;
+        let mount = mount(dir)?;
         let st = stat_at(dir, name)?;
-        if !is(&st, kind) || !boundary.entry_mount(dir, name, &st)?.same(&mount) {
+        if !is(&st, kind) || !boundary().entry_mount(dir, name, &st)?.same(&mount) {
             let expected = if kind == libc::S_IFREG { "regular file" } else { "directory" };
             return Err(io::Error::other(format!("expected a {expected} on the same mount as the snapshot")));
         }
         let file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK | flags)?;
         let opened = fstat(&file)?;
-        if id(&opened) != id(&st) || !is(&opened, kind) || !boundary.mount(&file, &opened)?.same(&mount) {
+        if id(&opened) != id(&st) || !is(&opened, kind) || !boundary().mount(&file, &opened)?.same(&mount) {
             return Err(io::Error::other("the file changed while it was opened"));
         }
         Ok(file)
@@ -741,8 +712,8 @@ mod imp {
 
     /// The mount check from a held root. A visitor sees the directory at `below` and
     /// its descendants, relative to `root`, using the very stats checked by the walk.
-    pub(crate) fn inspect_below(mut dir: OwnedFd, root: &Path, below: &Path, boundary: &dyn Boundary, mut visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
-        let within = Within { mount: boundary.mount(&dir, &fstat(&dir)?)?, boundary };
+    pub(crate) fn inspect_below(mut dir: OwnedFd, root: &Path, below: &Path, mut visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
+        let within = mount(&dir)?;
         let mut at = std::path::PathBuf::new();
         for part in below.components() {
             let Component::Normal(part) = part else {
@@ -751,9 +722,9 @@ mod imp {
             at.push(part);
             let name = cstring(part)?;
             let st = stat_at(&dir, &name).map_err(|e| io::Error::new(e.kind(), format!("{} cannot be checked ({e})", root.join(&at).display())))?;
-            let entry = boundary.entry_mount(&dir, &name, &st)?;
-            if !entry.same(&within.mount) {
-                return Ok(Some(Nested { differs: entry.differs(&within.mount), at, mode: Walk::Check }));
+            let entry = boundary().entry_mount(&dir, &name, &st)?;
+            if !entry.same(&within) {
+                return Ok(Some(Nested { differs: entry.differs(&within), at, mode: Walk::Check }));
             }
             if !is(&st, libc::S_IFDIR) {
                 return Err(io::Error::other(format!("{} is not a directory", root.join(&at).display())));
@@ -763,9 +734,9 @@ mod imp {
             if id(&opened) != id(&st) {
                 return Err(io::Error::other(format!("{} changed while it was checked", root.join(&at).display())));
             }
-            let mount = boundary.mount(&child, &opened)?;
-            if !mount.same(&within.mount) {
-                return Ok(Some(Nested { differs: mount.differs(&within.mount), at, mode: Walk::Check }));
+            let mount = boundary().mount(&child, &opened)?;
+            if !mount.same(&within) {
+                return Ok(Some(Nested { differs: mount.differs(&within), at, mode: Walk::Check }));
             }
             dir = child;
         }
@@ -777,7 +748,7 @@ mod imp {
 
     /// The first entry under `dir` (`at` below the directory walked from) on another mount than
     /// `within`'s, or `None`.
-    fn nested(dir: &OwnedFd, within: &Within, at: &Path, visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
+    fn nested(dir: &OwnedFd, within: &Mount, at: &Path, visit: Option<&mut Visitor<'_>>) -> io::Result<Option<Nested>> {
         match walk(dir, Walk::Check, within, at, None, visit) {
             Ok(_) => Ok(None),
             Err(e) if e.get_ref().is_some_and(|inner| inner.is::<Nested>()) => Ok(e.into_inner().and_then(|inner| inner.downcast::<Nested>().ok()).map(|n| *n)),
@@ -930,10 +901,26 @@ mod imp {
         }
     }
 
-    /// The mount a walk keeps to, and how it learns where each directory is.
-    struct Within<'a> {
-        mount: Mount,
-        boundary: &'a dyn Boundary,
+    #[cfg(test)]
+    thread_local! {
+        /// Tests answer which mount each directory is on in place of the kernel.
+        pub(crate) static BOUNDARY: std::cell::RefCell<Option<std::rc::Rc<dyn Boundary>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn boundary() -> std::rc::Rc<dyn Boundary> {
+        BOUNDARY.with(|b| b.borrow().clone()).unwrap_or_else(|| std::rc::Rc::new(Kernel))
+    }
+
+    /// What answers which mount each directory is on.
+    #[cfg(not(test))]
+    fn boundary() -> Kernel {
+        Kernel
+    }
+
+    /// The mount the open directory `dir` is on.
+    fn mount(dir: &OwnedFd) -> io::Result<Mount> {
+        boundary().mount(dir, &fstat(dir)?)
     }
 
     #[derive(Clone, Copy)]
@@ -944,12 +931,12 @@ mod imp {
     }
 
     impl NamedDir<'_> {
-        fn mount(&self, boundary: &dyn Boundary) -> io::Result<Mount> {
+        fn mount(&self) -> io::Result<Mount> {
             let st = stat_at(self.parent, self.name)?;
             if id(&st) != self.identity {
                 return Err(io::Error::other("the data directory was replaced since it was checked"));
             }
-            boundary.entry_mount(self.parent, self.name, &st)
+            boundary().entry_mount(self.parent, self.name, &st)
         }
     }
 
@@ -970,13 +957,13 @@ mod imp {
     /// directory looked at, and on the walk's mount; every other entry is checked on the walk's
     /// mount as named in the directory held open (a file mounted over is not), just before it
     /// is removed. A directory is removed only while its name still is the directory emptied.
-    fn walk(dir: &OwnedFd, mode: Walk, within: &Within, at: &Path, named: Option<NamedDir<'_>>, mut visit: Option<&mut Visitor<'_>>) -> io::Result<u64> {
-        let files = within.boundary.mounts_on_files();
-        let entries = if files || mode != Walk::Check || visit.is_some() { within.boundary.list(dir)? } else { names(dir, true)? };
+    fn walk(dir: &OwnedFd, mode: Walk, within: &Mount, at: &Path, named: Option<NamedDir<'_>>, mut visit: Option<&mut Visitor<'_>>) -> io::Result<u64> {
+        let files = boundary().mounts_on_files();
+        let entries = if files || mode != Walk::Check || visit.is_some() { boundary().list(dir)? } else { names(dir, true)? };
         if let Some(named) = named {
-            let current = named.mount(within.boundary)?;
-            if !current.same(&within.mount) {
-                let differs = current.differs(&within.mount);
+            let current = named.mount()?;
+            if !current.same(within) {
+                let differs = current.differs(within);
                 if at.as_os_str().is_empty() {
                     return Err(io::Error::other(format!("it is a mount point ({differs}), and nothing was removed")));
                 }
@@ -991,10 +978,10 @@ mod imp {
             };
             let directory = is(&st, libc::S_IFDIR);
             let shown = at.join(OsStr::from_bytes(name.as_bytes()));
-            let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(&within.mount), mode });
+            let refuse = |mount: &Mount| io::Error::other(Nested { at: shown.clone(), differs: mount.differs(within), mode });
             if directory {
-                let named = within.boundary.entry_mount(dir, &name, &st)?;
-                if !named.same(&within.mount) {
+                let named = boundary().entry_mount(dir, &name, &st)?;
+                if !named.same(within) {
                     if mode == Walk::Size {
                         continue;
                     }
@@ -1005,8 +992,8 @@ mod imp {
                 if id(&opened) != id(&st) {
                     return Err(io::Error::other(format!("{} changed while it was walked; left alone", shown.display())));
                 }
-                let mount = within.boundary.mount(&child, &opened)?;
-                if !mount.same(&within.mount) {
+                let mount = boundary().mount(&child, &opened)?;
+                if !mount.same(within) {
                     if mode == Walk::Size {
                         continue;
                     }
@@ -1023,15 +1010,15 @@ mod imp {
                     }
                 }
             } else {
-                let mount = if files || id(&st)[0] != within.mount.dev {
-                    match within.boundary.entry_mount(dir, &name, &st) {
+                let mount = if files || id(&st)[0] != within.dev {
+                    match boundary().entry_mount(dir, &name, &st) {
                         Err(e) if visit.is_none() && e.kind() == io::ErrorKind::NotFound => continue,
                         other => other?,
                     }
                 } else {
-                    within.mount
+                    *within
                 };
-                if !mount.same(&within.mount) {
+                if !mount.same(within) {
                     if mode == Walk::Size {
                         continue;
                     }
@@ -1224,6 +1211,22 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(outside.path().join("big")).unwrap().len(), 1000);
     }
 
+    /// Which mount each directory is on, as a boundary says, until dropped.
+    pub(crate) struct Boundary;
+
+    impl Boundary {
+        pub(crate) fn set(boundary: impl imp::Boundary + 'static) -> Self {
+            imp::BOUNDARY.with(|b| *b.borrow_mut() = Some(std::rc::Rc::new(boundary)));
+            Boundary
+        }
+    }
+
+    impl Drop for Boundary {
+        fn drop(&mut self) {
+            imp::BOUNDARY.with(|b| *b.borrow_mut() = None);
+        }
+    }
+
     /// Where each directory is mounted, as the kernel says, except the directories (by inode)
     /// a test puts on another mount: with its own device, or as a bind mount of the same
     /// filesystem (same device, another mount id), from the `after`-th question about it on.
@@ -1285,7 +1288,7 @@ pub(crate) mod tests {
         };
         let clear = || {
             let dir = std::fs::File::open(&root).unwrap().into();
-            let visited = super::inspect_below(dir, &root, Path::new("data/db"), &imp::Kernel, Some(&mut |_, _| Ok(())));
+            let visited = super::inspect_below(dir, &root, Path::new("data/db"), Some(&mut |_, _| Ok(())));
             [super::nested_mount_below(&root, Path::new("data/db")), visited].map(|found| matches!(found, Ok(None)))
         };
         assert_eq!(mount("data/db/file").err().and_then(|e| e.raw_os_error()), Some(libc::ENOTDIR));
@@ -1328,9 +1331,9 @@ pub(crate) mod tests {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
             let found = held(hold(&entry));
-            let mounted = Mounted::new(&[(&parent.join("data/sub"), bind, 0)]);
-            assert_eq!(found.size_within(&mounted), 3, "what the mount holds is not counted");
-            let e = found.remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
+            let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data/sub"), bind, 0)]));
+            assert_eq!(found.size(), 3, "what the mount holds is not counted");
+            let e = found.remove(".stack-checkout").unwrap_err().to_string();
             assert!(e.contains("sub inside it is a mount point") && e.contains("nothing was removed"), "{e}");
             assert!(e.contains(if bind { "of the same filesystem" } else { "device" }), "{e}");
             assert!(intact(&parent), "bind {bind}");
@@ -1376,8 +1379,8 @@ pub(crate) mod tests {
             let (parent, entry) = recorded(root.path());
             let found = held(hold(&entry));
             let inode = std::fs::metadata(parent.join(directory)).unwrap().ino();
-            let boundary = Covered { inode, after_lists, listed: 0.into() };
-            let error = found.remove_within(Some(".stack-checkout"), &boundary).unwrap_err();
+            let _covered = Boundary::set(Covered { inode, after_lists, listed: 0.into() });
+            let error = found.remove(".stack-checkout").unwrap_err();
             assert!(error.to_string().contains("mount point"), "{directory} after {after_lists}: {error}");
             assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45");
             assert!(parent.join("data.stack-checkout").exists());
@@ -1392,8 +1395,8 @@ pub(crate) mod tests {
         for bind in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
-            let mounted = Mounted::new(&[(&parent.join("data"), bind, 0)]);
-            let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
+            let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data"), bind, 0)]));
+            let e = held(hold(&entry)).remove(".stack-checkout").unwrap_err().to_string();
             assert!(e.contains("it is a mount point") && e.contains("nothing was removed"), "{e}");
             assert!(intact(&parent), "bind {bind}");
         }
@@ -1405,17 +1408,17 @@ pub(crate) mod tests {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
             let found = held(hold(&entry));
-            let none = Mounted::new(&[]);
-            assert!(found.nested_mount_within(&none).unwrap().is_none());
-            assert!(imp::nested_mount_below_within(&parent, Path::new("data"), &none).unwrap().is_none());
-            let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
-            let n = found.nested_mount_within(&m).unwrap().expect("the mount is found");
+            let _none = Boundary::set(Mounted::new(&[]));
+            assert!(found.nested_mount().unwrap().is_none());
+            assert!(nested_mount_below(&parent, Path::new("data")).unwrap().is_none());
+            let _m = Boundary::set(Mounted::new(&[(&parent.join(mounted), bind, 0)]));
+            let n = found.nested_mount().unwrap().expect("the mount is found");
             assert_eq!(n.at, Path::new(mounted).strip_prefix("data").unwrap(), "{mounted}");
             assert!(n.differs.contains(if bind { "of the same filesystem" } else { "device" }), "{}", n.differs);
-            let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
-            assert_eq!(imp::nested_mount_below_within(&parent.join("data"), Path::new(""), &m).unwrap().unwrap().at, n.at);
-            let m = Mounted::new(&[(&parent.join(mounted), bind, 0)]);
-            assert_eq!(imp::nested_mount_below_within(&parent, Path::new("data"), &m).unwrap().unwrap().at, Path::new(mounted));
+            let _m = Boundary::set(Mounted::new(&[(&parent.join(mounted), bind, 0)]));
+            assert_eq!(nested_mount_below(&parent.join("data"), Path::new("")).unwrap().unwrap().at, n.at);
+            let _m = Boundary::set(Mounted::new(&[(&parent.join(mounted), bind, 0)]));
+            assert_eq!(nested_mount_below(&parent, Path::new("data")).unwrap().unwrap().at, Path::new(mounted));
             assert!(intact(&parent), "{mounted} bind {bind}");
         }
     }
@@ -1427,11 +1430,12 @@ pub(crate) mod tests {
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
         let at = std::fs::metadata(parent.join("data/sub")).unwrap().ino();
-        let unlistable = Unlistable { at, after: 0, asked: Default::default() };
-        assert_eq!(found.nested_mount_within(&unlistable).unwrap_err().raw_os_error(), Some(libc::EIO));
+        let _unlistable = Boundary::set(Unlistable { at, after: 0, asked: Default::default() });
+        assert_eq!(found.nested_mount().unwrap_err().raw_os_error(), Some(libc::EIO));
         std::os::unix::fs::symlink(parent.join("data"), root.path().join("link")).unwrap();
-        assert!(imp::nested_mount_below_within(&root.path().join("link"), Path::new(""), &Mounted::new(&[])).is_err());
-        assert!(imp::nested_mount_below_within(root.path(), Path::new("link"), &Mounted::new(&[])).is_err());
+        let _none = Boundary::set(Mounted::new(&[]));
+        assert!(nested_mount_below(&root.path().join("link"), Path::new("")).is_err());
+        assert!(nested_mount_below(root.path(), Path::new("link")).is_err());
     }
 
     /// Every directory the walk keeps to is on mount id 7 of device `dev`; entries are as
@@ -1481,18 +1485,18 @@ pub(crate) mod tests {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry_) = recorded(root.path());
             let at = std::fs::metadata(parent.join("data/sub/more")).unwrap().ino();
-            let ids = Ids { dir, entry, at };
+            let _ids = Boundary::set(Ids { dir, entry, at });
             let found = held(hold(&entry_));
-            assert_eq!(found.nested_mount_within(&ids).unwrap().is_none(), same, "case {i}");
+            assert_eq!(found.nested_mount().unwrap().is_none(), same, "case {i}");
             let data = parent.join("data").canonicalize().unwrap();
             let identity = locate(&data).1.unwrap();
             if same {
-                assert_eq!(imp::remove_tree_within(&data, identity, &ids).unwrap(), 5, "case {i}");
+                assert_eq!(remove_tree(&data, identity).unwrap(), 5, "case {i}");
                 assert!(!parent.join("data").exists());
             } else {
-                let e = found.remove_within(Some(".stack-checkout"), &ids).unwrap_err().to_string();
+                let e = found.remove(".stack-checkout").unwrap_err().to_string();
                 assert!(e.contains("more inside it is a mount point") && e.contains("nothing was removed"), "case {i}: {e}");
-                assert!(imp::remove_tree_within(&data, identity, &ids).unwrap_err().to_string().contains("mount point"), "case {i}");
+                assert!(remove_tree(&data, identity).unwrap_err().to_string().contains("mount point"), "case {i}");
                 assert!(intact(&parent), "case {i}");
             }
         }
@@ -1506,11 +1510,11 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let sub = parent.join("data/sub");
-        let m = Mounted::new(&[(&sub, false, 0)]);
+        let _m = Boundary::set(Mounted::new(&[(&sub, false, 0)]));
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
         let found = held(hold(&entry));
-        let n = found.nested_mount_within(&m);
-        let e = found.remove_within(Some(".stack-checkout"), &Mounted::new(&[(&sub, false, 0)]));
+        let n = found.nested_mount();
+        let e = found.remove(".stack-checkout");
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(n.unwrap().unwrap().at, Path::new("sub"));
         assert!(e.unwrap_err().to_string().contains("sub inside it is a mount point"));
@@ -1525,9 +1529,10 @@ pub(crate) mod tests {
         std::fs::create_dir(root.path().join("data")).unwrap();
         std::fs::write(root.path().join("data/svc"), b"x").unwrap();
         let below = Path::new("data/svc");
-        assert!(imp::nested_mount_below_within(root.path(), below, &Mounted::new(&[])).unwrap_err().to_string().contains("is not a directory"));
-        let m = Mounted::new(&[(&root.path().join("data/svc"), false, 0)]);
-        assert_eq!(imp::nested_mount_below_within(root.path(), below, &m).unwrap().unwrap().at, below);
+        let _none = Boundary::set(Mounted::new(&[]));
+        assert!(nested_mount_below(root.path(), below).unwrap_err().to_string().contains("is not a directory"));
+        let _m = Boundary::set(Mounted::new(&[(&root.path().join("data/svc"), false, 0)]));
+        assert_eq!(nested_mount_below(root.path(), below).unwrap().unwrap().at, below);
     }
 
     /// The kernel's answers, except that the directory with the inode `at` is gone by the time
@@ -1554,10 +1559,10 @@ pub(crate) mod tests {
         use std::os::unix::fs::MetadataExt;
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        let gone = Vanishing(std::fs::metadata(parent.join("data/sub")).unwrap().ino());
+        let _gone = Boundary::set(Vanishing(std::fs::metadata(parent.join("data/sub")).unwrap().ino()));
         let found = held(hold(&entry));
-        assert_eq!(found.nested_mount_within(&gone).unwrap_err().kind(), std::io::ErrorKind::NotFound);
-        assert_eq!(found.remove_within(Some(".stack-checkout"), &gone).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(found.nested_mount().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(found.remove(".stack-checkout").unwrap_err().kind(), std::io::ErrorKind::NotFound);
         assert!(intact(&parent));
     }
 
@@ -1566,8 +1571,10 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
         let found = held(hold(&entry));
-        assert_eq!(found.mount_point_within(&Mounted::new(&[])).unwrap(), None);
-        let differs = found.mount_point_within(&Mounted::new(&[(&parent.join("data"), false, 0)])).unwrap().unwrap();
+        let _none = Boundary::set(Mounted::new(&[]));
+        assert_eq!(found.mount_point().unwrap(), None);
+        let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data"), false, 0)]));
+        let differs = found.mount_point().unwrap().unwrap();
         assert!(differs.starts_with("device "), "{differs}");
     }
 
@@ -1577,8 +1584,8 @@ pub(crate) mod tests {
     fn a_mount_put_inside_the_data_during_its_removal_stops_it_there() {
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 4)]);
-        let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
+        let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data/sub"), true, 4)]));
+        let e = held(hold(&entry)).remove(".stack-checkout").unwrap_err().to_string();
         assert!(e.contains("sub inside it is a mount point") && e.contains("removal stopped there"), "{e}");
         assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45", "what the mount holds is untouched");
         assert!(parent.join("data.stack-checkout").exists(), "the marker stays with what is left");
@@ -1589,12 +1596,13 @@ pub(crate) mod tests {
     fn a_tree_removed_by_its_path_is_never_removed_across_a_mount() {
         let root = tempfile::tempdir().unwrap();
         let (parent, _) = recorded(root.path());
-        let mounted = Mounted::new(&[(&parent.join("data/sub"), true, 0)]);
+        let mounted = Boundary::set(Mounted::new(&[(&parent.join("data/sub"), true, 0)]));
         let data = parent.join("data").canonicalize().unwrap();
         let identity = locate(&data).1.unwrap();
-        let e = imp::remove_tree_within(&data, identity, &mounted).unwrap_err().to_string();
+        let e = remove_tree(&data, identity).unwrap_err().to_string();
         assert!(e.contains("mount point"), "{e}");
         assert!(intact(&parent));
+        drop(mounted);
         assert_eq!(remove_tree(&data, identity).unwrap(), 5);
         assert!(!parent.join("data").exists() && parent.join("data.stack-checkout").exists());
     }
@@ -1607,18 +1615,18 @@ pub(crate) mod tests {
         for bind in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
-            let mounted = Mounted::new(&[(&parent.join("data/sub/more"), bind, 0)]);
+            let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data/sub/more"), bind, 0)]));
             let found = held(hold(&entry));
-            assert_eq!(found.size_within(&mounted), 3, "what the mount holds is not counted");
-            let e = found.remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
+            assert_eq!(found.size(), 3, "what the mount holds is not counted");
+            let e = found.remove(".stack-checkout").unwrap_err().to_string();
             assert!(e.contains("more inside it is a mount point") && e.contains("nothing was removed"), "{e}");
             assert!(e.contains(if bind { "of the same filesystem" } else { "device" }), "{e}");
             assert!(intact(&parent), "bind {bind}");
         }
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        let mounted = Mounted::new(&[(&parent.join("data/sub/more"), true, 1)]);
-        let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &mounted).unwrap_err().to_string();
+        let _mounted = Boundary::set(Mounted::new(&[(&parent.join("data/sub/more"), true, 1)]));
+        let e = held(hold(&entry)).remove(".stack-checkout").unwrap_err().to_string();
         assert!(e.contains("more inside it is a mount point") && e.contains("removal stopped there"), "{e}");
         assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45", "the mounted file is untouched");
         assert!(parent.join("data.stack-checkout").exists());
@@ -1634,15 +1642,15 @@ pub(crate) mod tests {
         for at in ["data", "data/sub"] {
             let root = tempfile::tempdir().unwrap();
             let (parent, entry) = recorded(root.path());
-            let failing = Unlistable { at: std::fs::metadata(parent.join(at)).unwrap().ino(), after: 0, asked: Default::default() };
-            let e = held(hold(&entry)).remove_within(Some(".stack-checkout"), &failing).unwrap_err().to_string();
+            let _failing = Boundary::set(Unlistable { at: std::fs::metadata(parent.join(at)).unwrap().ino(), after: 0, asked: Default::default() });
+            let e = held(hold(&entry)).remove(".stack-checkout").unwrap_err().to_string();
             assert!(e.contains("Input/output error") || e.contains("I/O error"), "{e}");
             assert!(intact(&parent), "{at}");
         }
         let root = tempfile::tempdir().unwrap();
         let (parent, entry) = recorded(root.path());
-        let failing = Unlistable { at: std::fs::metadata(parent.join("data/sub")).unwrap().ino(), after: 1, asked: Default::default() };
-        held(hold(&entry)).remove_within(Some(".stack-checkout"), &failing).unwrap_err();
+        let _failing = Boundary::set(Unlistable { at: std::fs::metadata(parent.join("data/sub")).unwrap().ino(), after: 1, asked: Default::default() });
+        held(hold(&entry)).remove(".stack-checkout").unwrap_err();
         assert_eq!(std::fs::read(parent.join("data/sub/more")).unwrap(), b"45");
         assert!(parent.join("data.stack-checkout").exists(), "the marker stays with what is left");
     }

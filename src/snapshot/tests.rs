@@ -1,4 +1,5 @@
 use super::*;
+use crate::datadirs::tests::Boundary;
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1091,22 +1092,6 @@ fn worktrees_of_one_repository_share_an_identity() {
     }
 }
 
-/// Which mount each directory is on, as `boundary` says, until dropped.
-struct Boundary;
-
-impl Boundary {
-    fn set(boundary: impl datadirs::imp_boundary::Boundary + 'static) -> Self {
-        BOUNDARY.with(|b| *b.borrow_mut() = Some(std::rc::Rc::new(boundary)));
-        Boundary
-    }
-}
-
-impl Drop for Boundary {
-    fn drop(&mut self) {
-        BOUNDARY.with(|b| *b.borrow_mut() = None);
-    }
-}
-
 /// The kernel's answers, except that which mount an entry that is no directory is on cannot
 /// be told.
 struct Unanswerable;
@@ -1120,9 +1105,10 @@ impl datadirs::imp_boundary::Boundary for Unanswerable {
     }
 }
 
-/// The kernel's answers, until which mount an entry is on cannot be told any more after the
-/// `after`-th question.
+/// The kernel's answers, until which mount the entry with the inode `at` is on cannot be told any
+/// more after the `after`-th question about it.
 struct AnsweredUntil {
+    at: u64,
     after: usize,
     asked: std::cell::Cell<usize>,
 }
@@ -1132,9 +1118,12 @@ impl datadirs::imp_boundary::Boundary for AnsweredUntil {
         datadirs::imp_boundary::Kernel.mount(dir, st)
     }
     fn entry_mount(&self, dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr, st: &libc::stat) -> std::io::Result<datadirs::imp_boundary::Mount> {
-        self.asked.set(self.asked.get() + 1);
-        if self.asked.get() > self.after {
-            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        #[allow(clippy::unnecessary_cast)]
+        if st.st_ino as u64 == self.at {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() > self.after {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
         }
         datadirs::imp_boundary::Kernel.entry_mount(dir, name, st)
     }
@@ -1421,7 +1410,7 @@ fn a_data_directory_that_appears_while_a_restore_copies_is_refused_before_the_jo
 #[test]
 fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error() {
     use crate::cow::Step;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("SKIPPED: root reads a file of mode 000, so the copy cannot be made to fail");
         return;
@@ -1437,7 +1426,7 @@ fn a_copy_that_fails_on_a_mount_is_refused_as_one_and_otherwise_keeps_its_error(
         let _b = match case {
             "mounted" => Boundary::set(datadirs::tests::Mounted::new(&[(&sub, false, 3)])),
             "none" => Boundary::set(datadirs::tests::Mounted::new(&[])),
-            _ => Boundary::set(AnsweredUntil { after: 6, asked: Default::default() }),
+            _ => Boundary::set(AnsweredUntil { at: fs::metadata(&sub).unwrap().ino(), after: 2, asked: Default::default() }),
         };
         let e = copy_one_mount(tree(&data), &dst).unwrap_err();
         assert!(!dst.exists(), "{case}: the partial copy is removed");

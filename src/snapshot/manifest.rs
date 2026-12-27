@@ -2,7 +2,6 @@
 //! from the index are comparison keys, never names to open on the filesystem.
 
 use super::{datadirs, mounted_in, Generation, Tally};
-use crate::datadirs::imp_boundary::{Boundary, Kernel};
 use crate::error::{io_error, shown_archive_display, shown_archive_text, Result, StackError};
 use crate::hash::{hex, sha256_hex};
 use indexmap::IndexMap;
@@ -75,14 +74,6 @@ pub(super) mod path {
     }
 }
 
-pub(super) fn with_boundary<T>(f: impl FnOnce(&dyn Boundary) -> T) -> T {
-    #[cfg(test)]
-    if let Some(boundary) = super::BOUNDARY.with(|b| b.borrow().clone()) {
-        return f(&*boundary);
-    }
-    f(&Kernel)
-}
-
 /// Walk the generation's data exactly once. The service root itself is ".".
 fn scan<'a>(dir: &Path, held: OwnedFd, services: impl Iterator<Item = &'a String>, code: &'static str) -> Result<Manifest> {
     let mut manifest = Manifest { services: services.map(|s| (s.clone(), Vec::new())).collect() };
@@ -110,7 +101,7 @@ fn scan<'a>(dir: &Path, held: OwnedFd, services: impl Iterator<Item = &'a String
         });
         Ok(())
     };
-    let nested = with_boundary(|boundary| datadirs::inspect_below(held, dir, Path::new("data"), boundary, Some(&mut record)))
+    let nested = datadirs::inspect_below(held, dir, Path::new("data"), Some(&mut record))
         .map_err(|e| StackError::new(code, format!("cannot check snapshot data: {}", shown_archive_display(&e))))?;
     if let Some(n) = nested {
         return Err(mounted_in(dir, &n));
@@ -157,7 +148,7 @@ pub(super) fn verify(generation: &Generation) -> Result<()> {
     let Some(digest) = &meta.manifest_digest else { return Ok(()) };
     let invalid = |why: String| StackError::new("snapshot_invalid", format!("snapshot '{}': {why}", meta.name));
     let mut bytes = Vec::new();
-    with_boundary(|boundary| datadirs::open_regular(&generation.held, c"manifest.json", boundary))
+    datadirs::open_regular(&generation.held, c"manifest.json")
         .and_then(|mut file| file.read_to_end(&mut bytes))
         .map_err(|e| invalid(format!("cannot read manifest.json: {}", shown_archive_display(&e))))?;
     if format!("sha256:{}", sha256_hex(&bytes)) != *digest {

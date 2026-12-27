@@ -274,7 +274,10 @@ fn reclaimed_data_holding_a_mount_is_kept_with_its_record() {
             crate::datadirs::imp_boundary::Kernel.entry_mount(fd, name, st)
         }
     }
-    let (outcome, left) = reclaim_data_with(&entry, None, |held| held.remove_within(Some(MARKER_SUFFIX), &Bind(mounted)));
+    let (outcome, left) = reclaim_data_with(&entry, None, |held| {
+        let _bind = crate::datadirs::tests::Boundary::set(Bind(mounted));
+        held.remove(MARKER_SUFFIX)
+    });
     assert!(outcome.contains("could not be removed") && outcome.contains("mounted inside it is a mount point"), "{outcome}");
     assert_eq!(left, Left::Kept, "its record is kept");
     assert_eq!(fs::read(dir.join("mounted/rows")).unwrap(), b"keep");
