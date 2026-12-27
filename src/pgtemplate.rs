@@ -1,6 +1,5 @@
 //! Initialised Postgres clusters kept as templates, so a new data directory is a copy-on-write
-//! clone of one instead of a fresh `initdb` (half a second of CPU and disk each, and six at once
-//! contend for both).
+//! clone of one instead of a fresh `initdb`.
 //!
 //! A template is what `initdb -U postgres --auth=trust` writes, exactly as the preset runs it,
 //! kept under `$STACK_STATE_DIR/templates/postgres/<key>/` (`data/`, the cluster with its
@@ -30,14 +29,12 @@
 //!   ([`UNCONSTRAINED`]). A build the edit refuses may be damaged: it is discarded, and the data
 //!   directory is initialised by `initdb`. One that probed a machine short of shared memory is
 //!   used for that one data directory and not kept.
-//! - **Never changed unseen.** Stack never starts a server on a template. Each file written
-//!   again instead of cloned is compared byte for byte with its source. After each clone the
-//!   template's digest is taken again and must be the one recorded at build: any write, chmod,
-//!   link, rename or new file since then changes some entry's change time, which no one can set
-//!   back, so the clone is of what was built. On a filesystem with whole-second times, a template
-//!   is used only once its newest entry is [`SETTLE`] old. A template that fails the check is
-//!   never used: the data directory is initialised by `initdb` and the template retired (see
-//!   [`retire`]).
+//! - **Never changed unseen.** Stack never starts a server on a template. Each file written again
+//!   instead of cloned is compared byte for byte with its source. After each clone the template's
+//!   digest is taken again and must be the one recorded at build. On a filesystem with whole-second
+//!   times, a template is used only once its newest entry is [`SETTLE`] old. A template that fails
+//!   the check is never used: the data directory is initialised by `initdb` and the template
+//!   retired (see [`retire`]).
 //! - **Each clone its own cluster.** Postgres stamps a cluster with a random system identifier
 //!   at `initdb` (in `pg_control` and the long header of each WAL segment), and replication,
 //!   `pg_rewind`, WAL archives and backup tools tell clusters apart by it. A clone is given a
@@ -88,8 +85,7 @@ pub const UNCONSTRAINED: &[(&str, &str)] = &[("max_connections", "100"), ("share
 const RECORD: &str = "template.json";
 const USED: &str = "used";
 
-/// The environment `initdb` runs with, every variable by name: the `LOCALE_ARCHIVE_*` family
-/// has no fixed list of names, so a lookup by name would not do.
+/// The environment `initdb` runs with, every variable by name.
 pub type Env = std::collections::BTreeMap<OsString, OsString>;
 /// Where NixOS's glibc looks for the locale archive when no `LOCALE_ARCHIVE_2_27` or
 /// `LOCALE_ARCHIVE` names one it can open, before `/usr/lib/locale/locale-archive`
@@ -102,9 +98,8 @@ pub fn process_env() -> Env {
     first_of(std::env::vars_os())
 }
 
-/// `vars` by name, the first of a name kept, as `getenv` finds it; but for a variable that
-/// points glibc at other locale data ([`locale_data_var`]), one set anywhere, so a later
-/// duplicate that a shell would export instead is seen (and makes no key).
+/// `vars` by name, the first of a name kept, as `getenv` finds it; but for a variable that points
+/// glibc at other locale data ([`locale_data_var`]), one set anywhere (and makes no key).
 fn first_of(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Env {
     let mut env = Env::new();
     for (name, value) in vars {
@@ -341,17 +336,14 @@ fn c_libraries(print: &mut Fingerprint, bases: &[&Path]) -> Result<usize, String
     Ok(found)
 }
 
-/// Locale data the service's environment points glibc at beyond the system's (see
-/// [`system`]), on Linux. No key when `LOCPATH` or any `LOCALE_ARCHIVE` or `LOCALE_ARCHIVE_*`
-/// (NixOS's glibc reads `LOCALE_ARCHIVE_2_27`, then `LOCALE_ARCHIVE`) is set and not empty:
-/// glibc then finds locale data by lookups (directories, `locale.alias`, secure-execution
-/// rules) not tracked here, so the data directory is initialised by `initdb`, about half a
-/// second, instead of cloned. One set and empty glibc ignores as unset (`open("")` fails and the
-/// next place is tried); it is recorded apart from unset all the same. No key either when a
-/// variable in [`ENV`] other than `TZ` holds a `/` (glibc looks for such a locale below its
-/// locale directory, deeper than is keyed). Otherwise `nix_archive`, where NixOS's glibc looks
-/// for the archive before the system's ([`NIX_ARCHIVE`]), as `system` records
-/// `/usr/lib/locale/locale-archive`.
+/// Locale data the service's environment points glibc at beyond the system's (see [`system`]), on
+/// Linux. No key when `LOCPATH` or any `LOCALE_ARCHIVE` or `LOCALE_ARCHIVE_*` (NixOS's glibc reads
+/// `LOCALE_ARCHIVE_2_27`, then `LOCALE_ARCHIVE`) is set and not empty. One set and empty glibc
+/// ignores as unset (`open("")` fails and the next place is tried); it is recorded apart from unset
+/// all the same. No key either when a variable in [`ENV`] other than `TZ` holds a `/` (glibc looks
+/// for such a locale below its locale directory, deeper than is keyed). Otherwise `nix_archive`,
+/// where NixOS's glibc looks for the archive before the system's ([`NIX_ARCHIVE`]), as `system`
+/// records `/usr/lib/locale/locale-archive`.
 #[cfg(any(target_os = "linux", test))]
 fn locale_env(env: &Env, nix_archive: &Path) -> Result<String, String> {
     for name in ENV.iter().filter(|n| **n != "TZ") {
@@ -415,9 +407,8 @@ fn localtime() -> String {
 }
 
 impl Recipe {
-    /// The recipe for running `initdb` (found on PATH) with `env`, or why there is none. Its
-    /// text names the marker file its clusters record their version in, so no template built for
-    /// the file Stack 0.1.x also wrote is ever used.
+    /// The recipe for running `initdb` (found on PATH) with `env`, or why there is none. Its text
+    /// names the marker file its clusters record their version in.
     pub fn new(initdb: &Path, env: &Env) -> Result<Self, String> {
         let real = initdb.canonicalize().map_err(|e| format!("cannot resolve {}: {e}", initdb.display()))?;
         let bin = real.parent().ok_or("initdb has no directory")?;
@@ -494,8 +485,7 @@ pub struct Record {
     /// Everything was flushed to stable storage before the template was published (on macOS one
     /// `F_FULLFSYNC`; on Linux `fsync` is that already).
     pub full_flush: bool,
-    /// Without `full_flush`, the boot it was built in: a power loss since may have lost what
-    /// its digest cannot see, so after a reboot it is built again.
+    /// Without `full_flush`, the boot it was built in; after a reboot it is built again.
     pub boot: Option<String>,
 }
 
@@ -584,9 +574,8 @@ fn remove_tree(path: &Path) {
     let _ = fs::remove_dir_all(path);
 }
 
-/// Move `dir` out of the way in one step (so no one clones a half-removed template), then
-/// remove it. Once this returns `Ok` nothing is at `dir`; what was moved aside and could not be
-/// removed is left for the next builder or `stack gc`.
+/// Move `dir` out of the way in one step, then remove it. Once this returns `Ok` nothing is at
+/// `dir`; what was moved aside and could not be removed is left for the next builder or `stack gc`.
 fn discard(root: &Path, key: &str, dir: &Path) -> std::io::Result<()> {
     let aside = unique(root, &format!(".stale-{key}-"));
     fs::rename(dir, &aside)?;
@@ -601,9 +590,8 @@ fn identity(dir: &Path) -> Option<(u64, u64)> {
 }
 
 /// The record of the template at `dir` for `recipe` (see [`read_record`]), read while that
-/// directory stayed the same one (its identity before and after the read agree), so it is not
-/// the record of a template a rebuild replaced meanwhile. `None` when there is no such template
-/// or it was replaced while being read.
+/// directory stayed the same one (its identity before and after the read agree). `None` when there
+/// is no such template or it was replaced while being read.
 fn generation(dir: &Path, recipe: &Recipe) -> Option<Record> {
     unmoved(
         || identity(dir),
@@ -618,9 +606,8 @@ fn generation(dir: &Path, recipe: &Recipe) -> Option<Record> {
     )
 }
 
-/// What `read` gives, if `look` gave the same thing before it and after it: `look` runs first,
-/// then `read`, then `look` again, in that order and no other, so that whatever `read` saw
-/// belongs to what both looks saw.
+/// What `read` gives, if `look` gave the same thing before it and after it: `look` runs first, then
+/// `read`, then `look` again, in that order and no other.
 fn unmoved<I: PartialEq, R>(look: impl Fn() -> Option<I>, read: impl FnOnce() -> Option<R>) -> Option<R> {
     let before = look()?;
     let read = read()?;
@@ -766,8 +753,7 @@ fn unpublishable(data: &Path) -> Option<String> {
 }
 
 /// Flush everything written so far to stable storage, once, if the platform can: on macOS
-/// `F_FULLFSYNC` (which empties the drive's cache, so what `initdb` and Stack `fsync`ed is
-/// durable); on Linux `fsync` already is. False when it cannot.
+/// `F_FULLFSYNC`; on Linux `fsync` already is. False when it cannot.
 fn full_flush(file: &fs::File) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -874,9 +860,8 @@ pub fn initialise(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str, tar
     initialise_waiting(root, recipe, initdb, marker, target, env, (BUILD_WAIT, RETIRE_WAIT))
 }
 
-/// With whole-second timestamps, wait until another start's newest entry is
-/// at least [`SETTLE`] old. The builder holds the lock throughout and its build
-/// directory was named by no one else, so it can clone its own work immediately.
+/// With whole-second timestamps, wait until another start's newest entry is at least [`SETTLE`]
+/// old. The builder can clone its own work immediately.
 fn unsettled(newest: SystemTime, now: SystemTime, built_here: bool) -> bool {
     !built_here && now.duration_since(newest).map_or(true, |age| age < SETTLE)
 }
@@ -944,12 +929,12 @@ fn initialise_waiting(root: &Path, recipe: &Recipe, initdb: &Path, marker: &str,
     ))
 }
 
-/// Make `target` (which must not exist; its parent must) a new cluster with the preset's
-/// `marker`, as the service's `env` finds Postgres: from a template under `templates` when one
-/// can be used (see [`initialise`]), else by `initdb` at `target`, which also runs once more
-/// when the template's own `initdb` failed (both errors are reported if it fails too). Returns
-/// what to say in the service's log. A release without a verified [`Layout`] (by the major in
-/// `marker`, `postgres:<major>`) makes no template: its build could never be published.
+/// Make `target` (which must not exist; its parent must) a new cluster with the preset's `marker`,
+/// as the service's `env` finds Postgres: from a template under `templates` when one can be used
+/// (see [`initialise`]), else by `initdb` at `target`, which also runs once more when the
+/// template's own `initdb` failed (both errors are reported if it fails too). Returns what to say
+/// in the service's log. A release without a verified [`Layout`] (by the major in `marker`,
+/// `postgres:<major>`) makes no template.
 pub fn make(templates: Option<&Path>, marker: &str, target: &Path, env: &Env) -> Result<Vec<String>, String> {
     let initdb = var(env, "PATH").and_then(|path| find(&path, "initdb"));
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
@@ -1011,19 +996,17 @@ pub(crate) fn cached(root: &Path, marker: &str, env: &Env) -> Option<Warmed> {
     (recipe.settled() && generation(&dir, &recipe).is_some()).then_some(Warmed::Cached { dir })
 }
 
-/// Build the template a data directory with `marker` would be made from (see [`make`]), as
-/// `env` finds Postgres, without making a data directory: `stack install`, so the first start
-/// clones instead of building. It runs in the service's own `stack __preset` process (see
-/// [`crate::supervisor::main_preset`]), so `initdb` runs with exactly the environment and
-/// working directory a start's would. Keyed, built and published exactly as a start's build is;
-/// a template already there is only looked up (a start checks it at each clone). An install
-/// without a matching fresh seal waits once for [`SETTLE`] and is skipped if still changing.
-/// The template's lock is not waited for: whoever holds it
-/// is building it. Bounded by this thread's deadline and cancellation: the version probe and
-/// `initdb` are killed with their process groups when either ends them, and nothing is
-/// published after (see [`stopped`]). A build `initdb` chose constrained settings for is discarded, as a start
-/// would keep it for its one data directory only. A warm killed before its build is renamed into
-/// place publishes nothing; the next builder or `stack gc` removes what it left.
+/// Build the template a data directory with `marker` would be made from (see [`make`]), as `env`
+/// finds Postgres, without making a data directory: `stack install`. It runs in the service's own
+/// `stack __preset` process (see [`crate::supervisor::main_preset`]), so `initdb` runs with exactly
+/// the environment and working directory a start's would. Keyed, built and published exactly as a
+/// start's build is; a template already there is only looked up (a start checks it at each clone).
+/// An install without a matching fresh seal waits once for [`SETTLE`] and is skipped if still
+/// changing. The template's lock is not waited for: whoever holds it is building it. Bounded by
+/// this thread's deadline and cancellation: the version probe and `initdb` are killed with their
+/// process groups when either ends them, and nothing is published after (see [`stopped`]). A build
+/// `initdb` chose constrained settings for is discarded. A warm killed before its build is renamed
+/// into place publishes nothing; the next builder or `stack gc` removes what it left.
 pub fn warm(root: &Path, marker: &str, env: &Env) -> Result<Warmed, String> {
     let skipped = |reason: String| Ok(Warmed::Skipped { reason });
     let major = marker.rsplit_once(':').map_or(marker, |(_, m)| m);
@@ -1071,11 +1054,9 @@ pub(crate) fn stopped() -> Option<String> {
 }
 
 /// Copy the directory `src` to `dst` (which must not exist), modes and times kept where the
-/// platform clones. On macOS one `clonefile` or nothing (an error: a plain copy saves little
-/// over `initdb`, and would need every file flushed). Elsewhere directory by directory, each
-/// file reflinked (`FICLONE` on Linux, which Btrfs and XFS support) or copied and compared
-/// byte for byte, then the filesystem flushed (`syncfs`). Only directories and regular
-/// files are copied.
+/// platform clones. On macOS one `clonefile`, or an error. Elsewhere directory by directory, each
+/// file reflinked (`FICLONE` on Linux, which Btrfs and XFS support) or copied and compared byte for
+/// byte, then the filesystem flushed (`syncfs`). Only directories and regular files are copied.
 pub fn clone_tree(src: &Path, dst: &Path) -> std::io::Result<&'static str> {
     #[cfg(target_os = "macos")]
     {

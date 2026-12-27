@@ -27,7 +27,7 @@ pub struct Check {
     pub security: Option<Security>,
 }
 
-/// Return all checks, also on failure so callers can report every issue at once.
+/// Return all checks, also on failure.
 pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
     let Ctx { root, state, .. } = ctx;
     let mut checks = vec![
@@ -239,9 +239,9 @@ pub struct Storage {
     /// How it clones (`clonefile` or `reflink`), when it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone: Option<&'static str>,
-    /// The directory probed: this project's snapshot store, or the nearest directory inside
-    /// the state directory it will be made in. Text for display: a path that is not UTF-8 is
-    /// shown with replacement characters (serializing the path itself would fail).
+    /// The directory probed: this project's snapshot store, or the nearest directory inside the
+    /// state directory it will be made in. Text for display: a path that is not UTF-8 is shown with
+    /// replacement characters.
     pub probed: String,
     /// This checkout's data directories on another volume than the snapshot store.
     pub cross_volume: Vec<CrossVolume>,

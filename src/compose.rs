@@ -120,8 +120,8 @@ impl LoadedBundle {
 
 /// `paths.bin` entry `bin` as a directory of the bundle at `dir`, whose content the bundle's hash
 /// covers: a relative path of plain names, none of them `..` or a directory the hash excludes
-/// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as
-/// it is, so neither spelling nor a link can put a directory outside the bundle on PATH.
+/// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as it
+/// is.
 fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
     let escapes_showing = |why: &str, shown: usize| {
         let bin = shown_archive_text_within(bin, MAX_SHOWN_ARCHIVE_TEXT - shown);
@@ -292,9 +292,8 @@ fn tool_specs(tools: &IndexMap<String, toml::Value>, origin: &str) -> Result<Ind
     tools.iter().map(|(name, value)| Ok((name.clone(), ToolSpec::parse(name, value, origin)?))).collect()
 }
 
-/// The 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) took effect only with Mr
-/// Boxington among the tools; a stack that sets it without is refused for that reason, as it was
-/// before `check_native` refused the option itself.
+/// A stack that sets the 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) without Mr
+/// Boxington among the tools is refused for that reason.
 fn validate_tool_options(out: &Composed) -> Result<()> {
     let has_mbx = out.tools.keys().any(|name| tool::is_cache_wrapper(name));
     if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.wraps_cargo()) {

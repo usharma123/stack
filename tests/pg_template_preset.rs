@@ -42,8 +42,7 @@ use postmaster::psql;
 #[path = "support/releases.rs"]
 mod releases;
 
-/// Pin the supported majors independently. Deriving them from the code being
-/// tested would let a mislabeled layout silently remove its own coverage.
+/// Pin the supported majors independently.
 fn pg_bins(root: &Path) -> Vec<(String, PathBuf)> {
     let mut by_major = std::collections::BTreeMap::new();
     for (parts, version, dir) in releases::releases(root, "postgres", &["initdb", "postgres"]) {
@@ -88,8 +87,7 @@ struct Release {
     psql_error: Option<String>,
 }
 
-/// Check the whole selection before starting the first cluster. A mispackaged
-/// server or initdb cannot exercise the release named by its directory.
+/// Check the whole selection before starting the first cluster.
 fn checked_releases(root: Option<&Path>, required: bool) -> Result<Vec<Release>, String> {
     let bins = root.map(pg_bins).unwrap_or_default();
     if required && bins.is_empty() {
@@ -401,15 +399,14 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
 }
 
-/// The budget in tests that stop a warm from outside must outlast the entire test,
-/// including the wait for initdb. Otherwise its own timeout could pass the test.
+/// The budget in tests that stop a warm from outside, longer than the entire test, including the
+/// wait for initdb.
 const WARM_BUDGET: Duration = Duration::from_secs(300);
 const START_LIMIT: Duration = Duration::from_secs(90);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 
-/// Private, unlinked pipe with both ends opened close-on-exec. Even a concurrent
-/// spawn in another test cannot inherit an end across exec. Open the reader
-/// nonblocking first so opening the two ends never waits for another process.
+/// Private, unlinked pipe with both ends opened close-on-exec. The reader is opened nonblocking
+/// first.
 fn pipe(path: &Path) -> (File, File) {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -452,8 +449,7 @@ impl Gate {
         Self { events, _release: release }
     }
 
-    /// One event, or EOF. While the spawn hook is running the command still
-    /// holds its own writer, so check for an early exit independently.
+    /// One event, or EOF. An early exit of `leader` is checked for independently.
     fn next(events: &File, until: Instant, leader: Option<u32>) -> io::Result<Option<u8>> {
         child::poll(until, || {
             let mut byte = [0];
@@ -494,8 +490,7 @@ impl Gate {
     }
 }
 
-/// Use raw descriptors in the stand-ins. A shell reading a script can replace
-/// an inherited descriptor with the script, even fd 63 with a low open-file limit.
+/// Use raw descriptors in the stand-ins.
 const STAND_IN: &str = r#"#!/usr/bin/perl
 use POSIX ();
 my $probe = $0 =~ /postgres$/;
@@ -556,8 +551,7 @@ impl Warm {
         command
     }
 
-    /// Run without install's external sweep. Observe EOF before cleaning up the
-    /// group, so even a survivor in the leader's group still fails the test.
+    /// Run without install's external sweep. Observe EOF before cleaning up the group.
     fn run(&self, budget: Duration, parent: u32, stall: Option<&str>) -> (std::process::Output, Vec<u8>) {
         let mut command = self.command();
         command.arg(format!("warm={},{parent}", budget.as_millis()));
@@ -704,8 +698,8 @@ fn the_gate_tracks_only_the_fixture_across_a_session_and_directory_change() {
     assert!(unrelated.wait_until(Instant::now() + STOP_LIMIT).unwrap().success());
 }
 
-/// A version probe can leave a child holding its pipes, even after a successful
-/// exit. Exercise both normal retirement and timeout with that child known live.
+/// A version probe that leaves a child holding its pipes, through both normal retirement and
+/// timeout, with that child known live.
 #[test]
 fn a_probe_group_is_cleaned_up_before_its_leader_is_reaped() {
     let dir = tempfile::tempdir().unwrap();

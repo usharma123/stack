@@ -83,8 +83,7 @@ pub(super) fn with_boundary<T>(f: impl FnOnce(&dyn Boundary) -> T) -> T {
     f(&Kernel)
 }
 
-/// Walk the generation's data exactly once. The service root itself is "." so
-/// a chmod of the directory Postgres will open is covered too.
+/// Walk the generation's data exactly once. The service root itself is ".".
 fn scan<'a>(dir: &Path, held: OwnedFd, services: impl Iterator<Item = &'a String>, code: &'static str) -> Result<Manifest> {
     let mut manifest = Manifest { services: services.map(|s| (s.clone(), Vec::new())).collect() };
     let mut record = |at: &Path, st: &libc::stat| {

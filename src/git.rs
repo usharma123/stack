@@ -1,4 +1,4 @@
-//! Thin wrapper over the `git` CLI, so every transport git supports works (https, ssh, file).
+//! Thin wrapper over the `git` CLI.
 
 use crate::error::{io_error, Result, StackError};
 use crate::hash::sha256_hex;
@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Run Git against the selected checkout or mirror. Hooks export repository paths that
-/// override even `git -C`. Keep transport settings, including inline credential helpers.
+/// Run Git against the selected checkout or mirror. Keep transport settings, including inline
+/// credential helpers.
 pub fn command() -> Command {
     let mut cmd = Command::new("git");
     for name in [
@@ -86,12 +86,11 @@ fn lock(dest: &Path) -> Result<FileLock> {
     })
 }
 
-/// A directory to build `dest` in, removed with everything in it when dropped. Hold `dest`'s
-/// lock for as long as this lives: the staging area is the lock holder's alone, so whatever
-/// it holds beforehand was left by a holder that was killed, and is removed first.
+/// A directory to build `dest` in, removed with everything in it when dropped. Hold `dest`'s lock
+/// for as long as this lives. Whatever the staging area held beforehand is removed first.
 struct Staging {
     root: PathBuf,
-    /// Unique, so a process left running by a killed holder cannot write into it.
+    /// Unique.
     dir: PathBuf,
 }
 
@@ -271,9 +270,7 @@ mod tests {
     const CLEAN_RUN: &str = "STACK_GIT_TEST_CLEAN_RUN";
 
     /// Run test `name` of this module again in a child process that sees no git configuration
-    /// outside the repository and no proxy settings, so neither can change where git connects.
-    /// Everything it writes stays in `scratch`. Bounded, so a git never cut short fails the test
-    /// rather than hanging it.
+    /// outside the repository and no proxy settings. Everything it writes stays in `scratch`.
     fn rerun_cleanly(name: &str, scratch: &Path) {
         let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
         let mut command = Command::new(std::env::current_exe().unwrap());

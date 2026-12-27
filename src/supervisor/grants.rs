@@ -82,8 +82,7 @@ impl Delivery {
     }
 }
 
-/// Check both ends. A leaked socket name is insufficient even on a filesystem where
-/// directory ACLs allow another user to enter a private temporary directory.
+/// Check both ends.
 fn check_peer(peer: &UnixStream) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let uid = {

@@ -125,10 +125,8 @@ fn a_timeout_too_long_to_track_is_refused_before_any_work() {
     assert_eq!(project.written(), Vec::<PathBuf>::new());
 }
 
-/// Never answer the lookup. Arm a kernel timer *in the child, at the lookup*.
-/// Starting the binary and scheduling the test to collect it are outside that
-/// window. An ignored startup timeout cannot pass by eventually timing out at
-/// the registry's separate 30 s limit, even if the test wakes up much later.
+/// Never answer the lookup. Arm a kernel timer *in the child, at the lookup*. Starting the binary
+/// and scheduling the test to collect it are outside that window.
 const STALLING_RESOLVER: &str = r#"
 #define _GNU_SOURCE
 #include <fcntl.h>

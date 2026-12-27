@@ -47,8 +47,7 @@ run = 'printf %s "$API_KEY"'
 secrets = ["API_KEY"]
 "#;
 
-/// The variables every subprocess gets: nothing of the caller's environment but `PATH`, so no
-/// real value can reach a command, an output or a failure message.
+/// The variables every subprocess gets: nothing of the caller's environment but `PATH`.
 fn clean<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command.env_clear().env("PATH", std::env::var("PATH").unwrap()).env("HOME", home).env("LANG", "C")
 }

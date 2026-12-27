@@ -247,9 +247,8 @@ pub fn compile_in(opts: &Options, data: &Path) -> Result<Report> {
     crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: crate::runtime::platform::Host::current(), data: data.to_path_buf() })
 }
 
-/// `STACK_SESSION` is stack's: `run` and `exec` set it to the session's id and remove it when
-/// there is none, so a declared value would be overridden or left dangling.
-/// `STACK_COMMAND_MARK` likewise: every command Stack starts gets the checkout's mark, and
+/// `STACK_SESSION` is stack's: `run` and `exec` set it to the session's id and remove it when there
+/// is none. `STACK_COMMAND_MARK` likewise: every command Stack starts gets the checkout's mark, and
 /// services must never carry one (see `checkout::COMMAND_VAR`).
 pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
     if let Some(e) = stack.env.get(crate::checkout::COMMAND_VAR) {
@@ -269,8 +268,8 @@ pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
     }
 }
 
-/// Services with identity probes. Their token variables must not collide with each other or
-/// with variables the stack defines, or a service could be handed another's token.
+/// Services with identity probes. Their token variables must not collide with each other or with
+/// variables the stack defines.
 pub(crate) fn probed_services(stack: &Composed) -> Result<Vec<String>> {
     let mut seen: IndexMap<String, &String> = IndexMap::new();
     for (name, _) in stack.services.iter().filter(|(_, e)| e.value.identity.is_some()) {
@@ -321,8 +320,7 @@ pub(crate) fn secondary_keys(stack: &Composed) -> Result<IndexSet<String>> {
 const SINGLE_INSTANCE_PRESETS: [(Preset, &str); 2] = [(Preset::Postgres, "DATABASE_URL and PG*"), (Preset::Redis, "REDIS_URL")];
 
 /// At most one service per [`SINGLE_INSTANCE_PRESETS`] preset in the composed stack, whichever
-/// layers define them: refused at compile, before any port is reserved or service started,
-/// instead of `up` failing for one of them.
+/// layers define them: refused at compile, before any port is reserved or service started.
 pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
     for (preset, vars) in SINGLE_INSTANCE_PRESETS {
         let preset = preset.name();

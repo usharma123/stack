@@ -166,8 +166,7 @@ pub(super) fn go_plan(release: &Release, p: Platform) -> Result<Planned, Error> 
 }
 
 const RUST_DIST: &str = "https://static.rust-lang.org/dist";
-/// What a merged Rust toolchain keeps of each component (after strip 2): all
-/// but `manifest.in`, which every component has and which would collide.
+/// What a merged Rust toolchain keeps of each component (after strip 2): all but `manifest.in`.
 const RUST_INCLUDE: [&str; 5] = ["bin", "etc", "lib", "libexec", "share"];
 const RUST_COMPONENTS: [&str; 5] = ["rustc", "cargo", "rust-std", "rustfmt-preview", "clippy-preview"];
 

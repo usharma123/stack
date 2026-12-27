@@ -1,8 +1,6 @@
 #![cfg(unix)]
 //! A saved task plan, through the public API: planned, then a normal compile publishes a new
-//! definition, then the plan runs. Its own test binary, because Stack finds what it runs on this
-//! process's PATH and environment, which no other test binary may share: the failing sentinels
-//! and the loopback origin the store downloads from.
+//! definition, then the plan runs. Its own test binary.
 
 use serde_json::{json, Value};
 use stack::project::Ctx;

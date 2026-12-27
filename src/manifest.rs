@@ -70,7 +70,7 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
     /// Services this one needs running first. They are started (and ready) before it; restarting
-    /// one, or `up` starting it again, restarts this one after it, so it reconnects.
+    /// one, or `up` starting it again, restarts this one after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
     /// Names granted to this service process only. Never store values in a manifest.
@@ -81,9 +81,8 @@ pub struct Service {
     /// failure stops the start with `setup_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
-    /// Tasks `up` runs, in order, once per data directory (see `init_tasks`). Composed as its
-    /// own key, apart from the rest of the definition, so it is never serialized with it: the
-    /// running services do not depend on it. A table that sets only `init` adds it to a
+    /// Tasks `up` runs, in order, once per data directory (see `init_tasks`). Composed as its own
+    /// key, apart from the rest of the definition. A table that sets only `init` adds it to a
     /// service another layer defines.
     #[serde(default, skip_serializing)]
     pub init: Option<Vec<String>>,
@@ -362,10 +361,10 @@ pub fn read_project(root: &Path) -> Result<ProjectManifest> {
     Ok(project)
 }
 
-/// The manifest of the bundle at `dir`, parsed from `bytes`: the very bytes of its
-/// [`BUNDLE_FILE`] the bundle's content hash covered (see [`crate::hash::hash_keeping`]), `None`
-/// when the tree hashed had none. So the manifest a compile uses is the one stack.lock pins,
-/// even if the file changes while it runs.
+/// The manifest of the bundle at `dir`, parsed from `bytes`: the very bytes of its [`BUNDLE_FILE`]
+/// the bundle's content hash covered (see [`crate::hash::hash_keeping`]), `None` when the tree
+/// hashed had none. The manifest a compile uses is the one stack.lock pins, even if the file
+/// changes while it runs.
 pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<BundleManifest> {
     let path = dir.join(BUNDLE_FILE);
     let bytes = bytes.ok_or_else(|| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: it is not in the bundle")))?;
@@ -470,8 +469,7 @@ struct Location {
 const EXCERPT_WIDTH: usize = 100;
 
 /// `c` as a bundle's excerpt shows it: as it is if printable (tabs too, so the caret lines up),
-/// else escaped as `\u{..}`, so a bundle's text cannot drive the terminal. Quotes and
-/// backslashes stay as written, as the bundle has them.
+/// else escaped as `\u{..}`. Quotes and backslashes stay as written, as the bundle has them.
 fn shown_toml_char(c: char) -> String {
     let escaped: String = c.escape_debug().collect();
     if c == '\t' || matches!(c, '\\' | '\'' | '"') || !escaped.starts_with('\\') {
@@ -507,9 +505,8 @@ fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> s
 /// A bundle's parser message, escaped and bounded like other bundle text. A message too long to
 /// show whole that has serde's shape (`invalid type: string "...", expected a sequence`, or
 /// `unknown field `...`, expected one of ...`) keeps its explanation: the `expected ...` tail,
-/// which serde words from the schema and puts last, is kept (itself bounded to half the limit)
-/// and the echoed bundle text before it is cut to the rest. It splits at the last `, expected `,
-/// so an echoed value that contains one stays in the echoed part.
+/// which serde words from the schema and puts last, is kept (itself bounded to half the limit) and
+/// the echoed bundle text before it is cut to the rest. It splits at the last `, expected `.
 fn shown_parser_message(raw: &str) -> String {
     use crate::error::{shown_archive_text, shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
     const SERDE_FORMS: [&str; 5] = ["invalid type: ", "invalid value: ", "invalid length ", "unknown field `", "unknown variant `"];

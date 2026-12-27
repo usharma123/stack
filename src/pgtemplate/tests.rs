@@ -314,9 +314,8 @@ fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
     }
 }
 
-/// A killed postmaster cannot remove its SysV segment. Read its ID from
-/// line 7 of the same pid file used for readiness. Wait for the old backends
-/// to detach before starting another postmaster on these files.
+/// Kill the postmaster and remove the SysV segment line 7 of its pid file names. Wait for the old
+/// backends to detach before starting another postmaster on these files.
 fn crash(mut server: Server, data: &Path) {
     use std::os::unix::process::ExitStatusExt;
     let record = fs::read_to_string(data.join("postmaster.pid")).unwrap();
@@ -1044,8 +1043,8 @@ impl Published {
     }
 }
 
-/// A concurrent test's fork can keep the build or retirement lock open until exec.
-/// Run the whole sequence alone so the first attempt after each release is meaningful.
+/// A concurrent test's fork can keep the build or retirement lock open until exec. Run the whole
+/// sequence alone.
 fn rerun_retirement_alone() -> bool {
     const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
     if std::env::var_os(ISOLATED).is_some() {

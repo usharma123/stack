@@ -32,8 +32,7 @@ pub fn exited(id: u32) -> io::Result<bool> {
     }
 }
 
-/// A child leading its own session. Keep the leader waitable until after the last
-/// group signal, so the group number cannot be reused and outsiders cannot join.
+/// A child leading its own session. Keep the leader waitable until after the last group signal.
 pub struct Group {
     child: Child,
     stopped: bool,
@@ -120,8 +119,7 @@ impl Drop for Group {
     }
 }
 
-/// Files for all streams, so neither a blocked writer nor another process holding
-/// an inherited pipe can extend the watchdog. On timeout include both streams.
+/// Files for all streams. On timeout include both streams.
 pub fn output(command: &mut Command, input: Option<&str>, limit: Duration) -> io::Result<Output> {
     let stdin = if let Some(text) = input {
         let mut file = tempfile::tempfile()?;

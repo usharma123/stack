@@ -2,14 +2,13 @@
 //! `redis-cli`.
 //!
 //! Each asks exactly what the client program is asked (`psql <url> -Atc <query>`, `redis-cli -u
-//! <url> --no-auth-warning config get dir`) and returns the text that program prints on
-//! success, so the caller compares it exactly as before. Only a connection this module can
-//! make exactly as the client would is made here: an IP address and port written in the URL
-//! (no host name, socket directory, password, query parameters or several hosts), no client
-//! variable that could change where the client connects or how (`PG*` other than the four the
-//! URL overrides and `PGCONNECT_TIMEOUT`; any `REDISCLI_*`), and no authentication. Anything
-//! else, and a server that asks for a password or another authentication method, is
-//! [`Asked::Fallback`]: the caller runs the client program as before. Never "verified".
+//! <url> --no-auth-warning config get dir`) and returns the text that program prints on success.
+//! Only a connection this module can make exactly as the client would is made here: an IP address
+//! and port written in the URL (no host name, socket directory, password, query parameters or
+//! several hosts), no client variable that could change where the client connects or how (`PG*`
+//! other than the four the URL overrides and `PGCONNECT_TIMEOUT`; any `REDISCLI_*`), and no
+//! authentication. Anything else, and a server that asks for a password or another authentication
+//! method, is [`Asked::Fallback`]: the caller runs the client program as before. Never "verified".
 //!
 //! A Postgres that refuses the connection at startup is left to psql too (it may have wanted
 //! the SSL or GSS encryption psql tries first), unless it is starting up or shutting down,

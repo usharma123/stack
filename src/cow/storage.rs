@@ -1,5 +1,4 @@
-//! Storage checks never create a directory entry. A name can be replaced between
-//! checking its identity and removing it, even inside a private scratch directory.
+//! Storage checks never create a directory entry.
 
 use super::Support;
 use std::ffi::{CStr, CString};

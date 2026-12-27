@@ -5,9 +5,9 @@
 //! Templates may use `{version}`, `{os}` (`darwin`, `linux`), `{arch}` (`amd64`, `arm64`) and
 //! `{triple}` (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `...-musl`). The format comes
 //! from the file name: `.tar.gz` or `.tgz`, `.zip`, and anything else is a raw executable written
-//! as the first `bin` entry (or the tool's name). Nothing upstream publishes a checksum Stack
-//! knows how to find, so every artifact is downloaded and hashed (`checksum = "computed"`), and a
-//! download that does not exist means the platform is not supported.
+//! as the first `bin` entry (or the tool's name). Every artifact is downloaded and hashed
+//! (`checksum = "computed"`), and a download that does not exist means the platform is not
+//! supported.
 //!
 //! A `github` release's tag is found once, from the repository's tags: `v<version>` if it
 //! exists, else `<version>`. Every platform's asset is under that one tag, and the pin records

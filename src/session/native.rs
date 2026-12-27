@@ -38,9 +38,8 @@ pub(crate) fn store(ctx: &Ctx) -> Store {
 }
 
 /// Debug builds only: `STACK_TEST_ARTIFACT_ORIGIN` (an `http://` loopback origin) serves every
-/// artifact in place of the origin its lock names, over plain HTTP, so integration tests
-/// download from a local fixture. Only downloads go there: store keys keep the lock's URLs.
-/// Release builds never read it.
+/// artifact in place of the origin its lock names, over plain HTTP. Only downloads go there: store
+/// keys keep the lock's URLs. Release builds never read it.
 #[cfg(debug_assertions)]
 fn test_origin() -> Option<url::Url> {
     let url = url::Url::parse(&std::env::var("STACK_TEST_ARTIFACT_ORIGIN").ok()?).ok()?;
@@ -220,10 +219,9 @@ impl<'a> Releases<'a> {
     }
 }
 
-/// The caller's `PATH`, keeping only entries that are UTF-8 text: one that is not cannot be
-/// written into the command's environment, and is left out rather than failing the command.
-/// An empty entry (the current directory) is left out too, and `None` when nothing is left:
-/// the command's `PATH` then has no caller component at all.
+/// The caller's `PATH`, keeping only entries that are UTF-8 text; one that is not is left out. An
+/// empty entry (the current directory) is left out too, and `None` when nothing is left: the
+/// command's `PATH` then has no caller component at all.
 fn caller_path() -> Option<OsString> {
     let path = std::env::var_os("PATH")?;
     let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.to_str().is_some_and(|s| !s.is_empty())).collect();

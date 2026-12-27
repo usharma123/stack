@@ -1,7 +1,5 @@
 //! The helper needs its two descriptors between fork and exec. No successful exec,
 //! including an unrelated Command::spawn racing setup, should inherit either end.
-//! In particular, pipe followed by F_SETFD leaves a window no registry lock can
-//! close for callers outside the registry.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

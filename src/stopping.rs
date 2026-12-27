@@ -11,9 +11,9 @@
 //!   signalled and every process is reported as not stopped.
 //! - On macOS, which has no such handle, a process is signalled by pid right after its pid and
 //!   start time were observed again, and a group by its number right after its leader was. The
-//!   check and the signal are separate system calls: a process that exits in between and whose
-//!   pid is handed to another process at once would receive the signal. That gap is documented
-//!   in docs/user/guarantees.md; closing it needs a process that stays the parent.
+//!   check and the signal are separate system calls: a process that exits in between and whose pid
+//!   is handed to another process at once would receive the signal. That gap is documented in
+//!   docs/user/guarantees.md.
 
 use crate::procinfo::Process;
 use serde_json::{json, Value};
@@ -225,15 +225,13 @@ fn signal_process(p: &Process, sig: i32) -> Sent {
     if unsafe { libc::kill(p.pid as libc::pid_t, sig) } == 0 { Sent::Delivered } else { Sent::Gone }
 }
 
-/// Kill `p` while it is in `session`, a session only the caller's own command and what it
-/// started can be in (see [`crate::process`]'s deadline runs). On Linux through a pidfd opened
-/// before the session is read again: the descriptor names `p`, or what took its pid, and
-/// whichever holds the pid when it is read is in the session, so the signal reaches a process
-/// of the session or none; without pidfd support nothing is sent and [`SessionSignal::Unbound`]
-/// is returned. On platforms without a kernel-bound per-process handle (such as macOS), this
-/// function never sends a numeric signal to an unpinned secondary group: callers must use a
-/// kernel-bound in-session helper (see [`SessionTarget::InSessionGroupHelper`]) or report
-/// unconfirmed cleanup.
+/// Kill `p` while it is in `session`, a session only the caller's own command and what it started
+/// can be in (see [`crate::process`]'s deadline runs). On Linux through a pidfd opened before the
+/// session is read again: the signal reaches a process of the session or none; without pidfd
+/// support nothing is sent and [`SessionSignal::Unbound`] is returned. On platforms without a
+/// kernel-bound per-process handle (such as macOS), this function never sends a numeric signal to
+/// an unpinned secondary group: callers must use a kernel-bound in-session helper (see
+/// [`SessionTarget::InSessionGroupHelper`]) or report unconfirmed cleanup.
 pub(crate) fn kill_in_session(p: &Process, session: u32) -> SessionSignal {
     #[cfg(target_os = "linux")]
     {
@@ -269,15 +267,11 @@ struct GroupLook {
     unbound: bool,
 }
 
-/// Send `sig` to the group `stray` names, with the members found by `observe` (the processes in
-/// a group, [`crate::procinfo::in_group`] outside tests), only within a bracket: the recorded
-/// leader is checked to be the observed process leading the group right before the group is
-/// observed and again right after. While that same process is alive before and after, the
-/// group number was held all along (a group number is not handed out while its leader lives),
-/// and only processes of the leader's own session can be in its group, so what was observed
-/// is the service's. If the second check fails, the whole look is discarded: nothing it found
-/// is signalled or remembered (a group number freed in between and reused by another session
-/// would otherwise hand that session's processes over).
+/// Send `sig` to the group `stray` names, with the members found by `observe` (the processes in a
+/// group, [`crate::procinfo::in_group`] outside tests), only within a bracket: the recorded leader
+/// is checked to be the observed process leading the group right before the group is observed and
+/// again right after. If the second check fails, the whole look is discarded: nothing it found is
+/// signalled or remembered.
 ///
 /// On Linux each member's pidfd is opened inside the bracket, before the second check, so each
 /// descriptor names a member observed while the group was the service's; the members are then
@@ -353,13 +347,12 @@ pub fn independent(found: Vec<Process>) -> Vec<Found> {
     found.into_iter().map(|p| (p, Known::Itself)).collect()
 }
 
-/// The members of each group in `groups` (a group number and the processes identified as being
-/// in it, pid and start time) that `exempt` does not cover, found by `observe` (the processes in
-/// a group, [`crate::procinfo::in_group`] outside tests). A group number is never handed out
-/// while a process of its group lives, so a look is that group's only when one identified
-/// process is still the process observed and in the group both right before and right after
-/// it: its members are then [`Known::InGroup`] and identified too. Otherwise the group may have
-/// been replaced by another with the same number: its members are [`Known::Unproven`].
+/// The members of each group in `groups` (a group number and the processes identified as being in
+/// it, pid and start time) that `exempt` does not cover, found by `observe` (the processes in a
+/// group, [`crate::procinfo::in_group`] outside tests). A look is that group's only when one
+/// identified process is still the process observed and in the group both right before and right
+/// after it: its members are then [`Known::InGroup`] and identified too. Otherwise the group may
+/// have been replaced by another with the same number: its members are [`Known::Unproven`].
 pub fn group_members(groups: &[(u32, std::cell::RefCell<Vec<Process>>)], observe: &dyn Fn(u32) -> Vec<Process>, current: &dyn Fn(&Process) -> Option<Process>, exempt: &dyn Fn(&Process) -> bool) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     for (group, identified) in groups {
@@ -676,9 +669,8 @@ mod tests {
         let _ = bystander.wait();
     }
 
-    /// The same look with the leader alive throughout is accepted: what it found is stopped
-    /// (here a process the observer reports as a member), so the test above fails only because
-    /// of the bracket.
+    /// The same look with the leader alive throughout is accepted: what it found is stopped (here a
+    /// process the observer reports as a member).
     #[test]
     fn what_a_group_look_finds_while_its_leader_holds_the_group_is_stopped() {
         let mut leader = sleeper(true);

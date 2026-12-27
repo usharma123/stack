@@ -36,11 +36,10 @@ pub const FILE_CLONE: &str = if cfg!(target_os = "macos") { "clonefile" } else {
 /// The length is the file's, not a count of writes: copyfile's own count leaves out a
 /// compressed file, whose data travels as an attribute.
 ///
-/// Set-user-ID, set-group-ID and sticky bits: on Linux never given to the new file. On macOS
-/// the system decides, in the clone and in `fcopyfile`'s `COPYFILE_STAT` alike (which drops
-/// the two set-ID bits across a `nosuid` mount, for one). `COPYFILE_STAT` can miss the mode
-/// and still succeed, so the permission bits are checked afterwards and set if they differ,
-/// with the special bits left as the system left them.
+/// Set-user-ID, set-group-ID and sticky bits: on Linux never given to the new file. On macOS the
+/// system decides, in the clone and in `fcopyfile`'s `COPYFILE_STAT` alike (which drops the two
+/// set-ID bits across a `nosuid` mount, for one). The permission bits are checked afterwards and
+/// set if they differ, with the special bits left as the system left them.
 ///
 /// On Linux and in the macOS fallback `to` stays open from its exclusive creation until its
 /// mode is set; a macOS clone is made, mode included, by the one call.
@@ -90,8 +89,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::transfer;
 
-/// Copy data, extended attributes, times, flags, mode and ACLs without COPYFILE_CLONE.
-/// COPYFILE_DATA lets fcopyfile copy normally when it cannot keep holes. The source
+/// Copy data, extended attributes, times, flags, mode and ACLs without COPYFILE_CLONE. The source
 /// starts at offset zero, aligned to any minimum hole size.
 #[cfg(target_os = "macos")]
 fn transfer(source: &fs::File, dest: &fs::File, _len: u64) -> io::Result<()> {
@@ -257,7 +255,7 @@ mod tests {
         }
     }
 
-    /// What the pre-0.1.27 `std::fs::copy` fallback kept on macOS, the clone and the copy keep.
+    /// The clone and the copy keep what `std::fs::copy` keeps on macOS.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_copies_keep_extended_attributes_and_times() {
@@ -293,11 +291,10 @@ mod tests {
         }
     }
 
-    /// A copy hands on no privilege the platform's own copy would not: nothing on Linux, and
-    /// on macOS what the system's clone and `COPYFILE_STAT` leave (as `std::fs::copy`, the
-    /// fallback before 0.1.27, did). A `nosuid` destination, where `COPYFILE_STAT` drops the
-    /// bit, needs a second mount and is not reached here: what is held is that the copy
-    /// branch sets no mode after it.
+    /// A copy hands on no privilege the platform's own copy would not: nothing on Linux, and on
+    /// macOS what the system's clone and `COPYFILE_STAT` leave. A `nosuid` destination, where
+    /// `COPYFILE_STAT` drops the bit, needs a second mount and is not reached here: what is held is
+    /// that the copy branch sets no mode after it.
     #[test]
     fn set_id_bits_are_not_added() {
         for (steps, _) in branches() {

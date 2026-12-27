@@ -9,13 +9,11 @@
 //! not running, so data another checkout took over, data a service may still use, or data
 //! stack never recorded, is never touched.
 //!
-//! A path names whatever is there when it is looked up: a directory above the data replaced by
-//! a link, or a copy put in its place marker and all, would make it name other data. So `up`
-//! also records where the directory resolved (`location`, with links such as macOS's `/var`
+//! `up` also records where the directory resolved (`location`, with links such as macOS's `/var`
 //! resolved) and, once it exists, which directory it is (`identity`, device and inode), and the
-//! data is only ever reached through `location` with no link followed, as that very directory
-//! (see [`hold`]). It is removed through the directory handles that check opened, never by
-//! looking its path up again.
+//! data is only ever reached through `location` with no link followed, as that very directory (see
+//! [`hold`]). It is removed through the directory handles that check opened, never by looking its
+//! path up again.
 
 use crate::error::Result;
 use crate::state::{read_json, write_json, FileLock};
@@ -81,8 +79,7 @@ pub fn record(state: &Path, entry: Entry) -> Result<()> {
     record_all(state, vec![entry])
 }
 
-/// [`record`] for several entries, with one write of the ledger (shared by every checkout, so
-/// many checkouts starting at once each hold its lock, and wait for the disk, once).
+/// [`record`] for several entries, with one write of the ledger.
 pub fn record_all(state: &Path, entries: Vec<Entry>) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -294,10 +291,9 @@ pub enum Found {
     Unbound(String),
 }
 
-/// Open the directory `entry` records, as `up` saw it: by its recorded `location`, from the
-/// root down with no link followed (a link anywhere, even one to the same place, is refused),
-/// and only if it is the recorded directory (device and inode), so neither a directory above
-/// it replaced by a link nor a copy put in its place, marker and all, is taken for it.
+/// Open the directory `entry` records, as `up` saw it: by its recorded `location`, from the root
+/// down with no link followed (a link anywhere, even one to the same place, is refused), and only
+/// if it is the recorded directory (device and inode).
 pub fn hold(entry: &Entry) -> Found {
     let Some(location) = &entry.location else {
         return Found::Unbound("it was recorded before Stack noted which directory it is".into());
@@ -957,9 +953,8 @@ mod imp {
 
     /// The kernel's answer, from the open directory itself, or the entry named in it (so a mount
     /// put at its path after it was opened changes nothing). Linux: `statx`'s mount id, else
-    /// `/proc/self/fdinfo` (see [`crate::mounts`]); neither answering refuses, since without it a
-    /// bind mount cannot be distinguished. On macOS use the real filesystem ID even
-    /// when two APFS volumes present the same device number.
+    /// `/proc/self/fdinfo` (see [`crate::mounts`]); neither answering refuses. On macOS use the
+    /// real filesystem ID even when two APFS volumes present the same device number.
     pub(crate) struct Kernel;
 
     impl Boundary for Kernel {

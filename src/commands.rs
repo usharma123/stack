@@ -2,26 +2,24 @@
 //! and `stack_run`), as `status` and `down` report them. Nothing here signals anything.
 //!
 //! **The registry.** Every such command is registered before it is spawned and removed once it
-//! ended, in `<state>/commands/<identity>.json`, keyed by the checkout's identity (its
-//! directory's device, inode and creation time, see [`crate::checkout::identity`]): not by its
-//! path, so a move keeps it and a directory recreated at the path has another; and not in the
-//! session record, so it exists without a session and outlives `down`. An entry names the Stack
-//! process that runs the command (its coordinator) and, once spawned, the command itself, each
-//! by PID and start time, with how it was started (`exec`, `run <task>`, through MCP) and the
-//! program's name, never its arguments. An entry is live while its command is that very process
-//! (or, before the spawn, while its coordinator is), so a PID handed to another process later
-//! never counts. Entries are read and written under `<identity>.lock`; commands register while
-//! they plan, under the project lock `down` holds throughout, so none can register before
-//! `down` looks and start after it.
+//! ended, in `<state>/commands/<identity>.json`, keyed by the checkout's identity (its directory's
+//! device, inode and creation time, see [`crate::checkout::identity`]); a move keeps it and a
+//! directory recreated at the path has another; it exists without a session and outlives `down`. An
+//! entry names the Stack process that runs the command (its coordinator) and, once spawned, the
+//! command itself, each by PID and start time, with how it was started (`exec`, `run <task>`,
+//! through MCP) and the program's name, never its arguments. An entry is live while its command is
+//! that very process (or, before the spawn, while its coordinator is), so a PID handed to another
+//! process later never counts. Entries are read and written under `<identity>.lock`; commands
+//! register while they plan, under the project lock `down` holds throughout, so none can register
+//! before `down` looks and start after it.
 //!
 //! **The mark.** Every command also gets the checkout's command mark
 //! ([`crate::checkout::COMMAND_VAR`]), which what it starts inherits unless it clears its
-//! environment. `down` (not `status`, which reads only the registry) also searches every
-//! process's environment for it, to find what a command left running after it ended, also in a
-//! process group or session of its own; it searches until two passes agree, so a process that
-//! forks and exits while it searches does not hide its child. Not found that way: a process
-//! whose environment cannot be read (another user's; on macOS, Apple's own binaries such as
-//! `/bin/sh` and `/bin/sleep`), or that cleared it.
+//! environment. `down` (not `status`, which reads only the registry) also searches every process's
+//! environment for it, to find what a command left running after it ended, also in a process group
+//! or session of its own; it searches until two passes agree. Not found that way: a process whose
+//! environment cannot be read (another user's; on macOS, Apple's own binaries such as `/bin/sh` and
+//! `/bin/sleep`), or that cleared it.
 //!
 //! **Never stopped.** A process that is a registered command or coordinator of any checkout, or
 //! carries a command mark, is never signalled by `down`, whatever else its environment holds
@@ -41,8 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Observed {
     pub pid: u32,
     pub started: u64,
-    /// The boot it was observed in (see [`procinfo::boot_id`]); Linux start times count from
-    /// boot, so a record from another boot names nothing that runs now.
+    /// The boot it was observed in (see [`procinfo::boot_id`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
 }
@@ -221,8 +218,7 @@ thread_local! {
     pub(crate) static STDERR_FAILS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Write a diagnostic line to stderr. An output error is ignored (`eprintln!` would panic): a
-/// diagnostic must never end the process, or unwind past a command it left running.
+/// Write a diagnostic line to stderr. An output error is ignored.
 fn diagnose(message: &str) {
     #[cfg(test)]
     if let Some(n) = STDERR_FAILS.with(|f| f.get()) {
@@ -319,8 +315,7 @@ fn writer_thread(job: impl FnOnce() + Send + 'static) -> std::io::Result<std::th
 
 type Recording = std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>;
 
-/// Record the process `pid` as the command of `handle`'s entry: observed now, while the child
-/// cannot have been reaped, and written beside its start.
+/// Record the process `pid` as the command of `handle`'s entry.
 fn record_spawn(handle: &Handle, recording: &Recording, pid: u32) {
     let process = procinfo::process(pid);
     let record = |handle: Handle, process| {
@@ -374,8 +369,7 @@ impl Drop for Registration {
 /// report it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunningCommand {
-    /// Always `command`, so a `stop_unconfirmed` detail for a command is told from one for a
-    /// service's process.
+    /// Always `command`.
     pub kind: &'static str,
     /// The command's process; none while a registered command is being started.
     pub pid: Option<u32>,
@@ -611,12 +605,11 @@ pub fn confirm(stopped: usize, running: Result<Vec<RunningCommand>>) -> Result<(
 }
 
 /// The processes `down`, `up` and a supervisor's recovery must never signal, as the registries
-/// prove it: every live registered command and coordinator of any checkout in this Stack state
-/// (by PID, start time and boot), any process carrying the command mark of a checkout that ever
+/// prove it: every live registered command and coordinator of any checkout in this Stack state (by
+/// PID, start time and boot), any process carrying the command mark of a checkout that ever
 /// registered a command here (its lock file stays), and any process carrying the mark of the
-/// checkout this is loaded for, which needs no registry. A mark of any other
-/// value exempts nothing. Each decision is taken once and kept, so one `down` stops and reports
-/// by the same answer.
+/// checkout this is loaded for, which needs no registry. A mark of any other value exempts nothing.
+/// Each decision is taken once and kept.
 #[derive(Debug, Default)]
 pub struct Exempt {
     /// Live registered processes, with the identity of the registry naming them and whether

@@ -50,10 +50,9 @@ const MAX_BLOB: u64 = 256 * 1024 * 1024;
 /// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
 const MAX_ERROR_BODY: u64 = 1024;
 /// Most bytes of a connection's plaintext (after TLS, before any content decoding) handed to ureq
-/// while one registry error body is read, beyond those already handed over with its headers: a
-/// gzip stream can take input without producing output, so [`MAX_ERROR_BODY`] alone bounds what
-/// is kept, not what is decoded. The transport below may read ahead of this into its own buffer
-/// (one refill, at most ureq's input buffer), but none of that reaches the decoder.
+/// while one registry error body is read, beyond those already handed over with its headers. The
+/// transport below may read ahead of this into its own buffer (one refill, at most ureq's input
+/// buffer), but none of that reaches the decoder.
 const MAX_ERROR_WIRE: u64 = 16 * 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -156,8 +155,7 @@ impl Reference {
 }
 
 /// Whether `value` is a SHA-256 digest as registries and stack.lock write it: `sha256:` and 64
-/// lowercase hex digits. Nothing else may name a cache directory or a registry path: `..`, `/`,
-/// `?` or `#` in one would reach another path or another request.
+/// lowercase hex digits. Nothing else may name a cache directory or a registry path.
 pub fn is_digest(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
@@ -264,9 +262,7 @@ thread_local! {
     static ERROR_WIRE_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Caps the bytes this thread's connections deliver at `limit` while it is held. ureq reads a
-/// response body on the calling thread, through the connection's transport, so this bounds the
-/// encoded input behind ureq's decoder.
+/// Caps the bytes this thread's connections deliver at `limit` while it is held.
 struct WireCap;
 
 impl WireCap {
@@ -300,8 +296,8 @@ impl<In: Transport> Connector<In> for WireCapConnector {
 }
 
 /// Hands ureq input through its own buffer, moving bytes over from `inner`'s only as an armed
-/// [`WireCap`] allows: each refill moves at most the remaining budget, so no single read can
-/// pass it. Output goes straight to `inner`'s buffer.
+/// [`WireCap`] allows: each refill moves at most the remaining budget. Output goes straight to
+/// `inner`'s buffer.
 #[derive(Debug)]
 struct WireCapTransport<T> {
     inner: T,
@@ -599,11 +595,10 @@ type Lookup = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
 /// Host lookups that end with the request making them.
 ///
-/// ureq resolves a host before its request timeout applies, and the system resolver cannot be
-/// interrupted. So each lookup runs on a thread of its own while the request waits only as long
-/// as it may: REQUEST_TIMEOUT, cut short by the caller's deadline. A lookup that outlives its
-/// request finishes unread; no request is ever made with what it finds. At most `max` lookups
-/// run at once, abandoned ones included; beyond that a lookup fails rather than add a thread.
+/// Each lookup runs on a thread of its own while the request waits only as long as it may:
+/// REQUEST_TIMEOUT, cut short by the caller's deadline. A lookup that outlives its request finishes
+/// unread; no request is ever made with what it finds. At most `max` lookups run at once, abandoned
+/// ones included; beyond that a lookup fails rather than add a thread.
 struct Resolver {
     lookup: Arc<Lookup>,
     running: &'static AtomicUsize,
@@ -904,9 +899,9 @@ const OCI_ERROR_CODES: [&str; 14] = [
     "TOOMANYREQUESTS",
 ];
 
-/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`) that
-/// are among [`OCI_ERROR_CODES`], as Stack's own copies, at most four and each once. Nothing of
-/// the body itself is kept: a server could put anything in `code`, a token included.
+/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`) that are
+/// among [`OCI_ERROR_CODES`], as Stack's own copies, at most four and each once. Nothing of the
+/// body itself is kept.
 fn registry_error_codes(body: &[u8]) -> Vec<&'static str> {
     let Ok(body) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
     let Some(errors) = body.get("errors").and_then(Value::as_array) else { return Vec::new() };
@@ -961,15 +956,11 @@ fn transport_reason(e: ureq::Error) -> String {
 
 /// Whether `status` is a success for a registry request with `method`.
 ///
-/// `GET` of a manifest or blob succeeds with exactly 200: Stack never sends `Range`, so a 206 is
-/// only part of the content, a 204 has none, and a 202 says the request was accepted but not
-/// completed, whatever status text it carries; any of them would otherwise be taken for the
-/// content (a tag resolving to the digest of empty bytes, a partial layer reported as a digest
-/// mismatch). `HEAD` of a blob, which asks only whether it exists, also succeeds with exactly
-/// 200: publishing skips a blob's upload only then, and any other final status means the upload
-/// is attempted. Writes (`POST` and `PUT` of uploads and manifests) accept any 2xx, for
-/// compatibility with registries that answer with another success than the spec's 202 or 201;
-/// nothing is read from their bodies.
+/// `GET` of a manifest or blob succeeds with exactly 200. `HEAD` of a blob, which asks only whether
+/// it exists, also succeeds with exactly 200: publishing skips a blob's upload only then, and any
+/// other final status means the upload is attempted. Writes (`POST` and `PUT` of uploads and
+/// manifests) accept any 2xx, for compatibility with registries that answer with another success
+/// than the spec's 202 or 201; nothing is read from their bodies.
 fn accepts(method: &str, status: StatusCode) -> bool {
     match method {
         "GET" | "HEAD" => status == StatusCode::OK,
@@ -1209,11 +1200,10 @@ impl Client {
     }
 
     /// Check a bundle cached at `dest` with no evidence tying it to `manifest`, by fetching that
-    /// manifest and its layer (each verified against its digest) and expanding the layer beside
-    /// it: the cached tree is reused only when its content hash (`cached`) is the layer's, and its
-    /// evidence is then recorded, so that later uses need no registry. Anything else is
-    /// `content_hash_mismatch`, and the cached tree, which other projects may be using, is left
-    /// for a person to remove.
+    /// manifest and its layer (each verified against its digest) and expanding the layer beside it:
+    /// the cached tree is reused only when its content hash (`cached`) is the layer's, and its
+    /// evidence is then recorded. Anything else is `content_hash_mismatch`, and the cached tree,
+    /// which other projects may be using, is left for a person to remove.
     pub fn verify_cached(&self, r: &Reference, manifest: &str, dest: &Path, cached: &str) -> Result<()> {
         digest(manifest, "oci_failed", "the manifest digest to verify")?;
         let (layer, blob) = self.layer(r, manifest)?;
@@ -1359,8 +1349,8 @@ impl Client {
 /// Installers of one destination serialize on a sibling lock file, recheck `dest` under it, and
 /// extract into their own uniquely named staging directory. Only a complete extraction is renamed
 /// into place; every failure removes the staging directory. A competing installer that already
-/// published `dest` counts as success. Staging directories left by a crashed installer are
-/// removed by the next one, which is safe because staging only exists while the lock is held.
+/// published `dest` counts as success. Staging directories left by a crashed installer are removed
+/// by the next one.
 pub fn install(blob: &[u8], dest: &Path, limits: ExtractLimits) -> Result<()> {
     install_with(blob, dest, limits, |_| Ok(()))
 }
@@ -1454,8 +1444,7 @@ impl Drop for Staging {
     }
 }
 
-/// Best-effort recursive removal, first granting the owner access to every directory so that
-/// one without write or search permission cannot keep its contents in place.
+/// Best-effort recursive removal, first granting the owner access to every directory.
 fn remove_tree(path: &Path) {
     fn grant(path: &Path) {
         #[cfg(unix)]

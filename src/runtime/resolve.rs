@@ -1,8 +1,8 @@
 //! Resolution: a tool or service request and a set of platforms in, version 4 lock rows out.
 //!
-//! Every network access goes through [`Fetch`], so tests replay recorded upstream responses and
-//! production uses [`Live`] (built on `runtime::fetch`). A [`Session`] in front of it fetches
-//! each URL at most once per resolution and counts what it asked for.
+//! Every network access goes through [`Fetch`]; production uses [`Live`] (built on
+//! `runtime::fetch`). A [`Session`] in front of it fetches each URL at most once per resolution and
+//! counts what it asked for.
 //!
 //! [`refresh`] is `stack compile` over an existing lock: a pin whose request is unchanged keeps
 //! its row as it is, byte for byte, and only an update ([`Update`]) may move it to a newer

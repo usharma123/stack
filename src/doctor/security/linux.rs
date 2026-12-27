@@ -1,5 +1,5 @@
-//! Keep the syscalls separate from classification so a macOS build can test
-//! observations from Linux (including denials and unavailable /proc).
+//! The Linux syscalls and `/proc` reads behind the security observations, apart from their
+//! classification.
 use super::*;
 use Enforcement::{External, Unknown as Outer};
 use libc::{EACCES, EINVAL, ENOENT, ENOSYS, EOPNOTSUPP, EPERM};

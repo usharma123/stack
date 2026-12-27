@@ -6,17 +6,12 @@ use std::io::{self, LineWriter, Write};
 use std::os::fd::RawFd;
 use std::sync::{LazyLock, Mutex};
 
-/// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
-/// and every error the system reports comes back. std's `Stdout` is not used for results because
-/// it reports success for a descriptor that is not open for writing (it discards `EBADF`), and
-/// because its line buffer keeps what a failed write left behind and flushes it at exit, after
-/// the failure was reported.
+/// Write all of `bytes` to `fd` with `write(2)` itself, unbuffered, reporting every error the
+/// system gives.
 ///
 /// A short write continues and `EINTR` retries. Anything else ends the write, including `EAGAIN`
-/// from a non-blocking descriptor that is full: whoever made stdout non-blocking asked that
-/// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
-/// past its deadline for a reader that may never come. No write is repeated after an error, so
-/// nothing can follow a reported failure; at most a prefix was written before it.
+/// from a non-blocking descriptor that is full. No write is repeated after an error, so nothing can
+/// follow a reported failure; at most a prefix was written before it.
 pub fn write_fd(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     write_all(bytes, |part| write_some(fd, part))
 }
@@ -54,8 +49,7 @@ fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 
-/// A diagnostic or a large fragment passed through by LineWriter may exceed the
-/// datagram limit. EMSGSIZE sent no bytes, so a smaller piece is safe for text.
+/// A diagnostic or a large fragment passed through by LineWriter may exceed the datagram limit.
 /// Never split a structured reply after its descriptor has refused it.
 fn write_text(fd: RawFd, mut offered: &[u8]) -> io::Result<usize> {
     loop {

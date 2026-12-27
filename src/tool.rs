@@ -5,10 +5,8 @@
 //! [`ToolSpec`], so `"1.93"` and `{ version = "1.93" }` are the same value for composition and
 //! locking.
 //!
-//! The options of 0.1.x ([`ALLOWED`]: a Cargo build-cache wrapper switch for Rust and four
-//! signer settings) are still parsed and checked as they were, so a stack that sets one is
-//! refused by name with the reason it would have been, and otherwise by [`check_native`],
-//! which supports none.
+//! The options of 0.1.x ([`ALLOWED`]: a Cargo build-cache wrapper switch for Rust and four signer
+//! settings) are still parsed and checked as they were.
 
 use crate::error::{Result, StackError};
 use serde::{Deserialize, Serialize, Serializer};
@@ -123,8 +121,7 @@ impl ToolSpec {
 /// The 0.1.x option that built Rust through Mr Boxington's Cargo wrapper.
 pub const CACHE_WRAPPER_OPTION: &str = "mr_boxington";
 
-/// Template syntax is refused in versions and option strings: 0.1.x rendered them as templates
-/// (`exec()` included), so a stack that relied on it is told rather than read literally.
+/// Template syntax is refused in versions and option strings.
 const TEMPLATE: &str = "must not contain template syntax (`{{`, `{%` or `{#`)";
 
 /// Requests that name something other than a release (`system`, `path:`, `ref:`), so no

@@ -1,8 +1,6 @@
 //! One test binary for the integration tests that act only on the processes they start, never on
-//! this one's environment, working directory or signal handlers, so they can share a process:
-//! each module was a crate of its own in tests/, and every binary Cargo links costs CI time. A
-//! test that changes process-wide state, or that CI selects with `--test <name>`, stays a crate of
-//! its own in tests/.
+//! this one's environment, working directory or signal handlers. A test that changes process-wide
+//! state, or that CI selects with `--test <name>`, stays a crate of its own in tests/.
 
 #[cfg(unix)]
 #[path = "../support/child.rs"]

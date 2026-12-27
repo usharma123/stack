@@ -1,4 +1,4 @@
-//! `stack init`: a starting `stack.toml`, so a new project need not be written from the docs.
+//! `stack init`: a starting `stack.toml`.
 
 mod compose;
 mod package;
@@ -310,8 +310,7 @@ pub fn detect(root: &Path) -> Vec<DetectedItem> {
     scan(root).items
 }
 
-/// Compare project requirements with resolved pins only on explicit diagnostic
-/// commands. A frozen lifecycle command doesn't need to read adoption inputs.
+/// Compare project requirements with resolved pins only on explicit diagnostic commands.
 pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<String> {
     let mut issues = Vec::new();
     if let Some(tree) = Tree::new(root) {
@@ -482,8 +481,7 @@ fn env_url_preset(line: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// The bytes `stack init` writes are pinned, so a change of TOML library that changes
-    /// them must be deliberate.
+    /// The bytes `stack init` writes are pinned.
     #[test]
     fn written_bytes_are_pinned() {
         let dir = tempfile::tempdir().unwrap();

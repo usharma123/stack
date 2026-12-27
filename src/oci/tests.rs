@@ -898,8 +898,8 @@ const STALL: Duration = Duration::from_secs(60);
 /// How far past its deadline a wait cut short may return on a loaded machine.
 const SCHEDULING_SLACK: Duration = Duration::from_millis(1500);
 
-/// Lookups that stall like an unresponsive resolver until `open` is called, or until they
-/// are dropped, so a failed assertion leaves no lookup thread parked.
+/// Lookups that stall like an unresponsive resolver until `open` is called, or until they are
+/// dropped.
 struct StalledLookups {
     open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     calls: Arc<AtomicUsize>,
@@ -991,14 +991,12 @@ fn lookups_end_in_time_and_never_outnumber_their_limit() {
     assert_eq!(lookups.running.load(Ordering::SeqCst), 0);
 }
 
-/// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop
-/// flag rather than waiting for a wake-up connection, and dropping it joins that loop and
-/// every connection it served (each given the flag), so no fixture outlives its test.
+/// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop flag, and
+/// dropping it joins that loop and every connection it served (each given the flag).
 ///
-/// Whatever a fixture records about its connections is complete only once its listener
-/// has been dropped: a connection is recorded by its own thread, some time after the
-/// client was answered or gave up. Stopping therefore first serves every connection
-/// already queued, so one the client had made is never lost unrecorded.
+/// Whatever a fixture records about its connections is complete only once its listener has been
+/// dropped: a connection is recorded by its own thread, some time after the client was answered or
+/// gave up. Stopping therefore first serves every connection already queued.
 struct Loopback {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -1324,7 +1322,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
 }
 
 /// Use the real connector and refuse a plaintext answer on an HTTPS connection.
-/// A missing rustls provider would panic here before sending a ClientHello.
 #[test]
 fn registries_and_artifact_downloads_initiate_tls() {
     use crate::runtime::fetch;

@@ -1,6 +1,6 @@
-//! How a session's lease is reported (the same structured summary from `status`, `up` and
-//! `ps`, so an agent need not parse the free-text `lease_expired`), how `--owner-pid` names
-//! its owner, and how that owner is told from a later process that reuses its PID.
+//! How a session's lease is reported (the same structured summary from `status`, `up` and `ps`),
+//! how `--owner-pid` names its owner, and how that owner is told from a later process that reuses
+//! its PID.
 
 use crate::error::{Result, StackError};
 use crate::procinfo::{self, Liveness, Named};
@@ -83,11 +83,10 @@ impl Observe for Here {
 /// Whether the owner `pid` of a lease, observed as `identity` when the lease named it, still runs.
 ///
 /// - A lease an earlier Stack recorded (no `identity`) names its owner by PID alone: alive while
-///   any process has that PID, as it always was, and exited only once none has it (or a zombie
-///   does).
+///   any process has that PID, and exited only once none has it (or a zombie does).
 /// - Recorded in another boot: exited.
 /// - Where PIDs are per namespace, recorded from another namespace, or one that cannot be read
-///   (then or now): unknown, since the PID may mean another process here.
+///   (then or now): unknown.
 /// - Otherwise the process now at `pid` is the owner only with the recorded start time: another
 ///   one is a reused PID, so the owner exited. No process at all: exited. A process whose start
 ///   time cannot be read, or an owner whose start time could not be read when recorded, while

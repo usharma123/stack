@@ -1,7 +1,6 @@
 //! What a checkout's Git directory says, read from its files without running `git`: where the
-//! worktree's Git directory and the repository's common directory are, and which branch and
-//! commit `HEAD` names. `ps` reads this for every checkout it lists, so it must cost a few file
-//! reads, never a process.
+//! worktree's Git directory and the repository's common directory are, and which branch and commit
+//! `HEAD` names. Costs a few file reads, never a process.
 //!
 //! Only what Git itself writes is understood: a `.git` directory, or a `.git` file holding
 //! `gitdir: <path>` (a linked worktree or a submodule), whose Git directory may name the common

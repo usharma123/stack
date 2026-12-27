@@ -38,7 +38,7 @@ pub struct Cancel(std::sync::Arc<CancelState>);
 struct CancelState {
     fired: std::sync::OnceLock<Instant>,
     /// Whether deferred signal shutdown took ownership of an unconfirmed cleanup report from a
-    /// command in this call, so MCP cancellation suppresses its duplicate stderr warning.
+    /// command in this call.
     shutdown_owned_report: std::sync::atomic::AtomicBool,
 }
 
@@ -369,14 +369,11 @@ const MAX_LABEL: usize = 128;
 /// Values that must not appear in captured output, each replaced by a marker:
 /// `[redacted:<KEY>]`, or [`REDACTED`] when the key cannot be shown.
 ///
-/// Matching is on bytes, before output is bounded, so a value is caught wherever it falls in
-/// the stream. Overlapping occurrences (of one value or of several) are replaced as one run
-/// naming every key it covered. Deliberately neither `Debug` nor `Serialize` beyond key names.
+/// Matching is on bytes, before output is bounded, so a value is caught wherever it falls in the
+/// stream. Overlapping occurrences (of one value or of several) are replaced as one run naming
+/// every key it covered. Neither `Debug` nor `Serialize` beyond key names.
 ///
-/// Replacing one value must never write another, or itself. Text stack inserts (markers, the
-/// [`TRUNCATED`] notice, the replacement character of lossy decoding) is the only text in a
-/// result the command did not write, and every value occurrence the command wrote is replaced,
-/// so a value can only reappear across inserted text. Hence:
+/// Replacing one value must never write another, or itself:
 ///
 /// - a key is shown only if it is a variable name (`[A-Z_][A-Z0-9_]*`, at most 128 bytes) and
 ///   no value could be read across its marker; otherwise its marker is [`REDACTED`];
@@ -724,7 +721,7 @@ const HELPER_STARTUP_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Teardown {
     Active,
-    /// The handle is still ours, but another teardown could kill an intentionally surviving group.
+    /// The child handle is still owned; reap it and leave its group alone.
     ReapOnly,
     Done,
 }
@@ -744,8 +741,7 @@ struct OwnedChild {
     waitable: bool,
     /// Outcome of any session cleanup performed during retirement.
     cleanup: Cleanup,
-    /// Whether a session sweep or teardown cleanup check actually ran (so a skipped sweep on
-    /// ordinary completion is never misreported as `cleanup.status = "confirmed"`).
+    /// Whether a session sweep or teardown cleanup check actually ran.
     cleanup_ran: bool,
     /// Error from reaping the direct child when exit status could not be observed.
     reap_error: Option<String>,
@@ -961,7 +957,7 @@ impl OwnedChild {
     }
 
     /// Record a failed nonblocking reap, marking cleanup unverifiable when no prior unconfirmed
-    /// status was already recorded so reap failures are never lost or misreported as confirmed.
+    /// status was already recorded.
     fn record_reap_error(&mut self, err: &io::Error) {
         #[cfg(unix)]
         let is_echild = err.raw_os_error() == Some(libc::ECHILD);
@@ -1079,16 +1075,12 @@ impl OwnedChild {
 }
 
 /// Start `command` as the leader of a new session (and so of a new process group), for a user's
-/// command stack may have to cut short. A process group is left with one `setpgid`, as some
-/// task runners do for each task, and a group signal then misses the task; a session is left only
-/// with `setsid`, which a command calls to outlive what started it. So the session is what the
-/// command still runs in, and [`end_session`] ends it. Not combined with `process_group`: a
-/// group leader cannot start a session.
+/// command stack may have to cut short. The session is what the command still runs in, and
+/// [`end_session`] ends it. Not combined with `process_group`: a group leader cannot start a
+/// session.
 ///
-/// On macOS, also prepares an in-session helper process (double-forked before `exec`, reparented
-/// to PID 1, in its own process group) so secondary process groups in the session can be ended
-/// using the kernel's same-session `setpgid` check without ever sending a numeric group signal
-/// to a potentially recycled PGID.
+/// On macOS, also prepares an in-session helper process (double-forked before `exec`, reparented to
+/// PID 1, in its own process group).
 #[cfg(target_os = "macos")]
 fn own_session(command: &mut Command, stop_with_parent: bool, mask: Option<libc::sigset_t>) -> io::Result<PendingSessionHelper> {
     PendingSessionHelper::prepare(command, stop_with_parent, mask)
@@ -1281,10 +1273,10 @@ impl PendingSessionHelper {
         Ok(Self { _armed: armed, _req_r: req_r, req_w, ack_r, _ack_w: ack_w })
     }
 
-    /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]`
-    /// within [`HELPER_STARTUP_LIMIT`], and verify that the helper lives in `leader_pid`'s
-    /// session with a verified `Process` identity (`pid` + `started`) bracketed while the helper
-    /// still holds `ack_w` open so only that exact helper process is excluded from sweeps.
+    /// Close the parent's copies of the helper's pipe ends, read `[helper_pid, helper_sid]` within
+    /// [`HELPER_STARTUP_LIMIT`], and verify that the helper lives in `leader_pid`'s session with a
+    /// verified `Process` identity (`pid` + `started`) bracketed while the helper still holds
+    /// `ack_w` open.
     ///
     /// Does not clamp the wait to `bounded(...)`: if the command's deadline or cancellation
     /// fired right after `spawn()`, the helper is still needed to sweep the session.
@@ -1314,9 +1306,8 @@ impl PendingSessionHelper {
     }
 }
 
-/// Whether `fd` (the parent read end of the helper's ack pipe) has not seen peer close/error.
-/// Used to bracket the helper's `procinfo::process` read so a helper that died and had its PID
-/// recycled cannot be accepted as the live helper's identity.
+/// Whether `fd` (the parent read end of the helper's ack pipe) has not seen peer close/error. Used
+/// to bracket the helper's `procinfo::process` read.
 #[cfg(target_os = "macos")]
 fn fd_still_open(fd: libc::c_int) -> bool {
     let mut byte = 0u8;
@@ -1765,10 +1756,8 @@ fn is_waitable_pid(pid: u32) -> bool {
 const SESSION_END_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long [`end_session`] keeps rescanning while the only outcome of each pass is a
-/// [`crate::stopping::SessionSignal::RefusedRetryable`] primary-group kill, measured from the
-/// end of the first refused pass. A member listed by a scan may finish exiting before the kill
-/// (on macOS the group then refuses it with `EPERM`), and one still in the kernel's exiting state
-/// can be listed by several fast scans in a row under load, so this is a time rather than a pass count.
+/// [`crate::stopping::SessionSignal::RefusedRetryable`] primary-group kill, measured from the end
+/// of the first refused pass.
 #[cfg(unix)]
 const REFUSED_RESCAN_GRACE: Duration = Duration::from_millis(250);
 
@@ -1809,9 +1798,7 @@ fn settle_session_sweep(outcome: Cleanup, refused: Option<Refusal>) -> Cleanup {
 }
 
 /// Core bounded session sweep loop, parameterized by clock, waitability, enumeration, and
-/// signalling so every outcome ([`Cleanup::Confirmed`], [`Cleanup::Unverifiable`],
-/// [`Cleanup::StillRunning`]), double-empty fork confirmation, incomplete-scan handling,
-/// post-send budget expiry, and per-member budget enforcement can be tested deterministically.
+/// signalling.
 #[cfg(unix)]
 fn end_session_with_clock(
     helper: Option<&crate::procinfo::Process>,
@@ -2003,13 +1990,11 @@ fn end_session_with(
 }
 
 /// Kill every process in the session `leader` leads, whatever group each moved to, until two
-/// consecutive complete scans observe none left. For an unreaped child started by
-/// [`own_session`]: until it is reaped its PID names no other session, and only processes forked
-/// inside a session are in it, so everything found there descends from the command, and none of
-/// it chose to leave. Each signal is bound to a process seen in the session (on Linux via pidfd;
-/// on macOS via the in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops
-/// immediately without signalling if the leader loses waitability, and bounds enumeration and
-/// signalling by [`SESSION_END_LIMIT`].
+/// consecutive complete scans observe none left. For an unreaped child started by [`own_session`].
+/// Each signal is bound to a process seen in the session (on Linux via pidfd; on macOS via the
+/// in-session helper's verified `setpgid` + `kill(0, SIGKILL)`). Stops immediately without
+/// signalling if the leader loses waitability, and bounds enumeration and signalling by
+/// [`SESSION_END_LIMIT`].
 #[cfg(unix)]
 fn end_session(leader: u32, waitable: &mut bool, #[cfg(target_os = "macos")] helper: Option<&mut SessionHelper>) -> Cleanup {
     end_session_listed(
@@ -2172,8 +2157,8 @@ impl Drop for OwnedChild {
     }
 }
 
-/// Only populated when a background reaper failed. Poll one owned child per turn, so a
-/// stuck child cannot block signals or other reaps. This path never sends signals.
+/// Only populated when a background reaper failed. Poll one owned child per turn. This path never
+/// sends signals.
 #[cfg(unix)]
 static REAP_QUEUE: std::sync::Mutex<VecDeque<Child>> = std::sync::Mutex::new(VecDeque::new());
 
@@ -2308,8 +2293,7 @@ fn wait_readable(fds: &[std::os::fd::RawFd], wait: Duration) -> io::Result<()> {
 /// Descendants in the command's group are stopped on completion or timeout. Nonblocking
 /// reads also keep detached descendants from extending the response deadline.
 ///
-/// Waiting is driven by pipe readiness: a command that exits (closing its pipes) is noticed
-/// immediately rather than at the next fixed polling tick.
+/// Waiting is driven by pipe readiness.
 ///
 /// For stack's own provider commands. Interrupt, terminate and hangup signals stack receives
 /// meanwhile are passed on to the command's group and then end stack, as for [`output`].
@@ -2326,11 +2310,10 @@ pub(crate) fn capture_filtered(command: &mut Command, timeout: Duration, limit: 
 }
 
 /// [`capture`] for a user's command (`exec --json`, `run --json`, MCP), with every value of
-/// `redactor` replaced in both streams before they are bounded: `limit` applies to the
-/// redacted text, and a value split across reads or across the start of the retained tail is
-/// still replaced. `None` (or an empty redactor) redacts nothing. A redactor with
-/// [conflicts](Redactor::conflicts) is refused before anything runs: its output could not be
-/// shown without a value.
+/// `redactor` replaced in both streams before they are bounded: `limit` applies to the redacted
+/// text, and a value split across reads or across the start of the retained tail is still replaced.
+/// `None` (or an empty redactor) redacts nothing. A redactor with [conflicts](Redactor::conflicts)
+/// is refused before anything runs.
 ///
 /// The timeout includes waiting for the process registry and starting the command.
 /// A deadline already spent at launch returns a `TimedOut` I/O error. Only a command
@@ -2351,17 +2334,16 @@ pub fn capture_redacted(command: &mut Command, timeout: Duration, limit: usize, 
 }
 
 /// [`capture_redacted`] with nothing to redact, for a command of stack's own that must leave
-/// nothing running however it ends: its session is swept also when it exits on its own,
-/// cleanly or not (a helper killed from outside, whose children run in groups of their own).
+/// nothing running however it ends: its session is swept also when it exits on its own, cleanly or
+/// not.
 #[cfg(unix)]
 pub fn capture_swept(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_with(command, timeout, limit, None, Capture::Helper)
 }
 
-/// Like [`capture_swept`], for a version probe that must stop even if Stack itself
-/// dies. On Linux the kernel signals the probe, on macOS its session helper
-/// stops its group on loss of the control pipe. A build helper watches its own
-/// parent so it can stop its children first, and must not use this mode.
+/// Like [`capture_swept`], for a version probe that must stop even if Stack itself dies. On Linux
+/// the kernel signals the probe, on macOS its session helper stops its group on loss of the control
+/// pipe. Not for a build helper, which watches its own parent.
 #[cfg(unix)]
 pub(crate) fn capture_probe(command: &mut Command, timeout: Duration, limit: usize) -> io::Result<Captured> {
     capture_with(command, timeout, limit, None, Capture::Probe)
@@ -2595,8 +2577,8 @@ struct Named {
     leader: bool,
     forwarded: u32,
     /// Unconfirmed cleanup diagnostic captured when a `passing` user command retires before
-    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`,
-    /// paired with the owning call's [`Cancel`] so ownership transfer is tracked per command.
+    /// deferred shutdown starts, kept on `Phase::Reaped { until }` until `HANDLED >= until`, paired
+    /// with the owning call's [`Cancel`].
     unconfirmed: Option<(String, Option<Cancel>)>,
 }
 
@@ -2643,8 +2625,7 @@ fn cancel_grace() -> Duration {
     CANCEL_GRACE
 }
 
-/// Signals passed on to `passing` commands so far, so a waiting command looks itself up in the
-/// registry only when one came.
+/// Signals passed on to `passing` commands so far.
 #[cfg(unix)]
 static PASSED_ON: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -2668,10 +2649,9 @@ pub fn passed_on() -> Option<i32> {
     None
 }
 
-/// Signals passed on to the command named with `group`, and whether to stop waiting for it.
-/// Made by [`spawn_named`] as it names the command, under the registry's lock: every signal
-/// passed on to the command after that, however soon, moves [`PASSED_ON`] past `seen`, so it is
-/// noticed even when it was handled before the run began to watch.
+/// Signals passed on to the command named with `group`, and whether to stop waiting for it. Made by
+/// [`spawn_named`] as it names the command, under the registry's lock: every signal passed on to
+/// the command after that, however soon, moves [`PASSED_ON`] past `seen`.
 #[cfg(unix)]
 struct Passed {
     group: i32,
@@ -2732,8 +2712,7 @@ fn on_shutdown_wait_start() {
     }
 }
 
-/// Optional test diagnostic sink replacing direct `STDERR_FILENO` writes during deferred shutdown
-/// so tests can prove `REGISTRY` is released and stalled sinks are bounded independently.
+/// Optional test diagnostic sink replacing direct `STDERR_FILENO` writes during deferred shutdown.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static SHUTDOWN_DIAGNOSTIC_SINK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>>> =
@@ -2824,8 +2803,7 @@ fn terminate_for_signal(signal: libc::c_int) -> ! {
 }
 
 /// Maximum concurrent best-effort stderr writer threads for explicit MCP cancellation warnings.
-/// Kept at 1 so an unread stderr pipe cannot accumulate blocked threads across repeated
-/// cancellations; additional warnings while that writer is occupied are dropped and counted.
+/// Additional warnings while that writer is occupied are dropped and counted.
 #[cfg(unix)]
 const MAX_BEST_EFFORT_STDERR_WRITERS: usize = 1;
 
@@ -2874,9 +2852,7 @@ pub fn best_effort_stderr_dropped() -> u64 {
     0
 }
 
-/// Stable Rust exposes relative timeouts. Resample the monotonic deadline between
-/// short waits so a deschedule between sampling and waiting can add at most one
-/// slice of requested sleep, never another full budget.
+/// Stable Rust exposes relative timeouts. Resample the monotonic deadline between short waits.
 #[cfg(unix)]
 const SHUTDOWN_SLICE: Duration = Duration::from_millis(10);
 
@@ -2949,8 +2925,8 @@ fn write_bounded_stderr(bytes: &[u8], cutoff: Instant, slot: Option<BestEffortWr
     }
 }
 
-/// Format an unconfirmed cleanup diagnostic associated with its user command (`program` and
-/// leader PID) so stderr carries the same evidence even when `cleanup.pids` is empty.
+/// Format an unconfirmed cleanup diagnostic associated with its user command (`program` and leader
+/// PID).
 #[cfg(unix)]
 fn format_shutdown_diagnostic(program: &str, pid: i32, cleanup: &Cleanup, reap_error: Option<&str>) -> Option<String> {
     let summary = cleanup.unconfirmed_summary()?;
@@ -3035,11 +3011,10 @@ pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
     deferred_signal().is_some()
 }
 
-/// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's
-/// global `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be
-/// outstanding at a time so an unread stderr pipe cannot accumulate blocked threads; additional
-/// warnings while that slot is occupied (or if the writer thread cannot spawn) are dropped and
-/// counted in [`best_effort_stderr_dropped`].
+/// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's global
+/// `StderrLock`. At most [`MAX_BEST_EFFORT_STDERR_WRITERS`] (1) writer thread may be outstanding at
+/// a time; additional warnings while that slot is occupied (or if the writer thread cannot spawn)
+/// are dropped and counted in [`best_effort_stderr_dropped`].
 #[cfg(unix)]
 pub fn write_best_effort_stderr(bytes: &[u8], budget: Duration) {
     if bytes.is_empty() || budget.is_zero() {
@@ -3155,9 +3130,8 @@ fn stage(reached: Stage) {
     }
 }
 
-/// One-shot hook invoked outside `REGISTRY` right after `settle(pending)` returns in
-/// `retire`'s `Phase::Settling` loop and before reacquiring `REGISTRY`, so concurrency tests
-/// can guarantee a second signal is dispatched while the entry is still in `Phase::Settling`.
+/// One-shot hook invoked outside `REGISTRY` right after `settle(pending)` returns in `retire`'s
+/// `Phase::Settling` loop and before reacquiring `REGISTRY`.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static AFTER_SETTLE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -3170,9 +3144,8 @@ fn on_after_settle() {
     }
 }
 
-/// One-shot hook invoked outside both `REGISTRY` and its own mutex just before a command runs
-/// its bounded session sweep, so a concurrency test can hold the sweep while other threads
-/// spawn commands and handle signals.
+/// One-shot hook invoked outside both `REGISTRY` and its own mutex just before a command runs its
+/// bounded session sweep.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static SWEEP_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -3185,9 +3158,7 @@ fn on_sweep() {
     }
 }
 
-/// Optional queue of synthetic reap errors injected into `OwnedChild::try_reap` by unit tests so
-/// standalone consuming-wait failures and non-`ECHILD` ownership can be tested at the real
-/// `capture_redacted`, `run_with_deadline`, and `run_attached` boundaries.
+/// Optional queue of synthetic reap errors injected into `OwnedChild::try_reap` by unit tests.
 #[cfg(all(unix, test))]
 pub(crate) static TEST_REAP_ERRORS: std::sync::Mutex<std::collections::VecDeque<libc::c_int>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -3201,8 +3172,8 @@ fn take_test_reap_error() -> Option<io::Error> {
         .map(io::Error::from_raw_os_error)
 }
 
-/// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did
-/// not reap immediately, so concurrency tests can prove blocking waits never hold `REGISTRY`.
+/// One-shot hook invoked outside `REGISTRY` when teardown waits boundedly for a child that did not
+/// reap immediately.
 #[cfg(all(unix, test))]
 #[allow(clippy::type_complexity)]
 static REAP_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -3215,8 +3186,7 @@ fn on_reap_wait() {
     }
 }
 
-/// One-shot hook invoked outside `REGISTRY` just before shutting down the macOS in-session
-/// helper, so concurrency tests can prove helper shutdown never holds `REGISTRY`.
+/// One-shot hook invoked outside `REGISTRY` just before shutting down the macOS in-session helper.
 #[cfg(all(target_os = "macos", test))]
 #[allow(clippy::type_complexity)]
 static HELPER_SHUTDOWN_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
@@ -3292,13 +3262,11 @@ unsafe fn errno_location() -> *mut libc::c_int {
     libc::__errno_location()
 }
 
-/// The stdio server can be blocked on its output lock or in a write even
-/// after every supervised child has retired. The dispatcher owns its timeout.
+/// The dispatcher owns its timeout.
 #[cfg(unix)]
 static MCP_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Start before reading the first frame. Linux namespace init ignores a
-/// default-action SIGTERM, so even an idle server needs a real handler.
+/// Start before reading the first frame.
 #[cfg(unix)]
 pub(crate) fn start_mcp_shutdown() -> io::Result<()> {
     forwarder()?;
@@ -3461,11 +3429,9 @@ fn spawn_named(command: &mut Command, passing: bool, leader: bool, spawn: impl F
     Ok((child, passed))
 }
 
-/// The registry's lock, with every signal that arrived so far handled, and that arrival
-/// number: one decision, so a signal is either already handled (and one that ends stack did
-/// so) or arrives after it, for the command admitted under this lock. Handling takes the lock,
-/// and [`HANDLED`] moves only under it, so until it is released no report handled meanwhile
-/// can change the decision. Settling waits without the lock, then decides again.
+/// The registry's lock, with every signal that arrived so far handled, and that arrival number.
+/// Handling takes the lock, and [`HANDLED`] moves only under it, so until it is released no report
+/// handled meanwhile can change the decision. Settling waits without the lock, then decides again.
 #[cfg(unix)]
 fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
     loop {
@@ -3488,10 +3454,9 @@ fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
     }
 }
 
-/// Unname `child`'s group and end it, reaping it under the registry's lock so the group is
-/// never signalled once its ID may be reused. A signal that arrived while it was named still
-/// counts it (see [`Named`]), and is handled before this returns (see [`settle`]): what ran the
-/// command then sees it in [`passed_on`].
+/// Unname `child`'s group and end it, reaping it under the registry's lock. A signal that arrived
+/// while it was named still counts it (see [`Named`]), and is handled before this returns (see
+/// [`settle`]): what ran the command then sees it in [`passed_on`].
 ///
 /// - `cut_short`: the command was ended by a deadline, cancellation, signal grace expiry, or
 ///   wait error. If it leads a session (`child.session`), the whole session is swept outside

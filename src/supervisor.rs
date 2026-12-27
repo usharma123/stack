@@ -82,8 +82,8 @@ pub const VERSION_FILE: &str = ".mise-daemon-version";
 pub const STACK_VERSION_FILE: &str = ".stack-daemon-version";
 
 /// The version recorded in the data directory `dir`, read from [`STACK_VERSION_FILE`] and
-/// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree,
-/// or the data is refused: which one a server would trust cannot be told.
+/// [`VERSION_FILE`] (never written here): `None` when neither is there. Both there must agree, or
+/// the data is refused.
 pub fn read_version_marker(dir: &Path) -> std::result::Result<Option<String>, String> {
     let read = |name: &str| match fs::read_to_string(dir.join(name)) {
         Ok(text) => Ok(Some(text.trim().to_string())),
@@ -121,20 +121,18 @@ fn exempt_for(dir: &Path) -> crate::commands::Exempt {
 /// Each record is written with the lowest version that reads it right ([`Versioned`]).
 pub const SCHEMA_VERSION: u64 = AUTH_SCHEMA_VERSION;
 
-/// Older supervisors must never interpret an authenticated launch as a
-/// legacy one. They refuse this schema before reading or acknowledging it.
+/// The schema of an authenticated launch, which older supervisors refuse before reading or
+/// acknowledging it.
 const AUTH_SCHEMA_VERSION: u64 = 5;
 
-/// A version 3 supervisor checks probe groups but would launch a service without its grant.
+/// The schema of a launch with grants, which a version 3 supervisor refuses.
 const GRANTS_SCHEMA_VERSION: u64 = 4;
 
-/// Stack 0.2.0 would ignore unresolved probe groups and overwrite the record
-/// with a confirmed shutdown. Require a new reader until the recheck succeeds.
+/// The schema of a record with unresolved probe groups, used until the recheck succeeds.
 const PROBE_GROUPS_SCHEMA_VERSION: u64 = 3;
 
-/// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]): a
-/// supervisor of version 1 would ignore them and run the services unleased, so it must refuse
-/// the spec (and never acknowledge it) instead. Specs without leases or grants stay at 1.
+/// The version of a spec whose services carry store leases ([`ServiceSpec::store_leases`]). Specs
+/// without leases or grants stay at 1.
 const LEASES_SCHEMA_VERSION: u64 = 2;
 
 /// The `schema_version` a record is written with.
@@ -193,8 +191,7 @@ fn log_name(service: &str, older: bool) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(name).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
 }
 
-/// The log directory of the supervisor in `dir`, itself and never a link in its place: what is
-/// opened in it is in this checkout's directory, whatever a link would point at.
+/// The log directory of the supervisor in `dir`, itself and never a link in its place.
 fn logs_dir(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let logs = dir.join("logs");
@@ -203,7 +200,7 @@ fn logs_dir(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
 }
 
 /// A log file `name` in the log directory `logs`, opened with `flags`: the file itself, never a
-/// link in its place, and only a regular file (a FIFO there would hold a reader forever).
+/// link in its place, and only a regular file.
 fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_int, private: bool) -> std::io::Result<fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -353,8 +350,7 @@ pub struct State {
 }
 
 /// A process by pid, start time (see [`procinfo::Process::started`]) and boot (see
-/// [`procinfo::boot_id`]), so neither a reused pid nor a record from before a reboot is taken
-/// for it. A record without a boot names nothing.
+/// [`procinfo::boot_id`]). A record without a boot names nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proc {
     pub pid: u32,
@@ -521,11 +517,8 @@ fn not_a_file(kind: &str) -> std::io::Error {
 }
 
 /// The regular file at `path`, open for reading, with what its descriptor names; `None` when
-/// nothing is there. Anything else there (a symbolic link, never followed; a directory, a FIFO,
-/// a socket, a device) is a [`not_a_file`] error, found without blocking and before a byte is
-/// read: the path is looked at first, so what is not a file is normally not even opened, then
-/// opened non-blocking, without following a link or taking a terminal, and what the descriptor
-/// names is checked again (the path may have been replaced between the look and the open).
+/// nothing is there. Anything else there (a symbolic link, never followed; a directory, a FIFO, a
+/// socket, a device) is a [`not_a_file`] error, found without blocking and before a byte is read.
 /// Only the last component is not followed: the directories above it are Stack's own.
 pub(crate) fn open_regular(path: &Path) -> std::io::Result<Option<(fs::File, fs::Metadata)>> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -719,9 +712,9 @@ fn cap_log(path: &Path) {
     let _ = write_atomic(path, &tail[start..]);
 }
 
-/// [`cap_log`] for the running supervisor's own `supervisor.log`, which is its stderr (opened
-/// for appending, so what it writes after the cut goes after the kept tail): checked every pass,
-/// a `fstat` only, so a supervisor that runs for long cannot grow it without bound.
+/// [`cap_log`] for the running supervisor's own `supervisor.log`, which is its stderr (opened for
+/// appending, so what it writes after the cut goes after the kept tail): checked every pass, a
+/// `fstat` only.
 fn cap_own_log(dir: &Path) {
     use std::os::unix::fs::MetadataExt;
     let path = dir.join("supervisor.log");
@@ -787,9 +780,8 @@ fn spawn(dir: &Path) -> Result<()> {
 /// Write `spec.json` with `change` applied, have the supervisor apply it (starting one when none
 /// runs, after stopping what a dead one left running), and return its state once it did.
 ///
-/// The revision written is above both the spec's and the last one the state acknowledges, so
-/// an acknowledgment can only come from a supervisor that read this request. A spec or state
-/// that exists but cannot be read is an error, never a fresh start.
+/// The revision written is above both the spec's and the last one the state acknowledges. A spec or
+/// state that exists but cannot be read is an error, never a fresh start.
 pub fn apply(dir: &Path, change: impl FnOnce(&mut Spec)) -> Result<State> {
     apply_published(publish(dir, false, grants::Delivery::default(), change)?)
 }
@@ -1013,13 +1005,12 @@ pub struct Expected<'a> {
     pub asked: &'a [String],
 }
 
-/// [`shutdown`] for a checkout whose own session record is lost (`stack down` recovering it):
-/// only on the evidence of [`accounts_for`] in a record of exactly the `expected` checkout (its
-/// `spec.json` naming that path and token), before the shutdown is written, when it is written,
-/// and on every look while waiting; strays are looked for by the expected token, never by one
-/// read back. A `spec.json` or `state.json` that goes missing, cannot be read, names another
-/// checkout or stops being that evidence is `state_invalid`: an empty list of live processes
-/// then proves nothing.
+/// [`shutdown`] for a checkout whose own session record is lost (`stack down` recovering it): only
+/// on the evidence of [`accounts_for`] in a record of exactly the `expected` checkout (its
+/// `spec.json` naming that path and token), before the shutdown is written, when it is written, and
+/// on every look while waiting; strays are looked for by the expected token, never by one read
+/// back. A `spec.json` or `state.json` that goes missing, cannot be read, names another checkout or
+/// stops being that evidence is `state_invalid`.
 pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     seam("evidence");
     evidence(dir, expected)?;
@@ -1458,8 +1449,7 @@ fn header_generation(bytes: &[u8]) -> Option<u128> {
         .flatten()
 }
 
-/// A new file's generation: 128 random bits, so no two files of a log (nor a file and the one a
-/// recycled inode held before) share one, whatever crashes, restarts or clocks did between them.
+/// A new file's generation: 128 random bits.
 fn new_generation() -> u128 {
     let mut bytes = [0u8; 16];
     if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() {
@@ -1853,9 +1843,8 @@ extern "C" fn on_signal(signal: libc::c_int) {
 /// How long the supervisor may run services without publishing their record before it stops
 /// them: nothing may run that no record names.
 const PUBLISH_BOUND: Duration = Duration::from_secs(5);
-/// How long shutdown waits, in all, for the service log writers to finish after every service
-/// has exited: comfortably above the slowest single write (the debug-build delay hook tests use),
-/// and bounded so an escaped descendant holding stdout open cannot hang shutdown.
+/// How long shutdown waits, in all, for the service log writers to finish after every service has
+/// exited.
 const LOG_DRAIN_BOUND: Duration = Duration::from_secs(2);
 /// Readiness for local port/socket probes is checked quickly during the initial startup window,
 /// then at [`READY_PORT_INTERVAL`], then backed off up to [`READY_INTERVAL_MAX`] after
@@ -2378,9 +2367,8 @@ fn wait(fd: i32, timeout_ms: i32) {
     unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Whether child `pid` has exited, without reaping it (`WNOWAIT`): until it is reaped its pid,
-/// and so its group's number, cannot be handed to another process. A pid that is not a child
-/// any more (never expected: only [`finish`] and [`ProbeGroups::finish`] reap) counts as exited too.
+/// Whether child `pid` has exited, without reaping it (`WNOWAIT`). A pid that is not a child any
+/// more (never expected: only [`finish`] and [`ProbeGroups::finish`] reap) counts as exited too.
 fn has_exited(pid: u32) -> bool {
     !matches!(child_state(pid), ChildState::Running)
 }
@@ -2481,8 +2469,8 @@ impl ProbeGroups {
     }
 }
 
-/// A missing group needs no process table. A new process at its reaped leader's PID
-/// means the original group ceased to exist too. Signal zero delivers no signal.
+/// Drop from `groups` each one signal zero finds missing, or whose leader's PID names a new
+/// process, then check the rest with [`procinfo::retain_probe_groups`].
 fn check_probe_groups(groups: &mut Vec<u32>) -> std::result::Result<(), String> {
     groups.retain(|&group| {
         let Ok(pid) = libc::pid_t::try_from(group) else { return true };
@@ -2516,9 +2504,8 @@ impl State {
     }
 }
 
-/// Signal the process group `leader` leads. Only called while the leader is an unreaped child
-/// of this process (running, or exited and not yet reaped), so the group's number cannot be
-/// another's.
+/// Signal the process group `leader` leads. Only called while the leader is an unreaped child of
+/// this process (running, or exited and not yet reaped).
 fn signal_group(leader: u32, signal: i32) {
     unsafe { libc::kill(-(leader as libc::pid_t), signal) };
 }
@@ -2647,11 +2634,9 @@ impl PartialEq for Written {
 impl Eq for Written {}
 
 /// How long the supervisor waits, once service processes are reaped, for the log to hold their
-/// output before it records how they ended: once for all reaped together, and once for a whole
-/// stop (see [`supervise`]). A command that
-/// finds the exit recorded then reads the output with it (`stack up`'s report of a service that
-/// exited at once). Bounded, because a process the service started in a session of its own can
-/// keep the output open.
+/// output before it records how they ended: once for all reaped together, and once for a whole stop
+/// (see [`supervise`]). A command that finds the exit recorded then reads the output with it
+/// (`stack up`'s report of a service that exited at once).
 const OUTPUT_WRITTEN_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -2665,11 +2650,10 @@ struct QueueState {
     waiting: usize,
 }
 
-/// The records waiting for one service's log writer: at most `capacity` bytes, in chunks of at
-/// most [`LOG_RECORD_BYTES`] and a timestamp, so neither a flood of output nor a stalled disk
-/// grows the supervisor without bound. A record that finds no room within its wait is dropped,
-/// and the drop is queued in its place (consecutive drops merged), for the writer to note in
-/// the log: nothing is lost silently.
+/// The records waiting for one service's log writer: at most `capacity` bytes, in chunks of at most
+/// [`LOG_RECORD_BYTES`] and a timestamp. A record that finds no room within its wait is dropped,
+/// and the drop is queued in its place (consecutive drops merged), for the writer to note in the
+/// log: nothing is lost silently.
 struct LogQueue {
     capacity: usize,
     state: std::sync::Mutex<QueueState>,
@@ -2817,8 +2801,8 @@ impl LogWriters {
             .clone()
     }
 
-    /// A line of the supervisor's own about `service`, in its log. Never waits: the
-    /// supervisor's loop must stay responsive, so a full queue drops it (and counts it).
+    /// A line of the supervisor's own about `service`, in its log. Never waits: a full queue drops
+    /// it (and counts it).
     fn line(&mut self, dir: &Path, service: &str, line: &str) {
         self.sender(dir, service).send(format!("{} {line}\n", now_ms()).into_bytes(), Duration::ZERO);
     }
@@ -2960,14 +2944,13 @@ impl LogOut {
 /// could not be written is counted and noted once a write succeeds again. The file is opened
 /// in the checkout's log directory only (neither it nor the directory a link to elsewhere).
 ///
-/// Every record is written whole or not at all as far as the file allows: a write that fails
-/// part way is cut back off. Where even that fails (the file shrinks only if the filesystem
-/// lets it), the cut record is kept and its line ended before anything else is written, so the
-/// dropped-output note after it is always a record of its own; that cut record is then the only
-/// one in the log not as it was read.
-/// Debug builds only: `STACK_TEST_LOG_WRITE_DELAY_MS` in the supervisor's environment delays
-/// every record its log writers write, so a test can show what a reader finds while output is
-/// still on its way. Stack never sets it (it starts its supervisor with a cleared environment).
+/// Every record is written whole or not at all as far as the file allows: a write that fails part
+/// way is cut back off. Where even that fails (the file shrinks only if the filesystem lets it),
+/// the cut record is kept and its line ended before anything else is written, so the dropped-output
+/// note after it is always a record of its own; that cut record is then the only one in the log not
+/// as it was read. Debug builds only: `STACK_TEST_LOG_WRITE_DELAY_MS` in the supervisor's
+/// environment delays every record its log writers write. Stack never sets it (it starts its
+/// supervisor with a cleared environment).
 #[cfg(debug_assertions)]
 fn test_write_delay() {
     static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
@@ -3076,22 +3059,21 @@ fn http_probe_command(exe: &Path, port: u16, path: &str) -> String {
     format!("'{}' {HTTP_PROBE} {port} {path}", exe.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout` with a status below 400
-/// (a redirect is an answer, never followed, as `curl -fsS` without `-L`) and a body that ended,
-/// read to its end as ureq frames it and dropped (memory stays bounded; time is bounded by
-/// `timeout`). Loopback only, no proxy whatever the environment names, and no compression asked
-/// for. It replaces `curl -fsS` of that URL but is not the same check: ureq reads the
-/// response, and where ureq gives up or accepts, so does this (a response head over ureq's
-/// size limit fails, for one, where curl took it). These are the known body-handling
-/// differences, accepted, each pinned by a test whose name ends in `_known_difference`; the list
-/// is not a complete account of how the two differ:
+/// Whether `GET http://127.0.0.1:<port><path>` answers within `timeout` with a status below 400 (a
+/// redirect is an answer, never followed, as `curl -fsS` without `-L`) and a body that ended, read
+/// to its end as ureq frames it and dropped (memory stays bounded; time is bounded by `timeout`).
+/// Loopback only, no proxy whatever the environment names, and no compression asked for. It is not
+/// the same check as `curl -fsS`: where ureq gives up or accepts, so does this (a response head
+/// over ureq's size limit fails, for one, where curl took it). These are the known body-handling
+/// differences, accepted, each pinned by a test whose name ends in `_known_difference`; the list is
+/// not a complete account of how the two differ:
 ///
-/// - a body labelled `Content-Encoding: gzip` unasked, complete but not gzip, fails here and
-///   passed curl: ureq decodes such a body whatever was asked, and has no setting to stop it;
-/// - a chunked body that closes after its final `0` chunk line but before the blank line that
-///   ends it passes here and failed curl (exit 18): ureq takes the chunk terminator as complete;
-/// - a body framed by the connection's close that ends in a reset passes here and failed curl
-///   (exit 56): ureq takes a reset for the close.
+/// - a body labelled `Content-Encoding: gzip` unasked, complete but not gzip, fails here and passed
+///   curl;
+/// - a chunked body that closes after its final `0` chunk line but before the blank line that ends
+///   it passes here and failed curl (exit 18);
+/// - a body framed by the connection's close that ends in a reset passes here and failed curl (exit
+///   56).
 fn http_ready(port: u16, path: &str, timeout: Duration) -> std::result::Result<(), String> {
     if !path.starts_with('/') {
         return Err(format!("{path:?} is not an absolute path"));
@@ -3283,10 +3265,9 @@ pub fn parse_major(text: &str) -> Option<String> {
 /// stream. Neither a version nor a report can be trusted if it was cut short.
 pub(crate) const WARM_OUTPUT: usize = 64 * 1024;
 
-/// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server
-/// on PATH; for the redis preset run by Valkey, `redis:valkey-<major>`, so data Redis wrote is
-/// never taken for Valkey's. A server whose version is not exactly the pinned one is an error
-/// (see [`init_data`]).
+/// What a fresh data directory of `p` records, `<preset>:<major>`, by the version of the server on
+/// PATH; for the redis preset run by Valkey, `redis:valkey-<major>`. A server whose version is not
+/// exactly the pinned one is an error (see [`init_data`]).
 fn preset_marker(p: &Server, pinned: Option<&str>) -> std::result::Result<String, String> {
     let out = crate::process::output(p.command().args(p.version_args()))
         .map_err(|e| format!("cannot run {}: {e}", p.binary.display()))?;
@@ -3355,16 +3336,15 @@ pub(crate) fn fresh_data_dir(data_dir: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Make `data_dir` hold `p`'s data for the server on PATH, as the 0.1.x presets did: a fresh
-/// directory is initialised (Postgres: a copy of the template for this server and environment
-/// under `templates`, see [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a
-/// sibling directory renamed into place, so a failed one leaves nothing half made) and records
-/// the preset and major version; existing data must record the same, or it is refused, kept as
-/// it is. A server whose version is not exactly the pinned one (the pinned release's install
-/// was not found on the service's PATH, so another release was) initialises and opens nothing.
-/// The version is read from either marker file ([`read_version_marker`]) and a fresh one written
-/// to [`STACK_VERSION_FILE`]. Redis data refused by Valkey (see [`written_by_redis`]) is left as
-/// it is.
+/// Make `data_dir` hold `p`'s data for the server on PATH: a fresh directory is initialised
+/// (Postgres: a copy of the template for this server and environment under `templates`, see
+/// [`crate::pgtemplate`], else `initdb -U postgres --auth=trust`, into a sibling directory renamed
+/// into place, so a failed one leaves nothing half made) and records the preset and major version;
+/// existing data must record the same, or it is refused, kept as it is. A server whose version is
+/// not exactly the pinned one (the pinned release's install was not found on the service's PATH, so
+/// another release was) initialises and opens nothing. The version is read from either marker file
+/// ([`read_version_marker`]) and a fresh one written to [`STACK_VERSION_FILE`]. Redis data refused
+/// by Valkey (see [`written_by_redis`]) is left as it is.
 pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
     let marker = preset_marker(p, pinned)?;
     let fresh = fresh_data_dir(data_dir).map_err(|e| format!("cannot read {}: {e}", data_dir.display()))?;
@@ -3508,8 +3488,7 @@ pub const TEMPLATES_ARG: &str = "templates=";
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
 
-/// `bin` must contain the server and its helpers, and lead the service's PATH so a
-/// missing program cannot fall through to a different installation.
+/// `bin` must contain the server and its helpers, and lead the service's PATH.
 pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {
     if !bin.is_absolute() {
         return Err(format!("{BIN_ARG}{} is not an absolute directory", bin.display()));
@@ -3562,9 +3541,7 @@ const WARM_MAX: Duration = Duration::from_secs(600);
 const WARM_PARENT_CHECK: Duration = Duration::from_millis(50);
 
 /// `<ms>,<pid>` of [`WARM_ARG`]: a budget between 1 ms and [`WARM_MAX`], and a pid. Pid 1 is an
-/// install that is its PID namespace's init (a container's entrypoint): the helper cannot see it
-/// end, and need not, as everything in the namespace is killed when its init exits. No other
-/// install is told pid 1, so a helper adopted by init still sees its parent change.
+/// install that is its PID namespace's init (a container's entrypoint).
 fn parse_warm(value: &str) -> std::result::Result<(Duration, libc::pid_t), String> {
     let (ms, pid) = value.split_once(',').ok_or("expected <ms>,<parent pid>")?;
     let ms: u64 = ms.parse().map_err(|_| format!("the budget {ms:?} is not a number of milliseconds"))?;
@@ -3630,8 +3607,7 @@ pub fn preset_argv(preset: &str, data_dir: &Path, port: u16, pinned: Option<&str
 }
 
 /// Where a preset service of the checkout at `root` keeps its data when nothing recorded one:
-/// `<state>/data/<checkout key>/<service>`, keyed by the path as 0.1.x's were, so a checkout
-/// recreated at a path finds (and moves aside) its predecessor's data.
+/// `<state>/data/<checkout key>/<service>`, keyed by the path.
 pub fn new_data_dir(state: &Path, root: &Path, service: &str) -> PathBuf {
     state.join("data").join(crate::state::project_key(root)).join(service)
 }

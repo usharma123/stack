@@ -7,14 +7,10 @@
 //! files and indexes the upstreams publish, and only where none exists from
 //! hashing the download itself (`checksum = "computed"`).
 //!
-//! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
-//! tests replay recorded upstream responses (see `resolve`).
+//! Recipes are pure functions of what [`Session`] fetched; every request goes through it.
 //!
 //! PostgreSQL and Valkey (which the `redis` preset runs) are Stack's own builds, released from
-//! `usharma123/stack-binaries` (see `binaries`). fnox's skills are not here yet: its release
-//! archives hold only the binary, and GitHub's generated source archives can be recompressed
-//! (changing their digest), so the skills are to come from an archive the publisher uploads to
-//! `usharma123/stack-binaries`, wired in a later change.
+//! `usharma123/stack-binaries` (see `binaries`).
 
 pub(crate) mod binaries;
 mod checksum;

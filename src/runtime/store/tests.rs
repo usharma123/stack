@@ -1580,9 +1580,8 @@ fn lease_file(entry: &Entry) -> PathBuf {
     entry.dir.with_file_name(entry_lease(&entry.dir.file_name().unwrap().to_string_lossy()))
 }
 
-/// A concurrent test can fork while we hold a lock. Its child keeps the open file
-/// description until exec, even with FD_CLOEXEC. Require the last copy to be gone
-/// before testing the collector's next decision. Never retry the collection itself.
+/// Wait until the last copy of the lock file's open file description is gone. Never retry the
+/// collection itself.
 fn wait_for_release(path: &Path) {
     let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2264,9 +2263,8 @@ fn a_download_origin_follows_no_redirect() {
     cleanup(root);
 }
 
-/// A receipt and key written by Stack at `fe504421`, before `skills_dir` joined the identity:
-/// an entry without one must keep its key and read its old receipt byte for byte, or every
-/// existing store entry would be orphaned.
+/// A receipt and key written by Stack at `fe504421`, before `skills_dir` joined the identity: an
+/// entry without one must keep its key and read its old receipt byte for byte.
 #[test]
 fn an_entry_without_skills_dir_keeps_the_key_it_had_before_the_field() {
     const RECEIPT_AT_FE504421: &str = r#"{"format":"stack-store-1","key":"eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c","identity":{"tool":"demo","version":"1.0.0","platform":"macos-arm64","bin":["bin"],"artifacts":[{"url":"https://example.invalid/demo-1.0.0.tar.gz","sha256":"abababababababababababababababababababababababababababababababab","size":1234,"format":"tar.gz","role":"main","strip":1,"include":[]}]},"manifest":{"sha256":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","size":42,"entries":3}}"#;

@@ -1,10 +1,9 @@
 //! Session labels: `KEY=VALUE` pairs `stack up --label` records on a checkout's session, which
 //! `ps`, `status`, `logs` and `down` select checkouts by.
 //!
-//! A key is 1 to 64 ASCII letters, digits, `-`, `_`, `.` or `/` (so `team/owner` and
-//! `agent.task` read naturally); a value is at most 256 characters, none of them a control
-//! character. Both are checked wherever a label enters Stack (the CLI's `--label`, MCP's
-//! `labels`), so a recorded label is always one that can be printed on one line.
+//! A key is 1 to 64 ASCII letters, digits, `-`, `_`, `.` or `/` (so `team/owner` and `agent.task`
+//! read naturally); a value is at most 256 characters, none of them a control character. Both are
+//! checked wherever a label enters Stack (the CLI's `--label`, MCP's `labels`).
 
 use crate::error::{Result, StackError};
 use serde_json::Value;
@@ -49,8 +48,7 @@ pub fn parse(arg: &str) -> Result<(String, String)> {
     Ok((key.to_string(), value.to_string()))
 }
 
-/// Every `--label` argument; a key given twice keeps its last value, as a later flag overrides
-/// an earlier one.
+/// Every `--label` argument; a key given twice keeps its last value.
 pub fn parse_all(args: &[String]) -> Result<Labels> {
     args.iter().map(|a| parse(a)).collect()
 }

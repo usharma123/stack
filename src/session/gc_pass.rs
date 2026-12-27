@@ -80,9 +80,8 @@ pub struct GcSkipped {
     pub skipped: &'static str,
 }
 
-/// Why `session` may be reclaimed, judged from what it records without taking its lock. A
-/// session that is not a candidate is never locked; one that is gets checked again under
-/// the lock, since another command may renew or replace it meanwhile.
+/// Why `session` may be reclaimed, judged from what it records without taking its lock. A session
+/// that is not a candidate is never locked; one that is gets checked again under the lock.
 pub(super) fn candidate(session: &Session, checkout: &CheckoutState, now: u64) -> Option<String> {
     match checkout {
         CheckoutState::Gone(reason) => Some((*reason).to_string()),

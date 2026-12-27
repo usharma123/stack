@@ -23,10 +23,8 @@ use std::time::Duration;
 /// service's tail is read, as a cursor read reports it. A name no service can have (see
 /// [`crate::manifest::valid_service_name`]) makes the cursor invalid.
 ///
-/// A `v1` cursor (`<device>:<inode>:<offset>`, from Stack before generations) is still read, but
-/// device and inode alone cannot show that a file is the one it was taken in (a recycled inode
-/// matches them): its read begins at the oldest file kept, with a `rotated` gap, and the cursor
-/// it gives back is `v2`.
+/// A `v1` cursor (`<device>:<inode>:<offset>`, from Stack before generations) is still read: its
+/// read begins at the oldest file kept, with a `rotated` gap, and the cursor it gives back is `v2`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor(IndexMap<String, Option<LogPos>>);
 

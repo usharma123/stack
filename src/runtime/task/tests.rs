@@ -70,8 +70,7 @@ const ROWS: &[Row] = &[
     Row { case: "shebang gets no errexit", body: "#!/bin/sh\nfalse\necho after\n", args: &[], stdout: "after\n", exit: 0 },
 ];
 
-/// The `PATH` tests run tasks with: the system's own directories, not the developer's `PATH`,
-/// so the shell is the system's `sh`, as the parity table was recorded with (`/bin/sh`).
+/// The `PATH` tests run tasks with: the system's own directories, not the developer's `PATH`.
 const SYSTEM_PATH: &str = "/bin:/usr/bin";
 
 /// Run `body` with `args` as the task runner builds it, in `cache` with `env` added and
@@ -513,10 +512,8 @@ fn a_script_under_a_cache_path_that_is_not_utf8_runs() {
     assert!(script.to_str().is_none() && script.starts_with(cache.canonicalize().unwrap()), "{}", script.display());
 }
 
-/// Every `{{`, `{%` and `{#` is refused, wherever it is: in shell syntax, in a comment, in
-/// quotes, in a script. Telling a template from shell text was wrong both ways (`${#x}` then a
-/// later `#}` was one Tera comment to the old runner; bash's `${#a[${i}]}` is no template at all), so
-/// until 0.3.0 none is accepted.
+/// Every `{{`, `{%` and `{#` is refused, wherever it is: in shell syntax, in a comment, in quotes,
+/// in a script.
 #[test]
 fn template_syntax_is_refused_wherever_it_appears() {
     for (body, syntax) in [

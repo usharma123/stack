@@ -10,7 +10,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 /// Serves one bundle. Blob responses are held until `barrier` blob requests are in flight, so
-/// concurrent pulls provably overlap instead of relying on timing.
+/// concurrent pulls provably overlap.
 struct Registry {
     host: String,
     blob_requests: Arc<(Mutex<usize>, Condvar)>,

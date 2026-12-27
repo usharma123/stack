@@ -108,7 +108,7 @@ fn fish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-/// Comment lines are safe in every supported shell; a newline in a reason must not end one.
+/// `text` as a comment line every supported shell reads; a newline in it does not end the comment.
 fn comment(text: &str) -> String {
     format!("# {}\n", text.replace(['\n', '\r'], " "))
 }

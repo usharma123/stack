@@ -697,8 +697,7 @@ fn entries(dir: &Path) -> Vec<String> {
     out
 }
 
-/// The name of a generation set aside by a `save --force` whose process is gone (an exited
-/// child's pid: on Linux pid 1 always runs, so a fixed pid would be an owner still alive).
+/// The name of a generation set aside by a `save --force` whose process is gone.
 fn crashed(nanos: u64) -> String {
     static GONE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let pid = *GONE.get_or_init(|| {

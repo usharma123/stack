@@ -177,10 +177,10 @@ pub(crate) struct Target {
     pub artifacts: Vec<Artifact>,
 }
 
-/// How an artifact is packed: the store's own type, so the two cannot drift.
+/// How an artifact is packed: the store's own type.
 pub(crate) use crate::runtime::archive::Format;
 
-/// What an artifact is to its tool: the store's own type, so the two cannot drift.
+/// What an artifact is to its tool: the store's own type.
 pub(crate) use crate::runtime::store::Role;
 
 /// Where an artifact's digest came from when it was locked.
@@ -571,8 +571,7 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
 }
 
 /// The order the store keeps a target's artifacts in (its `Identity`): by URL, then every other
-/// field in the store's field order. `Format` and `Role` are the store's types, so they compare
-/// alike here and there.
+/// field in the store's field order. `Format` and `Role` are the store's types.
 fn store_order(a: &Artifact, b: &Artifact) -> std::cmp::Ordering {
     a.store().cmp(&b.store())
 }

@@ -1,11 +1,10 @@
 //! Recipes for the services Stack builds itself: PostgreSQL and Valkey, published as release
 //! assets of `usharma123/stack-binaries`.
 //!
-//! That repository releases several tools, so its `releases/latest` names whichever shipped last
-//! and is never asked. Versions come only from its tags as Git serves them (`info/refs`), each
-//! tool under its own prefix, and an exact request is checked against them too, so a version
-//! that was never published fails instead of locking a build that does not exist. Each asset
-//! has a `.sha256` file beside it (`<digest>  <asset>`).
+//! That repository's `releases/latest` is never asked. Versions come only from its tags as Git
+//! serves them (`info/refs`), each tool under its own prefix, and an exact request is checked
+//! against them too, so a version that was never published fails. Each asset has a `.sha256` file
+//! beside it (`<digest> <asset>`).
 //!
 //! The archives hold one top-level directory (`<name>-<version>-<platform>/`) with `bin/`,
 //! `lib/`, `share/` (licences under `share/licenses/`) and a build record; everything is kept,

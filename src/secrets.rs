@@ -24,8 +24,7 @@ use std::time::Duration;
 /// Optional fallback for keys the built-in store does not hold.
 pub const FNOX: &str = "fnox";
 
-/// Shortest value stack accepts when output is captured. Replacing every occurrence of a
-/// shorter string would mangle output; leaving it would leak it. A usability threshold, not a
+/// Shortest value stack accepts when output is captured. A usability threshold, not a
 /// confidentiality property: a longer value is not safer, only legible to replace.
 pub const MIN_CAPTURED_LEN: usize = 8;
 
@@ -172,10 +171,10 @@ pub(crate) fn validate_for(keys: &[String], stack: &Composed, origin: Origin<'_>
     }
 }
 
-/// Reject unsafe names in fetched bundles before expansion, display or publication, even
-/// for definitions that a project might later override. Never repeat an untrusted token
-/// (it might contain terminal escapes or a pasted assignment). Environment-dependent
-/// restrictions, including other services' preset exports, are checked after composition.
+/// Reject unsafe names in fetched bundles before expansion, display or publication, even for
+/// definitions that a project might later override. Never repeat an untrusted token.
+/// Environment-dependent restrictions, including other services' preset exports, are checked after
+/// composition.
 pub(crate) fn validate_bundle_names(bundle: &crate::manifest::BundleManifest) -> Result<()> {
     let services = bundle.services.iter().map(|(name, service)| ("service", name, &service.secrets));
     let tasks = bundle.tasks.iter().map(|(name, task)| ("task", name, &task.secrets));
@@ -409,7 +408,7 @@ fn protocol(out: Captured, step: &str, requested: &[String], timeout: Duration) 
 
 /// The fnox error kinds stack recognises: `invalid_keys` (unknown keys, `secret_missing`) and
 /// `config` (a configuration error). Only these are echoed; any other value is reported as
-/// `unknown`, since a kind is fnox's text and may carry a configured value.
+/// `unknown`.
 const KNOWN_KINDS: &[&str] = &["config", "invalid_keys"];
 
 fn known_kind(kind: &str) -> Option<&'static str> {

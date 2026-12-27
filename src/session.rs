@@ -112,9 +112,8 @@ pub struct Session {
     /// Older records and filesystems without birth times retain device/inode checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir_created: Option<std::time::SystemTime>,
-    /// The mount the project directory was on at launch (see [`crate::checkout::Location`]), so
-    /// a missing or replaced directory is told from that mount not being there right now.
-    /// Absent in records an earlier Stack kept, and where it could not be learned.
+    /// The mount the project directory was on at launch (see [`crate::checkout::Location`]). Absent
+    /// in records an earlier Stack kept, and where it could not be learned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_location: Option<crate::checkout::Location>,
     /// `stack up --label KEY=VALUE`: what the caller said this session is for, which `ps`,
@@ -157,9 +156,8 @@ fn legacy_provider(session: Option<&Session>) -> Option<&ProviderRecord> {
 }
 
 /// The refusal for a session Stack 0.1.23 or earlier started under a supervisor this Stack no
-/// longer runs: control of those processes ended at 0.2.0, so nothing is asked of that
-/// supervisor and no program is run. The details name each recorded process, and the hint the
-/// records to remove once they are stopped.
+/// longer runs. The details name each recorded process, and the hint the records to remove once
+/// they are stopped.
 pub(crate) fn retired_supervisor(ctx: &Ctx, session: &Session) -> StackError {
     retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)
 }
@@ -202,9 +200,9 @@ pub struct Lease {
     /// A long-lived runner process; the session expires when it exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
-    /// Which process `owner_pid` was when the lease named it (start time, boot, PID namespace),
-    /// so a later process reusing the PID does not keep the session. Absent in a lease an
-    /// earlier Stack recorded, whose owner is a bare PID (see [`crate::lease::owner_state`]).
+    /// Which process `owner_pid` was when the lease named it (start time, boot, PID namespace).
+    /// Absent in a lease an earlier Stack recorded, whose owner is a bare PID (see
+    /// [`crate::lease::owner_state`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::lease::OwnerIdentity>,
     pub renewed_at: u64,
@@ -368,14 +366,12 @@ pub enum ReasonCode {
     WrongInstance,
 }
 
-/// Services verified at once. A check mostly waits on a socket or a client process, so a few
-/// threads hide that latency; the bound keeps a large stack from spawning every client at once.
+/// Services verified at once.
 const VERIFY_CONCURRENCY: usize = 8;
 
-/// Check every service now. Services are independent, so they are checked concurrently; the
-/// result keeps manifest order.
-/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says
-/// which store entry each preset service runs (see [`own_program`]).
+/// Check every service now. They are checked concurrently; the result keeps manifest order.
+/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says which
+/// store entry each preset service runs (see [`own_program`]).
 fn verify_all(
     root: &Path,
     supervisor: Option<&Path>,
@@ -503,8 +499,7 @@ struct VerifiedService {
     server_encoding: Option<String>,
 }
 
-/// A live SMTP socket alone cannot tell us whether the inbox is reachable. Check each
-/// additional listener before advertising the service to commands or its dependents.
+/// Check each additional listener before advertising the service to commands or its dependents.
 fn verify_service(
     root: &Path,
     supervisor: Option<&Path>,
@@ -680,10 +675,9 @@ struct ProbeEnvironment<'a> {
     access: Option<&'a managed::Access>,
 }
 
-/// Run a bundle's identity probe and require it to print exactly this instance's token.
-/// The probe gets the app's environment without any instance token, so it can only learn the
-/// token from the service. Its process group is killed at the deadline or on completion, and
-/// its output is bounded.
+/// Run a bundle's identity probe and require it to print exactly this instance's token. The probe
+/// gets the app's environment without any instance token. Its process group is killed at the
+/// deadline or on completion, and its output is bounded.
 fn run_identity_probe(
     root: &Path,
     probe: &crate::manifest::IdentityProbe,
@@ -817,11 +811,9 @@ pub fn which_in(path: Option<&str>, bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The caller's environment, which commands inherit beneath the provider's. Used only to find
-/// and poison connection variables; commands inherit the raw values of everything else. Unix
-/// allows any bytes, so this must not panic like `std::env::vars`: a key that is not Unicode
-/// cannot name a connection variable, and a value that is not is read lossily so it is still
-/// withheld rather than passed through.
+/// The caller's environment, which commands inherit beneath the provider's. Used only to find and
+/// poison connection variables; commands inherit the raw values of everything else. Never panics on
+/// bytes that are not Unicode: a value that is not is read lossily and still withheld.
 fn inherited_env(clean: bool) -> IndexMap<String, String> {
     std::env::vars_os()
         .filter(|(k, _)| crate::security::inherit(k, clean))
@@ -1011,9 +1003,8 @@ fn observed(ctx: &Ctx, report: &Report, _session: Option<&Session>) -> Vec<Daemo
     listing(ctx, report)
 }
 
-/// `start_failed` once one of `names` exited on its own since it was started: no wait for it
-/// to verify can end otherwise. Carries the last lines it wrote, and how it ended once its
-/// supervisor recorded that ([`recorded_exits`]).
+/// `start_failed` once one of `names` exited on its own since it was started. Carries the last
+/// lines it wrote, and how it ended once its supervisor recorded that ([`recorded_exits`]).
 fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
     let failed: Vec<&DaemonStatus> = statuses.iter().filter(|d| d.status == "failed" && names.contains(&d.name)).collect();
     let Some(first) = failed.first() else { return Ok(()) };
@@ -1036,10 +1027,10 @@ fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Re
 /// ended.
 const EXIT_RECORD_WAIT: Duration = Duration::from_secs(2);
 
-/// The supervisor's state in `dir` once it records how each of `services` ended. A service
-/// reported failed because its process is gone may still be recorded `starting` or `running`,
-/// with no exit: its supervisor reaps it and then writes the state. Waited for at most
-/// [`EXIT_RECORD_WAIT`] (within the call's deadline); the state then is returned as it is.
+/// The supervisor's state in `dir` once it records how each of `services` ended. A service reported
+/// failed because its process is gone may still be recorded `starting` or `running`, with no exit.
+/// Waited for at most [`EXIT_RECORD_WAIT`] (within the call's deadline); the state then is returned
+/// as it is.
 fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
     let deadline = Instant::now() + crate::process::bounded(EXIT_RECORD_WAIT);
     loop {
@@ -1124,9 +1115,9 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: 
     Ok(specs)
 }
 
-/// Whether the service a data record names is confirmed not running by the supervisor recorded
-/// with it: Stack's own (its state). Data an older Stack recorded under its retired supervisor
-/// is never confirmed stopped: that supervisor is not asked, and no program is run.
+/// Whether the service a data record names is confirmed not running by the supervisor recorded with
+/// it: Stack's own (its state). Data an older Stack recorded under its retired supervisor is never
+/// confirmed stopped.
 pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::result::Result<(), String> {
     match &supervisor.retired_binary {
         None => {
@@ -1206,10 +1197,9 @@ impl Steps {
 pub struct LeaseOptions {
     pub ttl_secs: Option<u64>,
     pub owner_pid: Option<u32>,
-    /// The TTL when neither field above is set and the project's `[session] default_ttl` is
-    /// not either: `None` gives a session that lives until `stack down` (`stack up`), `exec
-    /// --up` and `run --up` give [`DEFAULT_PREPARED_TTL`] so a one-shot call never leaves a
-    /// session behind forever.
+    /// The TTL when neither field above is set and the project's `[session] default_ttl` is not
+    /// either: `None` gives a session that lives until `stack down` (`stack up`), `exec --up` and
+    /// `run --up` give [`DEFAULT_PREPARED_TTL`].
     pub fallback_ttl_secs: Option<u64>,
     /// When true and neither `ttl_secs` nor `owner_pid` is given, preserve the current
     /// session's lease (TTL, or a still-alive owner PID) read under the project lock before
@@ -1267,9 +1257,8 @@ fn bind_owner(
     }
 }
 
-/// Largest owner PID a lease accepts. `pid_t` is a signed 32-bit integer on supported
-/// platforms; 0 and larger values name a process group, every process, or nothing, so a
-/// lease on them would never expire or would expire immediately depending on the platform.
+/// Largest owner PID a lease accepts. `pid_t` is a signed 32-bit integer on supported platforms; 0
+/// and larger values name a process group, every process, or nothing.
 pub const MAX_OWNER_PID: u32 = i32::MAX as u32;
 
 /// Validate an owner PID from an untyped source (MCP) without truncation.
@@ -1356,7 +1345,7 @@ struct SessionView<'a> {
     started_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     lease: Option<&'a Lease>,
-    /// The labels `up --label` recorded, so the caller sees what the session now carries.
+    /// The labels `up --label` recorded.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     labels: &'a BTreeMap<String, String>,
 }
@@ -1892,14 +1881,11 @@ pub(crate) fn data_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-/// Make the data directories of the services about to start this checkout's. A preset's data
-/// directory is keyed by the project's path alone, so a checkout deleted
-/// and recreated at the same path would find its predecessor's databases. Data marked for
-/// another checkout is moved aside, never deleted, to `<dir>.replaced-<unix time>` with its
-/// marker, and reported; this checkout then starts with empty data. Data of this checkout stays.
-/// Data from before markers existed (or with an unreadable marker) cannot be told apart and is
-/// adopted. Running services are
-/// left alone: their data is in use.
+/// Make the data directories of the services about to start this checkout's. Data marked for
+/// another checkout is moved aside, never deleted, to `<dir>.replaced-<unix time>` with its marker,
+/// and reported; this checkout then starts with empty data. Data of this checkout stays. Data from
+/// before markers existed (or with an unreadable marker) cannot be told apart and is adopted.
+/// Running services are left alone: their data is in use.
 fn claim_data(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], provider: Option<&ProviderRecord>) -> Result<Vec<String>> {
     let Some(token) = crate::checkout::token(&ctx.root) else { return Ok(Vec::new()) };
     let mut moved = Vec::new();
@@ -2281,12 +2267,11 @@ fn prerequisites_of(services: &IndexMap<String, Entry<Service>>, names: &[String
     services.keys().filter(|n| found.contains(n)).cloned().collect()
 }
 
-/// Fail, before anything of `starting` is set up or started, unless every service it depends
-/// on that is not among `names` (whose own starts come first, in waves) runs, verifies and
-/// passes its declared readiness. Such a service is never started here: `restart` starts only
-/// the services it was given and their dependents, so a prerequisite it was not given must
-/// already be up. `stack restart <it>` (which restarts its dependents too) or `stack up`
-/// recovers it. Nothing is asked of the supervisor when there is no such service.
+/// Fail, before anything of `starting` is set up or started, unless every service it depends on
+/// that is not among `names` (whose own starts come first, in waves) runs, verifies and passes its
+/// declared readiness. Such a service is never started here. `stack restart <it>` (which restarts
+/// its dependents too) or `stack up` recovers it. Nothing is asked of the supervisor when there is
+/// no such service.
 fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, starting: &[String], names: &[String]) -> Result<()> {
     let outside: Vec<String> = prerequisites_of(&report.stack.services, starting).into_iter().filter(|p| !names.contains(p)).collect();
     if outside.is_empty() {
@@ -2455,8 +2440,8 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
 }
 
 /// `name`'s `ready_cmd` once, as the supervisor runs it: through `sh` in the project, with the
-/// stack's environment and `$PORT`, bounded at 5 seconds and 4 KiB of output. An error is a
-/// check that could not be run or read: it answered nothing, so it never counts as passing.
+/// stack's environment and `$PORT`, bounded at 5 seconds and 4 KiB of output. An error is a check
+/// that could not be run or read, and never counts as passing.
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
     let mut sh = Command::new("sh");
     sh.args(["-c", command]).current_dir(&ctx.root);
@@ -2511,8 +2496,8 @@ fn record_after_failed_start(ctx: &Ctx, report: &Report) -> Result<()> {
     record_launch_observations(ctx, &listing(ctx, report))
 }
 
-/// When a startup given `timeout` must end. A timeout too long to fix as a point in time is
-/// refused before any work, rather than leaving the startup unbounded.
+/// When a startup given `timeout` must end. A timeout too long to fix as a point in time is refused
+/// before any work.
 fn startup_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout).ok_or_else(|| {
         StackError::new("usage", format!("a startup timeout of {}s is too long", timeout.as_secs()))
@@ -2565,8 +2550,7 @@ fn with_readiness(ctx: &Ctx, report: &Report, names: &[String], error: StackErro
     error.with_detail(json!({ "readiness": failing }))
 }
 
-/// Diagnose only the services this start requested. A skipped dependent's ready_cmd
-/// could run before its setup and report a failure unrelated to the timeout.
+/// Diagnose only the services this start requested.
 fn with_readiness_unless_cancelled(ctx: &Ctx, report: &Report, names: &[String], error: StackError) -> StackError {
     if error.code == "cancelled" || crate::process::cancelled() {
         return error;
@@ -2698,8 +2682,8 @@ fn verify_until_ready(
     }
 }
 
-/// How long a wait for services sleeps between looks: briefly while they just started, longer
-/// once the wait drags on, so a quick start stays quick and a slow one costs little.
+/// How long a wait for services sleeps between looks: briefly while they just started, longer once
+/// the wait drags on.
 struct Pause {
     since: Instant,
     slow: Duration,
@@ -3344,8 +3328,7 @@ struct WarmCleanup {
 enum Unwarmed {
     /// The helper ended without building the template, and why.
     Failed(String),
-    /// The helper was stopped, or its report could not be read: it may have published the
-    /// template (a build is published by one rename, which may come just before the stop).
+    /// The helper was stopped, or its report could not be read: it may have published the template.
     Unknown(String),
 }
 
@@ -3541,8 +3524,7 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
     logs_since_with_project(ctx, service, tail, since_start, since).map(|(logs, _)| logs)
 }
 
-/// The same read with its compiled project, so a follower can finish validating a
-/// selection without another compile or log read if the reader goes away.
+/// The same read with its compiled project.
 pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<(LogsReport, Report)> {
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
@@ -3627,13 +3609,11 @@ pub(crate) fn dir_created(path: &Path) -> Option<std::time::SystemTime> {
 }
 
 /// Whether the directory at `path` is not shown to be the one `session` recorded, so `up` there
-/// must not adopt (or stop) its services: another inode, or (once recorded) another birth time
-/// or none. A device number alone is not compared: a reboot can renumber a filesystem
-/// (removable and network volumes, btrfs subvolumes), and the same inode with the same birth
-/// time is the same directory. Under another device, though, only a birth time recorded and
-/// matching shows that: every volume's root has the same few inodes, so the same inode alone
-/// may be another volume mounted where the checkout was. (Whether the old checkout is gone is
-/// [`checkout_state`]'s to say.)
+/// must not adopt (or stop) its services: another inode, or (once recorded) another birth time or
+/// none. A device number alone is not compared: a reboot can renumber a filesystem (removable and
+/// network volumes, btrfs subvolumes), and the same inode with the same birth time is the same
+/// directory. Under another device, though, only a birth time recorded and matching shows that.
+/// (Whether the old checkout is gone is [`checkout_state`]'s to say.)
 fn project_replaced(session: &Session, path: &Path) -> bool {
     if let (Some((dev, recorded)), Some((now_dev, current))) = (session.project_dir_id, dir_id(path)) {
         if recorded != current || (dev != now_dev && session.project_dir_created.is_none()) {
@@ -3852,7 +3832,7 @@ fn unconfirmed_marker_at(state: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 /// The marker a `down` that did not confirm leaves: when, its error, and the labels the session
-/// carried before services were stopped so a label-filtered retry still finds it.
+/// carried before services were stopped.
 #[derive(Debug, Serialize, Deserialize)]
 struct UnconfirmedDown {
     at_ms: u64,
@@ -4240,9 +4220,8 @@ fn port_conflict_error(conflicts: Vec<PortConflict>) -> StackError {
 use crate::stopping::{accepting, Stray};
 
 /// This checkout's service listening on `port` though nothing recorded it, if that can be
-/// established. Anything else, including a listener whose environment cannot be read, is not.
-/// Each process is observed before and after its environment is read, so the token is never
-/// credited to a process that replaced it under the same PID.
+/// established. Anything else, including a listener whose environment cannot be read, is not. Each
+/// process is observed before and after its environment is read.
 ///
 /// A command (see [`commands::Exempt`]) is never part of a stray, whatever its environment
 /// holds: a listener that is one is no stray, and an ancestor that is one ends the chain. A
@@ -4339,7 +4318,7 @@ pub struct StatusReport {
     pub commands_error: Option<String>,
 }
 
-/// Always answers, even for a broken session: diagnosing that state is the point.
+/// Always answers, even for a broken session.
 pub fn status(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, true)
 }
@@ -4358,8 +4337,7 @@ fn older_lock_with_session(e: StackError, session: Option<&Session>) -> StackErr
     )
 }
 
-/// Like [`status`], without renewing TTL leases: used by fleet `status` so polling every
-/// checkout on the machine does not keep idle sessions alive indefinitely.
+/// Like [`status`], without renewing TTL leases: used by fleet `status`.
 pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, false)
 }
@@ -5101,7 +5079,7 @@ pub fn renew_with(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Session> {
 }
 
 /// `status`'s renewal, under its lock: completion records are applied first, as `exec` applies
-/// them, so the renewal is never older than one they hold.
+/// them.
 fn renew_in_status(ctx: &Ctx, session: &mut Session) -> Result<()> {
     if session.lease.is_none() {
         return Ok(());
@@ -6121,8 +6099,7 @@ fn owned_elsewhere(ctx: &Ctx, session: &Session) -> bool {
 }
 
 /// GC would reclaim this record without stopping anything: no launch is in progress and the
-/// supervisor confirms each service it names is gone. Otherwise discarding the record could
-/// leave a service nobody can stop.
+/// supervisor confirms each service it names is gone.
 fn confirmed_gone(session: &Session) -> bool {
     !session.launching
         && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), None, r, false).is_ok())
@@ -6139,9 +6116,7 @@ fn save(ctx: &Ctx, session: &Session) -> Result<()> {
 }
 
 /// [`save`] without waiting for the disk, for what changes only the executions in progress
-/// (registering one, forgetting it) and when the session was last renewed or verified: a
-/// machine crash ends those executions and the services too, and the record it may leave is the
-/// one before.
+/// (registering one, forgetting it) and when the session was last renewed or verified.
 fn save_executions(ctx: &Ctx, session: &Session) -> Result<()> {
     save_with(ctx, session, false)
 }
@@ -6165,8 +6140,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Remove a project's completion records with its session. Best effort: one left behind
-/// names a generation that is gone, so it never applies and the next reconcile removes it.
+/// Remove a project's completion records with its session. Best effort.
 fn forget_project_completions(state: &Path, root: &Path) {
     let _ = fs::remove_dir_all(completions_dir(state, root));
 }
@@ -6200,11 +6174,8 @@ fn is_token(name: &str) -> bool {
 /// a token no longer recorded) is removed; one stack did not write (another name, unreadable,
 /// naming another token) is left alone and never applied.
 ///
-/// Records are written without the lock, so the order matters. A coordinator writes its
-/// record before it exits: one seen exited before the read has left any record it ever will,
-/// and the read finds it. One seen running may write its record and exit after the read; it
-/// stays recorded, and the session busy, until the next reconcile applies that record. A
-/// liveness check after the read would forget it with its renewal unapplied.
+/// An execution seen running before the read stays recorded, and the session busy, until the next
+/// reconcile.
 fn reconcile_executions(state: &Path, root: &Path, session: &mut Session) -> Vec<PathBuf> {
     let exited: Vec<String> = session
         .active_executions
@@ -6266,9 +6237,8 @@ fn settle_executions(ctx: &Ctx, session: &mut Session) -> Result<()> {
     Ok(())
 }
 
-/// After [`reconcile_executions`], whose liveness observation this keeps: every execution
-/// still recorded was running when its records were read. Checking its PID again here could
-/// find it exited after writing a record that read missed.
+/// After [`reconcile_executions`], whose liveness observation this keeps: every execution still
+/// recorded was running when its records were read.
 fn has_active_executions(session: &Session) -> bool {
     !session.active_executions.is_empty()
 }
@@ -6334,9 +6304,8 @@ fn running_ports_changed(ctx: &Ctx, session: &Session, report: &Report) -> bool 
 /// release, whose digest included the tasks, still counts while nothing else changed.
 ///
 /// The lock counts without what is the old supervisor's alone (the pin Stack 0.1.23 and earlier
-/// added for it) and without who last wrote it, so `stack compile` dropping that pin leaves a
-/// running session current. Records whose digest
-/// was taken over the lock file as it was (before this) are accepted too.
+/// added for it) and without who last wrote it. Records whose digest was taken over the lock file
+/// as it was are accepted too.
 fn same_digest(session: &Session, report: &Report) -> bool {
     session.config_digest == config_digest(report)
         || [(true, true), (false, false), (true, false)]
@@ -6451,10 +6420,9 @@ fn verify_session(
     checks
 }
 
-/// Most changed files a check names; the first are enough to act on.
+/// Most changed files a check names.
 const CHANGED_LIMIT: usize = 5;
-/// Most directory entries examined per check, so a huge tree cannot stall every command
-/// (checks run under the lifecycle lock).
+/// Most directory entries examined per check.
 const WATCH_SCAN_LIMIT: usize = 20_000;
 
 /// Files under `watch` (relative to `root`) modified after `started_at_ms`, in the order

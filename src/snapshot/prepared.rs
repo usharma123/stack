@@ -144,8 +144,7 @@ fn pending_file(ctx: &Ctx) -> PathBuf {
     ctx.state.join("init").join(format!("{}.staging.json", crate::state::project_key(&ctx.root)))
 }
 
-/// Written before a spec can refer to scratch data. A killed builder can
-/// leave a live supervisor, so never remove this directory on Drop.
+/// Written before a spec can refer to scratch data. Never removed on Drop.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Pending {
     dir: PathBuf,
@@ -249,8 +248,7 @@ impl InitScope {
     }
 }
 
-/// Mirror the claim in ordinary startup. A stopped preset bootstraps an
-/// empty directory in place, even when its inode still matches an old marker.
+/// Mirror the claim in ordinary startup.
 pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatus]) -> Result<Option<&'a str>> {
     let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?;
     for status in statuses {
@@ -263,10 +261,9 @@ pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatu
     Ok(None)
 }
 
-/// Called under this checkout's init and project locks. Never wait for a builder
-/// while holding the snapshot store lock: the builder needs it to publish.
-/// The kernel releases the key lock on exit, including SIGKILL. Waiting readers
-/// wake together and recheck the store, electing a new writer only on a miss.
+/// Called under this checkout's init and project locks. Never wait for a builder while holding the
+/// snapshot store lock. The kernel releases the key lock on exit, including SIGKILL. Waiting
+/// readers wake together and recheck the store, electing a new writer only on a miss.
 pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
     let services = chosen(report, &[])?;
     let mut existing = false;

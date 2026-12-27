@@ -83,9 +83,8 @@ fn bytes(n: u64) -> String {
     }
 }
 
-/// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested, so a
-/// signed download location never crosses the network in the clear. `timeout` covers the whole
-/// download, every redirect included.
+/// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested. `timeout`
+/// covers the whole download, every redirect included.
 pub fn config(timeout: Duration) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -123,12 +122,11 @@ pub(crate) fn download_err(e: ureq::Error) -> String {
     }
 }
 
-/// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces
-/// or other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without
-/// dot segments, literal or percent-encoded. Backslashes are refused outright: the URL parser
-/// reads them as `/` in HTTP(S) URLs, so they could hide a dot segment from the check. So is a
-/// scheme without `//` (`https:../x`): the parser resolves it as a relative path when the scheme
-/// matches, with the scheme hiding its first segment from the check.
+/// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces or
+/// other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without dot
+/// segments, literal or percent-encoded. Backslashes are refused outright. So is a scheme without
+/// `//` (`https:../x`): the parser resolves it as a relative path when the scheme matches, with the
+/// scheme hiding its first segment from the check.
 pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::Url> {
     if location.is_empty() || !location.iter().all(|b| b.is_ascii_graphic() && *b != b'\\') {
         return None;
@@ -150,8 +148,8 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
-/// Each GET or HEAD has one deadline across all its redirects. Check the caller's
-/// deadline at each hop because cancellation can bring it forward during a request.
+/// Each GET or HEAD has one deadline across all its redirects. Check the caller's deadline at each
+/// hop.
 pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, String> {
     let deadline = deadline.into_iter().chain(crate::process::deadline()).min();
     let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));

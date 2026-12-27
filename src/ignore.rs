@@ -2,17 +2,12 @@
 //!
 //! In a git work tree, stack lists what it generates in a `.gitignore` of its own beside it:
 //! `<skills dir>/.gitignore` names `.stack-skills.json` and each link stack recorded there;
-//! `.stack/.gitignore` ignores everything in `.stack/`. Each names itself too, so it never shows
-//! up as untracked, and each holds exact paths, so nothing else in those directories (a skill of
-//! the user's) is ignored. A tracked file stays tracked. (The `.gitignore` Stack 0.1.x wrote
-//! beside its generated tool configuration is removed by `stack compile`, see
-//! [`crate::runtime::compile::remove_generated_provider_files`].)
+//! `.stack/.gitignore` ignores everything in `.stack/`. Each names itself too, so it never shows up
+//! as untracked, and each holds exact paths, so nothing else in those directories (a skill of the
+//! user's) is ignored. A tracked file stays tracked.
 //!
-//! A `.gitignore` covers its own checkout only. `info/exclude` cannot: git reads one for the
-//! repository, shared by the main checkout and every linked worktree, so a path generated in one
-//! would be ignored where it is the user's in another. Earlier releases kept a block per
-//! checkout there; [`update`] removes every such block (under git's own `exclude.lock`), so what
-//! they hid in other checkouts shows up again.
+//! A `.gitignore` covers its own checkout only. [`update`] removes every block an earlier release
+//! kept in `info/exclude` (under git's own `exclude.lock`).
 //!
 //! A `.gitignore` stack did not write (it lacks stack's first line) or that is not a regular
 //! file is never changed: stack warns about the generated paths it leaves unignored instead.
@@ -134,8 +129,7 @@ fn locate(root: &Path) -> Option<PathBuf> {
 
 /// [`locate`] read from the checkout itself, for the two layouts nearly every checkout has: a
 /// repository's own work tree (`.git` is its directory) and a linked worktree (`.git` is a file
-/// naming a directory that names the repository's in `commondir`). Every compile comes through
-/// here, so every command does, and asking git costs a process each time.
+/// naming a directory that names the repository's in `commondir`).
 ///
 /// `None` is "ask git", never "not a work tree": anything else (a checkout below the top of
 /// its work tree, a `.git` that is a symbolic link, a repository that is bare or names its work

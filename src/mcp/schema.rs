@@ -243,9 +243,8 @@ pub(super) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
 }
 
 /// What every tool's `structuredContent` is: the `--json` envelope. `data` is the operation's
-/// result (see each command's documentation); `error` is set instead when `ok` is false. The
-/// shape only: what each field means is in [`super::INSTRUCTIONS`] and `stack://guide`, said once
-/// rather than in every tool's definition.
+/// result (see each command's documentation); `error` is set instead when `ok` is false. The shape
+/// only: what each field means is in [`super::INSTRUCTIONS`] and `stack://guide`.
 pub(super) fn output_schema() -> Value {
     json!({
         "type": "object",

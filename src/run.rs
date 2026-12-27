@@ -34,8 +34,8 @@ fn reported(outcome: Result<Value>, released: Result<()>) -> Result<Value> {
     }
 }
 
-/// Human-readable summary for a command that hit its deadline, describing what cleanup
-/// observations established rather than claiming the wrapper was killed.
+/// Human-readable summary for a command that hit its deadline, describing what cleanup observations
+/// established.
 pub fn timed_out_message(timeout: Duration, cleanup: &crate::process::Cleanup) -> String {
     match cleanup {
         crate::process::Cleanup::Confirmed => {

@@ -1,5 +1,4 @@
-//! One open procfs root per session scan. Reopening even a single path by name (including
-//! the zombie check inside the liveness fallback) could silently switch PID namespaces.
+//! One open procfs root per session scan.
 
 use super::{liveness_with, parse_linux_stat_is_dead_zombie, parse_linux_stat_process, scan_session_with, session_lookup, SessionScan};
 use rustix::fs::{self, Dir, Mode, OFlags};

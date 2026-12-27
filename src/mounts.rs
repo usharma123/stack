@@ -73,8 +73,7 @@ mod imp {
 
     /// `statx`'s mount id for `name` in `dir` (the descriptor itself when `name` is empty), asking
     /// for `mask`: the kernel's `struct statx` (256 bytes, `stx_mask` at 0 and `stx_mnt_id` at
-    /// 144), called directly, since not every libc Stack builds against declares it. `None` when
-    /// the call fails or the kernel does not answer that mask.
+    /// 144). `None` when the call fails or the kernel does not answer that mask.
     fn statx(dir: libc::c_int, name: &CStr, mask: u32) -> io::Result<Option<u64>> {
         #[repr(C, align(8))]
         struct Statx([u8; 256]);

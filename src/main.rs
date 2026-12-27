@@ -1594,17 +1594,15 @@ fn usage_error(e: clap::Error) -> ExitCode {
 }
 
 /// Whether `--json` was asked for, by arguments clap may not have accepted. `--json` after `--`
-/// belongs to the command being run, not to stack. Compared as OS strings: arguments need not be
-/// Unicode, and this must not panic on them.
+/// belongs to the command being run, not to stack. Compared as OS strings.
 fn json_requested() -> bool {
     std::env::args_os().skip(1).take_while(|a| a != "--").any(|a| a == "--json")
 }
 
 /// `--project PATH`, spelled with a space, where `--project` takes a path only as `--project=PATH`
-/// (alone, it means this checkout's project). clap would read the path as a service of `logs`, or
-/// refuse it as an unexpected argument without saying why; this says how to write it instead.
-/// For `logs`, whose services follow, only a word that looks like a path (has a `/`, or is `.`
-/// or `..`) is taken for one: `logs --project web` is the `web` service of every checkout.
+/// (alone, it means this checkout's project). For `logs`, whose services follow, only a word that
+/// looks like a path (has a `/`, or is `.` or `..`) is taken for one: `logs --project web` is the
+/// `web` service of every checkout.
 fn project_spelling(words: &[String]) -> Option<StackError> {
     const FLEET: [&str; 4] = ["logs", "status", "down", "ps"];
     let words = before_separator(words);

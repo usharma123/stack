@@ -1,22 +1,19 @@
 //! The tool-profile extractor: unpacks verified tool archives (`.tar.gz`, `.zip`) and raw
 //! executables into a directory Stack owns, for the store and for `stack setup`.
 //!
-//! A toolchain needs what bundle extraction refuses on purpose (`oci.rs` takes no links at all),
-//! so this is a separate extractor with its own rules:
+//! Its rules, which are not those of bundle extraction (`oci.rs` takes no links at all):
 //!
 //! - **Kept:** regular files with their executable bits (as `0o755`, else `0o644`; set-id and
 //!   sticky bits dropped), directories, symbolic links that resolve inside the tree, and hard
 //!   links to a regular file the same archive already extracted.
-//! - **Refused:** absolute paths and `..` components (in entry names and hard-link targets),
-//!   hard links to an entry that comes later in the archive (a forward hard link: writers put
-//!   the file first, as pnpm 12's archives do, and accepting one would mean holding the link
-//!   until its target appears), hard links to a file another archive of the tree extracted (so
-//!   the order artifacts are added in changes nothing) or to another hard link,
-//!   symbolic links that are absolute, climb out lexically or, once everything is unpacked,
-//!   climb above the tree at any step of their resolution or resolve nowhere
-//!   ([`Extractor::finish`], [`resolve`]), anything written through a link or onto an existing
-//!   entry, devices, FIFOs, sparse and other special entries, and more entries, file bytes or
-//!   expanded bytes than [`Limits`] allows.
+//! - **Refused:** absolute paths and `..` components (in entry names and hard-link targets), hard
+//!   links to an entry that comes later in the archive (a forward hard link), hard links to a file
+//!   another archive of the tree extracted (so the order artifacts are added in changes nothing) or
+//!   to another hard link, symbolic links that are absolute, climb out lexically or, once
+//!   everything is unpacked, climb above the tree at any step of their resolution or resolve
+//!   nowhere ([`Extractor::finish`], [`resolve`]), anything written through a link or onto an
+//!   existing entry, devices, FIFOs, sparse and other special entries, and more entries, file bytes
+//!   or expanded bytes than [`Limits`] allows.
 //! - **Shaped:** `strip` leading components are removed from every name (and hard-link target),
 //!   entries left with nothing are skipped, and with an `include` list only entries under one
 //!   of its paths (after `strip`) are kept.
@@ -31,19 +28,17 @@
 //! refused, so no other tar reader can see a different archive in the same bytes. Other global
 //! keys (`comment`, times, owners) are ignored.
 //!
-//! A ZIP archive is read from its central directory, after the reader has checked that every
-//! local header agrees with its central entry, that no entries overlap or hide between listed
-//! ones and that no name is listed twice (a reader that saw only one of two would unpack a
-//! different tree); data before the first local header is refused. Entries are `Stored` or `Deflated`
-//! and never encrypted. Names are checked as raw bytes: a NUL or a backslash is refused. An
-//! entry's type comes from the Unix mode in its external attributes: a directory, a regular file
-//! (executable when any `0o111` bit is set) or a symbolic link (its target is its body, at most
-//! [`MAX_METADATA`] bytes); any other type is refused. An entry whose name ends in `/` is a
-//! directory whatever its mode (DOS-made archives mark directories by name, and the reader gives
-//! their entries a regular-file mode unless the DOS directory attribute is set); one with no
-//! mode at all is a regular file. Each body must
-//! be exactly as long as its central entry says, and counts against [`Limits`] as a tar body
-//! does.
+//! A ZIP archive is read from its central directory, after the reader has checked that every local
+//! header agrees with its central entry, that no entries overlap or hide between listed ones and
+//! that no name is listed twice; data before the first local header is refused. Entries are
+//! `Stored` or `Deflated` and never encrypted. Names are checked as raw bytes: a NUL or a backslash
+//! is refused. An entry's type comes from the Unix mode in its external attributes: a directory, a
+//! regular file (executable when any `0o111` bit is set) or a symbolic link (its target is its
+//! body, at most [`MAX_METADATA`] bytes); any other type is refused. An entry whose name ends in
+//! `/` is a directory whatever its mode (DOS-made archives mark directories by name, and the reader
+//! gives their entries a regular-file mode unless the DOS directory attribute is set); one with no
+//! mode at all is a regular file. Each body must be exactly as long as its central entry says, and
+//! counts against [`Limits`] as a tar body does.
 //!
 //! Several archives may be unpacked into one tree (a toolchain's components). They may share
 //! directories; any file, link or hard link two of them both write is refused. Symbolic links
@@ -61,9 +56,6 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 /// Most bytes one GNU long-name or long-link record, or one PAX extended header, may hold.
-/// Linux's `PATH_MAX` is 4,096 bytes, so no usable name comes close, and the PAX headers of tool
-/// archives carry a path, a link path, times, ids and now and then an extended attribute: a few
-/// hundred bytes. Sixteen times `PATH_MAX` leaves room without letting one header ask for much.
 pub(crate) const MAX_METADATA: u64 = 64 * 1024;
 
 /// Expanded bytes allowed per entry on top of the file bytes, as in `oci.rs`: the 512-byte
@@ -76,9 +68,8 @@ const MAX_HOPS: u32 = 40;
 
 /// How an artifact is packed: one type for the store and the lock.
 ///
-/// Declared in the order of the names it is written as ([`Format::as_str`]), so the derived
-/// `Ord` sorts formats as their names sort: the store's identity and the lock's artifact order
-/// agree by construction.
+/// Declared in the order of the names it is written as ([`Format::as_str`]), so the derived `Ord`
+/// sorts formats as their names sort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Format {
     /// A single executable, stored as it is (written as the artifact's `name`).
@@ -171,8 +162,7 @@ fn refused<T>(why: impl Into<String>) -> Result<T, Error> {
     Err(Error::Refused(why.into()))
 }
 
-/// An entry name as shown in a message: quoted, with control characters escaped, since the
-/// archive chose it.
+/// An entry name as shown in a message: quoted, with control characters escaped.
 fn shown(path: &Path) -> String {
     format!("{:?}", path.as_os_str())
 }

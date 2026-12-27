@@ -228,9 +228,8 @@ impl Opened {
         Ok(())
     }
 
-    /// Writers holding different locks, even after external lock replacement, cannot
-    /// interfere with one another's staging files. A successor on the same lock can clean
-    /// up an interrupted write. Inodes cannot be reused while their files are held open.
+    /// Writers holding different locks, even after external lock replacement, cannot interfere with
+    /// one another's staging files. A successor on the same lock can clean up an interrupted write.
     fn staging(&self, key: &str) -> Result<String> {
         let lock = self.lock.as_ref().expect("writer holds the lock");
         let meta = lock.metadata().map_err(|e| open_failed(&self.dir_path, e))?;
@@ -291,9 +290,8 @@ impl Store {
         Ok(Some(opened))
     }
 
-    /// Open, verify and lock the lock file, confirming after the lock is held that it is still
-    /// the file at its name (one removed or replaced meanwhile locks nothing another command
-    /// would see). `None` when it does not exist and `create` is false.
+    /// Open, verify and lock the lock file, confirming after the lock is held that it is still the
+    /// file at its name. `None` when it does not exist and `create` is false.
     fn take_lock(&self, dir: &File, dir_path: &Path, exclusive: bool) -> Result<Option<File>> {
         let name = cstring(&self.file("lock"));
         let lock_path = dir_path.join(self.file("lock"));

@@ -2,8 +2,8 @@
 //! A task's `[env]` values: `stack run` runs the task body itself, with the environment planning
 //! read from the project's own configuration, so the value any command gets is the one the task
 //! gets. `[env]` is literal text (only `{{project_root}}` and `{{bundle_dir}}` are expanded) and
-//! Stack 0.1's provider's templates are refused. An explicit value keeps its precedence over the one a tool sets
-//! (`GOROOT`). Task bodies are no longer templates: one written for that provider's is refused.
+//! Stack 0.1's provider's templates are refused. An explicit value keeps its precedence over the
+//! one a tool sets (`GOROOT`). Task bodies are not templates: one with template syntax is refused.
 
 use serde_json::Value;
 use std::fs;

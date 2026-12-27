@@ -126,8 +126,7 @@ pub fn shown_archive_text_within(text: &str, budget: usize) -> String {
     shown_archive_chars_within(text.chars(), budget)
 }
 
-/// One pass that stops at the first character past `budget`, so the work is bounded by the
-/// budget, not by how long (or how escape-heavy) the archive made the text.
+/// One pass that stops at the first character past `budget`.
 pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budget: usize) -> String {
     let mut shown = ShownText::within(budget);
     for c in chars {

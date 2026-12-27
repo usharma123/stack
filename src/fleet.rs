@@ -3,10 +3,9 @@
 //! act on every checkout a selection matches (one project's worktrees, a label, or all).
 //!
 //! Everything here reads the same machine state the lifecycle writes (`sessions/`, `ports.json`,
-//! `identities.json`, `data.json`). `ps` only reads it, without any lock: every state file is
-//! replaced atomically, so a read sees one version or the other, and `ps` never waits behind
-//! `up`. What `ps` adds about each checkout (its project, branch and commit, registered
-//! commands, changed `watch` files) is read from files too, never by running `git` per checkout.
+//! `identities.json`, `data.json`). `ps` only reads it, without any lock. What `ps` adds about each
+//! checkout (its project, branch and commit, registered commands, changed `watch` files) is read
+//! from files too, never by running `git` per checkout.
 
 use crate::checkout;
 use crate::datadirs::{self, Found};
@@ -29,7 +28,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-/// What `ps` checks per service. Stated in every report so nobody reads it as verification.
+/// What `ps` checks per service.
 const PS_CHECKS: &str = "liveness only: the recorded pid exists and the port accepts connections. \
     Not proof that it is this checkout's instance; run `stack status` in the checkout for that";
 
@@ -983,11 +982,10 @@ struct DataMove {
 /// the new path. Relative paths are resolved against `base`.
 ///
 /// The checkout token is derived from the path (see [`checkout`]), so it changes with the move:
-/// each data directory moved gets the new token in its marker and its record, as `up` would
-/// write them, and data recorded for another directory once at `old` stays where it is, for
-/// `gc` to report. Only with nothing running: services were started with the old path in their
-/// supervisor configuration and carry the old token, so they can only be stopped from there.
-/// Everything is checked before anything changes; a failure part way is undone where it can be.
+/// each data directory moved gets the new token in its marker and its record, as `up` would write
+/// them, and data recorded for another directory once at `old` stays where it is, for `gc` to
+/// report. Only with nothing running. Everything is checked before anything changes; a failure part
+/// way is undone where it can be.
 pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport> {
     let new = normalize(&base.join(new)).canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
         StackError::new("mv_target_missing", format!("{} is not an existing directory", new.display())).hint(format!(
@@ -1170,9 +1168,8 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     })
 }
 
-/// The recorded path `old` names. A path that no longer exists cannot be canonicalized, so the
-/// lexical path and the one through its parent's canonical form (`/tmp` and `/private/tmp`)
-/// are both tried, and the first with anything recorded wins.
+/// The recorded path `old` names. Both the lexical path and the one through its parent's canonical
+/// form (`/tmp` and `/private/tmp`) are tried, and the first with anything recorded wins.
 fn resolve_old(state: &Path, old: &Path, new: &Path) -> Result<PathBuf> {
     let mut candidates = vec![old.to_path_buf()];
     if let (Some(parent), Some(name)) = (old.parent(), old.file_name()) {

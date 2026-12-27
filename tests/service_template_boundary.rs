@@ -1,12 +1,10 @@
 #![cfg(unix)]
 //! Template syntax in a service version is never evaluated.
 //!
-//! The provider Stack 0.1 ran rendered `[tools]` versions as templates (`exec()` included)
-//! whenever it loaded a config, so a preset service's version with template syntax would have run
-//! its command as soon as Stack 0.1 resolved, locked or discovered the release. These tests drive the stack
-//! binary in a native sandbox, where the failing sentinels show no provider ran: a templated
-//! version is refused before anything is written, and a templated pin in an edited lock is
-//! refused by every command. The payload would touch `SENTINEL-RAN` if anything evaluated it.
+//! These tests drive the stack binary in a native sandbox, where the failing sentinels show no
+//! provider ran: a templated version is refused before anything is written, and a templated pin in
+//! an edited lock is refused by every command. The payload would touch `SENTINEL-RAN` if anything
+//! evaluated it.
 
 use serde_json::Value;
 use std::collections::BTreeMap;

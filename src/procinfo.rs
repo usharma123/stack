@@ -76,7 +76,7 @@ pub fn named(pid: u32) -> Option<Named> {
     Some(Named { pid, parent: process.parent, comm, argv0 })
 }
 
-/// Most ancestors [`ancestors`] walks, so a corrupt or cyclic answer cannot loop forever.
+/// Most ancestors [`ancestors`] walks.
 const ANCESTOR_LIMIT: usize = 64;
 
 /// The parents of this process, nearest first, up to the first one whose parent is 0 or that
@@ -204,11 +204,10 @@ fn classify_getsid_result(pid: u32, rc: libc::pid_t, last_error: impl FnOnce() -
     }
 }
 
-/// The session `pid` is in, or `Ok(None)` when no process has `pid` (`ESRCH`) or the kernel
-/// reports session 0 (e.g. a Linux kernel thread or process whose session leader is outside
-/// this PID namespace). Any syscall error other than `ESRCH` (for example `EPERM` from a
-/// security module) is returned as `Err` so a session scan never mistakes an unreadable process
-/// for one outside the session.
+/// The session `pid` is in, or `Ok(None)` when no process has `pid` (`ESRCH`) or the kernel reports
+/// session 0 (e.g. a Linux kernel thread or process whose session leader is outside this PID
+/// namespace). Any syscall error other than `ESRCH` (for example `EPERM` from a security module) is
+/// returned as `Err`.
 fn session_lookup(pid: u32) -> Result<Option<u32>, String> {
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Ok(None);
@@ -229,8 +228,8 @@ pub fn session(pid: u32) -> Option<u32> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionScan {
     pub members: Vec<Process>,
-    /// Set whenever any process's session or metadata could not be read reliably during the
-    /// scan; visible members are still returned so callers can signal what is bound.
+    /// Set whenever any process's session or metadata could not be read reliably during the scan;
+    /// visible members are still returned.
     pub incomplete: Option<String>,
     /// PIDs observed in the session whose live process metadata could not be inspected.
     pub unreadable_pids: Vec<u32>,
@@ -315,12 +314,11 @@ fn scan_session_with(
 #[cfg(target_os = "linux")]
 mod linux_session;
 
-/// Every live process seen in `session` (other than this one), bounded by `deadline` when
-/// given. A zombie is no process. Returns `Err` when the process table cannot be read or does
-/// not match this PID namespace, or `deadline` elapsed. When `/proc` matches this PID namespace
-/// but has visibility restrictions (`hidepid`), directory iteration errors, or individual
-/// unreadable processes, visible members are still returned with `incomplete` set so callers can
-/// signal what is bound without reporting confirmed cleanup.
+/// Every live process seen in `session` (other than this one), bounded by `deadline` when given. A
+/// zombie is no process. Returns `Err` when the process table cannot be read or does not match this
+/// PID namespace, or `deadline` elapsed. When `/proc` matches this PID namespace but has visibility
+/// restrictions (`hidepid`), directory iteration errors, or individual unreadable processes,
+/// visible members are still returned with `incomplete` set.
 pub fn in_session_before(session: u32, deadline: Option<std::time::Instant>) -> Result<SessionScan, String> {
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err("cleanup budget elapsed before session enumeration".into());
@@ -382,11 +380,10 @@ pub enum Liveness {
 }
 
 /// Whether `pid` names a running process in this process's PID namespace, asked of the kernel
-/// itself (`kill(pid, 0)`), so that neither a status this process may not read (another user's
-/// process, `/proc` mounted with `hidepid`, another namespace's `/proc`) nor a refused signal is
-/// taken for an exit. Only `ESRCH`, or a zombie the kernel's own status shows, is [`Liveness::Gone`];
-/// any other failure is [`Liveness::Unknown`]. Unlike [`crate::state::pid_alive`], which answers
-/// whether this process may signal it, a process of another user counts as running.
+/// itself (`kill(pid, 0)`). Only `ESRCH`, or a zombie the kernel's own status shows, is
+/// [`Liveness::Gone`]; any other failure is [`Liveness::Unknown`]. Unlike
+/// [`crate::state::pid_alive`], which answers whether this process may signal it, a process of
+/// another user counts as running.
 pub fn liveness(pid: u32) -> Liveness {
     liveness_with(pid, imp::zombie)
 }
@@ -470,8 +467,8 @@ fn parse_linux_stat(stat: &str) -> Option<(&str, u32, u32, u64, u64)> {
 }
 
 /// Build a [`Process`] from `/proc/<pid>/stat`, treating a zombie thread-group leader (`Z`/`X`)
-/// with live sibling threads (`num_threads > 1`) as a live thread group rather than exited.
-/// A `Z`/`X` leader with `num_threads == 0` returns `None` so callers fail closed.
+/// with live sibling threads (`num_threads > 1`) as a live thread group rather than exited. A
+/// `Z`/`X` leader with `num_threads == 0` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_linux_stat_process(pid: u32, stat: &str) -> Option<Process> {
     let (state, parent, group, num_threads, started) = parse_linux_stat(stat)?;
@@ -514,7 +511,7 @@ fn parse_fdinfo_mnt_id(fdinfo: &str) -> Option<u64> {
 /// Linux lists `/proc/self/mountinfo` by mount ID, which can disagree with stack ancestry when
 /// `/proc` is overmounted. When `opened_mnt_id` is supplied (from `/proc/self/fdinfo/<fd>` of the
 /// opened `/proc` directory), that exact mount row is checked; otherwise multiple `/proc` rows are
-/// rejected as ambiguous rather than trusting the last row.
+/// rejected as ambiguous.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn verify_proc_mountinfo(mountinfo: &str, opened_mnt_id: Option<u64>) -> Result<(), String> {
     let mut rows: Vec<(u64, &str, &str, &str, &str)> = Vec::new();
@@ -642,11 +639,10 @@ mod imp {
         (info.pbi_status != libc::SZOMB).then_some(info)
     }
 
-    /// Whether `pid` is a zombie, when its status can be read: from `sysctl(KERN_PROC_PID)`,
-    /// which still describes a zombie (`proc_pidinfo` answers `ESRCH` for one). The `libc` crate
-    /// does not declare `struct kinfo_proc` for macOS, so its two fields are read where the SDK
-    /// puts them on every 64-bit macOS (`kp_proc.p_stat` at 36, `kp_proc.p_pid` at 40, of 648
-    /// bytes); the PID read back must be `pid`, or nothing is concluded.
+    /// Whether `pid` is a zombie, when its status can be read: from `sysctl(KERN_PROC_PID)`, which
+    /// still describes a zombie (`proc_pidinfo` answers `ESRCH` for one). Its two fields are read
+    /// where the SDK puts them on every 64-bit macOS (`kp_proc.p_stat` at 36, `kp_proc.p_pid` at
+    /// 40, of 648 bytes); the PID read back must be `pid`, or nothing is concluded.
     pub fn zombie(pid: u32) -> Option<bool> {
         const SIZE: usize = 648;
         const P_STAT: usize = 36;
@@ -781,7 +777,7 @@ mod imp {
     }
 
     /// Best-effort PID listing for callers outside session-cleanup confirmation (group and
-    /// environment searches), which must keep working even when `/proc` carries `hidepid`.
+    /// environment searches).
     pub fn pids() -> Vec<u32> {
         std::fs::read_dir("/proc")
             .ok()
@@ -803,9 +799,8 @@ mod imp {
     }
 
     /// Whether `pid` is a fully dead zombie thread group (state `Z`/`X` with a single thread
-    /// remaining), from its `/proc` status, provided `/proc` matches this exact PID namespace:
-    /// another namespace's `/proc` would describe another process with that number, and a zombie
-    /// leader with live sibling threads (`num_threads > 1`) is still live.
+    /// remaining), from its `/proc` status, provided `/proc` matches this exact PID namespace; a
+    /// zombie leader with live sibling threads (`num_threads > 1`) is still live.
     pub fn zombie(pid: u32) -> Option<bool> {
         if verify_proc_namespace().is_err() {
             return None;

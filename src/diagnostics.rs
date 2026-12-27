@@ -1,7 +1,6 @@
-//! Best-effort Stack diagnostics. A writable poll result does not reserve space in a pipe,
-//! and changing O_NONBLOCK here would also change the parent's and the command's descriptor.
-//! Only the writer thread can block in a write. Callers share one wait budget for the process.
-//! The cancellation and shutdown paths have their own reserved writers in `process`.
+//! Best-effort Stack diagnostics. Only the writer thread can block in a write. Callers share one
+//! wait budget for the process. The cancellation and shutdown paths have their own reserved writers
+//! in `process`.
 
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -68,7 +67,7 @@ pub fn note(line: std::fmt::Arguments<'_>) {
     bytes(format!("{line}\n").into_bytes());
 }
 
-/// Let clap choose the stream, styling and exit code. Only stderr needs the diagnostic budget.
+/// Let clap choose the stream, styling and exit code.
 pub fn usage(error: clap::Error) -> std::process::ExitCode {
     if !error.use_stderr() {
         error.exit();

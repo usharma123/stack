@@ -759,8 +759,8 @@ fn garbage_collection_and_move(base: &Path) {
     live.check_occupied();
 }
 
-/// A real executable first on the command's PATH would catch even a
-/// short-lived encoding query that polling the process list could miss.
+/// No `psql` or `redis-cli` runs for a grant, checked by executables of those names first on the
+/// command's PATH.
 fn no_fallback_clients(base: &Path) {
     let live = Live::new(base, "auth", false, "\n[tools]\ntripwire = 'path:guard'\n");
     let shims = live.f.app.join("guard");

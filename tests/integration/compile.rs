@@ -1,8 +1,8 @@
 //! End-to-end `stack compile` tests against real git repositories in temp dirs.
 //!
 //! Every tool and preset service a compile needs is pinned in a version 4 `stack.lock` first
-//! ([`Sandbox::pin`]): resolution reaches the network, and no test may. (Run with `HTTPS_PROXY`
-//! at a closed port to check: a request then fails `resolve_failed`.)
+//! ([`Sandbox::pin`]). (Run with `HTTPS_PROXY` at a closed port to check: a request then fails
+//! `resolve_failed`.)
 
 use stack::error::StackError;
 use stack::project::{Options, Report};

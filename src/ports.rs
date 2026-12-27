@@ -1,13 +1,10 @@
 //! Checkouts sharing a state directory share a port registry. A reservation holds no
 //! socket, so `up` must still check for listeners, including Stack in another state directory.
 //!
-//! Ports come from a stack-owned range rather than service defaults: a project can never
-//! silently reach some other Postgres that happens to be listening on 5432.
+//! Ports come from a stack-owned range rather than service defaults.
 //!
-//! The range lies below every platform's default ephemeral range (Linux 32768-60999, macOS
-//! and Windows 49152-65535). The system hands ports there to outgoing connections, and while
-//! such a connection, or what it leaves in TIME_WAIT, holds a stopped service's port, nothing
-//! can listen on it: the service fails to start though no program listens there.
+//! The range lies below every platform's default ephemeral range (Linux 32768-60999, macOS and
+//! Windows 49152-65535).
 
 use crate::error::{Result, StackError};
 use crate::hash::sha256_hex;
@@ -346,12 +343,11 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
 }
 
 /// Release the reservations of projects shown to be gone (see [`crate::checkout::presence`]),
-/// except those `keep` holds on to (a project whose session record is still kept: its services
-/// may still listen there). The reservations of checkouts still there are brought up to date as
-/// far as observation may (see [`crate::checkout::Refresh`]): one from another boot gets the
-/// mount's ids there; one naming no mount is completed by the next command run in its checkout.
-/// Returns what was released. `assign` prunes gone projects too, but only when some project
-/// compiles; GC calls this so a removed checkout's ports come back without that.
+/// except those `keep` holds on to (a project whose session record is still kept: its services may
+/// still listen there). The reservations of checkouts still there are brought up to date as far as
+/// observation may (see [`crate::checkout::Refresh`]): one from another boot gets the mount's ids
+/// there; one naming no mount is completed by the next command run in its checkout. Returns what
+/// was released.
 pub fn release_gone(state: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<Reservation>> {
     let (file, lock) = paths(state);
     if !file.exists() {
@@ -384,8 +380,8 @@ pub fn lookup(state: &Path, project: &Path) -> Result<IndexMap<String, u16>> {
         .collect())
 }
 
-/// Every reservation in this state directory. Read without taking the registry lock
-/// because writes replace the file atomically. For reports only, so nothing is pruned.
+/// Every reservation in this state directory. Read without taking the registry lock. For reports
+/// only, so nothing is pruned.
 pub fn all(state: &Path) -> Result<Vec<Reservation>> {
     Ok(read_json::<Registry>(&paths(state).0)?.reservations)
 }
@@ -732,19 +728,18 @@ mod tests {
         }
     }
 
-    /// Every registry operation (compile with and without `--reassign-ports`, `up
-    /// --reassign-ports` of one service or two, `down --purge`, `gc`), interleaved across three
-    /// checkouts in a seeded order, with a foreign listener coming and going, a checkout going out
-    /// of reach and back, one deleted, and one whose pin is configured and removed again (its
-    /// services coming in either order). After every step the real registry keeps what the port
-    /// model (verify-stack-ports-mcp) promises: one reservation per port, and each checkout still
-    /// there (out of reach or not) keeps exactly the ports it was last given; each assignment
-    /// reuses a port (unless its own checkout now pins it), or (reassigning) never gives back any
-    /// port the checkout gave up, never takes a pinned port another checkout holds, never one a
-    /// foreign program listens on, and never one outgoing connections may take; a pin fails only
-    /// on another checkout's reservation; a failed assignment changes nothing; a deleted
-    /// checkout's ports are released by the next compile or `gc`. Only eight ports are free, so
-    /// collisions and exhaustion happen.
+    /// Every registry operation (compile with and without `--reassign-ports`, `up --reassign-ports`
+    /// of one service or two, `down --purge`, `gc`), interleaved across three checkouts in a seeded
+    /// order, with a foreign listener coming and going, a checkout going out of reach and back, one
+    /// deleted, and one whose pin is configured and removed again (its services coming in either
+    /// order). After every step the real registry keeps what the port model
+    /// (verify-stack-ports-mcp) promises: one reservation per port, and each checkout still there
+    /// (out of reach or not) keeps exactly the ports it was last given; each assignment reuses a
+    /// port (unless its own checkout now pins it), or (reassigning) never gives back any port the
+    /// checkout gave up, never takes a pinned port another checkout holds, never one a foreign
+    /// program listens on, and never one outgoing connections may take; a pin fails only on another
+    /// checkout's reservation; a failed assignment changes nothing; a deleted checkout's ports are
+    /// released by the next compile or `gc`. Only eight ports are free.
     #[test]
     fn a_seeded_sequence_of_registry_operations_keeps_every_reservation_promise() {
         use std::collections::{BTreeMap, BTreeSet};

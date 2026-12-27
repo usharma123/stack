@@ -255,10 +255,9 @@ fn a_cancelled_call_stops_its_command_and_gets_no_response() {
     assert!(rest.iter().all(|m| m["id"] != 1), "a cancelled call was answered: {rest:?}");
 }
 
-/// S3 regression: when an explicit `notifications/cancelled` discards a `stack_exec` or
-/// `stack_run` result whose session cleanup was `unverifiable` or `still_running`, the server
-/// must still send no JSON-RPC reply AND emit a bounded best-effort warning. A `confirmed`
-/// cleanup emits no warning.
+/// When an explicit `notifications/cancelled` discards a `stack_exec` or `stack_run` result whose
+/// session cleanup was `unverifiable` or `still_running`, the server must still send no JSON-RPC
+/// reply AND emit a bounded best-effort warning. A `confirmed` cleanup emits no warning.
 #[test]
 fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
     let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -370,9 +369,8 @@ fn a_cancelled_call_with_unconfirmed_cleanup_warns_without_replying() {
     );
 }
 
-/// S2 regression: if an explicitly cancelled call retires and is forgotten before an unrelated
-/// later provider-overlap signal claims deferred shutdown, the shutdown dispatcher never
-/// received this command's report, so the server worker must still emit its warning.
+/// If an explicitly cancelled call retires and is forgotten before an unrelated later
+/// provider-overlap signal claims deferred shutdown, the server worker must still emit its warning.
 #[cfg(unix)]
 #[test]
 fn a_cancelled_call_warns_when_later_shutdown_never_owned_its_report() {

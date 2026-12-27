@@ -44,11 +44,9 @@ pub(crate) fn hash_file(file: fs::File) -> std::io::Result<(u64, String)> {
 /// refused in OCI layers, and never read at compose time (see `paths.bin`).
 pub const EXCLUDED: [&str; 2] = [".git", ".stack"];
 
-/// Whether `name` is one of [`EXCLUDED`], however a case-insensitive filesystem (macOS) would
-/// spell it: `.Git` there is the repository Git uses, and `.STACK` the directory Stack writes
-/// its state into, so case is folded (with the letters that fold to these, such as `ſ` to `s`)
-/// and the code points HFS+ ignores in names are dropped, as Git itself does when it protects
-/// `.git`. Folded on every platform, so a tree is the same bundle content wherever it is hashed.
+/// Whether `name` is one of [`EXCLUDED`], however a case-insensitive filesystem (macOS) would spell
+/// it: case is folded (with the letters that fold to these, such as `ſ` to `s`) and the code points
+/// HFS+ ignores in names are dropped. Folded on every platform.
 pub fn excluded(name: &std::ffi::OsStr) -> bool {
     if name.is_ascii() {
         return EXCLUDED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved));
@@ -64,9 +62,7 @@ pub fn excluded(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The first entry under `root`, at any depth, whose name is one of [`EXCLUDED`] (see
-/// [`excluded`]), relative to `root`. A tree expanded from an OCI layer has none (they are
-/// refused there), so one found in a cached tree means it was filled some other way (by an
-/// earlier Stack, which compared names exactly), with content its hash does not cover.
+/// [`excluded`]), relative to `root`.
 pub fn first_excluded(root: &Path) -> Result<Option<PathBuf>> {
     fn walk(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
         for entry in fs::read_dir(dir).map_err(|e| io_error(shown_path(root, dir), e))? {
@@ -89,17 +85,14 @@ pub fn first_excluded(root: &Path) -> Result<Option<PathBuf>> {
 /// Content hash of a bundle tree: relative paths, executable bits and file contents.
 ///
 /// A bundle is regular files and directories only. A symbolic link (or socket, FIFO or device)
-/// anywhere in the tree is `bundle_invalid` rather than skipped: skipped, its target would be
-/// readable through the bundle without being covered by the hash. Paths must be UTF-8 so that
-/// distinct names never hash alike. Git checkouts, local directories and OCI layers all pass
-/// through here, so every transport holds bundles to the same rule.
+/// anywhere in the tree is `bundle_invalid` rather than skipped. Paths must be UTF-8. Git
+/// checkouts, local directories and OCI layers all pass through here.
 pub fn hash_dir(root: &Path) -> Result<String> {
     Ok(hash_keeping(root, "")?.0)
 }
 
 /// [`hash_dir`], and the bytes of the file at `keep` (relative to `root`) exactly as they were
-/// hashed, when the tree has one: what is parsed from it is then what the hash covers, however
-/// the file changes afterwards.
+/// hashed, when the tree has one.
 pub fn hash_keeping(root: &Path, keep: &str) -> Result<(String, Option<Vec<u8>>)> {
     let files = list_files(root)?;
     let mut hasher = Sha256::new();

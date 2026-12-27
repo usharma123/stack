@@ -803,10 +803,8 @@ fn output_within(command: &mut Command, input: Option<&str>, what: &str, limit: 
     child::output(command, input, limit).unwrap_or_else(|e| panic!("{what}: {e}"))
 }
 
-/// A command that cannot start releases its execution at once, so no other process can be
-/// told to take the project lock between the two: by the time it sees the execution
-/// registered, the release may be over. The lock is therefore held by the process that runs
-/// the command, between planning it (which registers the execution) and running it, through
+/// A command that cannot start releases its execution at once. The lock is held by the process that
+/// runs the command, between planning it (which registers the execution) and running it, through
 /// what both `exec --json` and the MCP server's `stack_exec` call to do so. That process is
 /// [`cannot_start_cannot_record_holder`], in the fixture's environment.
 #[test]
@@ -3242,10 +3240,9 @@ fn exec_with_timeout_succeeds_when_stack_inherits_ignored_sigchld() {
     assert_eq!((result["ok"].clone(), result["data"]["exit_code"].clone(), result["data"]["stdout"].clone()), (json!(true), json!(0), json!("ok\n")), "{result}");
 }
 
-/// B2 regression: plain untimed `stack exec` attached to a TTY does not forward SIGHUP or SIGINT
-/// (the terminal foreground job receives those directly). Sending SIGHUP or SIGINT to Stack must
-/// take the immediate default signal action, matching `origin/main`, rather than deferring for
-/// ~17 seconds and printing an unconfirmed-cleanup warning.
+/// Plain untimed `stack exec` attached to a TTY does not forward SIGHUP or SIGINT (the terminal
+/// foreground job receives those directly). Sending SIGHUP or SIGINT to Stack must take the
+/// immediate default signal action.
 #[test]
 fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
     use std::ffi::CStr;
@@ -4709,9 +4706,8 @@ impl ReadyPort {
         Self { port: assigned_port(&reservation, "web"), _reservation: reservation }
     }
 
-    /// Bind after exec so a sibling test's fork cannot keep the listener alive.
-    /// Dropping the group signals and reaps the owner even if that fork holds
-    /// a copy of the stdin writer. EOF is only a fallback if the harness dies.
+    /// Bind after exec. Dropping the group signals and reaps the owner even if another process
+    /// holds a copy of the stdin writer. EOF is only a fallback if the harness dies.
     fn listen(&self) -> child::Group {
         use std::io::Read;
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
@@ -7910,8 +7906,8 @@ fn snapshot_recovery_can_restart_dependencies_after_the_copy_used_its_budget() {
     fixture.ok(&["down"]);
 }
 
-/// Council item 4: no data is replaced while a server a dead supervisor left still runs, even
-/// with no launch record left to say so.
+/// No data is replaced while a server a dead supervisor left still runs, even with no launch record
+/// left to say so.
 #[test]
 fn a_snapshot_is_never_restored_under_a_server_a_dead_supervisor_left_running() {
     let fixture = Fixture::with_bundle(WEB);
@@ -7964,8 +7960,7 @@ fn each_preset_service_runs_its_own_pinned_release() {
     }
 }
 
-/// Council item 10: two checkouts run a preset with further ports at once, each answering its
-/// own readiness check.
+/// Two checkouts run a preset with further ports at once, each answering its own readiness check.
 #[test]
 fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     let fixture = Fixture::with_pins("[bundle]\nname='test'\n[services.queue]\npreset='nats'\nversion='2.10.1'\n", &[nats_pin("queue", "2.10.1")]);
@@ -7991,8 +7986,8 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     assert!(fixture.command_at(&other, &["down"]).output().unwrap().status.success());
 }
 
-/// Council item 12: at the deadline a healthy service is reported as it last verified, and the
-/// one still starting as not verified in time.
+/// At the deadline a healthy service is reported as it last verified, and the one still starting as
+/// not verified in time.
 #[test]
 fn at_the_deadline_only_the_service_still_starting_is_reported() {
     let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{LISTEN}'''\n[services.slow]\nrun='exec sleep 600'\nready_port=1\n"));
@@ -8006,8 +8001,8 @@ fn at_the_deadline_only_the_service_still_starting_is_reported() {
     fixture.ok(&["down"]);
 }
 
-/// Council item 16: `gc` shuts down a supervisor still running for a deleted checkout whose
-/// session record is gone, and stops its services, before removing its directory.
+/// `gc` shuts down a supervisor still running for a deleted checkout whose session record is gone,
+/// and stops its services, before removing its directory.
 #[test]
 fn gc_stops_a_live_supervisor_a_deleted_checkout_left_without_a_session() {
     let fixture = Fixture::with_bundle(WEB);
@@ -8024,7 +8019,7 @@ fn gc_stops_a_live_supervisor_a_deleted_checkout_left_without_a_session() {
     assert!(!dir.exists());
 }
 
-/// Council item 17: the supervisor's own log is cut to its tail before it grows past a bound.
+/// The supervisor's own log is cut to its tail before it grows past a bound.
 #[test]
 fn the_supervisors_own_log_is_bounded() {
     let fixture = Fixture::with_bundle(WEB);
@@ -8040,8 +8035,7 @@ fn the_supervisors_own_log_is_bounded() {
     fixture.ok(&["down"]);
 }
 
-/// Restored from the 0.1.x supervisor's tests: an interrupted `up` leaves nothing `down` cannot stop, and
-/// nothing starts after it.
+/// An interrupted `up` leaves nothing `down` cannot stop, and nothing starts after it.
 #[test]
 fn interrupting_up_leaves_nothing_down_cannot_stop() {
     use std::os::unix::process::CommandExt;
@@ -8064,8 +8058,8 @@ fn interrupting_up_leaves_nothing_down_cannot_stop() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", assigned_port(&fixture, "db"))).is_err());
 }
 
-/// Restored from the 0.1.x supervisor's tests: without a launch record, what the supervisor runs on the
-/// checkout's port is still the checkout's to stop, and `down` waits for it.
+/// Without a launch record, what the supervisor runs on the checkout's port is still the checkout's
+/// to stop, and `down` waits for it.
 #[test]
 fn without_a_record_down_stops_what_the_supervisor_runs_and_waits_for_its_port() {
     let fixture = Fixture::with_bundle(WEB);
@@ -8081,9 +8075,9 @@ fn without_a_record_down_stops_what_the_supervisor_runs_and_waits_for_its_port()
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
-/// Restored from the 0.1.x supervisor's tests: a service process of this checkout listening on its port
-/// with nothing recording it (its record never written) is stopped by `up`, never called
-/// foreign. See also `a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_foreign`.
+/// A service process of this checkout listening on its port with nothing recording it (its record
+/// never written) is stopped by `up`, never called foreign. See also
+/// `a_service_process_the_supervisor_lost_is_stopped_by_up_and_down_never_called_foreign`.
 #[test]
 fn a_launched_but_unrecorded_service_is_stopped_by_up_and_replaced() {
     let fixture = Fixture::with_bundle(WEB);

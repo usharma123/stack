@@ -360,8 +360,8 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// A child process stopped when dropped: `SIGINT` (Postgres's fast shutdown, which releases its
-/// shared memory; killing it would leak a System V segment), then `SIGKILL` after 10 seconds.
+/// A child process stopped when dropped: `SIGINT` (Postgres's fast shutdown), then `SIGKILL` after
+/// 10 seconds.
 struct Child(std::process::Child);
 
 impl Drop for Child {

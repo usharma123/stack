@@ -7,9 +7,7 @@
 //! says why: discovery never fails the command that asked.
 //!
 //! Skills of a tool Stack adds for itself (origin `provider`) are never listed by default, never
-//! returned and never linked. Stack adds none now; Stack 0.1.23 and earlier added a supervisor
-//! whose skill taught an agent to drive daemons directly, around stack's ownership and identity
-//! checks.
+//! returned and never linked.
 //!
 //! Sync (`[skills] dir`, project only) links each available skill into a directory inside the
 //! project and records what it linked in `<dir>/.stack-skills.json`. Only a symbolic link whose
@@ -262,9 +260,9 @@ pub fn valid_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// The skill's entrypoint, resolved, if the skill directory and its `SKILL.md` lie inside the
-/// pin's release directory (the provider's install directory, or the store entry), after
-/// resolving links so a link cannot lead elsewhere, and the entrypoint is a regular file.
+/// The skill's entrypoint, resolved, if the skill directory and its `SKILL.md` lie inside the pin's
+/// release directory (the provider's install directory, or the store entry), after resolving links,
+/// and the entrypoint is a regular file.
 fn contained(install: &Path, name: &str, directory: &Path) -> std::result::Result<PathBuf, String> {
     if !valid_name(name) {
         return Err(format!("a skill named {name:?} is not valid; stack accepts only names matching [a-z0-9][a-z0-9_-]*"));
@@ -465,14 +463,9 @@ struct Registry {
     version: u32,
     /// Link name to the exact target stack created it with.
     links: BTreeMap<String, PathBuf>,
-    /// Link name to the target a relink is about to point it at, recorded before the new link
-    /// is renamed into place: a link pointing at either its recorded or its pending target is
-    /// still stack's, so a relink interrupted after the rename never disowns it.
-    ///
-    /// Two limits: a relink interrupted by a Stack from before this field left no pending record,
-    /// so that link is still disowned; and an older Stack reading a registry that holds this
-    /// field (a relink is in flight) refuses it as malformed, linking and removing nothing, until
-    /// a newer sync completes and clears it.
+    /// Link name to the target a relink is about to point it at, recorded before the new link is
+    /// renamed into place: a link pointing at either its recorded or its pending target is still
+    /// stack's, so a relink interrupted after the rename never disowns it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, PathBuf>,
 }
@@ -655,9 +648,8 @@ pub fn sync(root: &Path, dir: &Path, discovery: &Discovery) -> SyncReport {
     report
 }
 
-/// Create `<root>/<dir>` component by component. Every component must be a real directory:
-/// a symbolic link anywhere in the path could lead outside the project, so it is refused. So is
-/// `.stack` or `.git` by another name: its first component is created alone and checked before
+/// Create `<root>/<dir>` component by component. Every component must be a real directory. `.stack`
+/// or `.git` by another name is refused: its first component is created alone and checked before
 /// anything inside it, and removed again when it was new.
 fn prepare_dir(root: &Path, dir: &Path) -> std::result::Result<(), (&'static str, String)> {
     let Some(first) = dir.components().next() else { return real_dir(root, dir, true).map(drop) };
@@ -796,8 +788,8 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// Point stack's link at `target`: a new link beside it, renamed over it once it is confirmed
-/// still to be the link stack recorded. A rename cannot replace a directory with a link.
+/// Point stack's link at `target`: a new link beside it, renamed over it once it is confirmed still
+/// to be the link stack recorded.
 fn replace_link(dir: &Path, link: &Path, recorded: &Path, target: &Path) -> std::result::Result<(), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let temp = dir.join(format!(".stack-skills-{}-{nanos}.tmp", std::process::id()));

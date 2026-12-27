@@ -1,8 +1,6 @@
-//! python-build-standalone publishes only the newest patch of each Python minor in a release,
-//! so an older patch is found through this map: each CPython version (3.9 on) to the newest
-//! release that carries its `install_only` builds, as of release 20261201. Versions released
-//! since are found through the upstream's `latest-release.json`; regenerate the map when
-//! releasing Stack so older patches stay lockable.
+//! Each CPython version (3.9 on) to the newest release that carries its `install_only` builds, as
+//! of release 20261201. Versions released since are found through the upstream's
+//! `latest-release.json`; regenerate the map when releasing Stack so older patches stay lockable.
 
 pub(crate) const RELEASES: &[(&str, &str)] = &[
     ("3.9.10", "20220227"), ("3.9.11", "20220318"), ("3.9.12", "20220502"), ("3.9.13", "20220802"), ("3.9.14", "20221002"),

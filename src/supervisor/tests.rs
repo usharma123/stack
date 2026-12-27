@@ -107,8 +107,8 @@ fn stop(mut child: std::process::Child) -> bool {
     alive
 }
 
-/// Release the shell without waiting for EOF: a sibling fork may hold a copy of
-/// the writer. Keep our own writer open too, and observe the exit without reaping.
+/// Release the shell without waiting for EOF. Keep our own writer open too, and observe the exit
+/// without reaping.
 fn release_probe_child(child: &mut std::process::Child) {
     let pid = child.id();
     child.stdin.as_mut().unwrap().write_all(b"\n").unwrap_or_else(|e| panic!("releasing probe child {pid}: {e}"));
@@ -1063,9 +1063,7 @@ fn fake_server(dir: &Path, name: &str, server: &str, version_output: &str) -> Se
     Server { preset: Preset::find(name).unwrap(), binary: script }
 }
 
-/// Open the executable for writing only in a child. Otherwise a concurrent test can
-/// fork with the writer open and keep Linux from executing the script (ETXTBSY)
-/// even after this thread closes it.
+/// Open the executable for writing only in a child.
 fn write_probe_script(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     let status = std::process::Command::new("/bin/sh")

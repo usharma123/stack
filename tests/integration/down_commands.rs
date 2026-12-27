@@ -269,7 +269,7 @@ fn end(pid: u32) {
     }
 }
 
-/// Kills what it holds when dropped, so a failed assertion leaves nothing running.
+/// Kills what it holds when dropped.
 #[derive(Default)]
 struct Reaper {
     /// Processes that are not this test's children, as observed (PID and start time): only

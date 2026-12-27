@@ -84,8 +84,8 @@ pub(super) fn release(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<Re
     Ok(Release::plain(version(recipe, spec, s)?))
 }
 
-/// Rebuild the platform mapping locally. A service may run only the executable from its
-/// own release, even if some other target would be a well-formed, checksummed download.
+/// Rebuild the platform mapping locally. A service may run only the executable from its own
+/// release.
 pub(super) fn check_service_pin(recipe: Recipe, pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     recipe.check_service_version(&pin.requested, Some(&pin.resolved))?;
     let release = Release::plain(pin.resolved.clone());

@@ -1,9 +1,8 @@
 //! Instance tokens for services with identity probes.
 //!
-//! Each checkout's service gets a random token, kept in machine state like its ports. The
-//! service receives it in its environment and a probe must read it back from the live service:
-//! a healthy server belonging to another checkout, or to nothing stack started, cannot answer
-//! with it. Tokens tell instances apart; they are not credentials.
+//! Each checkout's service gets a random token, kept in machine state like its ports. The service
+//! receives it in its environment and a probe must read it back from the live service. Tokens tell
+//! instances apart; they are not credentials.
 
 use crate::error::{io_error, Result};
 use crate::hash::sha256_hex;

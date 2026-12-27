@@ -1,5 +1,4 @@
-//! One private directory per Unix listener. Its ownership record is separate
-//! from the credentials, so even a lost password need not strand a socket.
+//! One private directory per Unix listener. Its ownership record is separate from the credentials.
 use super::Kind;
 use crate::supervisor::Proc;
 use serde::{Deserialize, Serialize};

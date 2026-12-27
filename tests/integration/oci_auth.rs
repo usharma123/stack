@@ -461,7 +461,7 @@ fn a_malformed_realm_approval_is_reported_not_loosely_matched() {
     assert!(token.seen().is_empty());
 }
 
-/// Each case runs in its own process so the opt-in never leaks between tests.
+/// Each case runs in its own process.
 fn compile_with_plain_http(
     registry: &str,
     plain_http: Option<&str>,

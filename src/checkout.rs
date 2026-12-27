@@ -1,11 +1,10 @@
 //! Which directory a checkout is, beyond its path.
 //!
-//! Agents delete worktrees and create new ones at the same path all the time, and everything
-//! keyed by path alone (a preset's data directory, say) would pass from one to the next. A checkout's token is derived from its path together with the directory's device,
-//! inode and, where the filesystem records one, creation time: the same directory always has
-//! the same token, across restarts and without any state of its own, and a directory recreated
-//! at that path has another. Filesystems without creation times can reuse an inode, so there a
-//! recreated directory may still match; nothing better can be known about it.
+//! A checkout's token is derived from its path together with the directory's device, inode and,
+//! where the filesystem records one, creation time: the same directory always has the same token,
+//! across restarts and without any state of its own, and a directory recreated at that path has
+//! another. Filesystems without creation times can reuse an inode, so there a recreated directory
+//! may still match.
 //!
 //! The token is given to every service in its own environment (never to `exec` or `run`
 //! commands), so a process carrying it was launched by the supervisor for this checkout, and it
@@ -124,9 +123,8 @@ impl Recorded {
     }
 
     /// `self`, learned now, keeping the location `previous` recorded when none could be learned
-    /// now: evidence is never dropped for want of it (a mismatch keeps the checkout unknown).
-    /// Kept only while nothing shows it is about another filesystem: with another device learned
-    /// now, the location kept would name a mount the checkout is not on.
+    /// now: evidence is never dropped for want of it (a mismatch keeps the checkout unknown). Kept
+    /// only while nothing shows it is about another filesystem.
     pub fn or_kept(self, previous: &Recorded) -> Self {
         if self.location.is_some() {
             return self;
@@ -221,12 +219,11 @@ pub fn location(root: &Path) -> Option<Location> {
 ///   must have a recorded birth time that matches, the only thing that recognises it across a
 ///   restart; otherwise it is unknown.
 ///
-/// A record without a location (an earlier Stack's, or where none could be learned) is judged
-/// by its device alone, and only where every mount has a device of its own (not Linux): there a
-/// bind mount of the same filesystem that is not mounted right now leaves the same thing behind
-/// as a deletion, so it is unknown. A record with neither is unknown everywhere: an empty or a
-/// full parent directory says nothing about a mount that is not there. Such a record is
-/// completed while its checkout is there by a command run in it (see [`Recorded`]).
+/// A record without a location (an earlier Stack's, or where none could be learned) is judged by
+/// its device alone, and only where every mount has a device of its own (not Linux); otherwise it
+/// is unknown. A record with neither is unknown everywhere: an empty or a full parent directory
+/// says nothing about a mount that is not there. Such a record is completed while its checkout is
+/// there by a command run in it (see [`Recorded`]).
 pub fn presence(path: &Path, recorded: &Recorded) -> Presence {
     presence_with(&Disk, path, recorded)
 }
@@ -339,9 +336,8 @@ pub(crate) fn location_with(fs: &dyn Lookup, root: &Path) -> Option<Location> {
 /// date). The same mount only when shown, in this order:
 /// - its root is on the same filesystem (device), at the same resolved path, the same directory
 ///   (inode);
-/// - the root's birth times agree: both recorded and equal, or neither kept (a filesystem
-///   without birth times). One recorded and the other not is not taken for a match: it is
-///   another filesystem as often as one that lost the time;
+/// - the root's birth times agree: both recorded and equal, or neither kept (a filesystem without
+///   birth times). One recorded and the other not is not taken for a match;
 /// - where mounts can share a device ([`Lookup::binds`]), the same mount: by the kernel's id
 ///   (the unique id where both sides have it) when both were read in the same boot and mount
 ///   namespace, and otherwise only by root birth times recorded on both sides, which alone
@@ -480,18 +476,16 @@ pub(crate) fn presence_with(fs: &dyn Lookup, path: &Path, recorded: &Recorded) -
 /// commands that look at records without being run in their checkout (`gc`, another checkout's
 /// commands). What is at a path is learned once per path.
 ///
-/// A record naming a mount is changed only where what is at the path now is on that very mount
-/// (see [`same_mount`]): a mount seen again in another boot or namespace gets its ids there.
-/// What is at the path on another mount (the empty mount point a volume that is not mounted
-/// leaves, another volume mounted there) never replaces it, so once that is gone too the record
-/// still names the mount the checkout was on, not the one its mount point was on.
+/// A record naming a mount is changed only where what is at the path now is on that very mount (see
+/// [`same_mount`]): a mount seen again in another boot or namespace gets its ids there. What is at
+/// the path on another mount (the empty mount point a volume that is not mounted leaves, another
+/// volume mounted there) never replaces it.
 ///
 /// A record naming no mount (an earlier Stack's, or one made where none could be learned) is
 /// completed only where that cannot pass a mount point off as the checkout: the caller shows the
-/// directory there is the very one recorded (`same_checkout`: a data record's checkout token),
-/// or every mount has a device of its own (not Linux) and the device recorded is the one there,
-/// which judges that record the same way already. Anything else waits for adoption (see
-/// [`Recorded`]).
+/// directory there is the very one recorded (`same_checkout`: a data record's checkout token), or
+/// every mount has a device of its own (not Linux) and the device recorded is the one there.
+/// Anything else waits for adoption (see [`Recorded`]).
 #[derive(Default)]
 pub struct Refresh(std::collections::HashMap<PathBuf, Option<Recorded>>);
 
@@ -770,8 +764,7 @@ mod tests {
         assert_eq!(presence_with(&online(), Path::new("/mnt/wt/repo"), &deep), Presence::Absent);
     }
 
-    /// One root birth time recorded and the other not is never taken for the same mount: on
-    /// macOS that was a match before, though another volume is as likely.
+    /// One root birth time recorded and the other not is never taken for the same mount.
     #[test]
     fn a_birth_time_on_one_side_only_is_not_the_same_mount() {
         let mac = |born: Option<&str>| Seen::mac().dir("/", ROOT_FS, 2, None, None).dir("/Volumes", ROOT_FS, 3, None, None).dir("/Volumes/ext", VOLUME, 2, born, None);

@@ -397,10 +397,9 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
 }
 
 /// A service that prints why and exits at once has that output in its log by the time the state
-/// records its exit, however slowly the log is written: `stack up` reads the exit, then the
-/// log, to report why the service did not start. The writer is slowed (a debug-build hook) far
-/// past the moment the exit is reaped, so a supervisor that recorded the exit first is caught
-/// every time.
+/// records its exit, however slowly the log is written: `stack up` reads the exit, then the log, to
+/// report why the service did not start. The writer is slowed (a debug-build hook) far past the
+/// moment the exit is reaped.
 #[test]
 fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     let sup = Supervisor::new();

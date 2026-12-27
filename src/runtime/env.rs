@@ -180,8 +180,7 @@ fn local_env(name: &str, dir: &Path, state: &Path) -> Vec<(String, String)> {
     }
 }
 
-/// `located`'s variables with `{entry}` and `{state}` replaced, in one pass so that neither
-/// path is read as a placeholder.
+/// `located`'s variables with `{entry}` and `{state}` replaced, in one pass.
 fn expanded(located: &Located, state: &Path) -> Vec<(String, String)> {
     let entry = located.dir.to_string_lossy();
     let state = state.to_string_lossy();

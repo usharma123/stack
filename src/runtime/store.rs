@@ -34,15 +34,11 @@
 //!   makes everything below the top directory read-only (`0o555` directories and executables,
 //!   `0o444` other files), writes the manifest and the receipt (`0o444`, set explicitly whatever
 //!   the umask) and flushes; then, still holding the lock, renames the stage to the entry's name
-//!   and seals the top directory (`0o555`). The top directory is renamed while writable because
-//!   macOS before 26 asks for write access to any directory renamed, even within its parent
-//!   (XNU's `vn_authorize_renamex_with_paths` checks `KAUTH_VNODE_ADD_SUBDIRECTORY` on it until
-//!   `xnu-12377`, which checks it only when the parent changes). A reader that finds the entry
-//!   unsealed takes its lock shared without waiting: while an install holds it the entry is not
-//!   there yet ([`Store::lookup`] returns nothing); once it is free the reader looks again, and an
-//!   entry still unsealed (its install killed before the seal, or its owner made it writable) is
-//!   refused. A reader sees no entry or a whole, sealed one; installs that waited on the lock
-//!   find it.
+//!   and seals the top directory (`0o555`). A reader that finds the entry unsealed takes its lock
+//!   shared without waiting: while an install holds it the entry is not there yet
+//!   ([`Store::lookup`] returns nothing); once it is free the reader looks again, and an entry
+//!   still unsealed (its install killed before the seal, or its owner made it writable) is refused.
+//!   A reader sees no entry or a whole, sealed one; installs that waited on the lock find it.
 //! - **Looked up cheaply, verified on request.** [`Store::lookup`] checks the receipt and the
 //!   top directory and walks nothing; [`Store::verify`] compares the whole tree with the
 //!   manifest. What each promises is on each.
@@ -64,24 +60,20 @@
 //!
 //! **Threat model.** The store defends against untrusted archive contents and download bytes,
 //! crashes and kills at any point, concurrent cooperating Stack processes, and damage or oddities
-//! already in the store tree when Stack looks: those are refused, never followed and never hung
-//! on (a link where a store directory or receipt should be, a FIFO in an entry, a receipt for
-//! another request). It does not defend against a process running as the same user that changes
-//! the store while Stack is working in it: that user can rewrite anything the store holds, so
-//! Stack checks paths (no `openat` chains held from the root) rather than racing them. Every
-//! store directory from the root down to an entry (the root, `locks`, `tmp`, `<tool>`,
-//! `<tool>/<version>`) must be a real directory before Stack uses or creates anything under it,
-//! and every lock file a regular file, opened without following a link or blocking.
+//! already in the store tree when Stack looks: those are refused, never followed and never hung on
+//! (a link where a store directory or receipt should be, a FIFO in an entry, a receipt for another
+//! request). It does not defend against a process running as the same user that changes the store
+//! while Stack is working in it. Every store directory from the root down to an entry (the root,
+//! `locks`, `tmp`, `<tool>`, `<tool>/<version>`) must be a real directory before Stack uses or
+//! creates anything under it, and every lock file a regular file, opened without following a link
+//! or blocking.
 //!
 //! An entry's lock lives beside it, in the version directory both an install and a removal have
-//! just checked, named after the entry's directory: on a case-insensitive filesystem an install
-//! asked for `demo` that lands under an existing `Demo/` and a removal that lists `Demo` open
-//! the same file, and a removal needs no receipt to find it. Lock files are never deleted
-//! (deleting one another process waits on would split the lock); a removal leaves its entry's.
+//! just checked, named after the entry's directory. Lock files are never deleted; a removal leaves
+//! its entry's.
 //!
-//! An entry's lease file sits beside its lock, named the same way, and is never deleted either.
-//! It is a separate file so that installs and readers probing the lock never wait on commands
-//! that are only using the entry. [`Store::remove`] takes the entry's lock, which keeps installs
+//! An entry's lease file sits beside its lock, named the same way, and is never deleted either. It
+//! is a separate file from the lock. [`Store::remove`] takes the entry's lock, which keeps installs
 //! out, but not its lease: it is for an entry the caller knows no one uses. [`Store::collect`]
 //! takes both.
 
@@ -114,15 +106,14 @@ pub(crate) const MAX_ARTIFACT: u64 = 4 * 1024 * 1024 * 1024;
 /// How long one artifact's download may take, redirects included; the command's own deadline
 /// cuts it shorter (see `fetch::stream_via`).
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// Largest receipt written or read. A receipt holds the identity (a few artifacts, their URLs
-/// and include lists) and the manifest's digest: a few KiB. An install whose receipt would be
-/// larger fails rather than writing one every lookup would refuse.
+/// Largest receipt written or read. A receipt holds the identity (a few artifacts, their URLs and
+/// include lists) and the manifest's digest: a few KiB. An install whose receipt would be larger
+/// fails.
 pub(crate) const MAX_RECEIPT: u64 = 1024 * 1024;
 /// Largest manifest written or read. A line is an escaped path, a type and a mode, and for a file
 /// its size and SHA-256: about 90 bytes plus the path. A Rust toolchain (about 30,000 entries)
-/// comes to about 5 MiB; this is room for the extractor's default entry limit (500,000) at over
-/// 500 bytes a line. An install whose manifest would be larger fails rather than writing one
-/// `verify` would refuse.
+/// comes to about 5 MiB; this is room for the extractor's default entry limit (500,000) at over 500
+/// bytes a line. An install whose manifest would be larger fails.
 pub(crate) const MAX_MANIFEST: u64 = 256 * 1024 * 1024;
 const LOCKS: &str = "locks";
 const TMP: &str = "tmp";
@@ -149,9 +140,7 @@ const LEASING: &str = ".leasing-";
 /// [`Store::collect`] may remove it: 14 days, as long as `stack gc` keeps an unused Postgres
 /// template (`pgtemplate::UNUSED`).
 pub(crate) const UNUSED: Duration = Duration::from_secs(14 * 24 * 3600);
-/// A lease touches its file only when it was last touched longer ago than this, so a command run
-/// again and again writes no metadata: far below [`UNUSED`], so a touch skipped is never the one
-/// that would have kept an entry.
+/// A lease touches its file only when it was last touched longer ago than this.
 pub(crate) const TOUCH_EVERY: Duration = Duration::from_secs(3600);
 /// How old an entry's lease file must be for [`Store::collect`]: [`UNUSED`] and the
 /// [`TOUCH_EVERY`] a lease may have skipped touching it. A command leasing the entry within the
@@ -160,9 +149,8 @@ pub(crate) const TOUCH_EVERY: Duration = Duration::from_secs(3600);
 pub(crate) const LEASE_UNUSED: Duration = UNUSED.saturating_add(TOUCH_EVERY);
 /// Random characters in a stage or trash name.
 const RANDOM_LEN: usize = 8;
-/// A link's own mode once sealed. Linux fixes every link at `0o777`; macOS gives a link the
-/// creator's umask and lets its owner change it, so sealing sets it, and the manifest records
-/// and verify checks it, on both.
+/// A link's own mode once sealed. Sealing sets it, and the manifest records and verify checks it,
+/// on both Linux and macOS.
 #[cfg(target_os = "macos")]
 const LINK_MODE: u32 = 0o755;
 #[cfg(not(target_os = "macos"))]
@@ -172,9 +160,8 @@ const LINK_MODE: u32 = 0o777;
 /// What an artifact is to its tool: one type for the store and the lock.
 ///
 /// Declared in the order of the names it is written as ([`Role::as_str`]), so the derived `Ord`
-/// sorts roles as their names sort, as [`Format`]'s does: [`Identity::of`] and the lock's
-/// artifact order agree by construction. An unknown role is refused when a lock or a receipt
-/// is read.
+/// sorts roles as their names sort, as [`Format`]'s does. An unknown role is refused when a lock or
+/// a receipt is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Role {
@@ -449,11 +436,10 @@ pub(crate) struct Store {
     manifest_limit: u64,
     #[cfg(test)]
     hook: Option<tests::Hook>,
-    /// Added to the clock leases and collections read, so tests need not wait days.
+    /// Added to the clock leases and collections read.
     #[cfg(test)]
     skew: Duration,
-    /// Read by collections in place of an entry directory's modification and change times,
-    /// which no test can set back, so a test can age an entry with every other time real.
+    /// Read by collections in place of an entry directory's modification and change times.
     #[cfg(test)]
     entry_times: Option<SystemTime>,
 }
@@ -596,8 +582,7 @@ impl Store {
     }
 
     /// Where `entry` (found in this store) is, for [`Store::lease_entry`]. The store's root is
-    /// recorded absolute (resolved against the working directory, links kept), so a process
-    /// running elsewhere (a supervisor runs in `/`) reads it as the same store.
+    /// recorded absolute (resolved against the working directory, links kept).
     pub(crate) fn lease_target(&self, entry: &Entry) -> LeaseTarget {
         let identity = &entry.receipt.identity;
         LeaseTarget {
@@ -609,16 +594,16 @@ impl Store {
         }
     }
 
-    /// [`Store::lease`] with [`Check::Lookup`] for the entry `target` names, without its lock
-    /// row: the lease alone, or `None` when the entry is not there (and then nothing is held or
-    /// made). `target` comes from a file another process wrote (a service's spec), so it is
-    /// checked as a request is: its names must be plain store components naming an entry of
-    /// this store, and its key the one the entry's name starts with. The entry's receipt, read
-    /// first, gives the request; it must be for `target`'s key, tool and version, and the entry
-    /// that request is planned to (artifacts in canonical order) must be `target`'s, by full key
-    /// and name, before any lease file is opened. The lease then looks the entry up again under the lease
-    /// as [`Store::lease`] does: every store directory real, the entry sealed, its receipt for
-    /// that request. Anything else is `artifact_mismatch` (`store_corrupted`) or `store_refused`.
+    /// [`Store::lease`] with [`Check::Lookup`] for the entry `target` names, without its lock row:
+    /// the lease alone, or `None` when the entry is not there (and then nothing is held or made).
+    /// `target` is checked as a request is: its names must be plain store components naming an
+    /// entry of this store, and its key the one the entry's name starts with. The entry's receipt,
+    /// read first, gives the request; it must be for `target`'s key, tool and version, and the
+    /// entry that request is planned to (artifacts in canonical order) must be `target`'s, by full
+    /// key and name, before any lease file is opened. The lease then looks the entry up again under
+    /// the lease as [`Store::lease`] does: every store directory real, the entry sealed, its
+    /// receipt for that request. Anything else is `artifact_mismatch` (`store_corrupted`) or
+    /// `store_refused`.
     pub(crate) fn lease_entry(&self, target: &LeaseTarget) -> Result<Option<Lease>> {
         let LeaseTarget { store, tool, version, name, key } = target;
         let refused = |why: &str| StackError::new("store_refused", format!("cannot lease the store entry {tool}/{version}/{name}: {why}"));
@@ -1175,13 +1160,9 @@ impl Store {
     }
 
     /// Opens the lease file at `path` for [`Store::collect`], as [`open_lock`] would. One the
-    /// collection makes itself appears already dated [`SystemTime::UNIX_EPOCH`]: it is made under
-    /// a hidden temporary name beside it (`.leasing-<pid>-<random>`), dated, then renamed to
-    /// `path` without replacing a file another process made meanwhile. Its birth is no use of the
-    /// entry, so the look under the locks must not read it as one; and a command leasing the
-    /// entry from the moment the file is there finds it stale and touches it, which that look
-    /// does see. (Dated after it appeared, a command could lease the entry and let go in
-    /// between, find the file fresh, skip its touch, and have its use erased by the dating.)
+    /// collection makes itself appears already dated [`SystemTime::UNIX_EPOCH`]: it is made under a
+    /// hidden temporary name beside it (`.leasing-<pid>-<random>`), dated, then renamed to `path`
+    /// without replacing a file another process made meanwhile.
     fn open_lease_for_collection(&self, path: &Path) -> Result<fs::File> {
         match fs::symlink_metadata(path) {
             Ok(_) => return open_lock(path),
@@ -1241,10 +1222,9 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::remove_file(from)
 }
 
-/// Touches the lease file `file` if it was last touched more than [`TOUCH_EVERY`] before
-/// `now()` (or at a time that cannot be read); one touched later, or in the future, is left. The
-/// time written is read from `now` again just before the write, so a writer delayed after its
-/// check writes the time it writes, not an older one.
+/// Touches the lease file `file` if it was last touched more than [`TOUCH_EVERY`] before `now()`
+/// (or at a time that cannot be read); one touched later, or in the future, is left. The time
+/// written is read from `now` again just before the write.
 fn touch(file: &fs::File, now: impl Fn() -> SystemTime) -> std::io::Result<()> {
     let stale = match file.metadata()?.modified() {
         Ok(at) => now().duration_since(at).is_ok_and(|age| age > TOUCH_EVERY),
@@ -1394,10 +1374,10 @@ fn relative_path(path: &str) -> bool {
     !path.is_empty() && Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
 }
 
-/// Opens (creating if missing) the lock file at `path`: refused if something other than a
-/// regular file is there (a link, dangling or not, a directory, a FIFO), opened without following
-/// a link or blocking, and checked again through the descriptor before anyone locks it: a regular
-/// file with one name, since two lock paths sharing a file would make Stack wait on itself.
+/// Opens (creating if missing) the lock file at `path`: refused if something other than a regular
+/// file is there (a link, dangling or not, a directory, a FIFO), opened without following a link or
+/// blocking, and checked again through the descriptor before anyone locks it: a regular file with
+/// one name.
 fn open_lock(path: &Path) -> Result<fs::File> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(not_a_store_file(path)),
@@ -1619,13 +1599,12 @@ impl From<std::io::Error> for ManifestError {
 /// The fewest bytes a manifest line takes beyond its path: ` o 0` and the newline.
 const MIN_LINE: u64 = 5;
 
-/// The manifest of the tree at `dir`: one line per path under it (its receipt and manifest
-/// aside), sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l <mode>
-/// <target>` or `<path> o <mode>` (anything else), paths and targets escaped ([`escaped`]) and
-/// modes in octal. Held to `limit` bytes while it is collected, so a tree too large for one is
-/// refused without building it. Nothing is followed and nothing blocks: a file is opened as
-/// [`open_regular`] opens one. A file with several names (hard links) is read once; each name
-/// still has its line.
+/// The manifest of the tree at `dir`: one line per path under it (its receipt and manifest aside),
+/// sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l <mode> <target>` or
+/// `<path> o <mode>` (anything else), paths and targets escaped ([`escaped`]) and modes in octal.
+/// Held to `limit` bytes while it is collected. Nothing is followed and nothing blocks: a file is
+/// opened as [`open_regular`] opens one. A file with several names (hard links) is read once; each
+/// name still has its line.
 fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestError> {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut bytes = 0u64;
@@ -1702,8 +1681,7 @@ fn escaped(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A new read-only file at `path`: `0o444`, set explicitly, since the mode `open` takes is cut
-/// by the umask.
+/// A new read-only file at `path`: `0o444`, set explicitly.
 fn create_sealed(path: &Path) -> std::io::Result<fs::File> {
     let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).custom_flags(libc::O_NOFOLLOW).open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o444))?;

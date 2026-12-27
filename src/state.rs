@@ -59,10 +59,9 @@ pub struct FileLock {
     _gate: Option<Box<FileLock>>,
 }
 
-/// The waits between attempts at a lock another command holds, for a caller that cannot block
-/// on it (it has a deadline, or may be cancelled). Most holders are done within milliseconds
-/// (a command planning, or recording that it finished), so the first waits are short and
-/// double up to [`Backoff::LONGEST`], which is how often a long holder (`up`, `down`) is asked.
+/// The waits between attempts at a lock another command holds, for a caller that cannot block on it
+/// (it has a deadline, or may be cancelled). The first waits are short and double up to
+/// [`Backoff::LONGEST`], which is how often a long holder (`up`, `down`) is asked.
 struct Backoff(std::time::Duration);
 
 impl Backoff {
@@ -243,9 +242,8 @@ fn still_at(file: &File, path: &Path) -> bool {
 /// Serialize compile and lifecycle changes for this project, outside its mutable directory.
 ///
 /// Planning a command shares the lock instead ([`project_lock_shared`]), so commands in one
-/// checkout plan side by side while nothing that holds it alone runs. A holder that changes
-/// the project takes the project's gate first, which new sharers pass through: a steady stream
-/// of them cannot keep it waiting, since those already planning finish and the rest wait.
+/// checkout plan side by side while nothing that holds it alone runs. A holder that changes the
+/// project takes the project's gate first, which new sharers pass through.
 pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
     let gate = FileLock::acquire(&project_file(state, root, "gate"))?;
     let mut lock = FileLock::acquire(&project_lock_path(state, root))?;
@@ -255,9 +253,8 @@ pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
 
 /// The project lock shared with other holders that only plan a command, or record that one
 /// finished: nothing that holds [`project_lock`] runs meanwhile. Whatever a sharer writes, it
-/// writes holding [`project_write_lock`]. A planner passes through the gate first (and waits
-/// there behind a command waiting to change the project); a finishing command does not, so it
-/// is never held up by one that is only waiting.
+/// writes holding [`project_write_lock`]. A planner passes through the gate first (and waits there
+/// behind a command waiting to change the project); a finishing command does not.
 pub fn project_lock_shared(state: &Path, root: &Path, through_gate: bool) -> Result<SharedLock> {
     if through_gate {
         drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(project_busy)?);
@@ -303,9 +300,8 @@ fn read_snapshot<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Optio
     Ok((value, Some(file)))
 }
 
-/// Plan against a private copy. Writers always replan under the exclusive lock
-/// and replace the file atomically. On Unix the open file pins its inode, so an
-/// unchanged plan can detect replacement without holding up a writer.
+/// Plan against a private copy. Writers always replan under the exclusive lock and replace the file
+/// atomically. On Unix the open file pins its inode.
 pub(crate) fn update_registry<T, R>(
     file: &Path,
     lock: &Path,
@@ -368,11 +364,9 @@ fn write_json_with<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<(
     Ok(())
 }
 
-/// Flush `file` to the disk, as a state write waits for it before replacing a record: `fsync`.
-/// On macOS that hands the data to the drive without also flushing the drive's own cache
-/// (`F_FULLFSYNC`, which `File::sync_all` asks for): a flush of the whole device, which many
-/// checkouts starting at once queue behind one another for, and which buys durability across
-/// power loss, which Stack does not claim (Postgres, too, uses `fsync` there by default).
+/// Flush `file` to the disk, as a state write waits for it before replacing a record: `fsync`. On
+/// macOS that hands the data to the drive without also flushing the drive's own cache
+/// (`F_FULLFSYNC`, which `File::sync_all` asks for).
 fn sync_file(file: &File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -424,8 +418,6 @@ mod tests {
     const ALONE: &str = "STACK_STATE_TEST_ALONE";
 
     /// Run ignored test `name` of this module in a process of its own, expecting it to pass.
-    /// A process spawned while a lock's file is open shares that open file, and so the lock,
-    /// until it execs; there, no other test's spawn can hold a lock a test just let go of.
     fn passes_alone(name: &str) {
         let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());

@@ -87,9 +87,9 @@ pub fn serve(profile: Profile, policy: Policy) -> std::io::Result<()> {
 }
 
 /// Refuse a call `policy` does not allow, before anything runs: a purge of checkouts selected
-/// machine-wide. A client's roots are where it works, not a sandbox, so a selection by labels
-/// reaches every checkout on the machine; deleting their data takes the server's consent.
-/// Purging one checkout, or `dir`'s project (`project: true`), is not affected.
+/// machine-wide. A selection by labels reaches every checkout on the machine; deleting their data
+/// takes the server's consent. Purging one checkout, or `dir`'s project (`project: true`), is not
+/// affected.
 fn permitted(policy: &Policy, name: &str, args: &Value) -> Result<()> {
     if name == "stack_down" && args["purge"] == true && machine_wide(name, args) && !policy.host_purge {
         return Err(StackError::new(
@@ -207,12 +207,11 @@ fn explain(profile: Profile, found: &Discovery, mut e: StackError) -> StackError
 }
 
 /// The checkout a call acts on: its `dir`, which must be absolute, else the client's only root,
-/// then the nearest `stack.toml` at or above it up to the Git worktree root, as the CLI finds
-/// one from its working directory. Never the server's working directory: one server is shared
-/// by agents in many checkouts, so that directory says nothing about which one a call means.
-/// `stack_init` (which writes `stack.toml` in exactly `dir`) and machine-wide tools search
-/// nothing. `root` is the directory itself when no `stack.toml` was found, so the tool reports
-/// `manifest_missing` as usual. `None` for a machine-wide tool given neither.
+/// then the nearest `stack.toml` at or above it up to the Git worktree root, as the CLI finds one
+/// from its working directory. Never the server's working directory. `stack_init` (which writes
+/// `stack.toml` in exactly `dir`) and machine-wide tools search nothing. `root` is the directory
+/// itself when no `stack.toml` was found, so the tool reports `manifest_missing` as usual. `None`
+/// for a machine-wide tool given neither.
 fn locate(name: &str, args: &Value, roots: Option<&[PathBuf]>, scope: Option<&scope::Scope>) -> Result<Option<Discovery>> {
     let dir = match args["dir"].as_str() {
         Some(dir) => {
@@ -574,8 +573,8 @@ fn find_unconfirmed_cleanup(error: &Value, depth: usize) -> Option<&Value> {
 }
 
 /// Extract a stderr warning from an MCP tool result whose session cleanup was not confirmed
-/// (`unverifiable` or `still_running`), used before an explicit `notifications/cancelled`
-/// discards the reply so the client/operator does not lose the only survivor notice.
+/// (`unverifiable` or `still_running`), used before an explicit `notifications/cancelled` discards
+/// the reply.
 pub(super) fn cancelled_unconfirmed_warning(tool: &str, result: &Value) -> Option<String> {
     let envelope = result.get("structuredContent").unwrap_or(result);
     let container = envelope

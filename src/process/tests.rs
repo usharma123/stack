@@ -10,8 +10,7 @@ fn alive(pid: i32) -> bool {
     u32::try_from(pid).is_ok_and(|p| crate::procinfo::process(p).is_some())
 }
 
-/// Whether `pid` ends within a second (treating zombies as already ended on both Linux and
-/// Darwin so tests never wait on external reaping).
+/// Whether `pid` ends within a second (treating zombies as already ended on both Linux and Darwin).
 fn ends_soon(pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
     while crate::procinfo::process(pid).is_some() {
@@ -247,8 +246,8 @@ fn a_signal_is_decided_by_the_commands_named_when_it_arrived() {
 /// Set, to a scratch directory, in the process [`run_alone`] starts.
 const ALONE: &str = "STACK_PROCESS_TEST_ALONE";
 
-/// Run ignored test `name` of this module in a process of its own, which it may send signals
-/// that would end it, and return how that process ended. Bounded, so one that hangs fails.
+/// Run ignored test `name` of this module in a process of its own, which it may send signals that
+/// would end it, and return how that process ended.
 fn run_alone(name: &str, scratch: &std::path::Path) -> Captured {
     let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -375,7 +374,7 @@ fn terminate_self(n: u64) {
     arrived(n);
 }
 
-/// Wait until `done`, bounded so a schedule that never gets there fails.
+/// Wait until `done`, within a bound.
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(20);
     while !done() {
@@ -411,12 +410,9 @@ fn pid_in(file: &std::path::Path) -> Option<i32> {
     std::fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
-/// The release gate and liveness check of what a fixture run with `$1` = `base` leaves
-/// running: its processes hold the FIFO `{base}.alive` open and exit by themselves once
-/// `{base}.release` exists (see [`waits!`]). Whether any still runs is read from the FIFO
-/// alone, so it cannot be mistaken for another process that reuses a PID: once none holds
-/// it, a read sees end of file, as it does once one has ended but is not yet reaped.
-/// Releases on drop.
+/// The release gate and liveness check of what a fixture run with `$1` = `base` leaves running: its
+/// processes hold the FIFO `{base}.alive` open and exit by themselves once `{base}.release` exists
+/// (see [`waits!`]). Whether any still runs is read from the FIFO alone. Releases on drop.
 struct Gate {
     base: std::path::PathBuf,
     alive: std::fs::File,
@@ -470,8 +466,8 @@ impl Gate {
         Some(pid_in(&self.base).unwrap_or(0))
     }
 
-    /// EOF alone could also mean a pending SIGKILL landed. Require the waiter identified
-    /// by the command to acknowledge our release before it closes its last descriptor.
+    /// Require the waiter identified by the command to acknowledge our release before it closes its
+    /// last descriptor.
     fn finish(&self, pid: i32) {
         self.release();
         wait_for("the released command to end", || !self.running());
@@ -1382,10 +1378,10 @@ fn forwarded_sigterm_captured_run_worker() {
     forwarded_sigterm_sweeps_secondary_group(false);
 }
 
-/// S1 regression 1: a second SIGTERM arriving while a retiring session command is in
-/// `Phase::Settling` (settling the first signal before transitioning to `Phase::Sweeping`)
-/// must still be owned by that command instead of making the forwarder take the default
-/// action and kill Stack before the session sweep runs.
+/// A second SIGTERM arriving while a retiring session command is in `Phase::Settling` (settling the
+/// first signal before transitioning to `Phase::Sweeping`) must still be owned by that command
+/// instead of making the forwarder take the default action and kill Stack before the session sweep
+/// runs.
 #[test]
 fn a_second_signal_during_settling_still_sweeps_the_session() {
     passes_alone("second_signal_during_settling");
@@ -1461,10 +1457,9 @@ fn second_signal_during_settling() {
     assert!(gone, "secondary-group worker {} survived second signal during Settling", nums[0]);
 }
 
-/// S1 regression 2: when a non-passing provider command overlaps with a user command actively
-/// in `Phase::Sweeping`, a SIGTERM still forwards to the provider and ends Stack, but waits
-/// for the active session sweep to finish before taking the default action so the swept
-/// secondary-group worker is not abandoned.
+/// When a non-passing provider command overlaps with a user command actively in `Phase::Sweeping`,
+/// a SIGTERM still forwards to the provider and ends Stack, but waits for the active session sweep
+/// to finish before taking the default action so the swept secondary-group worker is not abandoned.
 #[test]
 fn a_provider_signal_waits_for_an_active_sweep_before_ending_stack() {
     let dir = tempfile::tempdir().unwrap();
@@ -1550,10 +1545,10 @@ fn provider_signal_waits_for_active_sweep() {
     panic!("still running after active sweep finished and default action should have ended stack");
 }
 
-/// B1 regression: when the first SIGTERM arrives while BOTH a passing user command (with a
-/// secondary-group worker ignoring SIGTERM) and an overlapping non-passing provider command
-/// are in `Phase::Running`, Stack must defer its default SIGTERM termination until the user
-/// command finishes sweeping its session, then still exit by SIGTERM.
+/// When the first SIGTERM arrives while BOTH a passing user command (with a secondary-group worker
+/// ignoring SIGTERM) and an overlapping non-passing provider command are in `Phase::Running`, Stack
+/// must defer its default SIGTERM termination until the user command finishes sweeping its session,
+/// then still exit by SIGTERM.
 #[test]
 fn a_provider_signal_while_user_command_is_running_sweeps_secondary_group_before_ending_stack() {
     let dir = tempfile::tempdir().unwrap();
@@ -1641,9 +1636,9 @@ fn provider_signal_while_user_command_running() {
     panic!("still running after deferred default action should have ended stack");
 }
 
-/// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, a second
-/// SIGTERM must release the wrapper well before `CANCEL_GRACE`, sweep its secondary-group
-/// worker, and terminate Stack by SIGTERM.
+/// During provider overlap with a wrapper that ignores SIGTERM, a second SIGTERM must release the
+/// wrapper well before `CANCEL_GRACE`, sweep its secondary-group worker, and terminate Stack by
+/// SIGTERM.
 #[test]
 fn a_second_signal_during_provider_overlap_releases_ignoring_wrapper_before_grace() {
     let dir = tempfile::tempdir().unwrap();
@@ -1763,9 +1758,9 @@ fn provider_overlap_ignoring_wrapper_second_signal() {
     panic!("still running after second SIGTERM should have swept and ended stack");
 }
 
-/// S3 regression: during provider overlap with a wrapper that ignores SIGTERM, expiry of
-/// `CANCEL_GRACE` alone (without a second signal) must still sweep the secondary-group worker
-/// and terminate Stack by SIGTERM.
+/// During provider overlap with a wrapper that ignores SIGTERM, expiry of `CANCEL_GRACE` alone
+/// (without a second signal) must still sweep the secondary-group worker and terminate Stack by
+/// SIGTERM.
 #[test]
 fn grace_expiry_during_provider_overlap_sweeps_ignoring_wrapper_and_secondary_worker() {
     let dir = tempfile::tempdir().unwrap();
@@ -1940,10 +1935,9 @@ fn stall_sweep_with_provider(dir: &std::path::Path, enter_secs: u64, watchdog_se
     wait_for("provider command to start", || provider_file.exists());
 }
 
-/// B1 regression: deferred default-action shutdown closes new admissions immediately
-/// (independently of `HANDLED`) and, if a live user command does not retire within the
-/// shutdown wait limit, explicitly reports unconfirmed cleanup on stderr before terminating
-/// Stack with the received signal.
+/// Deferred default-action shutdown closes new admissions immediately (independently of `HANDLED`)
+/// and, if a live user command does not retire within the shutdown wait limit, explicitly reports
+/// unconfirmed cleanup on stderr before terminating Stack with the received signal.
 #[test]
 fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
     let dir = tempfile::tempdir().unwrap();
@@ -1962,8 +1956,8 @@ fn deferred_shutdown_closes_admissions_and_reports_limit_overrun_on_stderr() {
     release.finish_sweep();
 }
 
-/// B1 regression: a full, unread stderr pipe must never make deferred shutdown hang past its
-/// documented limit or deadlock `REGISTRY`.
+/// A full, unread stderr pipe must never make deferred shutdown hang past its documented limit or
+/// deadlock `REGISTRY`.
 #[test]
 fn deferred_shutdown_bounds_full_stderr_pipe_without_blocking() {
     use std::os::fd::FromRawFd;
@@ -2046,8 +2040,8 @@ fn deferred_shutdown_stalled_stderr_child() {
     panic!("still running after shutdown limit elapsed with full stderr pipe");
 }
 
-/// B1 regression: deferred shutdown must release `REGISTRY` before writing diagnostics and
-/// bound a stalled diagnostic sink so Stack still takes the signal's default action.
+/// Deferred shutdown must release `REGISTRY` before writing diagnostics and bound a stalled
+/// diagnostic sink so Stack still takes the signal's default action.
 #[test]
 fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
     let dir = tempfile::tempdir().unwrap();
@@ -2062,9 +2056,9 @@ fn deferred_shutdown_releases_registry_and_bounds_stalled_diagnostic_sink() {
     release.finish_sweep();
 }
 
-/// B1 regression: if spawning the bounded diagnostic writer thread fails, deferred shutdown
-/// must skip the emergency stderr write completely (never writing directly to the blocking
-/// descriptor) and take the signal's default action immediately.
+/// If spawning the bounded diagnostic writer thread fails, deferred shutdown must skip the
+/// emergency stderr write completely (never writing directly to the blocking descriptor) and take
+/// the signal's default action immediately.
 #[test]
 fn deferred_shutdown_skips_stderr_write_when_writer_thread_cannot_spawn() {
     let dir = tempfile::tempdir().unwrap();
@@ -2094,9 +2088,9 @@ fn deferred_shutdown_spawn_fail_child() {
     panic!("still running after shutdown limit elapsed with failed writer thread spawn");
 }
 
-/// B3 regression (all Unix): when raising the default signal returns without ending the
-/// process (as on Linux PID 1 where `SIG_DFL` is ignored), deferred finalization must exit
-/// with `128 + signal` and emit the warning exactly once instead of spinning.
+/// When raising the default signal returns without ending the process (as on Linux PID 1 where
+/// `SIG_DFL` is ignored), deferred finalization must exit with `128 + signal` and emit the warning
+/// exactly once instead of spinning.
 #[test]
 fn deferred_shutdown_exits_128_plus_signal_once_when_default_raise_returns() {
     use std::os::unix::process::ExitStatusExt;
@@ -2156,11 +2150,10 @@ fn deferred_shutdown_non_terminating_raise_child() {
     panic!("still running after non-terminating raise should have exited 143");
 }
 
-/// B3 regression (real Linux PID 1 in a PID namespace): runs the deferred-shutdown limit
-/// scenario as genuine PID 1 (`getpid() == 1`, where Linux `SIGNAL_UNKILLABLE` makes
-/// `SIG_DFL` ignore `SIGTERM`) and proves Stack exits with `128 + SIGTERM` (143) and prints
-/// the warning exactly once. Clearly skipped with a printed reason on non-Linux or when the
-/// environment does not permit creating a PID namespace.
+/// Real Linux PID 1 in a PID namespace: runs the deferred-shutdown limit scenario as genuine PID 1
+/// (`getpid() == 1`, where Linux `SIGNAL_UNKILLABLE` makes `SIG_DFL` ignore `SIGTERM`) and proves
+/// Stack exits with `128 + SIGTERM` (143) and prints the warning exactly once. Clearly skipped with
+/// a printed reason on non-Linux or when the environment does not permit creating a PID namespace.
 #[test]
 fn linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning() {
     #[cfg(not(target_os = "linux"))]
@@ -2405,10 +2398,10 @@ fn deferred_shutdown_stalled_sink_child() {
     panic!("still running after stalled diagnostic sink budget elapsed");
 }
 
-/// B2 regression 1: if SIGTERM arrives during provider overlap and signal dispatch is delayed
-/// until an unconfirmed user command has already transitioned to `Phase::Reaped { until }`,
-/// deferred shutdown must still deliver that command's unconfirmed cleanup diagnostic (with
-/// command identity even when `pids` is empty) on stderr before terminating by SIGTERM.
+/// If SIGTERM arrives during provider overlap and signal dispatch is delayed until an unconfirmed
+/// user command has already transitioned to `Phase::Reaped { until }`, deferred shutdown must still
+/// deliver that command's unconfirmed cleanup diagnostic (with command identity even when `pids` is
+/// empty) on stderr before terminating by SIGTERM.
 #[test]
 fn deferred_shutdown_preserves_unconfirmed_report_when_dispatch_delayed_past_reap() {
     let dir = tempfile::tempdir().unwrap();
@@ -2505,10 +2498,9 @@ fn deferred_shutdown_delayed_dispatch_past_reap() {
     panic!("still running after deferred shutdown should have reported and terminated");
 }
 
-/// B2 regression 2: when worker commands (user + provider, as in MCP) finish ahead of the
-/// deferred-shutdown diagnostic flush, routing process return through
-/// `wait_for_deferred_shutdown()` must keep Stack from exiting normally with code 143 so the
-/// diagnostic flushes and Stack terminates by SIGTERM.
+/// When worker commands (user + provider, as in MCP) finish ahead of the deferred-shutdown
+/// diagnostic flush, routing process return through `wait_for_deferred_shutdown()` must keep Stack
+/// from exiting normally with code 143 so the diagnostic flushes and Stack terminates by SIGTERM.
 #[test]
 fn deferred_shutdown_prevents_normal_exit_before_diagnostics_and_signal_termination() {
     let dir = tempfile::tempdir().unwrap();
@@ -2636,10 +2628,10 @@ fn deferred_shutdown_workers_finish_ahead_of_reporter() {
     std::process::exit(143);
 }
 
-/// B1 regression: `wait_for_deferred_shutdown` must release `REGISTRY` before parking so the
-/// signal dispatcher can still acquire `REGISTRY`, deliver saved unconfirmed warnings, and
-/// terminate Stack within its shutdown bound even when main enters the exit wait before the
-/// dispatcher takes its next registry snapshot.
+/// `wait_for_deferred_shutdown` must release `REGISTRY` before parking so the signal dispatcher can
+/// still acquire `REGISTRY`, deliver saved unconfirmed warnings, and terminate Stack within its
+/// shutdown bound even when main enters the exit wait before the dispatcher takes its next registry
+/// snapshot.
 #[test]
 fn deferred_shutdown_exit_waiter_releases_registry_before_parking() {
     let dir = tempfile::tempdir().unwrap();
@@ -2755,9 +2747,9 @@ fn deferred_shutdown_exit_waiter_releases_registry_child() {
     std::process::exit(143);
 }
 
-/// S1 regression: explicit MCP cancellation stderr warnings cap outstanding blocked writers at
-/// one, drop and count additional warnings while that writer is occupied, and accept new
-/// warnings again once the writer finishes.
+/// Explicit MCP cancellation stderr warnings cap outstanding blocked writers at one, drop and count
+/// additional warnings while that writer is occupied, and accept new warnings again once the writer
+/// finishes.
 #[test]
 fn best_effort_stderr_caps_concurrent_writers_and_counts_drops() {
     let dir = tempfile::tempdir().unwrap();
@@ -2869,8 +2861,8 @@ fn deferred_shutdown_limit_overrun() {
     panic!("still running after shutdown limit elapsed");
 }
 
-/// S1 regression 3: when MCP/call cancellation is already fired as the wrapper exits,
-/// `collect` must still take the cut-short sweep path and stop secondary-group workers.
+/// When MCP/call cancellation is already fired as the wrapper exits, `collect` must still take the
+/// cut-short sweep path and stop secondary-group workers.
 #[test]
 fn cancellation_already_fired_at_wrapper_exit_still_sweeps_secondary_group() {
     passes_alone("cancel_racing_wrapper_exit");
@@ -2964,10 +2956,10 @@ fn sweep_does_not_block_spawns_or_signals() {
     assert!(registry().commands.is_empty(), "commands stayed registered after sweep");
 }
 
-/// S2 regression: on ordinary completion (macOS), helper shutdown runs strictly outside
-/// `REGISTRY` so independent spawns complete while shutdown is held; and a non-immediate
-/// leader reap wait runs outside `REGISTRY` too (with `handoff_reaper` reporting
-/// `StillRunning` rather than `Confirmed` if a leader does not exit).
+/// On ordinary completion (macOS), helper shutdown runs strictly outside `REGISTRY` so independent
+/// spawns complete while shutdown is held; and a non-immediate leader reap wait runs outside
+/// `REGISTRY` too (with `handoff_reaper` reporting `StillRunning` rather than `Confirmed` if a
+/// leader does not exit).
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_ordinary_helper_shutdown_runs_outside_registry_lock() {
@@ -3190,9 +3182,9 @@ fn sigchld_auto_reap_boundary() {
     assert_eq!(out.exit_code, Some(0));
 }
 
-/// S3 regression: once a registered command's direct child loses waitability (reaped out of
-/// band -> `ECHILD`), the registry's `forwarder` must skip sending numeric `kill(-group, sig)`
-/// even though `decide()` still accounts for the signal under the command's entry.
+/// Once a registered command's direct child loses waitability (reaped out of band -> `ECHILD`), the
+/// registry's `forwarder` must skip sending numeric `kill(-group, sig)` even though `decide()`
+/// still accounts for the signal under the command's entry.
 #[test]
 fn forwarder_skips_numeric_group_signal_after_loss_of_waitability() {
     passes_alone("forwarder_after_lost_waitability");
@@ -4177,10 +4169,10 @@ fn end_session_never_excludes_helper_group_descendants_or_reused_helper_pid() {
     );
 }
 
-/// S1 regression: standalone missing exit status / reap failure must propagate as a wrapped
-/// post-spawn `WaitError` on `capture_redacted`, `run_with_deadline`, and `run_attached`
-/// (never returning `Ok` with `exit_code: None, signal: None` or a fake `SIGKILL`), while
-/// retaining `timed_out: true` when the deadline had already fired.
+/// Standalone missing exit status / reap failure must propagate as a wrapped post-spawn `WaitError`
+/// on `capture_redacted`, `run_with_deadline`, and `run_attached` (never returning `Ok` with
+/// `exit_code: None, signal: None` or a fake `SIGKILL`), while retaining `timed_out: true` when the
+/// deadline had already fired.
 #[test]
 fn standalone_reap_failure_propagates_as_wait_error_across_capture_deadline_and_attached() {
     passes_alone("standalone_reap_failure_boundaries");

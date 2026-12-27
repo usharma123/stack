@@ -58,8 +58,8 @@ pub(super) fn project(root: &Path) -> Result<Project> {
     Ok(Project { key, scope, forbidden, common_dir })
 }
 
-/// `path` made absolute and canonical as far as it exists, the rest appended. `None` when a
-/// missing part would climb (`..`), which cannot be judged before it exists.
+/// `path` made absolute and canonical as far as it exists, the rest appended. `None` when a missing
+/// part would climb (`..`).
 pub(super) fn canonical_lenient(path: &Path) -> Option<PathBuf> {
     let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let mut existing = path.as_path();
@@ -127,8 +127,8 @@ fn pointer(path: &Path, prefix: &[u8], backlink: bool) -> io::Result<PathBuf> {
     Ok(path.parent().ok_or(io::ErrorKind::InvalidData)?.join(OsStr::from_bytes(value)))
 }
 
-/// Unlike the best-effort display lookup, the store must distinguish missing metadata
-/// from an unreadable or malformed marker. Falling back could select a different store.
+/// Unlike the best-effort display lookup, the store must distinguish missing metadata from an
+/// unreadable or malformed marker.
 fn git_dirs(root: &Path) -> io::Result<Option<crate::gitdir::GitDirs>> {
     for top in root.ancestors() {
         let dot = top.join(".git");

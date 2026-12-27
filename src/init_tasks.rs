@@ -1,13 +1,12 @@
 //! Init tasks: `[services.<name>] init = ["migrate", "seed"]`.
 //!
-//! A service's `setup` (see [`crate::session`]) runs before every start of the service, so it
-//! must be safe to repeat. Init tasks are its counterpart for work that must happen once: `up`
-//! runs a service's init tasks, in order, after every service verifies (so they reach the
-//! running, healthy service, as migrations against a live Postgres need), and only when no
-//! completed-init marker matches the service's current data directory. The marker lives in
-//! machine state (never inside the data directory), keyed by checkout and service, and records
-//! where the data directory resolved and which directory it is, as [`crate::datadirs`] records
-//! them, and a digest of the init list, task definitions and declared inputs. So:
+//! A service's `setup` (see [`crate::session`]) runs before every start of the service, so it must
+//! be safe to repeat. Init tasks are its counterpart for work that must happen once: `up` runs a
+//! service's init tasks, in order, after every service verifies, and only when no completed-init
+//! marker matches the service's current data directory. The marker lives in machine state (never
+//! inside the data directory), keyed by checkout and service, and records where the data directory
+//! resolved and which directory it is, as [`crate::datadirs`] records them, and a digest of the
+//! init list, task definitions and declared inputs. So:
 //!
 //! - a data directory deleted and recreated runs init again, even if its inode is reused;
 //! - `up` on an initialised database never runs it again;
@@ -308,9 +307,8 @@ pub fn read_markers(state: &Path, root: &Path) -> Result<IndexMap<String, Marker
     Ok(read_json::<Markers>(&markers_file(state, root))?.services)
 }
 
-/// Before a preset bootstraps a missing or empty directory, invalidate the old database's
-/// progress even for `--no-init`. An older marker may lack a birth time, and an empty
-/// directory can be initialised in place without changing its identity at all.
+/// Before a preset bootstraps a missing or empty directory, invalidate the old database's progress
+/// even for `--no-init`.
 pub(crate) fn forget_reset(state: &Path, root: &Path, service: &str, location: &Path) -> Result<()> {
     let path = markers_file(state, root);
     if !path.try_exists().map_err(|e| crate::error::io_error(path.display(), e))? {
@@ -377,9 +375,8 @@ pub fn forget(state: &Path, root: &Path, kept: &[String]) -> Result<()> {
 }
 
 /// A checkout moved from `old` to `new` (`stack mv`): its markers follow it, and a marker whose
-/// data directory was moved (`moved` lists where each was and where it is now) names the new
-/// place. A rename keeps the directory's identity, so its init still counts as done. Best
-/// effort: without it init would only run again.
+/// data directory was moved (`moved` lists where each was and where it is now) names the new place.
+/// A rename keeps the directory's identity, so its init still counts as done. Best effort.
 pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)]) {
     let (from, to) = (markers_file(state, old), markers_file(state, new));
     let Ok(mut all) = read_json::<Markers>(&from) else { return };
@@ -652,7 +649,6 @@ pub(crate) struct Invocation<'a> {
 
 impl Invocation<'_> {
     /// Compare the very compile that supplies the command, requirements and grants.
-    /// Rereading the manifest after execution could miss an edit that was undone.
     pub(crate) fn check(&self, task: &str, planned: &Composed) -> Result<()> {
         if self.stack.tasks[task].value != planned.tasks[task].value
             || self.stack.templates.tasks.get(task) != planned.templates.tasks.get(task) {

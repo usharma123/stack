@@ -54,8 +54,7 @@ fn socket_port(value: &str) -> Option<u16> {
     port_number(port).filter(|_| local_host(host))
 }
 
-/// libpq accepts several hosts and a query that can override the authority, even
-/// after a literal '#' in the database name. Collect fields in application order.
+/// Collect fields in application order.
 fn libpq_uri_fields(rest: &str) -> Vec<(String, String)> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
     let (_, rest) = libpq_userinfo(rest);
@@ -222,7 +221,7 @@ fn is_sensitive_key(key: &str) -> bool {
 
 /// Sanitize an endpoint value for structured reports. Parses URLs via `url::Url` (masking
 /// passwords, query credentials, and username-only tokens on non-SQL schemes) and libpq keyword
-/// DSNs; omits values that cannot be safely parsed so credentials never leak.
+/// DSNs; omits values that cannot be safely parsed.
 fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.chars().any(char::is_control) {
@@ -299,13 +298,12 @@ fn sanitize_kv_dsn(value: &str) -> Option<String> {
     Some(out.join(" "))
 }
 
-/// Host that can never resolve (RFC 2606), so a poisoned endpoint fails loudly and says why.
+/// Host that can never resolve (RFC 2606).
 pub const UNVERIFIED_HOST: &str = "unverified.stack.invalid";
 
-/// Withheld value for a connection variable of a service with `preset`. `None` only for
-/// bindings that name no host (ports, users, databases, passwords), which are removed. Anything
-/// that may select a host keeps a value that cannot resolve, whatever host it named: removing it
-/// would let the app fall back to a default such as localhost.
+/// Withheld value for a connection variable of a service with `preset`. `None` only for bindings
+/// that name no host (ports, users, databases, passwords), which are removed. Anything that may
+/// select a host keeps a value that cannot resolve, whatever host it named.
 pub(super) fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<String> {
     let upper = var.to_ascii_uppercase();
     if ["PGHOST", "PGHOSTADDR", "PGSERVICE"].contains(&upper.as_str())
@@ -403,12 +401,11 @@ fn poison_url(value: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// Rewrite a PostgreSQL URI as libpq reads it, which is not as a WHATWG URL: `#` has no
-/// meaning, the user ends at the first `@` before a `/`, several comma-separated hosts may be
-/// named, and `?host=`, `?hostaddr=` and `?service=` override them. The result names only the
-/// invalid host, with every kept component percent-encoded so that libpq and URL parsers agree
-/// on where each one ends. Credentials, the first port, the database and other parameters are
-/// kept; anything libpq would reject is dropped.
+/// Rewrite a PostgreSQL URI as libpq reads it, which is not as a WHATWG URL: `#` has no meaning,
+/// the user ends at the first `@` before a `/`, several comma-separated hosts may be named, and
+/// `?host=`, `?hostaddr=` and `?service=` override them. The result names only the invalid host,
+/// with every kept component percent-encoded. Credentials, the first port, the database and other
+/// parameters are kept; anything libpq would reject is dropped.
 fn poison_libpq_uri(scheme: &str, rest: &str) -> String {
     let mut out = format!("{scheme}://");
     let (userinfo, mut rest) = libpq_userinfo(rest);

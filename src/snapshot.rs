@@ -94,8 +94,8 @@ pub fn project_id(root: &Path) -> ProjectId {
 }
 
 /// [`project_id`] read from the checkout's Git files instead of asking `git` (see
-/// [`crate::gitdir`]): the same identity for every repository Git itself lays out, at the cost
-/// of a few file reads, so `ps` can name the project of every checkout it lists.
+/// [`crate::gitdir`]): the same identity for every repository Git itself lays out, at the cost of a
+/// few file reads.
 pub fn project_id_offline(root: &Path) -> ProjectId {
     project_id_of(root, crate::gitdir::locate(root).as_ref())
 }
@@ -180,9 +180,8 @@ impl Staging {
         Some(Staging { kind, name: name.to_string(), pid, nanos })
     }
 
-    /// Whether another process that is still alive owns it. Every writer holds the store lock
-    /// while it stages, so under the lock a staging directory is stale; one whose owner still
-    /// runs is left alone all the same (a pid reused since only keeps it longer).
+    /// Whether another process that is still alive owns it. One whose owner still runs is left
+    /// alone.
     fn live_elsewhere(&self) -> bool {
         self.pid != std::process::id() && crate::state::pid_alive(self.pid)
     }
@@ -286,13 +285,9 @@ fn generation(state: &Path, project: &ProjectId, name: &str) -> Result<Option<Pa
 }
 
 /// [`generation`] with the metadata it read there, which is what callers use: the directory is
-/// never read a second time, since a save may remove it in between. Without the lock, a save
-/// that moves the published generation aside after the name is read, then publishes the new
-/// one and removes the old one before the generation set aside is read, leaves this reader
-/// with neither; the new generation is in place by then, so the name is read again. Only
-/// another save in the same few reads can hide it again, so this goes round while the
-/// generations set aside it saw change, at most [`LOOKUPS`] times, and finds none only when two
-/// rounds in a row saw the same: no generation at the name and none valid set aside.
+/// never read a second time. This goes round while the generations set aside it saw change, at most
+/// [`LOOKUPS`] times, and finds none only when two rounds in a row saw the same: no generation at
+/// the name and none valid set aside.
 fn lookup(base: &Path, name: &str) -> Result<Option<Located>> {
     let published = base.join(name);
     let mut before: Option<Vec<PathBuf>> = None;
@@ -487,11 +482,9 @@ impl Meta {
 /// held), and which directory it is (device, inode), which a rename keeps and a new `save`
 /// changes.
 ///
-/// The directory stays open for as long as this is kept, so its inode cannot be freed and given
-/// to another directory: a `save --force` that replaces it and removes it, followed by another
-/// save, could otherwise publish a new generation on the very inode, saved in the same second with
-/// the same services, and pass for it. A restore keeps the generation it chose from before it
-/// stops the services until it has compared it with the one read under the store lock.
+/// The directory stays open for as long as this is kept. A restore keeps the generation it chose
+/// from before it stops the services until it has compared it with the one read under the store
+/// lock.
 struct Generation {
     dir: PathBuf,
     meta: Meta,
@@ -517,9 +510,8 @@ impl Generation {
         Ok(None)
     }
 
-    /// The same generation: the very directory, which no other can be while `self` holds it
-    /// open (and so saved at the same time, of the same services). Put back from where an
-    /// interrupted `save --force` set it aside counts, a new save does not.
+    /// The same generation: the very directory. Put back from where an interrupted `save --force`
+    /// set it aside counts, a new save does not.
     fn same(&self, other: &Generation) -> bool {
         self.identity == other.identity && self.meta.format == other.meta.format && self.meta.created_at == other.meta.created_at
             && self.meta.manifest_digest == other.meta.manifest_digest && self.meta.services.keys().eq(other.meta.services.keys())
@@ -572,9 +564,8 @@ fn not_found(state: &Path, project: &ProjectId, name: &str) -> StackError {
 /// Every snapshot's name: published ones, and those an interrupted `save --force` left set
 /// aside with nothing published in their place.
 ///
-/// Read without the lock, so the published names are listed again after the generations set
-/// aside: a save may move one aside after the first listing and remove it before the second
-/// (see [`lookup`]). Rounds repeat while the names found change, at most [`LOOKUPS`] times.
+/// Read without the lock, so the published names are listed again after the generations set aside.
+/// Rounds repeat while the names found change, at most [`LOOKUPS`] times.
 fn names(state: &Path, project: &ProjectId) -> Vec<String> {
     let base = store(state, project);
     let published = || -> Vec<String> {
@@ -652,9 +643,8 @@ fn compatible(meta: &Meta, report: &Report) -> Result<()> {
     Ok(())
 }
 
-/// The version marker of `service`'s data copied to `copy`, for its snapshot: read from the
-/// copy, so it describes what was saved. One that cannot be read, or two that disagree, fail the
-/// save: recorded as none, the snapshot would pass for Redis's data from before markers.
+/// The version marker of `service`'s data copied to `copy`, for its snapshot: read from the copy,
+/// so it describes what was saved. One that cannot be read, or two that disagree, fail the save.
 fn saved_marker(service: &str, copy: &Path) -> Result<Option<String>> {
     crate::supervisor::read_version_marker(copy).map_err(|why| {
         StackError::new("snapshot_failed", format!("cannot tell which server wrote the data of '{service}': {why}"))
@@ -1660,8 +1650,7 @@ pub fn save(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<Snap
     save_as(ctx, name, named, force, false, None)
 }
 
-/// Opt in to an image. The default tree layout can take advantage of native
-/// clones and remains readable by older versions of Stack.
+/// Opt in to an image.
 pub fn save_packed(ctx: &Ctx, name: &str, named: &[String], force: bool) -> Result<SnapshotReport> {
     save_as(ctx, name, named, force, true, None)
 }
@@ -1891,9 +1880,9 @@ pub(crate) fn prepare_seed(ctx: &Ctx, report: &Report, name: &str) -> Result<See
 }
 
 /// `up --from-snapshot`, under `up`'s project lock and before the first start: restore each
-/// snapshotted service whose data directory does not exist yet. A service that already has
-/// data keeps it (reported as skipped), so the same `up` can run on every checkout creation.
-/// With the result, a warning for each service that needed a plain copy.
+/// snapshotted service whose data directory does not exist yet. A service that already has data
+/// keeps it (reported as skipped). With the result, a warning for each service that needed a plain
+/// copy.
 pub fn restore_before_start(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], name: &str) -> Result<(Value, Vec<String>)> {
     restore_seed(ctx, statuses, prepare_seed(ctx, report, name)?, None)
 }

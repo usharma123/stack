@@ -636,8 +636,7 @@ impl Server {
         Ok(Some(d))
     }
 
-    /// Fix the checkout on the reading thread so a later change of roots or
-    /// symlink cannot move a call out of the queue it joined.
+    /// Fix the checkout on the reading thread.
     fn accept(&mut self, message: Value, reply: Reply) {
         let target = self.target(&message["params"]);
         self.waiting.push_back(Waiting { message, reply, target });
