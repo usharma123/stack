@@ -564,33 +564,12 @@ impl Live {
         ureq::Agent::with_parts(config, crate::oci::bounded_connector(), ureq::unversioned::resolver::DefaultResolver::default())
     }
 
-    /// A HEAD request, following up to `follow` checked redirects, all within one overall
-    /// timeout (as `fetch::stream_via` does for GET); the final response's status and headers.
-    fn head(&self, url: &str, follow: u32) -> Result<(u16, ureq::http::HeaderMap, url::Url), FetchError> {
-        use crate::runtime::fetch::{download_err, hop_timeout, redirect_target, BAD_REDIRECT, MAX_REDIRECTS};
+    /// The final response to a HEAD request, following up to `max` checked redirects, all within
+    /// one overall timeout, and the URL that gave it.
+    fn head(&self, url: &str, max: u32) -> Result<(ureq::http::Response<ureq::Body>, url::Url), FetchError> {
         let deadline = std::time::Instant::now() + self.timeout;
         let agent = self.agent();
-        let mut target = url::Url::parse(url).map_err(|_| FetchError::Failed(BAD_REDIRECT.into()))?;
-        for hop in 0..=MAX_REDIRECTS {
-            let remaining = hop_timeout(Some(deadline)).map_err(FetchError::Failed)?;
-            let resp = agent
-                .head(target.as_str())
-                .config()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .timeout_global(remaining)
-                .build()
-                .call()
-                .map_err(|e| FetchError::Failed(download_err(e)))?;
-            let status = resp.status();
-            if status.is_redirection() && status != 304 && hop < follow {
-                let location = resp.headers().get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
-                target = redirect_target(&target, location.as_bytes()).ok_or_else(|| FetchError::Failed(BAD_REDIRECT.into()))?;
-                continue;
-            }
-            return Ok((status.as_u16(), resp.headers().clone(), target));
-        }
-        Err(FetchError::Failed(ureq::Error::TooManyRedirects.to_string()))
+        crate::runtime::fetch::follow(|url| agent.head(url), url, Some(deadline), max, "redirect has no location").map_err(FetchError::Failed)
     }
 }
 
@@ -603,9 +582,10 @@ impl Fetch for Live {
     }
 
     fn size(&self, url: &str) -> Result<u64, FetchError> {
-        let (status, headers, _) = self.head(url, crate::runtime::fetch::MAX_REDIRECTS)?;
-        match status {
-            200 => headers
+        let (resp, _) = self.head(url, crate::runtime::fetch::MAX_REDIRECTS)?;
+        match resp.status().as_u16() {
+            200 => resp
+                .headers()
                 .get("Content-Length")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse().ok())
@@ -616,10 +596,10 @@ impl Fetch for Live {
     }
 
     fn location(&self, url: &str) -> Result<String, FetchError> {
-        let (status, headers, from) = self.head(url, 0)?;
-        match status {
+        let (resp, from) = self.head(url, 0)?;
+        match resp.status().as_u16() {
             301 | 302 | 303 | 307 | 308 => {
-                let location = headers.get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
+                let location = resp.headers().get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
                 crate::runtime::fetch::redirect_target(&from, location.as_bytes())
                     .map(|u| u.to_string())
                     .ok_or_else(|| FetchError::Failed(crate::runtime::fetch::BAD_REDIRECT.into()))
