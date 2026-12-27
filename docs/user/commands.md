@@ -715,7 +715,8 @@ calls wait for a slot, and get one in no particular order. It is off when unset,
   and the services never wait. A run that a task starts itself uses that task's slot, so nested
   runs cannot block each other. That is told from its parent processes: a run started through
   something that is no child of the task, such as a terminal multiplexer, another MCP server or
-  `stack_exec`, waits like any other.
+  `stack_exec` (which sets `STACK_EXEC_OF` for this), waits like any other. As `up` never waits,
+  a run in a service's setup does not either while the MCP server that starts it runs a task.
 - **How long.** At most `--timeout` (over MCP `timeout`, 10 minutes by default), and without one
   until a slot is free. Then it fails with `timed_out` and nothing has run. A run that gets a slot
   still has its whole timeout, so it can take twice as long in all.
