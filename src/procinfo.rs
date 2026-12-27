@@ -114,15 +114,7 @@ pub fn environ_value(pid: u32, key: &str) -> Option<Option<String>> {
 /// one, each observed before and after its environment was read, so a process that replaced
 /// another under its PID is never credited with what the other carried.
 pub fn carrying(key: &str, value: &str) -> Vec<Process> {
-    let me = std::process::id();
-    imp::pids()
-        .into_iter()
-        .filter(|pid| *pid != me && *pid > 1)
-        .filter_map(|pid| {
-            let before = process(pid)?;
-            (environ_has(pid, key, value) == Some(true) && before.current().is_some()).then_some(before)
-        })
-        .collect()
+    carrying_any(&[(key, value)])
 }
 
 /// [`carrying`] for several `(key, value)` pairs at once: every process whose environment sets
