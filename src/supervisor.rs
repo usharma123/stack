@@ -418,6 +418,22 @@ impl Instance {
     pub fn live(&self) -> Option<Proc> {
         self.process.clone().filter(Proc::alive)
     }
+
+    /// `s`, asked for at `started_at_ms` after `restarts` retries, with no process.
+    fn unstarted(s: &ServiceSpec, started_at_ms: u64, restarts: u32) -> Instance {
+        Instance {
+            generation: None,
+            status: "stopped".into(),
+            process: None,
+            group: None,
+            port: s.port,
+            data_dir: s.data_dir.clone(),
+            stop_signal: s.stop_signal,
+            started_at_ms,
+            exit: None,
+            restarts,
+        }
+    }
 }
 
 /// One supervised service as commands see it: what Stack's checks and records are made from.
@@ -1909,18 +1925,14 @@ fn launch(name: &str, s: &ServiceSpec, log: LogSender, store: Option<&Path>, red
 struct Live {
     own: Option<managed::Owner>,
     process: Proc,
+    /// What `state.json` says of it.
+    instance: Instance,
     /// Told once its log holds all of its output.
     output: std::sync::mpsc::Receiver<()>,
-    status: &'static str,
-    port: u16,
-    data_dir: Option<PathBuf>,
-    stop_signal: i32,
     ready: Ready,
     env: IndexMap<String, String>,
     cwd: PathBuf,
-    started_at_ms: u64,
     spawned: Instant,
-    restarts: u32,
     /// When the stop signal was sent, and whether the group was killed since.
     stopping: Option<(Instant, bool)>,
     /// A readiness command running now, by pid and when it must end.
@@ -2077,8 +2089,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             orphan_probes.extend(l.probe.map(|(pid, _)| pid));
             let retries = spec.services.get(&name).map_or(0, |s| s.retries);
             let wanted = !shutting && spec.services.get(&name).is_some_and(|s| s.want);
-            if !was_stopping && wanted && l.restarts < retries {
-                let delay = Duration::from_secs(1u64 << l.restarts.min(5));
+            if !was_stopping && wanted && l.instance.restarts < retries {
+                let delay = Duration::from_secs(1u64 << l.instance.restarts.min(5));
                 retry_at.insert(name.clone(), now + delay);
                 crate::diagnostic!("stack supervisor: {name} exited ({how}); starting it again in {}s", delay.as_secs());
             }
@@ -2089,12 +2101,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     status: if was_stopping { "stopped" } else { "failed" }.into(),
                     process: None,
                     group: None,
-                    port: l.port,
-                    data_dir: l.data_dir,
-                    stop_signal: l.stop_signal,
-                    started_at_ms: l.started_at_ms,
                     exit: Some(how),
-                    restarts: l.restarts,
+                    ..l.instance
                 },
             );
         }
@@ -2110,9 +2118,9 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             let wanted = !shutting && spec.services.get(name).is_some_and(|s| s.want);
             match l.stopping {
                 None if !wanted => {
-                    signal_group(l.process.pid, l.stop_signal);
+                    signal_group(l.process.pid, l.instance.stop_signal);
                     l.stopping = Some((now, false));
-                    l.status = "stopping";
+                    l.instance.status = "stopping".into();
                     if let Some((pid, _)) = l.probe.take() {
                         signal_group(pid, libc::SIGKILL);
                         orphan_probes.push(pid);
@@ -2146,7 +2154,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     None => 0,
                 };
                 started_seq.insert(name.clone(), s.start_seq);
-                let started_at_ms = now_ms();
+                let instance = Instance::unstarted(s, now_ms(), restarts);
                 let launched = managed::prepare(dir, name, s, &live).map_err(|e| e.to_string()).and_then(|request| {
                     launch(name, &request.spec, writers.sender(dir, name), store.as_deref(), request.redactor)
                         .map(|spawned| (spawned, request.own, request.probe_env))
@@ -2157,19 +2165,20 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                         live.insert(
                             name.clone(),
                             Live {
+                                instance: Instance {
+                                    generation: own.as_ref().map(|c| c.generation.clone()),
+                                    status: if s.ready == Ready::Spawned { "running" } else { "starting" }.into(),
+                                    process: Some(process.clone()),
+                                    group: Some(process.pid),
+                                    ..instance
+                                },
                                 own,
                                 process,
                                 output,
-                                status: if s.ready == Ready::Spawned { "running" } else { "starting" },
-                                port: s.port,
-                                data_dir: s.data_dir.clone(),
-                                stop_signal: s.stop_signal,
                                 ready: s.ready.clone(),
                                 env: probe_env,
                                 cwd: s.cwd.clone(),
-                                started_at_ms,
                                 spawned: now,
-                                restarts,
                                 stopping: None,
                                 probe: None,
                                 next_check: now,
@@ -2185,34 +2194,20 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                             }
                         }
                         writers.line(dir, name, &format!("stack: cannot start {name}: {e}"));
-                        stopped.insert(
-                            name.clone(),
-                            Instance {
-                                generation: None,
-                                status: "failed".into(),
-                                process: None,
-                                group: None,
-                                port: s.port,
-                                data_dir: s.data_dir.clone(),
-                                stop_signal: s.stop_signal,
-                                started_at_ms,
-                                exit: Some(format!("not started: {e}")),
-                                restarts,
-                            },
-                        );
+                        stopped.insert(name.clone(), Instance { status: "failed".into(), exit: Some(format!("not started: {e}")), ..instance });
                     }
                 }
             }
         }
         let now = Instant::now();
-        for l in live.values_mut().filter(|l| l.status == "starting") {
+        for l in live.values_mut().filter(|l| l.instance.status == "starting") {
             match l.ready.clone() {
-                Ready::Spawned => l.status = "running",
+                Ready::Spawned => l.instance.status = "running".into(),
                 Ready::UnixSocket => {
                     if now >= l.next_check {
                         let socket = l.own.as_ref().and_then(|creds| creds.socket.as_ref());
                         if socket.is_some_and(|dir| crate::security::socket::connect(dir, &l.process).is_ok()) {
-                            l.status = "running";
+                            l.instance.status = "running".into();
                         } else {
                             l.checked(now);
                         }
@@ -2221,7 +2216,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 Ready::Port { port } => {
                     if now >= l.next_check {
                         if std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(50)).is_ok() {
-                            l.status = "running";
+                            l.instance.status = "running".into();
                         } else {
                             l.checked(now);
                         }
@@ -2231,7 +2226,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     Some((pid, _)) if has_exited(pid) => {
                         l.probe = None;
                         if probe_groups.finish(pid) == Some(0) {
-                            l.status = "running";
+                            l.instance.status = "running".into();
                         } else {
                             l.checked(now);
                         }
@@ -2251,7 +2246,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                 },
             }
         }
-        for service in live.values_mut().filter(|l| l.status == "running" && !l.env.is_empty()) {
+        for service in live.values_mut().filter(|l| l.instance.status == "running" && !l.env.is_empty()) {
             service.env.clear();
         }
         applied = applied.max(spec.revision);
@@ -2261,23 +2256,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             writers.drain(LOG_DRAIN_BOUND);
         }
         let mut services = stopped.clone();
-        for (name, l) in &live {
-            services.insert(
-                name.clone(),
-                Instance {
-                    generation: l.own.as_ref().map(|c| c.generation.clone()),
-                    status: l.status.into(),
-                    process: Some(l.process.clone()),
-                    group: Some(l.process.pid),
-                    port: l.port,
-                    data_dir: l.data_dir.clone(),
-                    stop_signal: l.stop_signal,
-                    started_at_ms: l.started_at_ms,
-                    exit: None,
-                    restarts: l.restarts,
-                },
-            );
-        }
+        services.extend(live.iter().map(|(name, l)| (name.clone(), l.instance.clone())));
         let order: Vec<&String> = spec.services.keys().collect();
         services.sort_by_key(|name, _| order.iter().position(|n| *n == name).unwrap_or(usize::MAX));
         let state = State {
@@ -2317,7 +2296,7 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
         let mut due = Duration::from_secs(1);
         let at = |t: Instant| t.saturating_duration_since(Instant::now());
         for l in live.values() {
-            if l.status == "starting" {
+            if l.instance.status == "starting" {
                 due = due.min(match l.probe {
                     Some(_) => Duration::from_millis(10),
                     None => at(l.next_check),

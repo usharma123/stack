@@ -32,7 +32,7 @@ pub(super) fn prepare(dir: &Path, name: &str, s: &ServiceSpec, live: &IndexMap<S
     for (dependency, generation) in &s.endpoint_grants {
         let service = live
             .get(dependency)
-            .filter(|l| l.status == "running" && l.stopping.is_none())
+            .filter(|l| l.instance.status == "running" && l.stopping.is_none())
             .ok_or_else(|| io::Error::other("managed dependency stopped before launch"))?;
         if service.own.as_ref().map(|owner| owner.generation.as_str()) != Some(generation.as_str()) {
             return Err(io::Error::other("managed dependency changed before launch"));
