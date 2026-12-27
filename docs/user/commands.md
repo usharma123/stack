@@ -709,13 +709,13 @@ whether services, configuration or code changed meanwhile; see
 
 Set `STACK_RUN_SLOTS` to a number in the environment of your shell or agents to cap how many
 tasks run at once on this machine, in all checkouts together. Further `run` and `stack_run`
-calls wait for a slot, roughly in the order they came. It is off when unset, empty or `0`.
+calls wait for a slot, and get one in no particular order. It is off when unset, empty or `0`.
 
 - **What waits.** Only `run` and `stack_run`, before they plan or start anything. `exec`, `up`
   and the services never wait. A run that a task starts itself uses that task's slot, so nested
   runs cannot block each other. That is told from its parent processes: a run started through
-  something that is no child of the task, such as a terminal multiplexer or another MCP server,
-  waits like any other.
+  something that is no child of the task, such as a terminal multiplexer, another MCP server or
+  `stack_exec`, waits like any other.
 - **How long.** At most `--timeout` (over MCP `timeout`, 10 minutes by default), and without one
   until a slot is free. Then it fails with `timed_out` and nothing has run. A run that gets a slot
   still has its whole timeout, so it can take twice as long in all.
@@ -726,9 +726,10 @@ calls wait for a slot, roughly in the order they came. It is off when unset, emp
   tasks that start a worker per core or need much memory. A lower cap than the machine can bear
   only delays results. Use the same value everywhere: a run looks at its own setting only, and a
   task that never ends, such as a development server, keeps its slot; start those with `exec`.
-- **Whose.** The cap is yours alone: other users of the machine, and other `STACK_STATE_DIR`s,
-  have their own. A slot is free as soon as the Stack process that held it ends, however it ends.
-  If that process is killed and its task lives on, the task no longer counts.
+- **Whose.** The cap belongs to the state directory, and each user of the machine has their own;
+  runs with another `STACK_STATE_DIR` count apart. A slot is free as soon as the Stack process
+  that held it ends, however it ends. If that process is killed and its task lives on, the task
+  no longer counts.
 
 ### Tasks written for Stack 0.1
 

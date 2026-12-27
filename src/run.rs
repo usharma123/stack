@@ -11,7 +11,7 @@ use std::time::Duration;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// [`run_captured`], with the receipt `plan` asks for, then release `plan`'s execution, before the
-/// result is returned and the next call can start the stack again: also when the command could not
+/// result is returned and the next call can start the stack again or take the run slot: also when the command could not
 /// be run at all.
 pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration, raise: &str) -> Result<(Value, Cleanup)> {
     let receipt = plan.receipt.take().map(crate::receipt::Receipt::begin);
@@ -22,7 +22,9 @@ pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration
     if let (Some(slot), Ok((result, _))) = (&plan.slot, &mut outcome) {
         result["waited_ms"] = json!(slot.waited.as_millis() as u64);
     }
-    reported(outcome, plan.finish())
+    let released = plan.finish();
+    plan.slot = None;
+    reported(outcome, released)
 }
 
 /// A captured run's outcome as it is reported, with a release that could not be recorded

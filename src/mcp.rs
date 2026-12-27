@@ -452,6 +452,7 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> 
     captured(args, ctx, || {
         prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
             plan.dir = here;
+            plan.env.extend(crate::slots::exec_mark());
             plan
         })
     })
@@ -484,11 +485,13 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
     let task = args["task"].as_str().unwrap_or_default();
     let extra = strings(args, "args");
     let prepare = prepare(args, false, checkout_only)?;
-    let slot = crate::slots::take(&ctx.state, Some(timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?), || ())?;
-    captured(args, ctx, || {
-        prepare.task(ctx, task, &extra, true).map(|mut plan| {
-            plan.slot = slot;
-            plan
+    let limit = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
+    crate::slots::within(&ctx.state, Some(limit), || (), |slot| {
+        captured(args, ctx, || {
+            prepare.task(ctx, task, &extra, true).map(|mut plan| {
+                plan.slot = slot;
+                plan
+            })
         })
     })
 }
