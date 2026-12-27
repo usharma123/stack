@@ -376,7 +376,7 @@ fn tool_definitions() -> Vec<Value> {
             "Restart after edits. Watch reports changes but it never reloads.",
             schema(json!({
                 "services": { "type": "array", "items": { "type": "string" } },
-                "changed": { "type": "boolean", "description": "Watched-changed only" },
+                "changed": { "type": "boolean", "description": "Changed and dependents" },
                 "timeout_secs": seconds_schema(),
                 "timeout": duration_schema()
             }), &[])),

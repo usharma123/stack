@@ -2851,9 +2851,9 @@ pub fn restart(ctx: &Ctx, services: &[String], timeout: Duration) -> Result<Rest
     Steps::run(|steps| restart_within(ctx, services, false, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))
 }
 
-/// [`restart`] of exactly the services whose `watch` paths changed after they started (what
-/// `status`, `exec` and `run` report as `changed_since_start`). With none changed nothing is
-/// restarted, and the result is the stack verified as it runs.
+/// [`restart`] of the services whose `watch` paths changed after they started (what `status`,
+/// `exec` and `run` report as `changed_since_start`) and those that depend on them. With none
+/// changed nothing is restarted, and the result is the stack verified as it runs.
 pub fn restart_changed(ctx: &Ctx, timeout: Duration) -> Result<RestartReport> {
     let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
     Steps::run(|steps| restart_within(ctx, &[], true, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))

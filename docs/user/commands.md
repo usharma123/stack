@@ -504,8 +504,9 @@ service that is not running.
 
 A service can list `watch = ["app.py", "src"]`. When one of those files changes after the
 service started, `status`, `exec` and `run` report it with a `stack restart` hint. Nothing
-restarts automatically: `stack restart --changed` restarts exactly the services whose watched
-files changed (none, when nothing did), so an agent need not pick the names out itself.
+restarts automatically: `stack restart --changed` restarts the services whose watched files
+changed and the launched ones that depend on them (none, when nothing changed), so an agent need
+not pick the names out itself.
 
 ## exec
 

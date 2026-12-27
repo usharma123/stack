@@ -234,7 +234,7 @@ watch = ["index.html"]
 | `identity` | none | An [identity probe](identity-probes.md): without one a custom service is verified for liveness only |
 | `watch` | `[]` | Files whose change after start `status`, `exec` and `run` report, with a `stack restart` hint |
 | `setup` | none | Command run before each start of the service (migrations, seeding, `uv sync --frozen`): `sh -c` in the project, with the stack's tools and environment and `$PORT`, once the services it `depends_on` verified. Not run when `up` keeps a running service. A failure is `setup_failed` with its exit status and last lines, and the service is not started. A signal sent to Stack meanwhile is passed on to the setup and cancels the start (`cancelled`), however the setup exits |
-| `depends_on` | `[]` | Services this one needs: they start, and pass their checks, before it does. `stack restart` of one restarts this one after it, and `up` restarting one (it died, say) stops this one first and starts it again after, so it reconnects. `stack restart` of this one alone needs the ones it depends on running and ready, or fails `dependency_not_ready` before stopping, setting up or starting anything. Names must be services of the stack, without cycles (`dependency_cycle`) |
+| `depends_on` | `[]` | Services this one needs: they start, and pass their checks, before it does. `stack restart` of one (`--changed` too) restarts this one after it, and `up` restarting one (it died, say) stops this one first and starts it again after, so it reconnects. `stack restart` of this one alone needs the ones it depends on running and ready, or fails `dependency_not_ready` before stopping, setting up or starting anything. Names must be services of the stack, without cycles (`dependency_cycle`) |
 | `init` | none | Tasks such as `["migrate", "seed"]` run in order once per new data directory. Ordinary `up` verifies every service first. A [prepared build](data.md#prepared-databases) starts applications only after copying the databases. A table with only `init` adds it to another layer's service. See [service data](data.md) |
 
 Whatever the readiness settings, `up` verifies every service itself: the supervisor reports it
@@ -297,7 +297,7 @@ Anything else fails `stack compile`:
 | A backend prefix (`npm:prettier`, `aqua:...`, `cargo:...`, `pipx:...`, `core:...`) | `tool_unsupported` | A catalog tool, a verified artifact, `system`, or `path:` |
 | A tool outside the catalog with no `github` or `url` | `tool_unsupported` | The same |
 | A `ref:`, `prefix:` or `sub-<n>:` version | `invalid_tool` | An exact release, a prefix such as `1.2`, or `latest` |
-| Any other key in the table (an option an older Stack accepted, such as `pubkey` or `identity`) | `invalid_tool` | Remove it |
+| Any other key in the table (an option an older Stack accepted, such as `pubkey` or `identity`), unless `[override.tools]` replaces the tool: the option is then ignored | `invalid_tool` | Remove it |
 
 The hint lists the catalog and shows the shape of an artifact declaration. A template in a
 version (`{{ ... }}`) is `invalid_tool` too.

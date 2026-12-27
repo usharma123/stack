@@ -162,7 +162,7 @@ enum Cmd {
     Restart {
         /// Services to restart; the others keep running
         services: Vec<String>,
-        /// Restart only the services whose `watch` files changed since they started
+        /// Restart only the services whose `watch` files changed since they started, and those that depend on them
         #[arg(long, conflicts_with = "services")]
         changed: bool,
         /// Give up after this long (e.g. 5m) and exit 124, like `up --timeout`. Default 10m

@@ -2544,8 +2544,12 @@ fn a_session_copied_in_from_another_checkout_is_ignored_and_never_committed() {
 }
 
 #[test]
-fn restart_changed_restarts_exactly_the_services_whose_watched_files_changed() {
-    let fixture = Fixture::with_bundle("[bundle]\nname='test'\n[services.web]\nrun='true'\nwatch=['main.py']\n");
+fn restart_changed_restarts_the_services_whose_watched_files_changed_and_those_that_depend_on_them() {
+    let fixture = Fixture::with_bundle(
+        "[bundle]\nname='test'\n[services.web]\nrun='true'\nwatch=['main.py']\n[services.api]\nrun='true'\ndepends_on=['web']\n[services.other]\nrun='true'\n",
+    );
+    let help = String::from_utf8(fixture.ok(&["restart", "--help"]).stdout).unwrap();
+    assert!(help.contains("changed since they started, and those that depend on them"), "{help}");
     fs::write(fixture.dir.path().join("app/main.py"), "v1").unwrap();
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     let up = json_result(&fixture.ok(&["up", "--json"]));
@@ -2555,7 +2559,7 @@ fn restart_changed_restarts_exactly_the_services_whose_watched_files_changed() {
     thread::sleep(Duration::from_millis(1100));
     fs::write(fixture.dir.path().join("app/main.py"), "v2").unwrap();
     let changed = json_result(&fixture.ok(&["restart", "--changed", "--json"]));
-    assert_eq!(changed["data"]["restarted"], json!(["web"]), "{changed}");
+    assert_eq!(changed["data"]["restarted"], json!(["web", "api"]), "{changed}");
     assert_ne!(changed["data"]["checks"][0]["pid"], before, "{changed}");
     assert!(changed["data"]["steps"].as_array().unwrap().iter().any(|s| s["step"] == "changed" && s["detail"] == json!(["web"])), "{changed}");
     let mcp = fixture.mcp(&[("stack_restart", json!({ "changed": true })), ("stack_restart", json!({ "changed": true, "services": ["web"] }))], &[]);
