@@ -836,11 +836,12 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
 /// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
 /// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
 /// Each look at its state, and the record settled over, is [`state_of`] the `expected` checkout.
-/// A shutdown waits [`STOP_WAIT`] for the lock of one no longer alive, `stop_unconfirmed` past it.
+/// A shutdown that found none alive waits [`STOP_WAIT`] from its start, `stop_unconfirmed` past it.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expected }: Published<'_>) -> Result<State> {
     signal_supervisor(&state, libc::SIGHUP);
     let mut started_wait = Instant::now();
     let mut spawns = 0;
+    let mut gone = false;
     let mut pause = Duration::from_millis(1);
     loop {
         seam("apply_poll");
@@ -869,7 +870,7 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expect
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        let gone = spec.shutdown && !alive(&now);
+        gone |= spec.shutdown && !alive(&now);
         let limit = if gone { STOP_WAIT } else { APPLY_TIMEOUT };
         if started_wait.elapsed() >= limit {
             let code = if gone || expected.is_some() { "stop_unconfirmed" } else { "start_failed" };
