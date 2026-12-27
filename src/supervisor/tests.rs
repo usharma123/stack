@@ -836,6 +836,39 @@ fn what_a_supervisor_killed_before_it_answers_a_shutdown_left_is_stopped_and_rec
     }
 }
 
+/// The supervisor holds its lock and has started `web`, but `state.json` is still the one a dead
+/// supervisor left. `web` is this test binary, whose environment macOS shows, so that a stop by
+/// token would find it.
+#[test]
+fn a_shutdown_leaves_what_a_supervisor_has_started_but_not_recorded_to_that_supervisor() {
+    for accounted in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let (dir, project) = (state.path().join("supervisors/mine"), state.path().join("mine"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&project).unwrap();
+        let token = format!("unrecorded-{}", project.display());
+        let ended = child(false);
+        let old = Proc::observe(ended.id());
+        stop(ended);
+        write(&dir, &record(project.to_str().unwrap(), &token, old, None, 1));
+        let before = files(&dir).1;
+        let _held = crate::state::FileLock::try_acquire(&dir.join("lock")).unwrap().unwrap();
+        let mut web = std::process::Command::new(std::env::current_exe().unwrap());
+        web.args(["procinfo::tests::sleeper", "--exact", "--ignored"]).env(crate::checkout::TOKEN_VAR, &token).stdout(std::process::Stdio::null());
+        let web = web.spawn().unwrap();
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(300)));
+        let result = match accounted {
+            true => shutdown_accounted(&dir, &Expected { project: &project, token: &token, asked: &["web".to_string()] }),
+            false => shutdown(&dir),
+        };
+        let runs = procinfo::environ_has(web.id(), crate::checkout::TOKEN_VAR, &token);
+        stop(web);
+        assert_eq!(runs, Some(true), "accounted {accounted}: the service was stopped behind its supervisor");
+        assert_eq!(files(&dir).1, before, "accounted {accounted}: a record was written for a supervisor that runs");
+        assert_eq!(result.unwrap_err().code, "timed_out", "accounted {accounted}");
+    }
+}
+
 #[test]
 fn a_replacing_supervisors_answer_to_an_earlier_request_does_not_answer_a_shutdown() {
     for accounted in [false, true] {
