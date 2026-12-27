@@ -183,9 +183,9 @@ The `prepared` step in `stack up --json` reports one of three outcomes.
   satisfy init. Each worktree gets its own writable copy.
 - **`existing`** means at least one covered data directory already exists and Stack kept
   the entire set. It retries failed init and never publishes existing local data.
-  Data put back while the command waits for the snapshot store counts as existing. Data that
-  appears later, before the build starts its database, is not opened: startup fails, and the
-  next one keeps it.
+  Data put back while the command waits for the snapshot store counts as existing. If data
+  appears later, startup fails with nothing published or mixed with a snapshot, and the
+  next one keeps that data. A build publishes only database directories it made itself.
 
 Both commands cover all PostgreSQL and Redis databases in the checkout. A task's
 `services` list determines which checks the task requires. With `--prepared`, `run --up`

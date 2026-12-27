@@ -223,6 +223,8 @@ pub(crate) struct Build {
     pub(crate) stage: Option<Stage>,
     pub(super) key: String,
     pub(crate) clean_env: bool,
+    /// The `origin` (see [`crate::supervisor::init_data`]) of every directory this build makes.
+    pub(crate) origin: String,
 }
 
 /// Bound to the registered execution and carried through nested run and exec
@@ -333,7 +335,7 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
             let stage = existing.then(|| Stage::new(ctx, &services)).transpose()?;
             let build = Build {
                 _lock, _checkout, project, name, services, key, clean_env: report.clean_env,
-                stage,
+                stage, origin: crate::identity::random_token()?,
             };
             return Ok(Decision::Build(Box::new(build)));
         }
@@ -380,6 +382,16 @@ impl Build {
             up.session = session::renew_with(ctx, None)?;
         }
         Ok(json!({ "outcome": "built", "snapshot": self.name, "replaced_stale": self.stage.is_some() }))
+    }
+
+    /// The data copied to `copy` is of a directory this build made: it holds the build's origin,
+    /// which is removed from the copy.
+    pub(super) fn made(&self, copy: &Path) -> Result<()> {
+        let origin = copy.join(crate::supervisor::ORIGIN_FILE);
+        if fs::read(&origin).ok().as_deref() != Some(self.origin.as_bytes()) {
+            return Err(changed());
+        }
+        fs::remove_file(&origin).map_err(|e| io_error(origin.display(), e))
     }
 
     pub(super) fn verify(&self, project: &ProjectId, report: &Report, digests: &Digests, meta: &Meta) -> Result<()> {

@@ -1101,7 +1101,7 @@ fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
 
 /// Each preset runs its own release first on PATH. The supervisor leases every
 /// store entry left on a service's final PATH, including tools from the project. The services of
-/// `build` start only on empty data.
+/// `build` start only on data they make themselves.
 fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, build: Option<&crate::snapshot::prepared::Build>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     let declared = secrets::declared(&report.stack);
@@ -1149,7 +1149,7 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, build: 
                 };
                 let bin = tools.own_bin(name);
                 let mut argv = supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?;
-                argv.extend(build.map(|_| supervisor::EMPTY_ARG.into()));
+                argv.extend(build.map(|b| format!("{}{}", supervisor::ORIGIN_ARG, b.origin)));
                 (argv, ready, preset.stop_signal(), Some(dir))
             }
             None => {

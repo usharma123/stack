@@ -1250,9 +1250,9 @@ fn single_binary_presets_recognize_their_own_versions_before_touching_data() {
         let server = fake_server(&bin, preset.name(), preset.server(), output);
         assert_eq!(preset_marker(&server, Some(version)).unwrap(), marker_for(preset.name(), version, false));
         assert_eq!(server_release(preset, "some other binary 1.35.0"), None);
-        assert!(init_data(&server, &data, Some("1.99.0"), None).unwrap_err().contains("stack.lock pins 1.99.0"));
+        assert!(init_data(&server, &data, Some("1.99.0"), None, None).unwrap_err().contains("stack.lock pins 1.99.0"));
         write_probe_script(&server.binary, &format!("#!/bin/sh\necho '{output}'\nexit 3\n"));
-        assert!(init_data(&server, &data, Some(version), None).unwrap_err().contains("version probe failed"));
+        assert!(init_data(&server, &data, Some(version), None, None).unwrap_err().contains("version probe failed"));
         assert!(!data.exists());
     }
     assert_eq!(server_release(Preset::Temporal, "temporal version dev (Server 1.32.3, UI 2.56.4)"), None);
@@ -1264,21 +1264,38 @@ fn existing_data_is_kept_only_for_the_same_major_version() {
     let root = tempfile::tempdir().unwrap();
     let p = fake_server(&root.path().join("bin"), "nats", "nats-server", "nats-server: v2.15.3");
     let data = root.path().join("data/nats");
-    let e = init_data(&p, &data, Some("3.0.1"), None).unwrap_err();
+    let e = init_data(&p, &data, Some("3.0.1"), None, None).unwrap_err();
     assert!(e.contains("is version 2.15.3, but stack.lock pins 3.0.1") && !e.contains(VERSION_FILE), "{e}");
-    let e = init_data(&p, &data, Some("2.15.4"), None).unwrap_err();
+    let e = init_data(&p, &data, Some("2.15.4"), None, None).unwrap_err();
     assert!(e.contains("is version 2.15.3, but stack.lock pins 2.15.4"), "{e}");
     assert!(!data.exists(), "nothing initialised by the wrong server");
-    init_data(&p, &data, Some("2.15.3"), None).unwrap();
+    init_data(&p, &data, Some("2.15.3"), None, None).unwrap();
     assert_eq!(fs::read_to_string(data.join(STACK_VERSION_FILE)).unwrap(), "nats:2");
     assert!(!data.join(VERSION_FILE).exists(), "the old provider's marker is no longer written");
-    init_data(&p, &data, None, None).unwrap();
+    init_data(&p, &data, None, None, None).unwrap();
     fs::write(data.join(STACK_VERSION_FILE), "nats:1").unwrap();
-    let e = init_data(&p, &data, None, None).unwrap_err();
+    let e = init_data(&p, &data, None, None, None).unwrap_err();
     assert!(e.contains("incompatible nats data") && e.contains("stored nats:1, current nats:2"), "{e}");
     fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
     fs::write(data.join("x"), "").unwrap();
-    assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
+    assert!(init_data(&p, &data, None, None, None).unwrap_err().contains("not initialized completely"));
+}
+
+#[test]
+fn an_origin_is_written_only_into_a_directory_made_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let p = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0");
+    let data = root.path().join("data/cache");
+    fs::create_dir_all(&data).unwrap();
+    init_data(&p, &data, None, None, Some("one")).unwrap();
+    let made = contents(&data);
+    assert_eq!(made, [(STACK_VERSION_FILE.to_string(), b"redis:valkey-8".to_vec()), (ORIGIN_FILE.to_string(), b"one".to_vec())]);
+    for origin in ["one", "two"] {
+        assert!(init_data(&p, &data, None, None, Some(origin)).unwrap_err().contains("not opened or published"));
+        assert_eq!(contents(&data), made);
+    }
+    init_data(&p, &data, None, None, None).unwrap();
+    assert_eq!(fs::read_dir(data.parent().unwrap()).unwrap().count(), 1);
 }
 
 /// The preset `name` with a "server" that prints `version_output`, in `dir`.
@@ -1320,12 +1337,12 @@ fn valkey_marks_redis_data_as_its_own_and_only_the_stack_marker_is_written() {
     let root = tempfile::tempdir().unwrap();
     let p = fake_server(&root.path().join("bin"), "redis", "redis-server", "Valkey server v=8.1.12 sha=00000000:0 malloc=libc bits=64 build=0");
     let data = root.path().join("data/cache");
-    init_data(&p, &data, Some("8.1.12"), None).unwrap();
+    init_data(&p, &data, Some("8.1.12"), None, None).unwrap();
     assert_eq!(contents(&data), vec![(STACK_VERSION_FILE.to_string(), b"redis:valkey-8".to_vec())], "the stack marker alone");
-    init_data(&p, &data, None, None).unwrap();
+    init_data(&p, &data, None, None, None).unwrap();
     assert_eq!(read_version_marker(&data), Ok(Some("redis:valkey-8".into())));
 
-    let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None).unwrap_err();
+    let e = init_data(&p, &root.path().join("data/other"), Some("8.1.13"), None, None).unwrap_err();
     assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
     assert!(!root.path().join("data/other").exists());
 
@@ -1346,7 +1363,7 @@ fn data_redis_wrote_is_refused_by_valkey_and_left_exactly_as_it_was() {
         fs::write(data.join(VERSION_FILE), stored).unwrap();
         fs::write(data.join("dump.rdb"), b"REDIS0012").unwrap();
         let before = contents(&data);
-        let e = init_data(&valkey, &data, Some("8.1.12"), None).unwrap_err();
+        let e = init_data(&valkey, &data, Some("8.1.12"), None, None).unwrap_err();
         assert!(e.contains(&format!("written by Redis {}", &stored[6..])) && e.contains(&format!("stored {stored}")), "{e}");
         assert!(e.contains("Your data has not been changed") && e.contains("`stack down --purge`, then `stack up`"), "{e}");
         assert!(e.contains("BGREWRITEAOF") && e.contains("redis:valkey-8"), "the manual conversion, in a sentence: {e}");
@@ -1355,8 +1372,8 @@ fn data_redis_wrote_is_refused_by_valkey_and_left_exactly_as_it_was() {
     }
     let redis = fake_server(&root.path().join("redis-bin"), "redis", "redis-server", "Redis server v=8.2.1 sha=00000000:0");
     let theirs = root.path().join("data/valkey");
-    init_data(&valkey, &theirs, None, None).unwrap();
-    let e = init_data(&redis, &theirs, None, None).unwrap_err();
+    init_data(&valkey, &theirs, None, None, None).unwrap();
+    let e = init_data(&redis, &theirs, None, None, None).unwrap_err();
     assert!(e.contains("incompatible redis data") && e.contains("stored redis:valkey-8, current redis:8"), "{e}");
 }
 
@@ -1368,21 +1385,21 @@ fn either_marker_is_read_and_two_that_disagree_are_refused() {
     assert_eq!(read_version_marker(&data), Ok(None));
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join(VERSION_FILE), "nats:2\n").unwrap();
-    init_data(&p, &data, None, None).unwrap();
+    init_data(&p, &data, None, None, None).unwrap();
     assert_eq!(contents(&data), vec![(VERSION_FILE.to_string(), b"nats:2\n".to_vec())], "no marker added, the old one untouched");
     fs::write(data.join(STACK_VERSION_FILE), "nats:2").unwrap();
-    init_data(&p, &data, None, None).unwrap();
+    init_data(&p, &data, None, None, None).unwrap();
     fs::write(data.join(STACK_VERSION_FILE), "nats:3").unwrap();
     let before = contents(&data);
-    let e = init_data(&p, &data, None, None).unwrap_err();
+    let e = init_data(&p, &data, None, None, None).unwrap_err();
     assert!(e.contains("conflicting version markers") && e.contains("says nats:3") && e.contains("says nats:2"), "{e}");
     assert_eq!(contents(&data), before);
     fs::remove_file(data.join(VERSION_FILE)).unwrap();
-    let e = init_data(&p, &data, None, None).unwrap_err();
+    let e = init_data(&p, &data, None, None, None).unwrap_err();
     assert!(e.contains("stored nats:3, current nats:2"), "{e}");
     fs::remove_file(data.join(STACK_VERSION_FILE)).unwrap();
     fs::write(data.join("x"), "").unwrap();
-    assert!(init_data(&p, &data, None, None).unwrap_err().contains("not initialized completely"));
+    assert!(init_data(&p, &data, None, None, None).unwrap_err().contains("not initialized completely"));
     assert_eq!(contents(&data), vec![("x".to_string(), Vec::new())]);
 }
 

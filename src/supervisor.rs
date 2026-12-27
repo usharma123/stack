@@ -3291,12 +3291,15 @@ pub(crate) fn fresh_data_dir(data_dir: &Path) -> std::io::Result<bool> {
 /// not exactly the pinned one (the pinned release's install was not found on the service's PATH, so
 /// another release was) initialises and opens nothing. The version is read from either marker file
 /// ([`read_version_marker`]) and a fresh one written to [`STACK_VERSION_FILE`]. Redis data refused
-/// by Valkey (see [`written_by_redis`]) is left as it is.
-pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>) -> std::result::Result<(), String> {
+/// by Valkey (see [`written_by_redis`]) is left as it is. With an `origin`, existing data is refused,
+/// and the new directory holds that value in [`ORIGIN_FILE`] before it has its name: only a
+/// directory this call made ever does.
+pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templates: Option<&Path>, origin: Option<&str>) -> std::result::Result<(), String> {
     let marker = preset_marker(p, pinned)?;
     let fresh = fresh_data_dir(data_dir).map_err(|e| format!("cannot read {}: {e}", data_dir.display()))?;
     if !fresh {
         return match read_version_marker(data_dir)? {
+            _ if origin.is_some() => Err(format!("data appeared in {} while a prepared snapshot was being built. It was not opened or published; run `stack up --prepared` again to use it", data_dir.display())),
             Some(stored) if stored == marker => Ok(()),
             Some(stored) => Err(written_by_redis(data_dir, &stored, &marker).unwrap_or_else(|| {
                 format!("incompatible {} data in {} (stored {stored}, current {marker}); migrate or reset it explicitly", p.preset.name(), data_dir.display())
@@ -3306,21 +3309,30 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
     }
     let parent = data_dir.parent().ok_or_else(|| format!("{} has no parent directory", data_dir.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    if p.preset != Preset::Postgres {
+    let make = |dir: &Path| {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir).map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        return fs::write(data_dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", data_dir.display()));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        fs::write(dir.join(STACK_VERSION_FILE), &marker).map_err(|e| format!("cannot write {}: {e}", dir.display()))
+    };
+    if p.preset != Preset::Postgres && origin.is_none() {
+        return make(data_dir);
     }
     let staging = tempfile::Builder::new().prefix(".stack-init-").tempdir_in(parent).map_err(|e| format!("cannot create a directory in {}: {e}", parent.display()))?;
     let target = staging.path().join("data");
-    let env = crate::pgtemplate::process_env();
-    for note in crate::pgtemplate::make(templates, &marker, &target, &env)? {
-        crate::diagnostic!("stack: {note}");
+    if p.preset == Preset::Postgres {
+        for note in crate::pgtemplate::make(templates, &marker, &target, &crate::pgtemplate::process_env())? {
+            crate::diagnostic!("stack: {note}");
+        }
+    } else {
+        make(&target)?;
+    }
+    if let Some(origin) = origin {
+        fs::write(target.join(ORIGIN_FILE), origin).map_err(|e| format!("cannot write {}: {e}", target.display()))?;
     }
     if data_dir.exists() {
         fs::remove_dir(data_dir).map_err(|e| format!("cannot replace {}: {e}", data_dir.display()))?;
     }
-    fs::rename(&target, data_dir).map_err(|e| format!("cannot move the new cluster to {}: {e}", data_dir.display()))
+    fs::rename(&target, data_dir).map_err(|e| format!("cannot move the new data to {}: {e}", data_dir.display()))
 }
 
 /// `stack __preset <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...]`:
@@ -3329,7 +3341,7 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{EMPTY_ARG}] [{WARM_ARG}<ms>,<parent pid>]");
+        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{ORIGIN_ARG}<value>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3345,9 +3357,9 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut warm = None;
     let mut record = None;
     let mut bin = None;
-    let empty = rest.iter().any(|arg| arg == EMPTY_ARG);
+    let origin = rest.iter().find_map(|arg| arg.to_str()?.strip_prefix(ORIGIN_ARG));
     for arg in rest.iter().skip(1) {
-        if arg == MARKER_ARG || arg == EMPTY_ARG {
+        if arg == MARKER_ARG || arg.to_str().is_some_and(|a| a.starts_with(ORIGIN_ARG)) {
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
@@ -3409,11 +3421,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
     let dir = PathBuf::from(data_dir);
-    if empty && !fresh_data_dir(&dir).unwrap_or(false) {
-        crate::diagnostic!("stack: data appeared in {} while a prepared snapshot was being built. It was not opened or published; run `stack up --prepared` again to use it", dir.display());
-        return 1;
-    }
-    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
+    if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref(), origin) {
         crate::diagnostic!("stack: {e}");
         return 1;
     }
@@ -3439,9 +3447,10 @@ pub const TEMPLATES_ARG: &str = "templates=";
 /// absolute `bin` directory of the store entry the service runs, which the preset's programs
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
-/// Appended to a preset's argv for a prepared build: the preset refuses to open a data directory
-/// that is not missing or empty.
-pub const EMPTY_ARG: &str = "data=empty";
+/// Appended to a preset's argv for a prepared build: the `origin` of [`init_data`].
+pub const ORIGIN_ARG: &str = "origin=";
+/// The file in a data directory holding the `origin` it was made with (see [`init_data`]).
+pub(crate) const ORIGIN_FILE: &str = ".stack-origin";
 
 /// `bin` must contain the server and its helpers, and lead the service's PATH.
 pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {

@@ -1533,12 +1533,12 @@ fn existing_postgres_data_is_never_touched() {
     let data = tmp.path().join("data");
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join("PG_VERSION"), "17").unwrap();
-    let e = crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap_err();
+    let e = crate::supervisor::init_data(&p, &data, None, Some(&root), None).unwrap_err();
     assert!(e.contains("not initialized completely"), "{e}");
     fs::write(data.join(crate::supervisor::VERSION_FILE), "postgres:16").unwrap();
-    assert!(crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap_err().contains("incompatible postgres data"));
+    assert!(crate::supervisor::init_data(&p, &data, None, Some(&root), None).unwrap_err().contains("incompatible postgres data"));
     fs::write(data.join(crate::supervisor::VERSION_FILE), "postgres:17").unwrap();
-    crate::supervisor::init_data(&p, &data, None, Some(&root)).unwrap();
+    crate::supervisor::init_data(&p, &data, None, Some(&root), None).unwrap();
     assert!(!root.exists(), "no template is made or read for existing data");
     assert_eq!(listing(&data).len(), 3);
     assert_eq!(fs::read_to_string(data.join("PG_VERSION")).unwrap(), "17");

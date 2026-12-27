@@ -1695,8 +1695,9 @@ fn save_as(
             let mut copies = Vec::new();
             for (service, data) in services.iter().zip(&dirs) {
                 let held = data.held.as_ref().expect("checked to exist");
-                let copy = copy_one_mount(Tree::Held(&data.location, held), &tmp.join("data").join(service))?;
-                copies.push(copy);
+                let to = tmp.join("data").join(service);
+                copies.push(copy_one_mount(Tree::Held(&data.location, held), &to)?);
+                build.map_or(Ok(()), |build| build.made(&to))?;
             }
             let packed = packed || (build.is_some() && copies.iter().any(|copy| copy.how == "copy"));
             let (digest, tallies) = manifest::save(&tmp, &services)?;

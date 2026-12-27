@@ -2102,3 +2102,97 @@ fn a_failed_init_after_a_configuration_change_reports_its_steps_once() {
     assert_eq!(progress[0]["steps"].as_array().unwrap().last().unwrap()["step"], "init", "{failed}");
     assert_eq!(progress[0]["changed"], true, "{failed}");
 }
+
+#[test]
+fn local_data_put_back_during_the_version_check_is_never_published() {
+    for (service, server) in [("db", "postgres"), ("cache", "redis")] {
+        let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 2);
+        let [a, b] = &dirs[..] else { unreachable!() };
+        f.ok(a, &["up", "--no-init"]);
+        f.ok(a, &["down"]);
+        let private = f.data_of(a, service).join("local");
+        fs::write(&private, "must not be published").unwrap();
+        for name in ["db", "cache"] {
+            fs::rename(f.data_of(a, name), f.root.join(name)).unwrap();
+        }
+        let hold = f.root.join(format!("hold-{server}"));
+        fs::write(&hold, "").unwrap();
+        let mut building = spawn_up(&f, a);
+        wait_for_file(&mut building, &f.root.join(format!("holding-{server}")));
+        assert!(!f.data_of(a, service).exists());
+        fs::rename(f.root.join(service), f.data_of(a, service)).unwrap();
+        fs::remove_file(hold).unwrap();
+        let first = result(&building.wait_with_output().unwrap());
+        let second = f.ok(b, &["up", "--prepared"]);
+        let leaked = f.data_of(b, service).join("local").exists();
+        let retry = f.ok(a, &["up", "--prepared"]);
+        f.ok(a, &["down"]);
+        f.ok(b, &["down"]);
+        assert!(!leaked && first["ok"] == false, "{service}: first={first} second={}", prepared(&second));
+        assert!(first.to_string().contains("while a prepared snapshot was being built"), "{first}");
+        assert_eq!(prepared(&second)["outcome"], "built");
+        assert_eq!(prepared(&retry)["outcome"], "existing");
+        assert!(private.exists());
+    }
+}
+
+#[test]
+fn local_data_swapped_in_while_the_database_becomes_ready_is_never_published() {
+    let project = PROJECT.replace("[services.db]", "[services.db]\nready_cmd = 'touch waiting; test -f ready'");
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    for at in [a, b] {
+        fs::write(at.join("ready"), "").unwrap();
+    }
+    let aside = set_local_data_aside(&f, a);
+    for name in ["ready", "waiting"] {
+        fs::remove_file(a.join(name)).unwrap();
+    }
+    let mut building = spawn_up(&f, a);
+    wait_for_file(&mut building, &f.data_dir(a).join("postmaster.opts"));
+    wait_for_file(&mut building, &a.join("waiting"));
+    fs::rename(f.data_dir(a), f.root.join("made")).unwrap();
+    fs::rename(aside, f.data_dir(a)).unwrap();
+    fs::write(a.join("ready"), "").unwrap();
+    let first = result(&building.wait_with_output().unwrap());
+    let second = f.ok(b, &["up", "--prepared"]);
+    let leaked = f.data_dir(b).join("local").exists();
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert!(!leaked, "first={first} second={}", prepared(&second));
+    assert_eq!(first["error"]["code"], "snapshot_failed", "{first}");
+    assert_eq!(prepared(&second)["outcome"], "built");
+    assert!(f.data_dir(a).join("local").exists());
+}
+
+#[test]
+fn the_mark_of_a_build_is_in_no_snapshot_and_no_later_start() {
+    let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 3);
+    let [fresh, hit, stale] = &dirs[..] else { unreachable!() };
+    f.ok(stale, &["up"]);
+    edit(stale);
+    let unmarked = |at: &Path| {
+        let dir = stack::supervisor::dir(&f.sandbox.state(), at);
+        let spec = stack::supervisor::read_spec(&dir).unwrap().unwrap();
+        assert!(spec.services.values().all(|s| !s.argv.iter().any(|arg| arg.starts_with("origin="))));
+    };
+    for (at, args) in [(fresh, &["up", "--prepared"][..]), (stale, REPLACE)] {
+        let up = f.ok(at, args);
+        assert_eq!(prepared(&up)["outcome"], "built");
+        let stored = f.snapshot_dir(prepared(&up)["snapshot"].as_str().unwrap()).join("data");
+        for service in ["db", "cache"] {
+            assert!(stored.join(service).join(".stack-daemon-version").exists());
+            assert!(!stored.join(service).join(".stack-origin").exists());
+        }
+        unmarked(at);
+        f.ok(at, &["restart"]);
+        f.ok(at, &["down"]);
+        assert_eq!(prepared(&f.ok(at, &["up", "--prepared"]))["outcome"], "existing");
+        unmarked(at);
+    }
+    assert_eq!(prepared(&f.ok(hit, &["up", "--prepared"]))["outcome"], "hit");
+    assert!(!f.data_dir(hit).join(".stack-origin").exists());
+    for at in [fresh, hit, stale] {
+        f.ok(at, &["down"]);
+    }
+}
