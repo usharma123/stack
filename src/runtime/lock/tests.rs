@@ -302,7 +302,7 @@ fn the_lock_orders_artifacts_as_the_store_identity_does() {
         skills_dir: None,
         artifacts: artifacts.iter().map(Artifact::store).collect(),
     };
-    let by_store = store::Identity::of(&request).artifacts;
+    let by_store = request.canonical().artifacts;
     assert_eq!(by_lock.iter().map(Artifact::store).collect::<Vec<_>>(), by_store);
     assert_eq!((by_store[0].format, by_store[0].role, by_store[0].url.as_str()), (Format::Bin, Role::Component, "https://x/a"));
 }

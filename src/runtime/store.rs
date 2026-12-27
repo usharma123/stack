@@ -206,17 +206,36 @@ pub(crate) struct Artifact {
     pub name: Option<String>,
 }
 
-/// What to install or look up: one tool release on one platform, from its lock row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Request {
+/// What to install or look up, as a lock row gives it: an [`Identity`] with its artifacts in any
+/// order.
+pub(crate) type Request = Identity;
+
+/// One tool release on one platform: everything an entry's content depends on. With its artifacts
+/// in canonical order ([`Identity::canonical`]), its digest is the key, and every receipt records
+/// it in full.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
     pub tool: String,
     pub version: String,
     pub platform: String,
     /// Directories inside the entry that go on `PATH`, relative, in order (`.` is the entry).
     pub bin: Vec<String>,
     /// The directory inside the entry that holds the tool's agent skills, relative (never `.`).
+    /// Absent when the request names none, so the identity, key and receipt of an entry without
+    /// skills are what they were before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
     pub artifacts: Vec<Artifact>,
+}
+
+impl Identity {
+    /// The same with its artifacts in canonical order.
+    pub(crate) fn canonical(&self) -> Identity {
+        let mut canonical = self.clone();
+        canonical.artifacts.sort();
+        canonical
+    }
 }
 
 /// The store request for `pin` (a tool, or a service's tool) built for `target`, one of its
@@ -230,37 +249,6 @@ pub(crate) fn request_for(pin: &crate::runtime::lock::Pin, target: &crate::runti
         bin: target.bin.clone(),
         skills_dir: target.skills_dir.clone(),
         artifacts: target.artifacts.iter().map(|a| a.store()).collect(),
-    }
-}
-
-/// A request, normalized: everything an entry's content depends on, artifacts in canonical
-/// order. The key is its digest, and every receipt records it in full.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Identity {
-    pub tool: String,
-    pub version: String,
-    pub platform: String,
-    pub bin: Vec<String>,
-    /// Absent when the request names none, so the identity, key and receipt of an entry without
-    /// skills are what they were before the field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills_dir: Option<String>,
-    pub artifacts: Vec<Artifact>,
-}
-
-impl Identity {
-    pub(crate) fn of(req: &Request) -> Identity {
-        let mut artifacts = req.artifacts.clone();
-        artifacts.sort();
-        Identity {
-            tool: req.tool.clone(),
-            version: req.version.clone(),
-            platform: req.platform.clone(),
-            bin: req.bin.clone(),
-            skills_dir: req.skills_dir.clone(),
-            artifacts,
-        }
     }
 }
 
@@ -316,10 +304,10 @@ pub(crate) enum Check {
     Verify,
 }
 
-/// A request checked, with its identity and where its entry goes.
-struct Plan<'a> {
-    req: &'a Request,
-    identity: Identity,
+/// A request checked, with where its entry goes.
+struct Plan {
+    /// In canonical order.
+    req: Identity,
     key: String,
     /// `<tool>/<version>/`, where the entry and its stage go.
     parent: PathBuf,
@@ -421,7 +409,7 @@ pub(crate) enum Keep {
 
 /// The key of `req`: a SHA-256 over the store format and the request's [`Identity`].
 pub(crate) fn key(req: &Request) -> String {
-    key_of(&Identity::of(req))
+    key_of(&req.canonical())
 }
 
 fn key_of(identity: &Identity) -> String {
@@ -504,7 +492,7 @@ impl Store {
         Ok(self.plan(req)?.dir)
     }
 
-    fn plan<'a>(&self, req: &'a Request) -> Result<Plan<'a>> {
+    fn plan(&self, req: &Request) -> Result<Plan> {
         let invalid = |why: String| StackError::new("store_refused", format!("cannot install {} {}: {why}", req.tool, req.version));
         for (what, value) in [("tool name", &req.tool), ("version", &req.version), ("platform", &req.platform)] {
             if !component(value) {
@@ -546,14 +534,14 @@ impl Store {
         if let Some(sd) = req.skills_dir.as_deref().filter(|sd| !relative_path(sd) || !Path::new(sd).components().any(|c| matches!(c, std::path::Component::Normal(_)))) {
             return Err(invalid(format!("skills_dir {sd:?} is not a relative path to a directory inside the entry")));
         }
-        let identity = Identity::of(req);
-        let key = key_of(&identity);
+        let req = req.canonical();
+        let key = key_of(&req);
         let name = format!("{}-{}", req.platform, &key[..16]);
         let parent = self.root.join(&req.tool).join(&req.version);
         let dir = parent.join(&name);
         let lock = parent.join(entry_lock(&name));
         let lease = parent.join(entry_lease(&name));
-        Ok(Plan { req, identity, key, parent, dir, lock, lease })
+        Ok(Plan { req, key, parent, dir, lock, lease })
     }
 
     /// The name of the entry for `req`, installed or not, as [`Collect::referenced`] takes it.
@@ -651,10 +639,8 @@ impl Store {
         if receipt.format != FORMAT || !receipt.identity.artifacts.is_sorted() {
             return None;
         }
-        let Identity { tool, version, platform, bin, skills_dir, artifacts } = receipt.identity;
-        let req = Request { tool, version, platform, bin, skills_dir, artifacts };
-        let plan = self.plan(&req).ok()?;
-        (plan.dir == dir && plan.key == receipt.key).then_some(req)
+        let plan = self.plan(&receipt.identity).ok()?;
+        (plan.dir == dir && plan.key == receipt.key).then_some(plan.req)
     }
 
     #[cfg(not(test))]
@@ -731,7 +717,7 @@ impl Store {
             Err(_) if gone(plan) => return Ok(None),
             Err(why) => return Err(corrupted(plan, &format!("its receipt {why}"))),
         };
-        if receipt.format != FORMAT || receipt.key != plan.key || receipt.identity != plan.identity {
+        if receipt.format != FORMAT || receipt.key != plan.key || receipt.identity != plan.req {
             return Err(corrupted(plan, "its receipt is for another lock entry"));
         }
         Ok(Some(entry(plan, receipt)))
@@ -772,11 +758,11 @@ impl Store {
     /// Downloads and unpacks the artifacts of `plan` into `stage`, seals it, writes its manifest
     /// and receipt, and renames it to the entry's name.
     fn build(&self, plan: &Plan, stage: &Path) -> Result<Receipt> {
-        let req = plan.req;
+        let req = &plan.req;
         let refused = |why: String| StackError::new("store_refused", format!("cannot install {} {}: {why}", req.tool, req.version));
         let tmp = self.root.join(TMP);
         let mut extractor = Extractor::new(stage, self.limits);
-        for a in &plan.identity.artifacts {
+        for a in &req.artifacts {
             let expect = fetch::Expect { limit: MAX_ARTIFACT, size: Some(a.size), sha256: Some(&a.sha256) };
             let (file, _) = fetch::download(&self.download_url(&a.url), self.download.clone(), &tmp, &expect).map_err(|e| download_error(req, a, e))?;
             let unpack = Unpack { format: a.format, strip: a.strip as usize, include: &a.include, name: a.name.as_deref() };
@@ -823,7 +809,7 @@ impl Store {
         let receipt = Receipt {
             format: FORMAT.into(),
             key: plan.key.clone(),
-            identity: plan.identity.clone(),
+            identity: req.clone(),
             manifest: ManifestRef { sha256, size: manifest.bytes, entries: manifest.lines.len() as u64 },
         };
         let mut text = serde_json::to_vec_pretty(&receipt).map_err(|e| StackError::new("store_failed", format!("cannot install {} {}: cannot write its receipt: {e}", req.tool, req.version)))?;

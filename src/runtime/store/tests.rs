@@ -200,7 +200,7 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
     assert_eq!(fs::read_link(entry.dir.join("bin/alias")).unwrap(), Path::new("tool"));
     let receipt: Receipt = serde_json::from_slice(&fs::read(entry.dir.join(RECEIPT)).unwrap()).unwrap();
     assert_eq!(receipt, entry.receipt);
-    assert_eq!((receipt.key.as_str(), &receipt.identity), (key.as_str(), &Identity::of(&req)));
+    assert_eq!((receipt.key.as_str(), &receipt.identity), (key.as_str(), &req.canonical()));
     let manifest_text = fs::read(entry.dir.join(MANIFEST)).unwrap();
     assert_eq!(receipt.manifest, ManifestRef { sha256: crate::hash::sha256_hex(&manifest_text), size: manifest_text.len() as u64, entries: 6 });
     let text = String::from_utf8(manifest_text).unwrap();
@@ -2138,15 +2138,18 @@ fn pathdiff_relative(path: &Path, base: &Path) -> PathBuf {
 fn a_skills_dir_is_in_the_key_only_when_given() {
     let main = artifact("https://example.invalid/demo.tar.gz".into(), b"demo");
     let base = lock_row(vec![main]);
-    let identity = serde_json::to_value(Identity::of(&base)).unwrap();
+    let identity = serde_json::to_value(base.canonical()).unwrap();
     assert!(identity.get("skills_dir").is_none(), "{identity}");
     let mut old = identity.clone();
     old.as_object_mut().unwrap().remove("skills_dir");
-    assert_eq!(serde_json::from_value::<Identity>(old).unwrap(), Identity::of(&base), "a receipt written before skills_dir reads the same");
+    assert_eq!(serde_json::from_value::<Identity>(old).unwrap(), base.canonical(), "a receipt written before skills_dir reads the same");
+    for (damaged, why) in [(json!(3), "invalid type: integer `3`, expected struct Identity"), (json!([]), "invalid length 0, expected struct Identity with 6 elements")] {
+        assert_eq!(serde_json::from_value::<Identity>(damaged).unwrap_err().to_string(), why, "the reason a damaged receipt is refused for");
+    }
     let mut with = base.clone();
     with.skills_dir = Some("skills".into());
     assert_ne!(key(&with), key(&base));
-    assert_eq!(serde_json::to_value(Identity::of(&with)).unwrap()["skills_dir"], "skills");
+    assert_eq!(serde_json::to_value(with.canonical()).unwrap()["skills_dir"], "skills");
     let mut other = base.clone();
     other.skills_dir = Some("share/skills".into());
     assert_ne!(key(&other), key(&with));
@@ -2278,8 +2281,8 @@ fn an_entry_without_skills_dir_keeps_the_key_it_had_before_the_field() {
     };
     assert_eq!(key(&req), "eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c");
     let old: Receipt = serde_json::from_str(RECEIPT_AT_FE504421).unwrap();
-    assert_eq!(old.identity, Identity::of(&req));
+    assert_eq!(old.identity, req.canonical());
     assert_eq!(old.key, key(&req));
-    let rewritten = Receipt { format: FORMAT.into(), key: key(&req), identity: Identity::of(&req), manifest: old.manifest.clone() };
+    let rewritten = Receipt { format: FORMAT.into(), key: key(&req), identity: req.canonical(), manifest: old.manifest.clone() };
     assert_eq!(serde_json::to_string(&rewritten).unwrap(), RECEIPT_AT_FE504421);
 }
