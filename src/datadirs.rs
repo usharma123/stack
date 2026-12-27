@@ -74,6 +74,17 @@ fn paths(state: &Path) -> (PathBuf, PathBuf) {
     (state.join("data.json"), state.join("data.lock"))
 }
 
+/// Read the ledger under its lock, let `change` edit it, and write it when that says it changed.
+fn edit(state: &Path, change: impl FnOnce(&mut Ledger) -> Result<bool>) -> Result<()> {
+    let (file, lock) = paths(state);
+    let _guard = FileLock::acquire(&lock)?;
+    let mut ledger = read_json(&file)?;
+    if change(&mut ledger)? {
+        write_json(&file, &ledger)?;
+    }
+    Ok(())
+}
+
 /// Record (or replace) where `entry`'s service keeps its data.
 pub fn record(state: &Path, entry: Entry) -> Result<()> {
     record_all(state, vec![entry])
@@ -84,25 +95,21 @@ pub fn record_all(state: &Path, entries: Vec<Entry>) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut ledger: Ledger = read_json(&file)?;
-    let mut changed = false;
-    for mut entry in entries {
-        if let Some(previous) = ledger.entries.iter().find(|e| e.project == entry.project && e.service == entry.service) {
-            entry.project_at = entry.project_at.or_kept(&previous.project_at);
+    edit(state, |ledger| {
+        let mut changed = false;
+        for mut entry in entries {
+            if let Some(previous) = ledger.entries.iter().find(|e| e.project == entry.project && e.service == entry.service) {
+                entry.project_at = entry.project_at.or_kept(&previous.project_at);
+            }
+            if ledger.entries.contains(&entry) {
+                continue;
+            }
+            ledger.entries.retain(|e| !(e.project == entry.project && e.service == entry.service) && e.dir != entry.dir);
+            ledger.entries.push(entry);
+            changed = true;
         }
-        if ledger.entries.contains(&entry) {
-            continue;
-        }
-        ledger.entries.retain(|e| !(e.project == entry.project && e.service == entry.service) && e.dir != entry.dir);
-        ledger.entries.push(entry);
-        changed = true;
-    }
-    if changed {
-        write_json(&file, &ledger)?;
-    }
-    Ok(())
+        Ok(changed)
+    })
 }
 
 /// Every recorded entry.
@@ -115,35 +122,27 @@ pub fn entries(state: &Path) -> Result<Vec<Entry>> {
 /// entry's checkout only when it has the entry's checkout token. Under the ledger's lock; written
 /// only when one changed.
 pub fn refresh_checkouts(state: &Path) -> Result<()> {
-    let (file, lock) = paths(state);
-    if !file.exists() {
+    if !paths(state).0.exists() {
         return Ok(());
     }
-    let _guard = FileLock::acquire(&lock)?;
-    let mut ledger: Ledger = read_json(&file)?;
-    let mut refresh = crate::checkout::Refresh::default();
-    let mut changed = false;
-    for entry in &mut ledger.entries {
-        let same_checkout = crate::checkout::token(&entry.project).is_some_and(|t| t == entry.checkout);
-        changed |= refresh.observe(&entry.project, &mut entry.project_at, same_checkout);
-    }
-    if changed {
-        write_json(&file, &ledger)?;
-    }
-    Ok(())
+    edit(state, |ledger| {
+        let mut refresh = crate::checkout::Refresh::default();
+        let mut changed = false;
+        for entry in &mut ledger.entries {
+            let same_checkout = crate::checkout::token(&entry.project).is_some_and(|t| t == entry.checkout);
+            changed |= refresh.observe(&entry.project, &mut entry.project_at, same_checkout);
+        }
+        Ok(changed)
+    })
 }
 
 /// Drop the entries `gone` selects, under the ledger's lock.
 pub fn forget(state: &Path, gone: impl Fn(&Entry) -> bool) -> Result<()> {
-    let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut ledger: Ledger = read_json(&file)?;
-    let before = ledger.entries.len();
-    ledger.entries.retain(|e| !gone(e));
-    if ledger.entries.len() != before {
-        write_json(&file, &ledger)?;
-    }
-    Ok(())
+    edit(state, |ledger| {
+        let before = ledger.entries.len();
+        ledger.entries.retain(|e| !gone(e));
+        Ok(ledger.entries.len() != before)
+    })
 }
 
 /// Where `dir` is with every link resolved, and which directory it is (device, inode) when it
@@ -179,7 +178,8 @@ pub(crate) fn dir_at(path: &Path) -> Option<[u64; 2]> {
 
 /// Bind the entries recording `dirs` for `checkout` to where each now resolves and which
 /// directory it is, now that it exists, with at most one write of the ledger: `up` calls this once
-/// the services using them verified. Nothing is locked or written when every entry is already bound as found.
+/// the services using them verified. Nothing is locked or written when every entry is already bound
+/// as found.
 pub fn bind_all(state: &Path, dirs: &[&Path], checkout: &str) -> Result<()> {
     let found: Vec<(&Path, Option<PathBuf>, [u64; 2])> = dirs
         .iter()
@@ -188,30 +188,22 @@ pub fn bind_all(state: &Path, dirs: &[&Path], checkout: &str) -> Result<()> {
             identity.map(|identity| (*dir, location, identity))
         })
         .collect();
-    let bound = |ledger: &Ledger| {
-        found.iter().all(|(dir, location, identity)| {
-            ledger.entries.iter().filter(|e| e.dir == *dir && e.checkout == checkout).all(|e| (e.location.as_ref(), e.identity) == (location.as_ref(), Some(*identity)))
-        })
-    };
-    if found.is_empty() || read_json::<Ledger>(&paths(state).0).is_ok_and(|l| bound(&l)) {
-        return Ok(());
-    }
-    let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut ledger: Ledger = read_json(&file)?;
-    let mut changed = false;
-    for (dir, location, identity) in &found {
-        for entry in ledger.entries.iter_mut().filter(|e| e.dir == *dir && e.checkout == checkout) {
-            if (entry.location.as_ref(), entry.identity) != (location.as_ref(), Some(*identity)) {
-                (entry.location, entry.identity) = (location.clone(), Some(*identity));
-                changed = true;
+    let bind = |ledger: &mut Ledger| {
+        let mut changed = false;
+        for (dir, location, identity) in &found {
+            for entry in ledger.entries.iter_mut().filter(|e| e.dir == *dir && e.checkout == checkout) {
+                if (entry.location.as_ref(), entry.identity) != (location.as_ref(), Some(*identity)) {
+                    (entry.location, entry.identity) = (location.clone(), Some(*identity));
+                    changed = true;
+                }
             }
         }
+        changed
+    };
+    if found.is_empty() || read_json(&paths(state).0).is_ok_and(|mut ledger| !bind(&mut ledger)) {
+        return Ok(());
     }
-    if changed {
-        write_json(&file, &ledger)?;
-    }
-    Ok(())
+    edit(state, |ledger| Ok(bind(ledger)))
 }
 
 /// A data directory a restore replaced, to bind its record to the replacement (see
@@ -248,26 +240,22 @@ impl Rebind<'_> {
 /// identity the restore journaled, never by what the path names now: all at once, and only
 /// when every record still [`Rebind::matches`]; otherwise nothing is written.
 pub fn rebind(state: &Path, checkout: &str, rebinds: &[Rebind]) -> Result<()> {
-    let (file, lock) = paths(state);
-    let _guard = FileLock::acquire(&lock)?;
-    let mut ledger: Ledger = read_json(&file)?;
-    let mut changed = false;
-    for r in rebinds {
-        let Some(entry) = ledger.entries.iter_mut().find(|e| r.matches(e, checkout)) else {
-            return Err(crate::error::StackError::new(
-                "state_invalid",
-                format!("Stack's record no longer names {} as {}'s data directory for this checkout", r.dir.display(), r.service),
-            ));
-        };
-        if (entry.location.as_deref(), entry.identity) != (Some(r.location), Some(r.to)) {
-            (entry.location, entry.identity) = (Some(r.location.to_path_buf()), Some(r.to));
-            changed = true;
+    edit(state, |ledger| {
+        let mut changed = false;
+        for r in rebinds {
+            let Some(entry) = ledger.entries.iter_mut().find(|e| r.matches(e, checkout)) else {
+                return Err(crate::error::StackError::new(
+                    "state_invalid",
+                    format!("Stack's record no longer names {} as {}'s data directory for this checkout", r.dir.display(), r.service),
+                ));
+            };
+            if (entry.location.as_deref(), entry.identity) != (Some(r.location), Some(r.to)) {
+                (entry.location, entry.identity) = (Some(r.location.to_path_buf()), Some(r.to));
+                changed = true;
+            }
         }
-    }
-    if changed {
-        write_json(&file, &ledger)?;
-    }
-    Ok(())
+        Ok(changed)
+    })
 }
 
 /// What [`hold`] found for an entry.
