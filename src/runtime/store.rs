@@ -87,7 +87,6 @@ use fs2::FileExt;
 use rustix::fs::{self as sys, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -805,19 +804,19 @@ impl Store {
             Err(ManifestError::TooLarge) => return Err(refused(format!("its manifest would be more than the {limit} bytes a store entry may have"))),
             Err(ManifestError::Io(e)) => return Err(io_error(stage.display(), e)),
         };
-        let sha256 = write_manifest(&stage.join(MANIFEST), &manifest).map_err(|e| io_error(stage.join(MANIFEST).display(), e))?;
+        write_sealed(&stage.join(MANIFEST), &manifest.text, archive::flush).map_err(|e| io_error(stage.join(MANIFEST).display(), e))?;
         let receipt = Receipt {
             format: FORMAT.into(),
             key: plan.key.clone(),
             identity: req.clone(),
-            manifest: ManifestRef { sha256, size: manifest.bytes, entries: manifest.lines.len() as u64 },
+            manifest: ManifestRef { sha256: crate::hash::sha256_hex(&manifest.text), size: manifest.text.len() as u64, entries: manifest.entries },
         };
         let mut text = serde_json::to_vec_pretty(&receipt).map_err(|e| StackError::new("store_failed", format!("cannot install {} {}: cannot write its receipt: {e}", req.tool, req.version)))?;
         text.push(b'\n');
         if text.len() as u64 > MAX_RECEIPT {
             return Err(refused(format!("its receipt would be {} bytes, more than the {MAX_RECEIPT} a store entry may have", text.len())));
         }
-        write_sealed(&stage.join(RECEIPT), &text).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
+        write_sealed(&stage.join(RECEIPT), &text, full_flush).map_err(|e| io_error(stage.join(RECEIPT).display(), e))?;
         sync_dir(stage).map_err(|e| io_error(stage.display(), e))?;
         #[cfg(test)]
         self.at(tests::Point::Sealed);
@@ -1521,21 +1520,23 @@ fn verify_tree(plan: &Plan, receipt: &Receipt, limit: u64) -> Result<()> {
         Err(ManifestError::TooLarge) => return Err(corrupted(plan, &format!("its tree's manifest would be more than the {limit} bytes it may be, so something was added"))),
         Err(ManifestError::Io(e)) => return Err(corrupted(plan, &format!("it cannot be read ({e})"))),
     };
-    if !actual.is(&stored) {
-        return Err(corrupted(plan, &first_difference(&stored, &actual.lines)));
+    if actual.text != stored {
+        return Err(corrupted(plan, &first_difference(&stored, &actual.text)));
     }
-    if actual.lines.len() as u64 != wanted.entries {
-        return Err(corrupted(plan, &format!("its receipt counts {} paths, its manifest and tree have {}", wanted.entries, actual.lines.len())));
+    if actual.entries != wanted.entries {
+        return Err(corrupted(plan, &format!("its receipt counts {} paths, its manifest and tree have {}", wanted.entries, actual.entries)));
     }
     Ok(())
 }
 
 /// The first path at which a stored manifest and the tree's differ, said as a change to the tree.
-fn first_difference(stored: &[u8], actual: &[Vec<u8>]) -> String {
-    let key = |line: &[u8]| line.split(|b| *b == b' ').next().unwrap_or_default().to_vec();
-    let stored: BTreeMap<Vec<u8>, &[u8]> = stored.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| (key(l), l)).collect();
-    let actual: BTreeMap<Vec<u8>, &[u8]> = actual.iter().map(|l| (key(l), l.as_slice())).collect();
-    let paths: std::collections::BTreeSet<&Vec<u8>> = stored.keys().chain(actual.keys()).collect();
+fn first_difference(stored: &[u8], actual: &[u8]) -> String {
+    fn by_path(manifest: &[u8]) -> BTreeMap<&[u8], &[u8]> {
+        let lines = manifest.split(|b| *b == b'\n').filter(|line| !line.is_empty());
+        lines.map(|line| (line.split(|b| *b == b' ').next().unwrap_or_default(), line)).collect()
+    }
+    let (stored, actual) = (by_path(stored), by_path(actual));
+    let paths: std::collections::BTreeSet<&&[u8]> = stored.keys().chain(actual.keys()).collect();
     for path in paths {
         let shown = String::from_utf8_lossy(path);
         match (stored.get(path), actual.get(path)) {
@@ -1548,26 +1549,10 @@ fn first_difference(stored: &[u8], actual: &[Vec<u8>]) -> String {
     "its manifest is in another form".into()
 }
 
-/// A tree's manifest: its lines, sorted, without their newlines, and the bytes they make with
-/// them.
+/// A tree's manifest: its lines, sorted, each ended by a newline, and how many there are.
 struct Manifest {
-    lines: Vec<Vec<u8>>,
-    bytes: u64,
-}
-
-impl Manifest {
-    /// Whether `text` is exactly these lines, each ended by a newline.
-    fn is(&self, text: &[u8]) -> bool {
-        if text.len() as u64 != self.bytes {
-            return false;
-        }
-        let mut rest = text;
-        for line in &self.lines {
-            let Some(after) = rest.strip_prefix(line.as_slice()).and_then(|r| r.strip_prefix(b"\n")) else { return false };
-            rest = after;
-        }
-        rest.is_empty()
-    }
+    text: Vec<u8>,
+    entries: u64,
 }
 
 #[derive(Debug)]
@@ -1635,7 +1620,8 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
                 }
                 _ => line.extend_from_slice(format!(" o {mode:o}").as_bytes()),
             }
-            bytes += line.len() as u64 + 1;
+            line.push(b'\n');
+            bytes += line.len() as u64;
             if bytes > limit {
                 return Err(ManifestError::TooLarge);
             }
@@ -1643,7 +1629,7 @@ fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestErr
         }
     }
     lines.sort();
-    Ok(Manifest { lines, bytes })
+    Ok(Manifest { text: lines.concat(), entries: lines.len() as u64 })
 }
 
 /// `bytes` with every byte that is not printable ASCII, a space or a backslash written as
@@ -1660,36 +1646,13 @@ fn escaped(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A new read-only file at `path`: `0o444`, set explicitly.
-fn create_sealed(path: &Path) -> std::io::Result<fs::File> {
-    let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).custom_flags(libc::O_NOFOLLOW).open(path)?;
+/// Writes `bytes` to a new read-only file at `path` (`0o444`, set explicitly) and passes it to
+/// `flush`.
+fn write_sealed(path: &Path, bytes: &[u8], flush: fn(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o444).custom_flags(libc::O_NOFOLLOW).open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o444))?;
-    Ok(file)
-}
-
-/// Writes `manifest` to a new sealed file at `path` line by line, hashing as it goes, and
-/// flushes it. Returns its SHA-256.
-fn write_manifest(path: &Path, manifest: &Manifest) -> std::io::Result<String> {
-    let file = create_sealed(path)?;
-    let mut hasher = Sha256::new();
-    let mut out = std::io::BufWriter::new(&file);
-    for line in &manifest.lines {
-        for part in [line.as_slice(), b"\n"] {
-            hasher.update(part);
-            out.write_all(part)?;
-        }
-    }
-    out.flush()?;
-    drop(out);
-    archive::flush(&file)?;
-    Ok(crate::hash::hex(&hasher.finalize()))
-}
-
-/// Writes `bytes` to a new sealed file at `path` and flushes it to stable storage.
-fn write_sealed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = create_sealed(path)?;
     file.write_all(bytes)?;
-    full_flush(&file)
+    flush(&file)
 }
 
 /// Flushes `file` to stable storage: `F_FULLFSYNC` on macOS, which also flushes the drive's

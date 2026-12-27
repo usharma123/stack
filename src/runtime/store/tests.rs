@@ -1214,8 +1214,8 @@ fn a_directory_too_wide_for_the_manifest_limit_is_refused_while_it_is_listed() {
     fs::create_dir(small.path().join("sub")).unwrap();
     fs::write(small.path().join("sub/file"), b"x").unwrap();
     std::os::unix::fs::symlink("file", small.path().join("sub/link")).unwrap();
-    let size = manifest(small.path(), u64::MAX).unwrap().bytes;
-    assert_eq!(manifest(small.path(), size).unwrap().bytes, size);
+    let size = manifest(small.path(), u64::MAX).unwrap().text.len() as u64;
+    assert_eq!(manifest(small.path(), size).unwrap().text.len() as u64, size);
     assert!(matches!(manifest(small.path(), size - 1), Err(ManifestError::TooLarge)));
 }
 
