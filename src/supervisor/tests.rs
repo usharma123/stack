@@ -1326,7 +1326,7 @@ fn a_listing_reads_only_files_and_start_times() {
         token: None,
     };
     write_state(dir.path(), &state).unwrap();
-    let listed = daemons(dir.path(), &[("c".into(), 20003, None)]);
+    let listed = daemons(dir.path(), &[("c".into(), 20003)]);
     assert_eq!((listed[0].status.as_str(), listed[0].pid), ("running", Some(me.pid)));
     assert_eq!((listed[1].status.as_str(), listed[1].pid), ("failed", None), "a reused pid is not the service");
     assert_eq!((listed[2].name.as_str(), listed[2].status.as_str()), ("c", "available"));

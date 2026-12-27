@@ -850,18 +850,15 @@ fn supervisor_dir(ctx: &Ctx) -> PathBuf {
     supervisor::dir(&ctx.state, &ctx.root)
 }
 
-/// Each configured service with its port and, for a known preset, its data directory.
-fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)> {
-    report
-        .stack
-        .services
-        .iter()
-        .filter_map(|(name, e)| {
-            let port = *report.ports.get(name)?;
-            let data = e.value.preset.as_deref().and_then(Preset::find).map(|_| data_dir_for(ctx, name));
-            Some((name.clone(), port, data))
-        })
-        .collect()
+/// Each configured service with its port.
+fn configured(report: &Report) -> Vec<(String, u16)> {
+    report.stack.services.keys().filter_map(|name| Some((name.clone(), *report.ports.get(name)?))).collect()
+}
+
+/// The data directory of a configured service of a known preset.
+fn preset_data_dir(ctx: &Ctx, report: &Report, name: &str) -> Option<PathBuf> {
+    report.ports.get(name)?;
+    report.stack.services.get(name)?.value.preset.as_deref().and_then(Preset::find).map(|_| data_dir_for(ctx, name))
 }
 
 /// Where `service`'s data is: the directory its supervisor last ran it with, else the one `up`
@@ -991,8 +988,8 @@ fn holds_data(dir: &Path) -> bool {
 /// preset's own), naming where it is and where Stack looks. Nothing is read there but whether
 /// the directory holds anything, and nothing is written anywhere.
 fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
-    for (name, _, dir) in configured(ctx, report) {
-        let Some(dir) = dir.filter(|d| !holds_data(d)) else { continue };
+    for (name, _) in configured(report) {
+        let Some(dir) = preset_data_dir(ctx, report, &name).filter(|d| !holds_data(d)) else { continue };
         let old = recorded_data_dir(ctx, &name).filter(|d| in_legacy_state(d)).into_iter().chain(supervisor::legacy_data_dir(&ctx.root, &name)).find(|d| holds_data(d));
         if let Some(old) = old {
             return Err(legacy_refusal("start_failed", &name, &old, &dir, &format!("{name} was not started")));
@@ -1004,8 +1001,11 @@ fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
 /// What Stack's supervisor runs for this checkout, and every other configured service as
 /// `available`. Files only: no process is started.
 fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
-    let mut services = supervisor::daemons(&supervisor_dir(ctx), &configured(ctx, report));
+    let mut services = supervisor::daemons(&supervisor_dir(ctx), &configured(report));
     for d in &mut services {
+        if d.data_dir.is_none() {
+            d.data_dir = preset_data_dir(ctx, report, &d.name).map(|dir| dir.to_string_lossy().into_owned());
+        }
         if !may_run(d) && d.data_dir.as_ref().is_some_and(|dir| crate::snapshot::prepared::staged(ctx, Path::new(dir)))
             && matches!(crate::snapshot::prepared::Pending::read(ctx), Ok(None)) {
             d.data_dir = Some(data_dir_for(ctx, &d.name).to_string_lossy().into_owned());

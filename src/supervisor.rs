@@ -620,7 +620,7 @@ fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> 
 /// `configured` (name and port) it has no record of (`available`). A process that is gone is
 /// reported without its pid; one that runs while no supervisor does is `orphaned`. Only files
 /// are read, and each pid's start time.
-pub fn daemons(dir: &Path, configured: &[(String, u16, Option<PathBuf>)]) -> Vec<DaemonStatus> {
+pub fn daemons(dir: &Path, configured: &[(String, u16)]) -> Vec<DaemonStatus> {
     let state = state_lossy(dir);
     let supervised = alive(&state);
     let mut out: Vec<DaemonStatus> = state
@@ -646,7 +646,7 @@ pub fn daemons(dir: &Path, configured: &[(String, u16, Option<PathBuf>)]) -> Vec
             }
         })
         .collect();
-    for (name, port, data_dir) in configured {
+    for (name, port) in configured {
         if !out.iter().any(|d| d.name == *name) {
             out.push(DaemonStatus {
                 id: None,
@@ -654,10 +654,8 @@ pub fn daemons(dir: &Path, configured: &[(String, u16, Option<PathBuf>)]) -> Vec
                 status: "available".into(),
                 pid: None,
                 port: Some(*port),
-                data_dir: data_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
+                data_dir: None,
             });
-        } else if let Some(d) = out.iter_mut().find(|d| d.name == *name && d.data_dir.is_none()) {
-            d.data_dir = data_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
         }
     }
     out
