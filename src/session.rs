@@ -1190,14 +1190,14 @@ struct Steps(Vec<Value>);
 
 impl Steps {
     fn ok(&mut self, step: &str, detail: Value) {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Ok, code: None, detail: Some(&detail) });
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Ok, code: None });
         self.0
             .push(json!({ "step": step, "status": "ok", "detail": detail }));
     }
 
     /// A step that completed with warnings: the command still succeeds.
     fn warn(&mut self, step: &str, detail: Value) {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Warning, code: None, detail: Some(&detail) });
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Warning, code: None });
         self.0
             .push(json!({ "step": step, "status": "warning", "detail": detail }));
     }
@@ -1225,7 +1225,7 @@ impl Steps {
 
     /// Attach the steps that already ran, and whether repeating the command is safe.
     fn fail(mut self, step: &str, err: StackError, changed: bool) -> StackError {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code), detail: None });
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code) });
         self.0
             .push(json!({ "step": step, "status": "failed", "code": err.code }));
         let mut err =

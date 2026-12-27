@@ -309,8 +309,8 @@ mod tests {
         let at = std::time::Instant::now() + Duration::from_secs(30);
         let _deadline = crate::process::deadline_scope(Some(at));
         let (tx, rx) = std::sync::mpsc::channel();
-        let _observer = crate::progress::scope(Some(std::sync::Arc::new(move |step, phase| {
-            if (step, phase) == ("compile", "started") {
+        let _observer = crate::progress::scope(Some(std::rc::Rc::new(move |event| {
+            if (event.step, event.phase) == ("compile", crate::progress::Phase::Started) {
                 tx.send(crate::process::deadline()).unwrap();
             }
         })));

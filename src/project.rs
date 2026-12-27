@@ -46,7 +46,6 @@ impl Ctx {
             step: "compile",
             phase: if result.is_ok() { Phase::Ok } else { Phase::Failed },
             code: result.as_ref().err().map(|e| e.code),
-            detail: None,
         });
         let mut report = result?;
         report.warnings.extend(crate::init::conflicts(&self.root, &report));

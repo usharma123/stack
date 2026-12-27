@@ -728,8 +728,8 @@ depends_on = ['api']
         let cancel = crate::process::Cancel::new();
         let _call = crate::process::cancellation_scope(Some(cancel.clone()));
         let at_start = cancel.clone();
-        let _progress = crate::progress::scope(Some(std::sync::Arc::new(move |step, phase| {
-            if (step, phase) == ("start", "started") {
+        let _progress = crate::progress::scope(Some(std::rc::Rc::new(move |event| {
+            if (event.step, event.phase) == ("start", crate::progress::Phase::Started) {
                 fs::create_dir_all(&target).unwrap();
                 write(&target, &(spec.clone(), state.clone()));
                 if point == "before_wave" {

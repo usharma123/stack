@@ -614,7 +614,7 @@ fn dispatch(cli: Cli) -> ExitCode {
         },
     };
     let child_dir = discovery.as_ref().map(|d| d.from.clone()).filter(|from| *from != root);
-    let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
+    let _progress = stack::progress::scope((!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten());
     let single_checkout = cli.cmd.single_checkout();
     if single_checkout {
         update_call(|c| c.dir = Some(root.clone()));

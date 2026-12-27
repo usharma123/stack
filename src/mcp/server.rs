@@ -720,7 +720,7 @@ impl Server {
                     .then(|| Progress::start(out.clone(), token.clone(), params["name"].as_str().unwrap_or_default()));
                 let outcome = {
                     let _cancel = crate::process::cancellation_scope(Some(cancel.clone()));
-                    let _progress = crate::progress::scope(progress.as_ref().map(Progress::sink));
+                    let _progress = crate::progress::scope(progress.as_ref().map(Progress::observer));
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| caller(&params, target)))
                 };
                 drop(progress);
@@ -855,9 +855,10 @@ impl Progress {
         Progress { shared, stop: Some(stop), heartbeat: Some(heartbeat) }
     }
 
-    fn sink(&self) -> crate::progress::Sink {
+    /// Sends each step as a `notifications/progress`.
+    fn observer(&self) -> crate::progress::Observer {
         let shared = self.shared.clone();
-        Arc::new(move |step: &str, status: &str| shared.notify(Some(format!("{step} {status}"))))
+        std::rc::Rc::new(move |event| shared.notify(Some(format!("{} {}", event.step, event.phase.status()))))
     }
 }
 

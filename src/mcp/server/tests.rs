@@ -1082,9 +1082,9 @@ fn a_busy_checkout_holds_only_its_own_calls_and_keeps_their_order() {
 #[test]
 fn progress_reports_each_step_before_the_response() {
     let caller: Caller = Arc::new(|_: &Value, _: Target| {
-        crate::progress::notify(crate::progress::Event { step: "gc", phase: crate::progress::Phase::Ok, code: None, detail: None });
+        crate::progress::notify(crate::progress::Event { step: "gc", phase: crate::progress::Phase::Ok, code: None });
         crate::progress::started("install");
-        crate::progress::notify(crate::progress::Event { step: "install", phase: crate::progress::Phase::Ok, code: None, detail: None });
+        crate::progress::notify(crate::progress::Event { step: "install", phase: crate::progress::Phase::Ok, code: None });
         json!({ "done": true })
     });
     let session = Session::start(caller);
