@@ -10,17 +10,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The directory `var` names, else `stack` in the one `xdg` names, else `stack` in `fallback`
+/// under the home directory. Relative when the setting is.
+pub(crate) fn machine_dir(var: &str, xdg: &str, fallback: &str) -> PathBuf {
+    let set = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    set(var).unwrap_or_else(|| {
+        let base = set(xdg).unwrap_or_else(|| set("HOME").unwrap_or_else(|| ".".into()).join(fallback));
+        base.join("stack")
+    })
+}
+
 /// Resolve a relative setting once, before the supervisor changes directory to
 /// `/` and a preset changes directory again to open its own data.
 pub fn default_state_dir() -> PathBuf {
-    let dir = if let Some(dir) = std::env::var_os("STACK_STATE_DIR") {
-        PathBuf::from(dir)
-    } else if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(dir).join("stack")
-    } else {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local/state/stack")
-    };
+    let dir = machine_dir("STACK_STATE_DIR", "XDG_STATE_HOME", ".local/state");
     std::path::absolute(&dir).unwrap_or(dir)
 }
 

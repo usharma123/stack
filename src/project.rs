@@ -220,16 +220,7 @@ pub fn inspect_mode(root: &Path) -> Mode {
 }
 
 pub fn default_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STACK_CACHE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return PathBuf::from(dir).join("stack");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache").join("stack")
+    crate::state::machine_dir("STACK_CACHE_DIR", "XDG_CACHE_HOME", ".cache")
 }
 
 /// `stack compile` (or `stack inspect`, when `opts.write` is false) on Stack's own runtime,

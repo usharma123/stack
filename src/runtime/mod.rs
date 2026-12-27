@@ -37,15 +37,7 @@ use std::path::PathBuf;
 /// once, here, so the store, its leases and every path built from them (an executable run with
 /// another working directory, a supervisor's spec) name the same files wherever they are used.
 pub fn data_dir() -> PathBuf {
-    let dir = if let Some(dir) = std::env::var_os("STACK_DATA_DIR") {
-        PathBuf::from(dir)
-    } else if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(dir).join("stack")
-    } else {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local/share/stack")
-    };
-    absolute(dir)
+    absolute(crate::state::machine_dir("STACK_DATA_DIR", "XDG_DATA_HOME", ".local/share"))
 }
 
 /// `dir` against the current directory when it is relative (unchanged when that cannot be read).
