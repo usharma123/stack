@@ -1667,6 +1667,16 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     let launched_at = now_ms();
     let mut labels = previous.as_ref().map(|p| p.labels.clone()).unwrap_or_default();
     labels.extend(opts.labels.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let identified = Session {
+        project: ctx.root.clone(),
+        lock_digest: report.lock_digest.clone(),
+        secondary_ports: report.secondary_ports.clone(),
+        project_dir_id,
+        project_dir_created,
+        project_location,
+        labels,
+        ..Session::default()
+    };
     let previous_lease = previous.as_ref().and_then(|p| p.lease.as_ref());
     let (ttl_secs, owner_pid) = lease.resolve_with_previous(report.default_ttl_secs, previous_lease, |_| previous_lease.is_some_and(|l| !l.owner_exited()));
     let owner = bind_owner(lease.owner_pid, owner_pid, previous_lease, crate::lease::OwnerIdentity::observe);
@@ -1696,21 +1706,13 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         if unverified {
             let mut launch = Session {
                 id: new_session_id(ctx),
-                project: ctx.root.clone(),
-                lock_digest: report.lock_digest.clone(),
                 config_digest: recorded_digest(&report, &records),
-                secondary_ports: report.secondary_ports.clone(),
-                active_executions: IndexMap::new(),
-                coordinators: IndexMap::new(),
                 started_at: stamp,
                 launching: true,
                 lease: lease.clone(),
                 services: records.clone(),
                 provider: provider.clone(),
-                project_dir_id,
-                project_dir_created,
-                project_location: project_location.clone(),
-                labels: labels.clone(),
+                ..identified.clone()
             };
             observe(&mut launch, &before);
             save(ctx, &launch).map_err(|e| steps.clone().fail("record_launch", e, false))?;
@@ -1778,21 +1780,12 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     }));
     let session = Session {
         id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
-        project: ctx.root.clone(),
-        lock_digest: report.lock_digest.clone(),
         config_digest: recorded_digest(&report, &records),
-        secondary_ports: report.secondary_ports.clone(),
-        active_executions: IndexMap::new(),
-        coordinators: IndexMap::new(),
         started_at: reused.map_or(stamp, |(_, started)| started),
-        launching: false,
         lease,
         services: records,
         provider: if report.stack.services.is_empty() { None } else { provider },
-        project_dir_id,
-        project_dir_created,
-        project_location,
-        labels,
+        ..identified
     };
     let durable = !previous.as_ref().is_some_and(|p| same_instance(p, &session));
     save_with(ctx, &session, durable).map_err(|e| steps.clone().fail("record_session", e, true))?;
