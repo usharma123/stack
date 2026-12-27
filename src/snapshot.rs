@@ -1578,12 +1578,9 @@ fn restore_checked(
         let new = match made.and_then(|()| dir_at(&fresh).ok_or_else(|| std::io::ErrorKind::NotFound.into())) {
             Ok(new) => new,
             Err(e) => {
-                let e = io_error(fresh.display(), e);
-                return Err(match undo_journal(&journal, &path, format!("{}; restoring snapshot '{name}' failed", e.message)) {
-                    Ok(_) => refused_unchanged(e, untouched()),
-                    Err(stuck) => stuck.with_detail(json!({ "cause": e.code })),
-                }
-                .with_detail(json!({ "failed": service })));
+                let (mut services, _) = undo_all(&journal.swaps);
+                services.extend(untouched().split_off(services.len()));
+                return Err(refused_unchanged(io_error(fresh.display(), e), services).with_detail(json!({ "failed": service })));
             }
         };
         let old = data.held.as_ref().map(datadirs::Held::identity);

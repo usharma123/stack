@@ -2085,3 +2085,20 @@ fn a_copy_that_misses_a_file_listed_before_it_is_refused() {
         assert_eq!(copy_tree(&src, &dst).unwrap_err().code, "snapshot_failed", "staged: {staged}");
     }
 }
+
+#[test]
+fn a_first_copy_that_cannot_be_made_or_cleaned_up_still_names_every_service() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Restore::new(&["db", "cache"], true);
+    let data = r.target("db").parent().unwrap().to_owned();
+    let init = r.ctx.state.join("init");
+    fs::create_dir_all(&init).unwrap();
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    mode(&data, 0o555);
+    mode(&init, 0o000);
+    let error = r.run().unwrap_err();
+    mode(&init, 0o755);
+    mode(&data, 0o755);
+    assert_eq!(r.contents(), ["old-db", "old-cache"]);
+    assert_eq!(Restore::outcomes(&error), pairs(&[("db", "unchanged"), ("cache", "unchanged")]));
+}

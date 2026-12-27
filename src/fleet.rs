@@ -1302,6 +1302,9 @@ fn plan_data_moves(
     for (entry, h) in held {
         let to = crate::supervisor::new_data_dir(state, new, &entry.service);
         check_move_target(&to).map_err(|why| unmovable(&entry.service, format!("{} {why}", to.display())))?;
+        if session::in_legacy_state(&to) {
+            return Err(unmovable(&entry.service, format!("{} leads into the old provider's state directory, which Stack does not write to", to.display())));
+        }
         moves.push(DataMove { entry, held: h, to });
     }
     Ok((moves, settled))

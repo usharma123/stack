@@ -1059,3 +1059,24 @@ fn gc_keeps_an_entry_only_its_running_service_leases() {
     assert!(!entry.exists());
     f.sandbox.assert_untouched();
 }
+
+#[test]
+fn mv_refuses_a_destination_that_leads_into_the_old_state() {
+    let (f, data, _) = recorded_in_old_state();
+    f.ok(&["--json", "down"]);
+    let moved = f.sandbox.work().join("moved");
+    fs::rename(&f.repo, &moved).unwrap();
+    let to = stack::supervisor::new_data_dir(&f.sandbox.state(), &moved.canonicalize().unwrap(), "cache");
+    let old = f.sandbox.work().join("old-state");
+    fs::create_dir_all(&old).unwrap();
+    std::os::unix::fs::symlink(&old, to.parent().unwrap()).unwrap();
+    let report = json_of(
+        &f.sandbox
+            .command_at(f.sandbox.work(), &["--json", "mv", f.repo.to_str().unwrap(), moved.to_str().unwrap()])
+            .env(native::retired::STATE_DIR_VAR, &old)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["error"]["code"], "mv_data_unmovable");
+    assert!(data.exists(), "{report}");
+}

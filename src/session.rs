@@ -923,7 +923,7 @@ fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
 
 /// Whether `dir`, wherever its links lead, is inside 0.1.x's preset state directory: both
 /// are compared as their canonical paths (see [`canonical`]), never as spelled.
-fn in_legacy_state(dir: &Path) -> bool {
+pub(crate) fn in_legacy_state(dir: &Path) -> bool {
     supervisor::mise_state_dir().is_some_and(|state| canonical(dir).starts_with(canonical(&state)))
 }
 
@@ -1629,14 +1629,14 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 }
             }
         }
+        let replacing = replace || builder.as_ref().is_some_and(|b| b.stage.is_some());
         let claiming: Vec<_> = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
         match claim_data(ctx, &report, &claiming, provider.as_ref()) {
             Ok(moved) => warnings.extend(moved),
-            Err(e) => return Err(steps.fail("data", e, false)),
+            Err(e) => return Err(steps.fail("data", e, replacing)),
         }
-        let replacing = replace || builder.as_ref().is_some_and(|b| b.stage.is_some());
         if replacing && crate::snapshot::prepared::stale(ctx, &digests, &statuses)
-            .map_err(|e| steps.clone().fail("prepared", e, false))?.is_none() {
+            .map_err(|e| steps.clone().fail("prepared", e, true))?.is_none() {
             return Ok(None);
         }
         if let Some((names, stage)) = builder.as_mut().and_then(|b| b.stage.as_mut().map(|stage| (&b.services, stage))) {
@@ -2427,12 +2427,14 @@ fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, s
     if stopping.is_empty() {
         return Ok(());
     }
-    stop_and_wait(ctx, &stopping, session)?;
     if let Some(mut session) = session.cloned() {
-        session.forget_processes(&stopping);
+        for (_, record) in session.services.iter_mut().filter(|(name, _)| stopping.contains(name)) {
+            record.verified_at = 0;
+        }
         session.config_digest = recorded_digest(report, &session.services);
         save(ctx, &session)?;
     }
+    stop_and_wait(ctx, &stopping, session)?;
     *statuses = listing(ctx, report);
     confirm_preparation_stopped(ctx, statuses, &stopping)
 }

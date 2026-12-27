@@ -1839,3 +1839,88 @@ fn a_failed_replacement_marks_the_services_it_stopped_as_unverified() {
     assert_eq!(restarted["error"]["code"], "session_stale", "{restarted}");
     assert!(session["config_digest"].as_str().unwrap().starts_with("partial:"));
 }
+
+#[test]
+fn a_replacement_that_times_out_after_stopping_says_so_and_can_be_retried() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    let initial = f.ok(b, &["up", "--label", "lane=timeout", "--ttl", "66m"]);
+    let pid = initial["checks"][0]["pid"].as_u64().unwrap() as u32;
+    write_local(&f, b);
+    edit(b);
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "2s"]);
+    drop(lock);
+    let stopped = !stack::state::pid_alive(pid);
+    let restart = f.json(b, &["restart", "db", "--timeout", "6s"]);
+    let kept = f.applied(b);
+    let retry = f.json(b, REPLACE);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(restart["error"]["code"], "session_stale", "{restart}");
+    assert_eq!(kept, "schema v1\nLOCAL_ROW\n");
+    assert!(stopped && failed["error"]["code"] == "timed_out" && retry["ok"] == true);
+    assert!(failed["error"]["details"].as_array().unwrap().iter().any(|d| d["changed"] == true));
+}
+
+#[test]
+fn a_replacement_stops_nothing_when_it_cannot_record_the_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    let initial = f.ok(b, &["up"]);
+    let pid = initial["checks"][0]["pid"].as_u64().unwrap() as u32;
+    write_local(&f, b);
+    edit(b);
+    let sessions = f.sandbox.state().join("sessions");
+    let perms = fs::metadata(&sessions).unwrap().permissions();
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = f.json(b, REPLACE);
+    fs::set_permissions(&sessions, perms).unwrap();
+    let stopped = !stack::state::pid_alive(pid);
+    let kept = f.applied(b);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert!(!stopped && failed["ok"] == false, "{failed}");
+    assert_eq!(kept, "schema v1\nLOCAL_ROW\n");
+}
+
+#[test]
+fn a_replacement_that_times_out_while_stopping_cannot_be_restarted_as_current() {
+    let project = PROJECT.to_owned()
+        + r#"
+[services.app]
+run = '''exec python3 -c 'import pathlib,signal,time,socket,os
+if pathlib.Path("slow").exists(): signal.signal(signal.SIGTERM,signal.SIG_IGN)
+s=socket.socket()
+s.bind(("127.0.0.1",int(os.environ["PORT"])))
+s.listen()
+time.sleep(600)' '''
+"#;
+    let (f, dirs) = worktrees(&project, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    fs::write(b.join("slow"), "").unwrap();
+    let initial = f.ok(b, &["up"]);
+    let pid_of =
+        |name: &str| initial["checks"].as_array().unwrap().iter().find(|c| c["service"] == name).unwrap()["pid"].as_u64().unwrap() as i32;
+    let (db, app) = (pid_of("db"), pid_of("app"));
+    write_local(&f, b);
+    edit(b);
+    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "2s"]);
+    let stopped = !stack::state::pid_alive(db as u32);
+    if failed["error"]["code"] == "timed_out" {
+        unsafe { libc::kill(app, libc::SIGKILL) };
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    fs::remove_file(b.join("slow")).unwrap();
+    let restart = f.json(b, &["restart", "--timeout", "6s"]);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert!(stopped && failed["error"]["code"] == "timed_out" && restart["error"]["code"] == "session_stale");
+}
