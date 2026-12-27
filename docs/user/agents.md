@@ -375,7 +375,8 @@ remote service or a file outside the repository can change unnoticed.
 
 Making a receipt never fails a run. It can delay the start by up to 5 seconds, and by no more
 than a quarter of the time left before `--timeout`. It can delay the result by up to 5 seconds
-for the code, or for as long as the services take to verify.
+for the code and the configuration, or for as long as the services take to verify if that is
+longer: a slow identity probe gets the time it declares, also after `--timeout`.
 
 To answer quickly in large repositories, Stack keeps what Git listed in a file named
 `stack-receipt` in the worktree's own Git directory. Deleting it only makes the next run

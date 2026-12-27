@@ -19,9 +19,13 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 /// File times can lag the clock by one tick of the kernel's timer.
@@ -48,19 +52,31 @@ pub(crate) struct Code {
     pub(super) files: Receiver<Option<Vec<Files>>>,
     /// The id of the tree Git would record if they were committed.
     pub(super) tree: Receiver<Option<String>>,
+    /// Set to end the Git commands the reader still runs.
+    stop: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Drop for Code {
+    /// Leave no Git command behind.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.reader.take().map(JoinHandle::join);
+    }
 }
 
 impl Code {
     /// Begin to read the repository holding `root`; `None` outside Git.
     pub(crate) fn read(root: &Path) -> Option<Self> {
         let dirs = gitdir::locate(root)?;
-        let ((stamped, files), (written, tree)) = (channel(), channel());
-        std::thread::spawn(move || {
-            let all = Files::with_submodules(dirs, Instant::now() + super::PATIENCE);
+        let ((stamped, files), (written, tree), stop) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
+        let limit = Limit { until: Instant::now() + super::PATIENCE, stop: stop.clone() };
+        let reader = std::thread::spawn(move || {
+            let all = Files::with_submodules(dirs, limit);
             let _ = stamped.send(all.clone());
             let _ = written.send(all.and_then(|mut all| all[0].tree()));
         });
-        Some(Self { files, tree })
+        Some(Self { files, tree, stop, reader: Some(reader) })
     }
 }
 
@@ -70,7 +86,7 @@ pub(super) fn changes(mut before: Vec<Files>) -> Option<Vec<String>> {
     let (top, until) = (before[0].dirs.toplevel.clone(), Instant::now() + super::PATIENCE);
     let mut changed = Vec::new();
     for files in &mut before {
-        files.until = until;
+        files.limit.until = until;
         let edited = files.changes()?.into_iter().map(|name| files.dirs.toplevel.join(path(&name)));
         changed.extend(edited.map(|path| path.strip_prefix(&top).unwrap_or(&path).to_string_lossy().into_owned()));
     }
@@ -78,13 +94,25 @@ pub(super) fn changes(mut before: Vec<Files>) -> Option<Vec<String>> {
     Some(changed)
 }
 
+/// How long Git may take.
+#[derive(Clone)]
+struct Limit {
+    until: Instant,
+    stop: Arc<AtomicBool>,
+}
+
+impl Limit {
+    fn left(&self) -> Duration {
+        if self.stop.load(Ordering::Relaxed) { Duration::ZERO } else { self.until.saturating_duration_since(Instant::now()) }
+    }
+}
+
 /// One repository's files.
 #[derive(Clone)]
 pub(super) struct Files {
     dirs: GitDirs,
     known: Known,
-    /// When to stop waiting for Git.
-    until: Instant,
+    limit: Limit,
 }
 
 /// A path in a repository, or an absolute one.
@@ -102,13 +130,15 @@ struct Known {
     /// The repository is set to keep modes or links otherwise than the file system has them, so
     /// the tree cannot be told from the files.
     unlike: bool,
+    /// The settings Git takes from the environment, digested.
+    environment: u64,
 }
 
 impl Known {
     /// Read what [`Known::write`] wrote; `None` for anything else.
     fn read(text: &[u8]) -> Option<Self> {
         let mut known = Self::default();
-        for record in names(text.strip_suffix(b"end\0")?) {
+        for record in names(text.strip_suffix(b"\0end\0")?) {
             let at = record.iter().position(|b| *b == b'\t')?;
             let mut fields = std::str::from_utf8(&record[..at]).ok()?.splitn(5, ' ');
             let kind = fields.next()?;
@@ -117,7 +147,7 @@ impl Known {
             match kind {
                 "around" => drop(known.around.insert(name, stamp)),
                 "file" => drop(known.files.insert(name, (stamp, object))),
-                "unlike" => known.unlike = true,
+                "settings" => (known.environment, known.unlike) = (stamp.1, stamp.2 != 0),
                 _ => drop(known.submodules.insert(name, object)),
             }
         }
@@ -129,9 +159,8 @@ impl Known {
         let around = self.around.iter().map(|(name, stamp)| ("around", stamp, "", name));
         let files = self.files.iter().map(|(name, (stamp, object))| ("file", stamp, object.as_str(), name));
         let submodules = self.submodules.iter().map(|(name, commit)| ("submodule", &ABSENT, commit.as_str(), name));
-        let nameless = Name::new();
-        let unlike = self.unlike.then_some(("unlike", &ABSENT, "", &nameless));
-        for (kind, (changed, rest, mode), object, name) in around.chain(files).chain(submodules).chain(unlike) {
+        let (settings, nameless) = ((0, self.environment, u32::from(self.unlike)), Name::new());
+        for (kind, (changed, rest, mode), object, name) in around.chain(files).chain(submodules).chain([("settings", &settings, "", &nameless)]) {
             text.extend(format!("{kind} {changed} {rest} {mode} {object}\t").as_bytes());
             text.extend(name);
             text.push(0);
@@ -143,14 +172,14 @@ impl Known {
 
 impl Files {
     /// `None` when Git cannot list the repository or a submodule.
-    fn with_submodules(dirs: GitDirs, until: Instant) -> Option<Vec<Self>> {
-        let mut files = Self { known: Known::default(), dirs, until };
+    fn with_submodules(dirs: GitDirs, limit: Limit) -> Option<Vec<Self>> {
+        let mut files = Self { known: Known::default(), dirs, limit: limit.clone() };
         files.known = contents(&files.store()).and_then(|text| Known::read(&text)).unwrap_or_default();
         files.known = files.now()?;
         let submodules: Vec<_> = files.known.submodules.keys().filter_map(|name| files.submodule(name)).collect();
         let mut all = vec![files];
         for dirs in submodules {
-            all.extend(Self::with_submodules(dirs, until)?);
+            all.extend(Self::with_submodules(dirs, limit.clone())?);
         }
         Some(all)
     }
@@ -165,9 +194,13 @@ impl Files {
         self.dirs.git_dir.join("stack-receipt")
     }
 
+    /// The stamps of files in the checkout, and of those that files outside it lead to.
     fn stamps<'a>(&self, names: impl IntoIterator<Item = &'a Name>) -> Vec<Stamp> {
         let names: Vec<&Name> = names.into_iter().collect();
-        let one = |name: &&Name| fs::symlink_metadata(self.dirs.toplevel.join(path(name))).map_or(ABSENT, |m| stamp(&m));
+        let one = |name: &&Name| {
+            let full = self.dirs.toplevel.join(path(name));
+            if name.starts_with(b"/") { fs::metadata(full) } else { fs::symlink_metadata(full) }.map_or(ABSENT, |m| stamp(&m))
+        };
         std::thread::scope(|scope| {
             let batches = names.chunks(BATCH.max(names.len().div_ceil(8)));
             let batches: Vec<_> = batches.map(|batch| scope.spawn(move || batch.iter().map(one).collect::<Vec<_>>())).collect();
@@ -201,7 +234,7 @@ impl Files {
         let moved: Vec<&Name> = around.iter().zip(self.stamps(around.keys())).filter(|((_, before), now)| *before != now).map(|((name, _), _)| name).collect();
         let index = self.rules().next()?;
         let (rules, directories): (Vec<&Name>, Vec<&Name>) = moved.into_iter().partition(|name| decides(name));
-        let mut afresh = around.is_empty() || rules.iter().any(|name| **name != index);
+        let mut afresh = around.is_empty() || self.known.environment != environment() || rules.iter().any(|name| **name != index);
         let mut unknown: Vec<Name> = Vec::new();
         for dir in if afresh { Vec::new() } else { directories } {
             for entry in fs::read_dir(self.dirs.toplevel.join(path(dir))).into_iter().flatten().flatten() {
@@ -241,8 +274,8 @@ impl Files {
             next.submodules = submodules;
         }
         for (name, commit) in &mut next.submodules {
-            if let Some(head) = self.submodule(name).and_then(|dirs| gitdir::commit(&dirs)) {
-                *commit = format!("160000 {head}");
+            if let Some(dirs) = self.submodule(name) {
+                *commit = format!("160000 {}", self.head(dirs)?);
             }
         }
         next.files.extend(untracked.0.into_iter().map(|name| (name, (UNSETTLED, String::new()))));
@@ -272,11 +305,20 @@ impl Files {
         Some(next)
     }
 
+    /// The commit a submodule has checked out, from Git itself where refs are not kept in files.
+    fn head(&self, dirs: GitDirs) -> Option<String> {
+        gitdir::commit(&dirs).or_else(|| {
+            let submodule = Self { dirs, known: Known::default(), limit: self.limit.clone() };
+            let head = submodule.answer(submodule.git().args(["rev-parse", "--verify", "HEAD"]))?;
+            Some(String::from_utf8(head).ok()?.trim().into())
+        })
+    }
+
     /// Nothing known but how the repository is set up, and every file those settings come from or
     /// name.
     fn settings(&self) -> Option<(Known, Vec<Name>)> {
         let listed = self.answer(self.git().args(["config", "--list", "--show-origin", "-z"]))?;
-        let (mut known, mut from, home) = (Known::default(), Vec::new(), std::env::var_os("HOME").map(PathBuf::from));
+        let (mut known, mut from, home) = (Known { environment: environment(), ..Known::default() }, Vec::new(), std::env::var_os("HOME").map(PathBuf::from));
         let mut fields = names(&listed);
         while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
             from.extend(origin.strip_prefix(b"file:").map(Name::from));
@@ -351,19 +393,28 @@ impl Files {
         git.into_iter().chain(user).map(|path| path.into_os_string().into_vec())
     }
 
-    /// The standard output of a command that succeeds in time.
+    /// The standard output of a command that succeeds in time. One that does not end in time is
+    /// killed with its process group, and so is what still holds its output.
     fn answer(&self, command: &mut Command) -> Option<Vec<u8>> {
-        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut child = command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let (mut output, (sender, receiver)) = (child.stdout.take()?, channel());
         std::thread::spawn(move || {
             let mut text = Vec::new();
             let _ = sender.send(output.read_to_end(&mut text).ok().map(|_| text));
         });
-        let text = receiver.recv_timeout(self.until.saturating_duration_since(Instant::now())).ok().flatten();
-        if text.is_none() {
-            let _ = child.kill();
+        let mut text = None;
+        while !self.limit.left().is_zero() {
+            text = text.or_else(|| receiver.recv_timeout(self.limit.left().min(TICK)).ok());
+            if text.is_some() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return text.flatten().filter(|_| status.success());
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
         }
-        text.filter(|_| child.wait().is_ok_and(|status| status.success()))
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        None
     }
 
     /// `git` in the repository, set to run no hook or monitor.
@@ -435,6 +486,14 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
 /// The contents of a regular file: opening anything else could block.
 fn contents(path: &Path) -> Option<Vec<u8>> {
     fs::symlink_metadata(path).ok().filter(fs::Metadata::is_file).and_then(|_| fs::read(path).ok())
+}
+
+/// The variables that tell Git where its settings are, or are settings, digested.
+fn environment() -> u64 {
+    let mut digest = DefaultHasher::new();
+    let tells = |name: &OsStr| name.as_bytes().starts_with(b"GIT_CONFIG") || name == "HOME" || name == "XDG_CONFIG_HOME";
+    std::env::vars_os().filter(|(name, _)| tells(name)).collect::<BTreeSet<_>>().hash(&mut digest);
+    digest.finish()
 }
 
 /// Whether a file of this name decides what Git lists or how it reads what it lists.
@@ -509,10 +568,11 @@ mod tests {
         known.files.insert(b"tab\there \xff\n".to_vec(), (UNSETTLED, String::new()));
         known.files.insert(b"x y".to_vec(), ((i64::MAX, u64::MAX, u32::MAX), "100644 ab".into()));
         known.submodules.insert(b"lib".to_vec(), "160000 cd".into());
-        known.unlike = true;
+        known.files.insert(b"a-end".to_vec(), (ABSENT, String::new()));
+        (known.unlike, known.environment) = (true, 5);
         let text = known.write();
         let read = Known::read(&text).unwrap();
-        assert_eq!((read.around, read.files, read.submodules, read.unlike), (known.around, known.files, known.submodules, true));
+        assert_eq!((read.around, read.files, read.submodules, read.unlike, read.environment), (known.around, known.files, known.submodules, true, 5));
         assert!((0..text.len()).all(|end| Known::read(&text[..end]).is_none()), "a part is not the whole");
         assert!(Known::read(b"file 1 2\0end\0").is_none());
     }

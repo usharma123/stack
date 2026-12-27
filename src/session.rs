@@ -4965,15 +4965,16 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     for binding in checks.iter().filter_map(|c| c.binding.as_ref()) {
         binding.creds.redact(&mut redactor);
     }
+    let clean_env = report.clean_env;
     let receipt = match target {
-        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, &report, &checks, name, args)),
+        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, report, &checks, name, args)),
         _ => None,
     };
     Ok(ControlFlow::Continue(ExecPlan {
         prepared: Vec::new(),
         program,
         args: args.to_vec(),
-        clean_env: report.clean_env,
+        clean_env,
         env,
         removed,
         checks,

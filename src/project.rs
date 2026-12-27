@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One checkout and its machine directories, shared by the CLI and MCP.
+#[derive(Clone)]
 pub struct Ctx {
     pub root: PathBuf,
     pub cache: PathBuf,
