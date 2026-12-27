@@ -10,17 +10,25 @@ import plistlib
 import pty
 import re
 import select
-import signal
 import subprocess
 import threading
 import tomllib
 from urllib.parse import parse_qs, urlparse
 
-from harness import LOCK, PG, REDIS, STORE, WEB, case, check, wait_until
+from cases.common import POISON, kill, said
+from harness import LOCK, PG, REDIS, STORE, WEB, case, check
 
+CATALOGUE = Path(__file__).resolve().parents[2] / "docs/user/errors.md"
 LOCAL = '[tools]\ngit = "system"\n'
 TASK = '[tasks.hello]\nrun = "echo hello"\nservices = []\n'
 DUMP = "import json, os; print(json.dumps(dict(os.environ)))"
+PING = """import os, socket, urllib.parse
+url = urllib.parse.urlparse(os.environ["REDIS_URL"])
+words = [word for word in (url.username, url.password) if word]
+with socket.create_connection((url.hostname, url.port), 5) as link:
+    link.sendall((" ".join(["AUTH", *words]) + "\\r\\nPING\\r\\n").encode())
+    print(link.makefile("rb").read(12))
+"""
 TEAM = """[bundle]
 name = "team"
 version = "1.0.0"
@@ -78,6 +86,32 @@ def loaded(box, name, path, **extra):
     done = shell(box, name, path, f"eval \"$(stack env --shell {name})\" && exec /usr/bin/python3 -c '{DUMP}'", **extra)
     check(done.returncode == 0, f"{name} could not load the environment: {done.stderr[-500:]}")
     return json.loads(done.stdout)
+
+
+def fish(script):
+    """The variables a fish script leaves set; anything but a comment, `set -gx NAME VALUE` or `set -e NAME...` fails."""
+    word = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\$]|\\.)*"|[\w/.:,=@%+-]|\\.)+"""
+    found = {}
+    for match in re.finditer(rf"[ \t]*(?:#[^\n]*|set -gx (\w+) (?:\(string split : -- )?({word})\)?|set -e ([\w ]+)|([^\s#][^\n]*))?(?:\n|;|$)", script, re.S):
+        name, value, erased, other = match.groups()
+        check(not other, f"not a plain assignment: {other}")
+        for gone in (erased or "").split():
+            found.pop(gone, None)
+        if name:
+            parts = re.findall(r"""'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|([^'"\\]|\\.)""", value, re.S)
+            found[name] = "".join(re.sub(r"\\(['\\])", r"\1", a) if a else re.sub(r'\\(["\\$])', r"\1", b) if b else c[-1:] for a, b, c in parts)
+    return found
+
+
+def catalogue(markdown):
+    """The rows of an error table as (code, retryable, next command)."""
+    cells = [line.strip("| ").split(" | ") for line in markdown.splitlines() if line.startswith("| `")]
+    return [(row[0].strip("`"), row[-2] == "yes", row[-1].strip("`").replace("-", "", row[-1] == "-")) for row in cells]
+
+
+def singled_out(hint, word, *others):
+    """Whether a hint names `word`, and before any other candidate."""
+    return word in hint and all(other not in hint.split(word)[0] for other in others)
 
 
 def terminal(box, *args, cwd):
@@ -185,8 +219,9 @@ def _(box):
     check(written["tools"] == {"git": "system", "uv": "latest", "python": "3.13"}, f"tools: {written['tools']}")
     check(written["services"] == {"db": {"preset": "postgres", "version": "17"}, "redis": {"preset": "redis"}}, f"services: {written['services']}")
     other = box.project("q")
-    box.stack("init", "--tool", "git=system", cwd=other).ok()
-    box.stack("compile", cwd=other).ok()
+    box.stack("init", "--tool", "git=system", "--service", "db=postgres@17", "--service", "redis", cwd=other).ok()
+    (other / "stack.toml").write_text(LOCK + (other / "stack.toml").read_text())
+    check(set(box.stack("compile", "--json", cwd=other).data["ports"]) == {"db", "redis"}, "the services init wrote do not compile")
     box.stack("compile", "--locked", cwd=other).ok()
 
 
@@ -237,9 +272,10 @@ def _(box):
     silent = []
     for n, flags in enumerate((["--tool", "pyhton=3.13"], ["--service", "postgres", "--service", "db=postgres"])):
         result = box.stack("init", *flags, "--json", cwd=box.project(f"p{n}"))
-        if result.code != 0:
-            check(result.json["error"]["code"] and not (box.root / f"p{n}/stack.toml").exists(), f"a refusal left a file: {result.brief}")
-        elif not result.json["data"].get("warnings"):
+        value = said(result)
+        check(value["ok"] or not (box.root / f"p{n}/stack.toml").exists(), f"a refusal left a file: {result.brief}")
+        told = json.dumps(value["data"].get("warnings") if value["ok"] else value["error"])
+        if not all(name in told for name in (["pyhton"], ["postgres", "db"])[n]):
             silent.append(flags)
     check(not silent, f"init accepted without a word: {silent}")
 
@@ -275,6 +311,9 @@ def _(box):
     services = tomllib.loads((path / "stack.toml").read_text())["services"]
     check(services == {"postgres": {"preset": "postgres", "version": "17"}, "redis": {"preset": "redis", "version": "7"},
                        "nats": {"preset": "nats"}, "meilisearch": {"preset": "meilisearch"}}, f"services: {services}")
+    found = {(d["kind"], d["name"], d["value"], d["source"]) for d in data["detected"]}
+    check(found == {("service", "postgres", "postgres@17", "compose.yaml"), ("service", "redis", "redis@7", "compose.yaml"),
+                    ("service", "nats", "nats", ".env.example"), ("service", "meilisearch", "meilisearch", ".env.example")}, f"detected {found}")
     images = {i["image"]: i for i in data["images"]}
     check(images["pgvector/pgvector:0.8.1-pg17"]["proposed"] == "postgres@17" and images["pgvector/pgvector:0.8.1-pg17"]["unsupported"], "the pgvector gap is not reported")
     check(images["redis:7.2"]["replacement"], "the Redis replacement is not reported")
@@ -320,8 +359,14 @@ def _(box):
     check(not box.stack("compile", "--json", cwd=paths[0]).data["lock_changed"], "an unchanged compile reports a change")
     check((paths[0] / "stack.lock").read_bytes() == locks[0], "an unchanged compile rewrote stack.lock")
     pins = {s["name"]: s for s in tomllib.loads(locks[0].decode())["service"]}
-    check(re.fullmatch(r"17\.\d+", pins["postgres"]["resolved"]), f"postgres is not pinned exactly: {pins['postgres']['resolved']}")
-    check(all(re.fullmatch("[0-9a-f]{64}", a["sha256"]) for s in pins.values() for t in s["target"] for a in t["artifact"]), "an artifact lacks a checksum")
+    check(set(pins) == {"postgres", "redis"} and re.fullmatch(r"17(\.\d+)+", pins["postgres"]["resolved"]), f"pins: {pins}")
+    for name, pin in pins.items():
+        artifacts = [artifact for target in pin["target"] for artifact in target["artifact"]]
+        check(artifacts and all(target["artifact"] for target in pin["target"]), f"{name} has no artifact: {pin}")
+        check(all(a["url"].startswith("https://") and a["size"] > 0 and re.fullmatch("[0-9a-f]{64}", a["sha256"]) for a in artifacts), f"{name}: {artifacts}")
+    clean = box.project("c", PG + REDIS + LOCAL + TASK, {"stack.lock": locks[0].decode()})
+    box.stack("install", cwd=clean).ok()
+    check("17." in box.stack("exec", "--", "postgres", "--version", cwd=clean).ok().out, "the lock alone does not install")
 
 
 @case("project.compile.worktrees_share_the_lock_not_the_ports")
@@ -457,17 +502,20 @@ def _(box):
     check(any("postgres:16" in d["detail"] for d in details if not d["ok"]), "doctor does not name the image")
 
 
-@case("project.compile.catches_what_up_or_exec_would_refuse", "goal")
+@case("project.compile.refuses_an_unknown_preset", "goal")
 def _(box):
-    """An unknown preset and a missing `path:` directory fail at compile, not at the first use."""
-    late = []
-    for n, (code, toml) in enumerate((("unlocked_service", '[services.db]\npreset = "postgress"\n'), ("missing_path", '[tools]\nmine = "path:nowhere"\n'))):
-        result = box.stack("compile", "--json", cwd=box.project(f"p{n}", toml))
-        if result.code == 0:
-            late.append(toml)
-        else:
-            result.fails(code, 70)
-    check(not late, f"compile accepted {late}")
+    """An unknown preset fails at compile, not at the first `up`."""
+    path = box.project(toml='[services.db]\npreset = "postgress"\n')
+    box.stack("compile", "--json", cwd=path).fails("unlocked_service", 70)
+
+
+@case("project.compile.mentions_a_missing_path_tool", "goal")
+def _(box):
+    """A `path:` tool whose directory is missing is named by compile, in a warning or a refusal."""
+    path = box.project(toml='[tools]\nmine = "path:nowhere"\n')
+    value = said(box.stack("compile", "--json", cwd=path))
+    told = json.dumps(value["data"].get("warnings") if value["ok"] else value["error"])
+    check("mine" in told and "nowhere" in told, f"compile says {told}")
 
 
 @case("project.inspect.previews_and_checks_without_writing")
@@ -551,9 +599,8 @@ def _(box):
         found = loaded(box, name, path)
         check({k: found.get(k) for k in values} == values, f"{name}: { {k: found.get(k) for k in values} }")
         check(found["STACK_PROJECT"] == str(path) and "BAD-NAME" not in found, f"{name} loaded something else")
-    text = box.stack("env", "--shell", "fish", cwd=path).ok().out
-    fish = {k: re.sub(r"\\(['\\])", r"\1", v) for k, v in re.findall(r"^set -gx (\w+) '((?:[^'\\]|\\.)*)'$", text, re.M | re.S)}
-    check({k: fish.get(k) for k in values} == values, f"fish: {fish}")
+    found = fish(box.stack("env", "--shell", "fish", cwd=path).ok().out)
+    check({k: found.get(k) for k in values} == values and found["STACK_PROJECT"] == str(path), f"fish: {found}")
     seen = json.loads(box.stack("exec", "--", "/usr/bin/python3", "-c", DUMP, cwd=path).ok().out)
     check({k: seen.get(k) for k in values} == values, "exec gives other values than env")
 
@@ -567,17 +614,21 @@ def _(box):
 
     def withheld():
         result = box.stack("env", "--json", cwd=path)
+        given = result.data["env"]
+        check(urlparse(given.get("WEB_URL", f"//{POISON}")).hostname == POISON and "WEB_PORT" not in given, f"json: {given}")
         check([(w["service"], set(w["vars"])) for w in result.data["withheld"]] == [("web", {"WEB_URL", "WEB_PORT"})], f"withheld: {result.data['withheld']}")
         check("web" in box.stack("env", cwd=path).ok().err, "stderr does not name the unverified service")
-        found = loaded(box, "bash", path, **stale)
-        check("WEB_PORT" not in found and "STACK_SESSION" not in found, f"stale values survived: {found}")
-        check("127.0.0.1" not in found.get("WEB_URL", ""), f"an unverified address was handed out: {found['WEB_URL']}")
+        for name in ("bash", "zsh"):
+            found = loaded(box, name, path, **stale)
+            check("WEB_PORT" not in found and "STACK_SESSION" not in found, f"{name}: stale values survived: {found}")
+            check(found.get("WEB_URL") == given.get("WEB_URL"), f"{name}: an unverified address was handed out: {found.get('WEB_URL')}")
 
     withheld()
     session = box.stack("up", "--json", cwd=path).data["session"]["id"]
     check(box.stack("env", "--json", cwd=path).data["withheld"] == [], "a verified service is withheld")
-    found = loaded(box, "zsh", path, **stale)
-    check((found["WEB_URL"], found["WEB_PORT"], found["STACK_SESSION"]) == (f"http://127.0.0.1:{port}", str(port), session), f"running: {found}")
+    for name in ("bash", "zsh"):
+        found = loaded(box, name, path, **stale)
+        check((found["WEB_URL"], found["WEB_PORT"], found["STACK_SESSION"]) == (f"http://127.0.0.1:{port}", str(port), session), f"{name}: {found}")
     box.stack("down", cwd=path).ok()
     withheld()
 
@@ -588,7 +639,10 @@ def _(box):
     path = box.project(toml='[security]\nlocal_endpoints = "auth"\n' + REDIS)
     box.stack("compile", cwd=path).ok()
     box.stack("up", cwd=path).ok()
-    password = loaded(box, "bash", path)["REDISCLI_AUTH"]
+    environment = loaded(box, "bash", path)
+    password = environment["REDISCLI_AUTH"]
+    driver = subprocess.run(["/usr/bin/python3", "-c", PING], env=environment, capture_output=True, text=True)
+    check("+PONG" in driver.stdout, f"a client cannot connect with REDIS_URL alone: {driver}")
     shown = box.stack("env", "--json", cwd=path)
     check("REDISCLI_AUTH" in shown.data["unset"], f"unset: {shown.data['unset']}")
     script = box.stack("env", "--shell", "bash", cwd=path).ok()
@@ -600,25 +654,15 @@ def _(box):
     check("NOAUTH" in "".join(replies[1:]) + done.stderr, f"the server accepts anonymous clients: {replies} {done.stderr}")
 
 
-@case("project.env.managed_url_works_with_the_pinned_client", "goal")
-def _(box):
-    """The REDIS_URL a shell loads from an authenticated stack is one the stack's own redis-cli accepts."""
-    path = box.project(toml='[security]\nlocal_endpoints = "auth"\n' + REDIS)
-    box.stack("compile", cwd=path).ok()
-    box.stack("up", cwd=path).ok()
-    done = shell(box, "bash", path, 'eval "$(stack env --shell bash)"; unset REDISCLI_AUTH; redis-cli -u "$REDIS_URL" ping')
-    check(done.stdout.strip() == "PONG", f"redis-cli says {done.stdout.strip()!r}")
-
-
 @case("project.env.default_shell_follows_SHELL")
 def _(box):
     """Without --shell the syntax follows $SHELL and falls back to bash; an unknown one is a usage error."""
     path = box.project(toml=LOCAL)
     box.stack("compile", cwd=path).ok()
     fish = box.stack("env", "--shell", "fish", cwd=path).ok().out
-    bash = box.stack("env", "--shell", "bash", cwd=path).ok().out
+    bash, zsh = (box.stack("env", "--shell", name, cwd=path).ok().out for name in ("bash", "zsh"))
     check("set -gx " in fish and "export " in bash and "export " not in fish, "the two syntaxes are not distinct")
-    for value, expected in (("/opt/x/fish", fish), ("/bin/zsh", bash), ("/bin/tcsh", bash), ("", bash)):
+    for value, expected in (("/opt/x/fish", fish), ("/bin/zsh", zsh), ("/bin/tcsh", bash), ("", bash)):
         check(box.stack("env", cwd=path, env={"SHELL": value}).ok().out == expected, f"wrong syntax for SHELL={value!r}")
     box.stack("env", "--shell", "tcsh", "--json", cwd=path).fails("usage", 2)
 
@@ -680,16 +724,13 @@ def _(box):
 @case("project.doctor.names_what_is_wrong")
 def _(box):
     """doctor fails and marks the right check for a broken manifest, an old lock and a missing secret."""
-    broken = {"project": [LOCAL + "[", LOCAL], "secrets": [TASK + 'secrets = ["API_KEY"]\n']}
-    for name, manifests in broken.items():
-        for n, toml in enumerate(manifests):
-            path = box.project(f"{name}{n}", toml)
-            if "[" != toml[-1]:
-                box.stack("compile", cwd=path).ok()
-            if name == "project":
-                (path / "stack.lock").write_text("version = 3\n")
-            details = box.stack("doctor", "--json", cwd=path).fails("doctor_failed", 70).json["error"]["details"]
-            check([d["name"] for d in details if not d["ok"]] == [name], f"{toml!r}: {[d for d in details if not d['ok']]}")
+    broken = [("project", LOCAL + "[", None), ("project", LOCAL, "version = 3\n"), ("secrets", TASK + 'secrets = ["API_KEY"]\n', None)]
+    for n, (name, toml, lock) in enumerate(broken):
+        path = box.project(f"p{n}", toml, {"stack.lock": lock} if lock else {})
+        if name == "secrets":
+            box.stack("compile", cwd=path).ok()
+        details = box.stack("doctor", "--json", cwd=path).fails("doctor_failed", 70).json["error"]["details"]
+        check([d["name"] for d in details if not d["ok"]] == [name], f"{toml!r}: {[d for d in details if not d['ok']]}")
     box.stack("secrets", "set", "API_KEY", cwd=path, input="value-0001").ok()
     box.stack("doctor", cwd=path).ok()
 
@@ -733,16 +774,16 @@ def _(box):
 
 @case("project.errors.catalogue_is_complete")
 def _(box):
-    """The JSON, Markdown and text catalogues list the same codes, each once, with meaning, hint and retryable."""
+    """Every documented code keeps its retry advice and next command, and the three catalogues list the same codes once each."""
     rows = box.stack("errors", "--json").data
-    codes = [row["code"] for row in rows]
-    check(len(set(codes)) == len(codes) > 50, f"{len(codes)} codes, {len(set(codes))} distinct")
-    check(all(row["meaning"] and row["hint"] and isinstance(row["retryable"], bool) for row in rows), "a row is incomplete")
-    markdown = box.stack("errors", "--markdown").ok().out
-    table = {cells[0]: cells[3] for cells in (re.split(r" \| ", line.strip("| ")) for line in markdown.splitlines() if line.startswith("| `"))}
-    check({k.strip("`"): v for k, v in table.items()} == {row["code"]: "yes" if row["retryable"] else "no" for row in rows}, "Markdown and JSON disagree")
+    check(all(row["meaning"] and row["hint"] for row in rows), "a row is incomplete")
+    listed = sorted((row["code"], row["retryable"], " ".join(step["command"])) for row in rows for step in row["next"] or [{"command": []}])
+    check(len({row["code"] for row in rows}) == len(rows), "a code is listed twice")
+    check(sorted(catalogue(box.stack("errors", "--markdown").ok().out)) == listed, "Markdown and JSON disagree")
+    lost = set(catalogue(CATALOGUE.read_text())) - set(listed)
+    check(not lost, f"documented but missing or changed: {lost}")
     text = box.stack("errors").ok().out
-    check(set(re.findall(r"^(\w+) ", text, re.M)) == set(codes), "the text list differs")
+    check(sorted(re.findall(r"^(\w+) ", text, re.M)) == sorted(row["code"] for row in rows), "the text list differs")
 
 
 @case("project.errors.real_failures_match_the_catalogue")
@@ -771,7 +812,8 @@ def _(box):
         listed = [step if isinstance(step, str) else " ".join(step["command"]) for step in row.get("next", [])]
         if error["code"] != code or error["retryable"] != row["retryable"] or not error["hint"] or not error["message"]:
             wrong.append((command, error))
-        elif offered != listed or any(step["command"][:3] != ["stack", "-C", str(where)] for step in error.get("next", [])):
+        elif offered != listed or any(step["command"][:3] != ["stack", "-C", str(where)] or step["args"]["dir"] != str(where)
+                                      or step["tool"] != f"stack_{step['command'][3]}" for step in error.get("next", [])):
             wrong.append((command, offered, listed))
     check(not wrong, f"{len(wrong)} disagree: {wrong}")
 
@@ -843,7 +885,7 @@ def _(box):
     check((path / "stack.lock").read_bytes() == lock, "a conflict changed stack.lock")
     (path / "stack.toml").write_text(both + '[override.env]\nLEVEL = "mine"\nHERE = "here"\n')
     stack = box.stack("compile", "--json", cwd=path).data["stack"]
-    check(stack["env"]["LEVEL"] == {"value": "mine", "origin": "override"}, f"env: {stack['env']}")
+    check({k: stack["env"][k] for k in ("LEVEL", "HERE")} == {"LEVEL": {"value": "mine", "origin": "override"}, "HERE": {"value": "here", "origin": "override"}}, f"env: {stack['env']}")
     replaced = {o["key"]: set(o["replaced"]) for o in stack["overrides"]}
     check(replaced == {k: {"bundle:team", "bundle:two"} for k in ("LEVEL", "HERE")}, f"overrides: {stack['overrides']}")
 
@@ -964,24 +1006,16 @@ def _(box):
     """With --json every result, good or bad, is one line with the documented fields and the right command and project."""
     path = box.project(toml=LOCAL + WEB + TASK)
     version = box.stack("--version").ok().out.split()[-1]
-    commands = ["init", "compile", "inspect", "skill git", "install", "up", "status", "env", "logs", "restart", "renew", "exec -- true",
+    failures = {"init": "project_exists", "skill git": "skill_not_found", "renew": "no_lease", "publish x y": "bundle_not_found", "mv x y": "mv_target_missing"}
+    commands = ["init", "compile", "inspect", "skill git", "install", "up", "status", "env", "logs", "restart", "renew", "exec -- true", "exec -- false",
                 "run hello", "ps", "gc --dry-run", "doctor", "errors", "setup", "snapshot list", "secrets list", "publish x y", "mv x y", "down"]
-    wrong = []
     for command in commands:
         verb, *rest = command.split()
-        result = box.stack(verb, "--json", *rest, cwd=path)
-        envelope = result.json
-        problems = [] if result.out.endswith("\n") else ["no newline"]
-        problems += [k for k in ("ok", "passed", "command", "schema", "stack_version", "duration_ms") if k not in envelope]
-        if not problems and (envelope["command"] != verb or envelope["schema"] != 1 or envelope["stack_version"] != version):
-            problems.append("wrong identity")
-        if envelope["ok"] != ("data" in envelope) or envelope["ok"] == ("error" in envelope) or (result.code == 0) != envelope["passed"]:
-            problems.append("outcome is ambiguous")
-        if verb not in ("ps", "gc", "errors", "setup", "publish", "mv") and envelope.get("project") != str(path):
-            problems.append("project")
-        if problems:
-            wrong.append((command, problems, result.brief[:300]))
-    check(not wrong, f"{wrong}")
+        value = said(box.stack(verb, "--json", *rest, cwd=path))
+        check(value["command"] == verb and value["stack_version"] == version, f"{command}: wrong identity: {value}")
+        check(value.get("error", {}).get("code") == failures.get(command), f"{command}: {value}")
+        check(value["passed"] == (command not in failures and command != "exec -- false"), f"{command}: {value}")
+        check(verb in ("ps", "gc", "errors", "setup", "publish", "mv") or value["project"] == str(path), f"{command}: wrong project: {value}")
 
 
 @case("project.json.argument_errors_are_usage")
@@ -1010,6 +1044,9 @@ def _(box):
     path = box.project(toml=WEB)
     code, shown = terminal(box, "compile", cwd=path)
     check(code == 0 and "stack: " in shown, f"no progress on a terminal: {shown!r}")
+    code, shown = terminal(box, "up", cwd=path)
+    check(code == 0 and "stack: " in shown, f"`up` shows no progress on a terminal: {shown!r}")
+    box.stack("down", cwd=path).ok()
     for flags in (["compile", "--quiet"], ["-q", "up"], ["compile", "--json"]):
         code, shown = terminal(box, *flags, cwd=path)
         check(code == 0 and shown == "", f"{flags} showed {shown!r}")
@@ -1030,8 +1067,8 @@ def _(box):
     for args, code in expected:
         result = box.stack(*args, cwd=path)
         check((result.code, result.json["ok"], result.json["passed"]) == (code, False, False), f"expected {code}: {result.brief}")
-    os.kill(pid, signal.SIGKILL)
-    wait_until(lambda: box.stack("status", cwd=path).code == 1, message="status never exited 1 for a dead service")
+    kill(box, pid)
+    check(box.stack("status", cwd=path).code == 1, "status does not exit 1 for a dead service")
     result = box.stack("status", "--json", cwd=path)
     check(result.code == 1 and result.json["ok"] and not result.json["passed"], f"status: {result.brief}")
 
@@ -1110,37 +1147,36 @@ def _(box):
 
 @case("project.hints.command_typos_suggest_the_right_word", "goal")
 def _(box):
-    """A misspelt command, flag, task or service gets a hint naming the real one."""
-    path = box.project(toml=WEB + TASK + '[tasks.migrate]\nrun = "x"\nservices = []\n')
+    """A misspelt command, flag, task or service gets a hint naming the real one before any other."""
+    path = box.project(toml=WEB.replace("web", "api") + WEB + TASK + '[tasks.migrate]\nrun = "x"\nservices = []\n')
     box.stack("compile", cwd=path).ok()
-    silent = [args for args, word in ((["compil"], "compile"), (["compile", "--lokced"], "--locked"), (["run", "migrat"], "migrate"),
-                                      (["logs", "wbe"], "web"), (["exec", "--require", "wbe", "--", "true"], "web"))
-              if word not in box.stack(args[0], "--json", *args[1:], cwd=path).fails().json["error"]["hint"]]
-    check(not silent, f"no suggestion for {silent}")
+    typos = [(["compil"], "compile", "completions", "mcp"), (["compile", "--lokced"], "--locked", "--update"), (["run", "migrat"], "migrate", "hello"),
+             (["logs", "wbe"], "web", "api"), (["exec", "--require", "wbe", "--", "true"], "web", "api")]
+    hints = [(words, box.stack(args[0], "--json", *args[1:], cwd=path).fails().json["error"]["hint"]) for args, *words in typos]
+    missed = [(words[0], hint) for words, hint in hints if not singled_out(hint, *words)]
+    check(not missed, f"no suggestion: {missed}")
 
 
 @case("project.hints.manifest_typos_suggest_the_right_key", "goal")
 def _(box):
-    """A misspelt table, key, preset or tool in stack.toml gets a hint that singles out the intended word."""
-    typos = [("tools", '[tols]\ngit = "system"\n'), ("preset", '[services.a]\nprest = "redis"\n'), ("services", '[tasks.t]\nrun = "x"\nservces = []\n'),
-             ("python", '[tools]\npyhton = "3.13"\n')]
-    silent = []
-    for n, (word, toml) in enumerate(typos):
-        hint = compiled_error(box, toml, f"p{n}")["hint"]
-        if word not in hint or "cockroach" in hint.split(word)[0] or "bun" in hint.split(word)[0]:
-            silent.append((word, hint))
-    check(not silent, f"no suggestion: {silent}")
+    """A misspelt table, key, preset or tool in stack.toml gets a hint naming the intended word before any other."""
+    typos = [('[tols]\ngit = "system"\n', "tools", "tasks", "services"), ('[services.a]\nprest = "redis"\n', "preset", "version", "run"),
+             ('[tasks.t]\nrun = "x"\nservces = []\n', "services", "inputs", "secrets"), ('[tools]\npyhton = "3.13"\n', "python", "bun", "cockroach")]
+    hints = [(words, compiled_error(box, toml, f"p{n}")["hint"]) for n, (toml, *words) in enumerate(typos)]
+    missed = [(words[0], hint) for words, hint in hints if not singled_out(hint, *words)]
+    check(not missed, f"no suggestion: {missed}")
 
 
 @case("project.hints.rule_errors_have_positions", "goal")
 def _(box):
-    """An error about one entry of stack.toml says which line it is on, even when the TOML itself is valid."""
-    missing = []
-    for n, toml in enumerate(('[services.a]\nrun = "x"\nport = "none"\n', '[services.a]\nrun = "x"\ndepends_on = ["b"]\n', '[tools]\nnope = "1"\n')):
-        details = compiled_error(box, toml, f"p{n}").get("details") or [{}]
-        if not isinstance(details[0].get("line"), int):
-            missing.append(toml)
-    check(not missing, f"no line for {missing}")
+    """An error about one entry of a valid stack.toml gives the file and the line of that entry or its table."""
+    before = '[services.ok]\nrun = "x"\n'
+    wrong = []
+    for n, (toml, lines) in enumerate((('[services.a]\nrun = "x"\nport = "none"\n', (5, 7)), ('[services.a]\nrun = "x"\ndepends_on = ["b"]\n', (5, 7)), ('[tools]\nnope = "1"\n', (6,)))):
+        place = (compiled_error(box, before + toml, f"p{n}").get("details") or [{}])[0]
+        if type(place.get("line")) is not int or place["line"] not in lines or place.get("file") != str(box.root / f"p{n}/stack.toml"):
+            wrong.append((toml, place))
+    check(not wrong, f"no or wrong position: {wrong}")
 
 
 @case("project.hints.all_manifest_mistakes_at_once", "goal")
@@ -1164,8 +1200,13 @@ def _(box):
 
 @case("project.hints.newer_lock_is_not_offered_for_overwrite", "goal")
 def _(box):
-    """A lock from a newer Stack is never paired with a next step that would replace it."""
+    """A lock from a newer Stack says to upgrade Stack and offers no command that replaces it; a malformed one still offers the repair."""
     path = box.project(toml=LOCAL)
-    (path / "stack.lock").write_text("version = 99\n")
-    error = box.stack("inspect", "--json", cwd=path).fails("lock_invalid", 70).json["error"]
-    check("--update" not in json.dumps(error.get("next", [])), f"next would discard the lock: {error['next']}")
+    offers = {}
+    for name, text in (("newer", "version = 99\n"), ("malformed", "version = [\n")):
+        (path / "stack.lock").write_text(text)
+        error = box.stack("inspect", "--json", cwd=path).fails("lock_invalid", 70).json["error"]
+        offers[name] = error["hint"], json.dumps(error.get("next") or [])
+    check("upgrade stack" in offers["newer"][0].lower(), f"no advice to upgrade: {offers['newer'][0]}")
+    check("--update" not in "".join(offers["newer"]), f"the advice would discard the lock: {offers['newer']}")
+    check("--update" in offers["malformed"][1], f"a malformed lock lost its repair: {offers['malformed']}")

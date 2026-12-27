@@ -215,44 +215,83 @@ class Sandbox:
 
 
 class Mcp:
-    """A line-delimited JSON-RPC client for `stack mcp`."""
+    """A JSON-RPC client for `stack mcp` that accepts one answer to each open request and nothing else."""
 
-    def __init__(self, sandbox, args, roots):
+    def __init__(self, sandbox, args, roots, revision="2025-11-25"):
         self.child = sandbox.popen("mcp", *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, bufsize=0)
         self.roots, self.serial, self.pending = roots, 0, b""
+        self.open, self.answers, self.notices = set(), {}, []
         self.info = self.request("initialize", {
-            "protocolVersion": "2025-11-25", "capabilities": {"roots": {}} if roots is not None else {},
+            "protocolVersion": revision, "capabilities": {"roots": {}} if roots is not None else {},
             "clientInfo": {"name": "evals", "version": "1"}})
-        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.notify("notifications/initialized")
 
     def send(self, message):
         """Write one message."""
         self.child.stdin.write((json.dumps(message) + "\n").encode())
 
-    def read(self, timeout=60):
-        """Read one message, or fail after `timeout` seconds."""
+    def notify(self, method, params=None):
+        """Send a notification."""
+        self.send({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    def begin(self, method, params=None):
+        """Send a request without waiting and return its id."""
+        self.serial += 1
+        self.open.add(self.serial)
+        self.send({"jsonrpc": "2.0", "id": self.serial, "method": method, "params": params or {}})
+        return self.serial
+
+    def cancel(self, serial):
+        """Cancel a request; from now on an answer to it fails the case."""
+        self.open.discard(serial)
+        self.notify("notifications/cancelled", {"requestId": serial})
+
+    def read(self, timeout=60, end=False):
+        """Read one message, or None at the end of the output when `end` allows that."""
         deadline = time.monotonic() + timeout
         while b"\n" not in self.pending:
             ready, _, _ = select.select([self.child.stdout], [], [], max(0, deadline - time.monotonic()))
             check(ready, "MCP server sent nothing in time")
             chunk = os.read(self.child.stdout.fileno(), 65536)
+            if end and not chunk and not self.pending:
+                return None
             check(chunk, "MCP server closed its output")
             self.pending += chunk
         line, self.pending = self.pending.split(b"\n", 1)
         return json.loads(line)
 
+    def take(self, message):
+        """File an answer under its id, answer a roots query, and keep any other message as a notice."""
+        if message.get("method") == "roots/list":
+            self.send({"jsonrpc": "2.0", "id": message["id"],
+                       "result": {"roots": [{"uri": f"file://{root}"} for root in self.roots or []]}})
+        elif "method" in message:
+            self.notices.append(message)
+        else:
+            check(message.get("id") in self.open and ("result" in message) != ("error" in message), f"an answer nobody waits for: {message}")
+            self.open.remove(message["id"])
+            self.answers[message["id"]] = message
+
+    def answer(self, serial, timeout=60):
+        """The answer to one request, which must arrive within `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        while serial not in self.answers:
+            self.take(self.read(deadline - time.monotonic()))
+        return self.answers.pop(serial)
+
     def request(self, method, params=None, timeout=60):
-        """Send a request, answer root queries meanwhile, and return the raw response."""
-        self.serial += 1
-        self.send({"jsonrpc": "2.0", "id": self.serial, "method": method, "params": params or {}})
-        while True:
-            message = self.read(timeout)
-            if message.get("method") == "roots/list":
-                self.send({"jsonrpc": "2.0", "id": message["id"],
-                           "result": {"roots": [{"uri": f"file://{root}"} for root in self.roots or []]}})
-            elif message.get("id") == self.serial and "method" not in message:
-                return message
+        """Send a request and return its answer."""
+        return self.answer(self.begin(method, params), timeout)
+
+    def finish(self, timeout=20):
+        """Close the input, file every answer still sent, and return the exit code."""
+        deadline = time.monotonic() + timeout
+        if not self.child.stdin.closed:
+            self.child.stdin.close()
+        while (message := self.read(deadline - time.monotonic(), end=True)) is not None:
+            self.take(message)
+        return self.child.wait(timeout)
 
     def call(self, tool, /, **arguments):
         """Call a tool and return Stack's result envelope."""

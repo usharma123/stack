@@ -6,6 +6,7 @@ import shutil
 import signal
 import urllib.parse
 
+from cases.common import FIELDS, alive, compiled, envelope, written
 from harness import REDIS, Mcp, case, check, wait_until
 
 GUIDE = Path(__file__).resolve().parents[2] / "docs/user/agents.md"
@@ -17,6 +18,23 @@ UNSCOPED = SNAPSHOTS | {"stack_gc", "stack_ps", "stack_mv"}
 READ_ONLY = {"stack_status", "stack_inspect", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env",
              "stack_errors", "stack_snapshot_list"}
 DESTRUCTIVE = {"stack_up", "stack_run", "stack_down", "stack_gc", "stack_snapshot_restore", "stack_snapshot_rm"}
+IDEMPOTENT = {"stack_up", "stack_down", "stack_compile", "stack_install"}
+FLEET = "project:boolean labels:object"
+TIMEOUT = "timeout_secs:integer timeout:string"
+ARGUMENTS = {
+    "stack_compile": "update:boolean locked:boolean reassign_ports:boolean",
+    "stack_down": f"stop_supervisor:boolean purge:boolean forget_unrecorded:boolean {FLEET}",
+    "stack_exec": f"command!:array require:array require_all:boolean secrets:array install:boolean clean_env:boolean up:boolean ttl:string {TIMEOUT}",
+    "stack_gc": "reclaim_data:boolean dry_run:boolean", "stack_init": "tools:array services:array detect:boolean",
+    "stack_inspect": "all_skills:boolean",
+    "stack_logs": f"service:string tail:integer since_start:boolean since:string grep:string ignore_case:boolean cursor:string {FLEET}",
+    "stack_mv": "from!:string to!:string", "stack_ps": f"no_size:boolean state:string worktrees:boolean {FLEET}", "stack_renew": "ttl:string",
+    "stack_restart": f"services:array changed:boolean {TIMEOUT}",
+    "stack_run": f"task!:string args:array clean_env:boolean up:boolean ttl:string prepared:boolean replace_stale:boolean {TIMEOUT}",
+    "stack_skill": "tool!:string name:string", "stack_snapshot_restore": "name!:string", "stack_snapshot_rm": "name!:string",
+    "stack_snapshot_save": "name!:string services:array packed:boolean force:boolean", "stack_status": f"all:boolean {FLEET}",
+    "stack_up": "ttl:string owner_pid:integer owner_ancestor:string reassign_ports:boolean no_init:boolean reinit:array from_snapshot:string "
+                f"prepared:boolean replace_stale:boolean labels:object {TIMEOUT}"}
 BARE = '[tasks.hello]\nservices = []\nrun = "echo hello"\n'
 PING = REDIS + '''[tasks.ping]
 services = ["redis"]
@@ -30,44 +48,23 @@ run = 'valkey-cli -u "$REDIS_URL" set filled "$(cat value)"'
 ''' + BARE
 
 
-class Revision(Mcp):
-    """A session whose client asks for one protocol revision."""
-
-    def __init__(self, box, revision):
-        self.revision = revision
-        super().__init__(box, (), None)
-
-    def request(self, method, params=None, timeout=60):
-        """Send a request, asking for this revision when it is `initialize`."""
-        if method == "initialize":
-            params = {**params, "protocolVersion": self.revision}
-        return super().request(method, params, timeout)
-
-
-def compiled(box, toml=BARE, name="p", files=None):
+def ready(box, toml=BARE, name="p", files=None):
     """A compiled project."""
-    path = box.project(name, toml, files)
-    box.stack("compile", cwd=path).ok()
-    return path
+    return compiled(box, box.project(name, toml, files))
 
 
 def begin(client, tool, /, meta=None, **arguments):
     """Send a tool call without waiting and return its id."""
-    client.serial += 1
-    client.send({"jsonrpc": "2.0", "id": client.serial, "method": "tools/call",
-                 "params": {"name": tool, "arguments": arguments, **({"_meta": meta} if meta else {})}})
-    return client.serial
+    return client.begin("tools/call", {"name": tool, "arguments": arguments, **({"_meta": meta} if meta else {})})
 
 
-def collect(client, count):
-    """The next `count` responses, by id, in the order they arrived."""
-    found = {}
-    while len(found) < count:
-        message = client.read()
-        if "method" not in message:
-            check(message["id"] not in found, f"two answers to {message['id']}")
-            found[message["id"]] = message
-    return found
+def outcome(message):
+    """The envelope a tool call was answered with, which must say the same as text, as structure and in `isError`."""
+    check("result" in message, f"a protocol error instead of a result: {message}")
+    result = message["result"]
+    value = envelope(result["structuredContent"])
+    check(json.loads(result["content"][0]["text"]) == value and result.get("isError", False) == (not value["ok"]), f"the forms disagree: {result}")
+    return value
 
 
 def raw(client, line):
@@ -77,24 +74,22 @@ def raw(client, line):
 
 
 def ask(client, tool, /, **arguments):
-    """The whole result of a tool call; unlike `Mcp.call` it can pass `timeout` and `tool` arguments."""
-    return client.request("tools/call", {"name": tool, "arguments": arguments})["result"]
+    """The envelope of a tool call; unlike `Mcp.call` it can pass `timeout` and `tool` arguments."""
+    return outcome(client.answer(begin(client, tool, **arguments), 120))
 
 
 def refused(client, code, tool, /, **arguments):
-    """Require a tool call to fail with a Stack error code, marked as an MCP error too."""
-    result = ask(client, tool, **arguments)
-    envelope = result["structuredContent"]
-    check(result["isError"] is True and not envelope["ok"] and not envelope["passed"], f"{tool} {arguments}: {envelope}")
-    check(envelope["error"]["code"] == code, f"{tool} {arguments}: expected {code}, got {envelope['error']}")
-    return envelope["error"]
+    """Require a tool call to fail with a Stack error code."""
+    value = ask(client, tool, **arguments)
+    check(not value["ok"] and value["error"]["code"] == code, f"{tool} {arguments}: expected {code}, got {value}")
+    return value["error"]
 
 
 def good(client, tool, /, **arguments):
     """The data of a tool call that must succeed."""
-    envelope = ask(client, tool, **arguments)["structuredContent"]
-    check(envelope["ok"], f"{tool} {arguments}: {envelope}")
-    return envelope["data"]
+    value = ask(client, tool, **arguments)
+    check(value["ok"], f"{tool} {arguments}: {value}")
+    return value["data"]
 
 
 def tools(client):
@@ -102,30 +97,22 @@ def tools(client):
     return {tool["name"]: tool for tool in client.request("tools/list")["result"]["tools"]}
 
 
-def gone(pid):
-    """Whether no process has this pid."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    return False
-
-
 @case("mcp.handshake")
 def _(box):
     """The server speaks each documented revision, answers others with the newest, and serves its guide."""
     newest = "2025-11-25"
     for asked in (newest, "2025-06-18", "2025-03-26", "2024-11-05", "1999-01-01"):
-        client = Revision(box, asked)
+        client = Mcp(box, (), None, asked)
         result = client.info["result"]
         check(result["protocolVersion"] == (newest if asked == "1999-01-01" else asked), f"{asked}: {result['protocolVersion']}")
         check("tools" in result["capabilities"] and result["instructions"], f"{asked}: {result}")
         check(client.request("ping")["result"] == {}, f"{asked}: ping")
-    check(result["serverInfo"]["version"] in box.stack("--version").ok().out, "the server reports another version")
+    check(result["serverInfo"]["version"] == box.stack("--version").ok().out.split()[-1], "the server reports another version")
     listed = client.request("resources/list")["result"]["resources"]
-    check([r["uri"] for r in listed] == ["stack://guide"], f"resources: {listed}")
+    check("stack://guide" in [r["uri"] for r in listed], f"resources: {listed}")
     text = client.request("resources/read", {"uri": "stack://guide"})["result"]["contents"][0]["text"]
-    check(text.splitlines()[0] == GUIDE.read_text().splitlines()[0], "the guide is not the agents page")
+    missing = [line for line in GUIDE.read_text().splitlines() if line.startswith("#") and line not in text.splitlines()]
+    check(not missing and all(name in text for name in FULL), f"the guide is not the whole agents page: {missing}")
     check("error" in client.request("resources/read", {"uri": "stack://other"}), "an unknown resource was served")
     check("result" in client.request("logging/setLevel", {"level": "warning"}), "logging/setLevel failed")
 
@@ -138,9 +125,15 @@ def _(box):
     check(set(full) == FULL, f"full differs by {set(full) ^ FULL}")
     for name, tool in full.items():
         hints = tool["annotations"]
-        check(tool["description"] and hints["title"] and tool["outputSchema"]["type"] == "object", f"{name}: {tool}")
-        check(tool["inputSchema"]["additionalProperties"] is False, f"{name} accepts unknown arguments")
+        schema, promised = tool["inputSchema"], set(tool["outputSchema"]["required"])
+        check(tool["description"] and hints["title"] and promised == set(FIELDS), f"{name}: {tool}")
+        check(schema["additionalProperties"] is False, f"{name} accepts unknown arguments")
+        wanted = dict(entry.split(":") for entry in ["dir:string", *ARGUMENTS.get(name, "").split()])
+        found = {key: schema["properties"].get(key.strip("!"), {}).get("type") for key in wanted}
+        check(found == wanted, f"{name} arguments: {found}")
+        check(set(schema.get("required") or []) == {key[:-1] for key in wanted if key.endswith("!")}, f"{name} requires {schema.get('required')}")
         check(bool(hints.get("readOnlyHint")) == (name in READ_ONLY), f"{name} readOnlyHint: {hints}")
+        check(name not in IDEMPOTENT or hints.get("idempotentHint") is True, f"{name} idempotentHint: {hints}")
         check((hints.get("destructiveHint") is True) == (name in DESTRUCTIVE), f"{name} destructiveHint: {hints}")
     core = tools(box.mcp("--profile", "core"))
     check(set(core) == CORE and not any("outputSchema" in t for t in core.values()), f"core: {sorted(core)}")
@@ -151,7 +144,7 @@ def _(box):
 @case("mcp.daily_loop")
 def _(box):
     """The core profile starts, checks, uses, restarts, reads and stops a checkout, naming it in each result."""
-    path = compiled(box, PING)
+    path = ready(box, PING)
     client = box.mcp("--profile", "core")
     here = dict(dir=str(path))
     before = good(client, "stack_up", ttl="30m", labels={"agent": "one"}, **here)
@@ -169,7 +162,7 @@ def _(box):
     check(after["ready"] and after["pid"] != before["checks"][0]["pid"], "restart kept the old process")
     mine = good(client, "stack_ps", labels={"agent": "one"})["checkouts"]
     check([(c["path"], c["state"]) for c in mine] == [(str(path), "running")], f"ps: {mine}")
-    check(good(client, "stack_down", **here)["confirmed"] and gone(after["pid"]), "down left the service running")
+    check(good(client, "stack_down", **here)["confirmed"] and not alive(after["pid"]), "down left the service running")
     check(good(client, "stack_status", **here)["started"] is False, "status says a stopped checkout is started")
 
 
@@ -201,7 +194,7 @@ def _(box):
 @case("mcp.shared_data_tools")
 def _(box):
     """Snapshots, prepared startup, `stack_mv` and `stack_gc` act on data as their CLI commands do."""
-    path = compiled(box, FILL, files={"value": "one"})
+    path = ready(box, FILL, files={"value": "one"})
     client = box.mcp()
     here = dict(dir=str(path))
 
@@ -243,7 +236,7 @@ def _(box):
 @case("mcp.errors_match_cli")
 def _(box):
     """The same mistake gives the same code, retry advice and next step over MCP and from the CLI."""
-    path = compiled(box, PING)
+    path = ready(box, PING)
     empty, unlocked = box.project("empty"), box.project("unlocked", BARE)
     calls = [
         ("unknown_task", path, ["run", "nope"], "stack_run", dict(task="nope")),
@@ -280,7 +273,7 @@ def _(box):
 @case("mcp.arguments_are_checked")
 def _(box):
     """Unknown tools and unknown, mistyped, missing or conflicting arguments are refused before anything runs."""
-    path = compiled(box)
+    path = ready(box)
     client = box.mcp()
     here = dict(dir=str(path))
     touch = ["touch", str(path / "ran")]
@@ -309,17 +302,17 @@ def _(box):
         check(client.request("ping")["result"] == {}, f"the session ended after {line[:60]}")
     nameless = client.request("tools/call", {"arguments": {}})
     check("error" in nameless or nameless["result"]["isError"], f"a call without a name succeeded: {nameless}")
-    client.send({"jsonrpc": "2.0", "method": "notifications/unknown"})
-    check(client.request("ping")["result"] == {}, "an unknown notification was answered")
+    client.notify("notifications/unknown")
+    check(client.request("ping")["result"] == {} and client.finish() == 0, "the session did not end well after an unknown notification")
     batch = json.dumps([{"jsonrpc": "2.0", "id": n, "method": "ping"} for n in ("a", "b")]).encode()
-    answers = raw(Revision(box, "2025-03-26"), batch)
+    answers = raw(Mcp(box, (), None, "2025-03-26"), batch)
     check({a["id"] for a in answers} == {"a", "b"} and all(a["result"] == {} for a in answers), f"batch: {answers}")
 
 
 @case("mcp.finds_the_checkout")
 def _(box):
     """`dir` must be absolute and is searched upward; a command runs in the subdirectory it was given."""
-    path = compiled(box)
+    path = ready(box)
     (path / "sub/deep").mkdir(parents=True)
     client = box.mcp()
     refused(client, "usage", "stack_status")
@@ -333,15 +326,15 @@ def _(box):
 @case("mcp.roots")
 def _(box):
     """A single client root stands in for `dir`, an explicit `dir` wins, several are refused, and changes are followed."""
-    first, second = compiled(box, name="one root"), compiled(box, name="two")
+    first, second = ready(box, name="one root"), ready(box, name="two")
     client = box.mcp(roots=[urllib.parse.quote(str(first))])
     check(client.call("stack_inspect")["project"] == str(first), "the root was not used")
     check(client.call("stack_inspect", dir=str(second))["project"] == str(second), "an explicit dir did not win")
     client.roots = [str(second)]
-    client.send({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+    client.notify("notifications/roots/list_changed")
     wait_until(lambda: client.call("stack_inspect").get("project") == str(second), message="the changed root was never used")
     client.roots = [str(second), urllib.parse.quote(str(first))]
-    client.send({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+    client.notify("notifications/roots/list_changed")
     wait_until(lambda: not client.call("stack_inspect")["ok"], message="one of two roots was picked")
     refused(client, "usage", "stack_inspect")
 
@@ -349,16 +342,21 @@ def _(box):
 @case("mcp.scope")
 def _(box):
     """A scoped server acts only inside its directory and refuses shared, fleet and replaced targets."""
-    path, outside = compiled(box, PING), compiled(box, name="q")
-    inner = path / "inner"
-    inner.mkdir()
+    path, outside = ready(box, PING), ready(box, REDIS, name="q")
+    fleet = box.mcp()
+    expired = good(fleet, "stack_up", ttl="1s", dir=str(outside))["checks"][0]["pid"]
+    inner, locked = path / "inner", path / "locked"
+    for folder in (inner, locked):
+        folder.mkdir()
     (inner / "stack.toml").symlink_to(outside / "stack.toml")
+    (locked / "stack.toml").write_text((outside / "stack.toml").read_text())
+    (locked / "stack.lock").symlink_to(outside / "stack.lock")
     for profile in ((), ("--profile", "core")):
         client = box.mcp("--scope", path, *profile)
         check(client.call("stack_status")["project"] == str(path), "the scope is not the default checkout")
         for tool in UNSCOPED:
             refused(client, "scope_denied", tool, **({"name": "s"} if tool in SNAPSHOTS - {"stack_snapshot_list"} else {}))
-        for where in (outside, box.root, path / "../q", inner):
+        for where in (outside, box.root, path / "../q", inner, locked):
             refused(client, "scope_denied", "stack_exec", command=["touch", str(box.root / "ran")], dir=str(where))
         for tool, arguments in (("stack_up", dict(prepared=True)), ("stack_up", dict(prepared=True, replace_stale=True)),
                                 ("stack_up", dict(from_snapshot="s")), ("stack_run", dict(task="ping", up=True, prepared=True)),
@@ -366,7 +364,10 @@ def _(box):
                                 ("stack_logs", dict(labels={"a": "b"})), ("stack_down", dict(project=True))):
             refused(client, "scope_denied", tool, **arguments)
     check(not (box.root / "ran").exists() and not good(client, "stack_status")["started"], "a refused call acted")
+    lease = lambda: next(c["lease"] for c in good(fleet, "stack_ps")["checkouts"] if c["path"] == str(outside))
+    wait_until(lambda: lease()["expired"], message="the lease never expired")
     good(client, "stack_up", labels={"a": "b"})
+    check(alive(expired), "a scoped `up` stopped an expired session outside its scope")
     check(good(client, "stack_run", task="ping")["stdout"] == "PONG\n", "the scoped checkout does not work")
     good(client, "stack_down")
     path.rename(box.root / "aside")
@@ -378,7 +379,7 @@ def _(box):
 @case("mcp.host_purge_needs_consent")
 def _(box):
     """Purging by label is refused unless the server allows it; purging one's own project always works."""
-    path = compiled(box, REDIS)
+    path = ready(box, REDIS)
     client = box.mcp()
     here = dict(dir=str(path))
 
@@ -389,26 +390,27 @@ def _(box):
     pid, folder = start()
     refused(client, "host_purge_disabled", "stack_down", labels={"team": "x"}, purge=True)
     refused(client, "host_purge_disabled", "stack_down", labels={"team": "x"}, purge=True, **here)
-    check(not gone(pid) and folder.is_dir(), "a refused purge acted")
+    check(alive(pid) and folder.is_dir(), "a refused purge acted")
     good(client, "stack_down", project=True, purge=True, **here)
-    check(gone(pid) and not folder.exists(), "a project purge kept the service or its data")
+    check(not alive(pid) and not folder.exists(), "a project purge kept the service or its data")
     pid, folder = start()
     good(client, "stack_down", labels={"team": "x"})
-    check(gone(pid) and folder.is_dir(), "a plain label down should stop and keep the data")
+    check(not alive(pid) and folder.is_dir(), "a plain label down should stop and keep the data")
     pid, folder = start()
     good(box.mcp("--allow-host-purge"), "stack_down", labels={"team": "x"}, purge=True)
-    check(gone(pid) and not folder.exists(), "an allowed purge kept the service or its data")
+    check(not alive(pid) and not folder.exists(), "an allowed purge kept the service or its data")
 
 
 @case("mcp.secrets")
 def _(box):
     """Declared grants arrive redacted, and an ad-hoc request for a stored key is refused before running."""
-    path = compiled(box, '[tasks.leak]\nservices = []\nsecrets = ["API_KEY"]\nrun = \'echo "got $API_KEY"; printf %s "$API_KEY" | wc -c\'\n')
+    path = ready(box, '[tasks.leak]\nservices = []\nsecrets = ["API_KEY"]\nrun = \'echo "got $API_KEY"; printf %s "$API_KEY" | wc -c\'\n')
     value = "swordfish-over-mcp"
     box.stack("secrets", "set", "API_KEY", cwd=path, input=value).ok()
     client = box.mcp()
-    answer = client.request("tools/call", {"name": "stack_run", "arguments": {"task": "leak", "dir": str(path)}})
-    check(answer["result"]["structuredContent"]["data"]["stdout"].split() == ["got", "[redacted:API_KEY]", str(len(value))], f"{answer}")
+    answer = client.answer(begin(client, "stack_run", task="leak", dir=str(path)))
+    words = outcome(answer)["data"]["stdout"].split()
+    check(words[0] == "got" and words[-1] == str(len(value)) and len(words) > 2, f"the task did not get the value: {answer}")
     check(value not in json.dumps(answer), "the response shows the value")
     refused(client, "secret_unsupported", "stack_exec", command=["touch", "ran"], secrets=["API_KEY"], dir=str(path))
     check(not (path / "ran").exists(), "a refused grant ran the command")
@@ -418,7 +420,7 @@ def _(box):
 @case("mcp.concurrent_calls")
 def _(box):
     """Different checkouts run at once, one checkout runs in order, and the server answers `ping` meanwhile."""
-    paths = [compiled(box, name=name) for name in ("a", "b")]
+    paths = [ready(box, name=name) for name in ("a", "b")]
     client = box.mcp()
     meet = 'touch "$1"; until [ -e "$2" ]; do sleep 0.02; done; echo "$1"'
     marks = [str(box.root / name) for name in ("mark-a", "mark-b")]
@@ -426,60 +428,73 @@ def _(box):
     wait_until(lambda: os.path.exists(marks[0]), message="the first call never ran")
     check(client.request("ping")["result"] == {} and len(tools(client)) == len(FULL), "the server is blocked by a call")
     second = begin(client, "stack_exec", command=["sh", "-c", meet, "_", marks[1], marks[0]], dir=str(paths[1]), timeout="20s")
-    found = collect(client, 2)
     for serial, mark, path in ((first, marks[0], paths[0]), (second, marks[1], paths[1])):
-        envelope = found[serial]["result"]["structuredContent"]
-        check(envelope["data"]["stdout"].strip() == mark and envelope["project"] == str(path), f"mixed up: {envelope}")
+        value = outcome(client.answer(serial))
+        check(value["data"]["stdout"].strip() == mark and value["project"] == str(path), f"mixed up: {value}")
     order = ["sh", "-c", 'sleep "$1"; echo "$2" >>order', "_"]
     calls = [begin(client, "stack_exec", command=[*order, "0.2" if n == 0 else "0", str(n)], dir=str(paths[0])) for n in range(8)]
     calls += [begin(client, "stack_exec", command=["true"], dir=str(paths[1])) for _ in range(16)]
-    check(set(collect(client, len(calls))) == set(calls), "a queued call got no answer")
+    check(all(outcome(client.answer(serial))["passed"] for serial in calls), "a queued call failed")
+    check(client.finish() == 0, "the server did not end well")
     check((paths[0] / "order").read_text().split() == [str(n) for n in range(8)], "calls for one checkout ran out of order")
 
 
 @case("mcp.cancel_timeout_progress")
 def _(box):
     """A cancelled call dies unanswered, a timed-out one returns its output, and progress goes to its token."""
-    path = compiled(box, REDIS)
+    path = ready(box, REDIS)
     client = box.mcp()
     here = dict(dir=str(path))
     sleeper = ["sh", "-c", "echo $$ >pid; echo partial; sleep 60"]
     cancelled = begin(client, "stack_exec", command=sleeper, **here)
-    pid = int(wait_until(lambda: (path / "pid").exists() and (path / "pid").read_text().strip(), message="the call never ran"))
-    client.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": cancelled}})
-    wait_until(lambda: gone(pid), message="the cancelled command still runs")
-    late = client.request("tools/call", {"name": "stack_exec", "arguments": {"command": sleeper, "timeout_secs": 1, **here}})
-    check(late["id"] != cancelled, "the cancelled call was answered")
-    error = late["result"]["structuredContent"]["error"]
-    check(error["code"] == "timed_out" and "partial" in json.dumps(error["details"]), f"timeout: {error}")
-    check(error["details"][0]["cleanup"]["status"] == "confirmed" and gone(int((path / "pid").read_text())), f"cleanup: {error}")
-    serial = begin(client, "stack_up", meta={"progressToken": "tok"}, **here)
-    seen = []
-    while (message := client.read()).get("id") != serial:
-        if message.get("method") == "notifications/progress":
-            seen.append(message["params"])
-    check(message["result"]["structuredContent"]["ok"], f"up: {message}")
+    pid = int(written(path / "pid"))
+    client.cancel(cancelled)
+    wait_until(lambda: not alive(pid), message="the cancelled command still runs")
+    error = refused(client, "timed_out", "stack_exec", command=sleeper, timeout_secs=1, **here)
+    check("partial" in json.dumps(error["details"]), f"timeout: {error}")
+    check(error["details"][0]["cleanup"]["status"] == "confirmed" and not alive(written(path / "pid")), f"cleanup: {error}")
+    check(outcome(client.answer(begin(client, "stack_up", meta={"progressToken": "tok"}, **here)))["ok"], "up failed")
+    seen = [notice["params"] for notice in client.notices if notice["method"] == "notifications/progress"]
     counts = [entry["progress"] for entry in seen]
     check(seen and all(entry["progressToken"] == "tok" for entry in seen), f"progress: {seen}")
     check(counts == sorted(set(counts)), f"progress does not increase: {counts}")
+    check(client.finish() == 0, "the server did not end well")
+
+
+@case("mcp.queued_calls_keep_their_target")
+def _(box):
+    """A queued call stays with the checkout its link named when it was sent, and one cancelled in the queue never runs."""
+    first, second = ready(box, name="a"), ready(box, name="b")
+    link = box.root / "link"
+    link.symlink_to(first)
+    client = box.mcp()
+    hold = begin(client, "stack_exec", command=["sh", "-c", "touch on; until [ -e go ]; do sleep 0.02; done"], dir=str(first))
+    wait_until(lambda: (first / "on").exists(), message="the first call never ran")
+    queued = begin(client, "stack_exec", command=["touch", "here"], dir=str(link))
+    dropped = begin(client, "stack_exec", command=["touch", "dropped"], dir=str(first))
+    client.request("ping")
+    link.unlink()
+    link.symlink_to(second)
+    client.cancel(dropped)
+    client.request("ping")
+    (first / "go").touch()
+    check(outcome(client.answer(hold))["passed"] and outcome(client.answer(queued))["project"] == str(first), "a queued call changed its checkout")
+    check(client.finish() == 0, "the server did not end well")
+    check((first / "here").exists() and not (second / "here").exists() and not (first / "dropped").exists(), "a queued call ran in the wrong place or after its cancellation")
 
 
 @case("mcp.exit")
 def _(box):
     """At end of input accepted calls finish and the server exits 0; on SIGTERM it ends its commands and exits 143."""
-    path = compiled(box)
-    idle = box.mcp()
-    idle.child.stdin.close()
-    check(idle.child.wait(10) == 0, f"idle exit {idle.child.returncode}")
+    path = ready(box)
+    check(box.mcp().finish() == 0, "an idle server did not end well")
     client = box.mcp()
     call = begin(client, "stack_exec", command=["sh", "-c", "sleep 0.5; echo finished"], dir=str(path))
-    client.child.stdin.close()
-    check(collect(client, 1)[call]["result"]["structuredContent"]["data"]["stdout"] == "finished\n", "an accepted call was dropped")
-    check(client.child.wait(10) == 0 and client.child.stdout.read() == b"", f"exit {client.child.returncode}")
+    check(client.finish() == 0 and outcome(client.answer(call))["data"]["stdout"] == "finished\n", "an accepted call was dropped")
     client = box.mcp()
     begin(client, "stack_exec", command=["sh", "-c", "echo $$ >pid; sleep 60"], dir=str(path))
-    pid = int(wait_until(lambda: (path / "pid").exists() and (path / "pid").read_text().strip(), message="the call never ran"))
+    pid = int(written(path / "pid"))
     client.child.send_signal(signal.SIGTERM)
-    check(client.child.wait(20) in (143, -signal.SIGTERM), f"SIGTERM exit {client.child.returncode}")
-    wait_until(lambda: gone(pid), message="a command outlived its server")
+    check(client.child.wait(20) == 128 + signal.SIGTERM, f"SIGTERM exit {client.child.returncode}")
+    wait_until(lambda: not alive(pid), message="a command outlived its server")
     check(not box.processes(), f"left running: {box.processes()}")

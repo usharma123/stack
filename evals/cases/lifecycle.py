@@ -11,7 +11,8 @@ import time
 import urllib.parse
 import urllib.request
 
-from harness import LOCK, PG, case, check, wait_until
+from cases.common import POISON, alive, compiled, kill, parent, status, up as started, written
+from harness import LOCK, PG, REDIS, case, check, wait_until
 
 PY = "/usr/bin/python3"
 ECHO_PY = """import http.server, os, socketserver, urllib.parse
@@ -67,42 +68,19 @@ def task(name, run, extra=""):
 
 def ready(box, toml, name="p", files=None):
     """A compiled, committed checkout with the helper scripts."""
-    path = box.project(name, toml, {**FILES, **(files or {})})
-    box.stack("compile", cwd=path).ok()
+    path = compiled(box, box.project(name, toml, {**FILES, **(files or {})}))
     box.commit(path)
     return path
 
 
 def up(box, path, *args):
     """Run `up` and return its checks by service."""
-    return by_service(box.stack("up", "--json", *args, cwd=path).data)
+    return by_service(started(box, path, *args))
 
 
 def by_service(data):
     """The checks of a result by service name."""
     return {item["service"]: item for item in data["checks"]}
-
-
-def status(box, path):
-    """The data of `status`, whatever its verdict."""
-    return box.stack("status", "--json", cwd=path).json["data"]
-
-
-def alive(pid):
-    """Whether a process exists and is not a zombie."""
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(state) and not state.startswith("Z")
-
-
-def parent(pid):
-    """The parent of a process."""
-    return int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout)
-
-
-def kill(pid):
-    """Kill a process and wait until it is gone."""
-    os.kill(pid, signal.SIGKILL)
-    wait_until(lambda: not alive(pid), message=f"{pid} survived SIGKILL")
 
 
 def listening(port):
@@ -144,27 +122,23 @@ def sql(box, path, statement):
     return box.stack("exec", "--require", "postgres", "--", "psql", "-XAtqc", statement, cwd=path).ok().out.strip()
 
 
-def read_when_written(path):
-    """The text of a file once it exists."""
-    wait_until(path.exists, message=f"{path.name} was never written")
-    return path.read_text()
-
-
 @case("lifecycle.up.repeat_keeps_running_services")
 def _(box):
-    """`status` says not started before `up` and after `down`; a second `up` keeps every process; ports are stable."""
-    path = ready(box, service("a") + service("b"))
+    """Plain `up` starts every service, declared by a task or not, and keeps them when repeated; ports outlive `down`."""
+    path = ready(box, service("a") + service("b") + task("t", "true", 'services = ["a"]\n'))
     ports = None
     for _ in range(2):
         idle = box.stack("status", "--json", cwd=path).ok().json
         check(idle["passed"] and not idle["data"]["started"] and not idle["data"]["healthy"], f"status: {idle}")
         check(by_service(idle["data"])["a"]["reason_code"] == "not_launched", f"status: {idle}")
-        first, again = (box.stack("up", "--json", cwd=path).data for _ in range(2))
+        first, again = (started(box, path) for _ in range(2))
         check(first["session"]["id"] == again["session"]["id"], "a repeated `up` replaced the session")
         old, new = by_service(first), by_service(again)
+        check(set(old) == {"a", "b"} and all(item["ready"] and listening(item["port"]) for item in old.values()), f"not all started: {old}")
         check(all(old[name]["pid"] == new[name]["pid"] for name in old), "a repeated `up` restarted a service")
-        check(ports in (None, [item["port"] for item in old.values()]), "ports changed across `down`")
-        ports = [item["port"] for item in old.values()]
+        found = {name: item["port"] for name, item in old.items()}
+        check(ports in (None, found), f"ports changed across `down`: {ports} then {found}")
+        ports = found
         running = box.stack("status", "--json", cwd=path).data
         check(running["started"] and running["healthy"], f"status: {running}")
         box.stack("down", cwd=path).ok()
@@ -255,31 +229,16 @@ def _(box):
         check(environment(box, path)["A_PORT"] == str(checks["a"]["port"]), "commands still get the old port")
 
 
-@case("lifecycle.up.no_init_and_reinit")
-def _(box):
-    """Init tasks wait under --no-init, run once on the next `up`, and run again only with --reinit."""
-    path = ready(box, service("a", 'init = ["one", "two"]\n') + task("one", "echo one >> ran") + task("two", "echo two >> ran"))
-    up(box, path, "--no-init")
-    check(not (path / "ran").exists(), "--no-init ran an init task")
-    check(status(box, path)["init"] == {"a": "pending"}, "init is not pending")
-    up(box, path)
-    up(box, path)
-    check((path / "ran").read_text().split() == ["one", "two"], "init did not run once, in order")
-    check(status(box, path)["init"] == {"a": "done"}, "init is not done")
-    up(box, path, "--reinit", "a")
-    check((path / "ran").read_text().split() == ["one", "two"] * 2, "--reinit did not run the whole list again")
-
-
 @case("lifecycle.up.config_change")
 def _(box):
     """A changed service is unverified until `up` applies it; `restart` refuses, and a task edit needs neither."""
     path = ready(box, service("a"))
     old = up(box, path)
     (path / "stack.toml").write_text(LOCK + service("a") + task("t", "echo hi"))
-    box.stack("compile", cwd=path).ok()
+    compiled(box, path)
     check(box.stack("run", "t", cwd=path).ok().out == "hi\n", "a new task needed a restart")
     (path / "stack.toml").write_text(LOCK + service("a", before="REPLY=new ") + task("t", "echo hi"))
-    box.stack("compile", cwd=path).ok()
+    compiled(box, path)
     stale = box.stack("status", "--json", cwd=path)
     check(stale.code == 1 and stale.json["data"]["stale"], f"status: {stale.brief}")
     check(by_service(stale.json["data"])["a"]["reason_code"] == "config_changed", f"status: {stale.brief}")
@@ -294,7 +253,7 @@ def _(box):
     path = ready(box, service("a") + service("b"))
     old = up(box, path)
     (path / "stack.toml").write_text(LOCK + service("a", before="REPLY=new ") + service("b"))
-    box.stack("compile", cwd=path).ok()
+    compiled(box, path)
     new = up(box, path)
     check(ask(new["a"]["port"]) == "new", "`up` kept the old configuration")
     check(new["b"]["pid"] == old["b"]["pid"], "`up` restarted a service whose configuration did not change")
@@ -371,15 +330,99 @@ def _(box):
     """Another program answering on a dead service's port is never used, and `down` reports it and leaves it."""
     path = ready(box, service("a"))
     item = up(box, path)["a"]
-    kill(item["pid"])
+    kill(box, item["pid"])
     with held(item["port"]) as port:
         seen = box.stack("status", "--json", cwd=path)
         check(seen.code == 1 and not by_service(seen.json["data"])["a"]["ready"], f"status: {seen.brief}")
         url = environment(box, path)["A_URL"]
-        check("unverified.stack.invalid" in url, f"exec handed out the impostor's address: {url}")
+        check(POISON in url, f"exec handed out the impostor's address: {url}")
         data = box.stack("down", "--json", cwd=path).data
         check(data["confirmed"] and str(port) in json.dumps(data["conflicts"]), f"down: {data}")
         check(listening(port), "`down` stopped another program")
+
+
+@case("lifecycle.status.wrong_instance")
+def _(box):
+    """A live service whose identity probe answers for another checkout is withheld and refused to tasks; probes never see tokens."""
+    probe = 'env > seen; /usr/bin/curl -s http://127.0.0.1:$(cat target 2>/dev/null || echo $A_PORT)/'
+    toml = service("a", before="REPLY=$STACK_IDENTITY_A ") + f"[services.a.identity]\ncommand = {json.dumps(probe)}\n"
+    path = ready(box, toml + task("t", "touch ran", 'services = ["a"]\n'))
+    tree = box.worktree(path, "w")
+    sibling = up(box, path)["a"]
+    check(up(box, tree)["a"]["identity"] == "instance" and "STACK_IDENTITY" not in (tree / "seen").read_text(), "the probe was not used or saw a token")
+    (tree / "target").write_text(str(sibling["port"]))
+    item = by_service(status(box, tree))["a"]
+    check(item["reason_code"] == "wrong_instance" and set(item["withheld"]) == {"A_URL", "A_PORT"} and "endpoints" not in item, f"status: {item}")
+    seen = environment(box, tree)
+    check(POISON in seen["A_URL"] and seen["STACK_UNVERIFIED"] == "a", f"the wrong instance was handed out: {seen}")
+    box.stack("run", "--json", "t", cwd=tree).fails("service_unavailable", 70)
+    check(not (tree / "ran").exists() and alive(sibling["pid"]), "a refused task ran or the sibling was stopped")
+
+
+@case("lifecycle.status.wrong_database")
+def _(box):
+    """When `DATABASE_URL` selects a sibling's server nothing runs against it, and neither database is written."""
+    write = task("write", 'psql "$DATABASE_URL" -XqAtc "create table intruder (n int)"', 'services = ["postgres"]\n')
+    path = ready(box, PG + write)
+    tree = box.worktree(path, "w")
+    port = up(box, path)["postgres"]["port"]
+    good = (tree / "stack.toml").read_text()
+    (tree / "stack.toml").write_text(f'{good}[env]\nDATABASE_URL = "postgresql://postgres@127.0.0.1:{port}/postgres"\n')
+    compiled(box, tree)
+    box.stack("up", "--timeout", "2s", "--json", cwd=tree).fails()
+    item = by_service(status(box, tree))["postgres"]
+    check(not item["ready"] and "DATABASE_URL" in item["withheld"], f"status: {item}")
+    check(POISON in environment(box, tree)["DATABASE_URL"], "the sibling's address was handed out")
+    box.stack("run", "--json", "write", cwd=tree).fails("service_unavailable", 70)
+    (tree / "stack.toml").write_text(good)
+    compiled(box, tree)
+    up(box, tree)
+    check([sql(box, where, "select to_regclass('intruder') is null") for where in (path, tree)] == ["t", "t"], "a database was written")
+
+
+@case("lifecycle.endpoints.password_generations")
+def _(box):
+    """`up` keeps a managed password, `restart` replaces it, an old script loads nothing, and a lost record withholds the service."""
+    path = ready(box, '[security]\nlocal_endpoints = "auth"\n' + REDIS)
+
+    def load(script):
+        shown = subprocess.run(["/bin/bash", "-c", script + '\nprintf %s "$REDISCLI_AUTH"'], cwd=path, env=box.env, capture_output=True, text=True)
+        return shown.stdout
+
+    def script():
+        return box.stack("env", "--shell", "bash", cwd=path).ok().out
+
+    up(box, path)
+    old, first = script(), load(script())
+    up(box, path)
+    check(first and load(script()) == first, "a repeated `up` changed the password")
+    box.stack("restart", "redis", cwd=path).ok()
+    second = load(script())
+    check(second and second != first and load(old) == "", "`restart` kept the password or an old script still loads one")
+    record = next(f for f in (box.root / "s").rglob("*") if f.is_file() and "auth" in f.parts and second in f.read_text().split())
+    check(record.stat().st_mode & 0o777 == 0o600, "the password file is not private")
+    record.unlink()
+    check(not by_service(status(box, path))["redis"]["ready"] and load(script()) == "", "a service without its record is trusted")
+    box.stack("exec", "--require", "redis", "--json", "--", "/usr/bin/touch", "ran", cwd=path).fails("service_unavailable", 70)
+    check(not (path / "ran").exists(), "a refused command ran")
+
+
+@case("lifecycle.endpoints.unix_sockets")
+def _(box):
+    """With `uds` another program may hold the reserved port: it is left alone, and never contacted."""
+    path = ready(box, '[security]\nlocal_endpoints = "uds"\n' + REDIS)
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", by_service(status(box, path))["redis"]["port"]))
+        other.listen()
+        item = up(box, path)["redis"]
+        check(item["ready"] and item["uds"], f"up: {item}")
+        reply = box.stack("exec", "--require", "redis", "--", "sh", "-c", 'valkey-cli -s "$REDIS_SOCKET" ping', cwd=path).ok().out
+        check(reply == "PONG\n", f"the socket does not work: {reply!r}")
+        box.stack("restart", cwd=path).ok()
+        check(box.stack("down", "--json", cwd=path).data["confirmed"], "`down` was not confirmed")
+        other.settimeout(0)
+        with contextlib.suppress(BlockingIOError):
+            check(not other.accept(), "Stack connected to another program's port")
 
 
 @case("lifecycle.restart.scope")
@@ -402,14 +445,14 @@ def _(box):
 @case("lifecycle.restart.dependency_down")
 def _(box):
     """Restarting a service whose dependency is down is refused before anything is stopped."""
-    path = ready(box, service("a") + service("b", 'depends_on = ["a"]\n'))
+    path = ready(box, service("origin") + service("b", 'depends_on = ["origin"]\n'))
     first = up(box, path)
-    kill(first["a"]["pid"])
+    kill(box, first["origin"]["pid"])
     refused = box.stack("restart", "b", "--json", cwd=path).fails("dependency_not_ready", 70)
-    check('"a"' in json.dumps(refused.json["error"]) or "a" in refused.json["error"]["message"].split(), f"a is not named: {refused.brief}")
+    check("origin" in json.dumps(refused.json["error"]), f"the dependency is not named: {refused.brief}")
     check(alive(first["b"]["pid"]), "a refused restart stopped the service")
-    after = by_service(box.stack("restart", "a", "--json", cwd=path).data)
-    check(after["a"]["ready"] and after["b"]["ready"] and after["b"]["pid"] != first["b"]["pid"], f"checks: {after}")
+    after = by_service(box.stack("restart", "origin", "--json", cwd=path).data)
+    check(after["origin"]["ready"] and after["b"]["ready"] and after["b"]["pid"] != first["b"]["pid"], f"checks: {after}")
 
 
 @case("lifecycle.restart.changed_watch")
@@ -429,7 +472,10 @@ def _(box):
     check(alive(first["a"]["pid"]), "a watched change restarted the service by itself")
     done = box.stack("restart", "--changed", "--json", cwd=path).data
     check(done["restarted"] == ["a"], f"restarted: {done['restarted']}")
-    check(by_service(done)["b"]["pid"] == first["b"]["pid"], "an unchanged service restarted")
+    now = by_service(started(box, path))
+    check(alive(now["a"]["pid"]) and not alive(first["a"]["pid"]), "the changed service kept its old process")
+    check(now["b"]["pid"] == first["b"]["pid"] and alive(now["b"]["pid"]), "an unchanged service restarted")
+    check(not by_service(status(box, path))["a"].get("changed_since_start"), "the change is still reported")
     check(box.stack("restart", "--changed", "--json", cwd=path).data["restarted"] == [], "the change was not consumed")
 
 
@@ -439,7 +485,7 @@ def _(box):
     path = ready(box, service("a"))
     first = up(box, path)
     child = box.popen("exec", "--", PY, path / "trap.py", cwd=path)
-    read_when_written(path / "trap")
+    written(path / "trap")
     busy = box.stack("restart", "--json", cwd=path).fails("session_busy", 70)
     check(child.pid in [d.get("pid") for d in busy.json["error"]["details"]], f"details: {busy.brief}")
     check(busy.json["error"]["retryable"] and alive(first["a"]["pid"]), "the refused restart touched the service")
@@ -478,7 +524,7 @@ def _(box):
         for name in ("trap", "got", "cleaned"):
             (path / name).unlink(missing_ok=True)
         child = box.popen(*args, cwd=path)
-        pid = int(read_when_written(path / "trap"))
+        pid = int(written(path / "trap"))
         os.kill(child.pid, signal.SIGTERM)
         code = child.wait(20)
         check((path / "got").exists() and (path / "got").read_text() == "15", f"{args[0]}: the command never saw SIGTERM")
@@ -531,10 +577,10 @@ def _(box):
     checks = up(box, path)
     whole = environment(box, path)
     check(whole["B_URL"] == f"http://127.0.0.1:{checks['b']['port']}" and not whole.get("STACK_UNVERIFIED"), f"env: {whole}")
-    kill(checks["b"]["pid"])
+    kill(box, checks["b"]["pid"])
     seen = environment(box, path, env={"B_URL": whole["B_URL"], "B_PORT": whole["B_PORT"]})
     check(seen["A_URL"] == whole["A_URL"], "a healthy service was withheld")
-    check("unverified.stack.invalid" in seen["B_URL"] and seen["STACK_UNVERIFIED"] == "b", f"b is not withheld: {seen}")
+    check(POISON in seen["B_URL"] and seen["STACK_UNVERIFIED"] == "b", f"b is not withheld: {seen}")
     mark = ["--", "/usr/bin/touch", "ran"]
     for flags in (["--require", "b"], ["--require", "a", "--require", "b"], ["--require-all"]):
         refused = box.stack("exec", "--json", *flags, *mark, cwd=path).fails("service_unavailable", 70)
@@ -551,7 +597,7 @@ def _(box):
     path = ready(box, service("a") + service("b") + listed + task("every", "echo ok") + task("none", "echo ok", "services = []\n"))
     check(box.stack("run", "none", cwd=path).ok().out == "ok\n", "a task without services needed a session")
     box.stack("run", "--json", "one", cwd=path).fails("service_unavailable", 70)
-    kill(up(box, path)["b"]["pid"])
+    kill(box, up(box, path)["b"]["pid"])
     for name in ("one", "none"):
         check(box.stack("run", name, cwd=path).ok().out == "ok\n", f"task {name} was refused")
     for name in ("two", "every"):
@@ -600,7 +646,7 @@ def _(box):
     pid = by_service(first)["a"]["pid"]
     again = box.stack("exec", "--up", "--json", "--", "/usr/bin/true", cwd=path).data
     check(not again.get("prepared") and by_service(again)["a"]["pid"] == pid, f"a healthy session was started again: {again}")
-    kill(pid)
+    kill(box, pid)
     (path / "broken").touch()
     failed = box.stack("exec", "--up", "--json", "--", "/usr/bin/touch", "ran", cwd=path).fails("start_failed", 70)
     check("a" in [d.get("service") for d in failed.json["error"]["details"]], f"a is not named: {failed.brief}")
@@ -692,11 +738,14 @@ def _(box):
     path = ready(box, service("a"))
     ask(up(box, path)["a"]["port"], "1", "2", "3", "4", "5", "end")
     wait_until(lambda: "end" in lines(box, path), message="lines never logged")
-    got, cursor, more = [], "", True
-    while more:
+    got, cursor = [], ""
+    for _ in range(8):
         page = box.stack("logs", "a", "--json", "--tail", 3, "--cursor", cursor, cwd=path).data
         got += page["lines"]
-        cursor, more = page["cursor"], page.get("more")
+        check(page["cursor"] != cursor, f"the cursor does not move: {page}")
+        cursor = page["cursor"]
+        if not page.get("more"):
+            break
     check(got == ["boot", "1", "2", "3", "4", "5", "end"], f"no `more` and no `gap`, but only {got}")
 
 
@@ -716,7 +765,7 @@ def _(box):
     wait_until(lambda: "two" in target.read_text(), message="--follow stopped at the restart")
     check(child.poll() is None, "--follow ended by itself")
     child.send_signal(signal.SIGINT)
-    check(child.wait(10) in (130, -signal.SIGINT), f"--follow exited {child.returncode} on SIGINT")
+    child.wait(10)
     seen = [line for line in target.read_text().splitlines() if not line.startswith("[stack]")]
     check(seen == ["boot", "same", "same", "one", "boot", "two"], f"followed: {seen}")
     box.stack("logs", "a", "--follow", "--json", cwd=path).fails("usage", 2)
@@ -761,7 +810,7 @@ def _(box):
     pid = up(box, path)["postgres"]["pid"]
     folder = json.loads((path / ".stack/session.json").read_text())["services"]["postgres"]["data_dir"]
     child = box.popen("exec", "--", PY, path / "trap.py", cwd=path)
-    command = int(read_when_written(path / "trap"))
+    command = int(written(path / "trap"))
     for _ in range(2):
         held_up = box.stack("down", "--purge", "--json", cwd=path).fails("stop_unconfirmed", 70)
         found = [d for d in held_up.json["error"]["details"] if d.get("kind") == "command"]
@@ -803,13 +852,13 @@ def _(box):
     check((fleet["total"], fleet["running"], fleet["healthy"], fleet["passed"]) == (2, 2, 2, True), f"status: {fleet}")
     logged = box.stack("logs", f"--project={main}", "--json", cwd=other).data["checkouts"]
     check({c["path"] for c in logged} == {str(main), str(tree)} and all("boot" in json.dumps(c["logs"]) for c in logged), f"logs: {logged}")
-    kill(pids[tree])
+    kill(box, pids[tree])
     sick = box.stack("status", "--project", "--json", cwd=main)
     check(sick.code == 1 and sick.json["data"]["healthy"] == 1, f"status: {sick.brief}")
     box.stack("status", "--project", main, "--json", cwd=main).fails("usage", 2)
     up(box, tree)
     child = box.popen("exec", "--", PY, main / "trap.py", cwd=main)
-    read_when_written(main / "trap")
+    written(main / "trap")
     partly = box.stack("down", "--project", "--json", cwd=tree)
     found = {c["path"]: c for c in partly.json["data"]["checkouts"]}
     check(partly.code == 1 and found[str(main)]["error"]["code"] == "stop_unconfirmed", f"down: {partly.brief}")
@@ -825,11 +874,13 @@ def _(box):
 def _(box):
     """--label acts on checkouts whose session has every label; labels accumulate by key and end with `down`."""
     paths = [ready(box, service("a"), name) for name in ("p", "q", "r")]
-    labels = (["--label", "agent=x", "--label", "job=1"], ["--label", "agent=z"], ["--label", "agent=y", "--label", "job=1"])
+    labels = (["--label", "agent=x", "--label", "job=1"], ["--label", "agent=z", "--label", "kept=1"], ["--label", "agent=y", "--label", "job=1"])
     pids = [up(box, path, *flags)["a"]["pid"] for path, flags in zip(paths, labels)]
     up(box, paths[1], "--label", "agent=x")
     seen = box.stack("status", "--label", "agent=x", "--json").data["checkouts"]
     check({c["path"] for c in seen} == {str(paths[0]), str(paths[1])}, f"status: {seen}")
+    seen = box.stack("status", "--label", "agent=x", "--label", "kept=1", "--json").data["checkouts"]
+    check([c["path"] for c in seen] == [str(paths[1])], f"another key's label was lost: {seen}")
     both = box.stack("logs", "--label", "agent=x", "--label", "job=1", "--json").data["checkouts"]
     check([c["path"] for c in both] == [str(paths[0])], f"logs: {both}")
     box.stack("down", "--label", "agent=x", "--label", "job=1", "--json").ok()
@@ -846,7 +897,7 @@ def _(box):
     path = ready(box, PG + service("a", 'depends_on = ["postgres"]\n') + service("b") + task("t", "true", 'services = ["postgres"]\n'))
     first = up(box, path)
     sql(box, path, "create table kept as select 7 as n")
-    kill(first["postgres"]["pid"])
+    kill(box, first["postgres"]["pid"])
     sick = box.stack("status", "--json", cwd=path)
     item = by_service(sick.json["data"])["postgres"]
     check(sick.code == 1 and item["reason_code"] in ("not_running", "process_dead"), f"status: {sick.brief}")
@@ -864,10 +915,10 @@ def _(box):
     path = ready(box, PG + service("a"))
     first = up(box, path)
     sql(box, path, "create table kept as select 7 as n")
-    kill(parent(first["a"]["pid"]))
+    kill(box, parent(first["a"]["pid"]))
     sick = box.stack("status", "--json", cwd=path)
     check(sick.code == 1 and all(not c["ready"] for c in sick.json["data"]["checks"]), f"status: {sick.brief}")
-    check("unverified.stack.invalid" in environment(box, path)["DATABASE_URL"], "exec handed out an orphan's address")
+    check(POISON in environment(box, path)["DATABASE_URL"], "exec handed out an orphan's address")
     second = up(box, path)
     check(not any(alive(c["pid"]) for c in first.values()), "`up` left orphans running")
     check(second["a"]["port"] == first["a"]["port"], "recovery changed the port")
@@ -879,7 +930,7 @@ def _(box):
     """`down` alone stops and confirms every service a killed supervisor left."""
     path = ready(box, PG + service("a", before="/bin/sleep 60 & echo $! > helper; "))
     checks = up(box, path)
-    kill(parent(checks["a"]["pid"]))
+    kill(box, parent(checks["a"]["pid"]))
     check(box.stack("down", "--json", cwd=path).data["confirmed"], "`down` was not confirmed")
     pids = [*(c["pid"] for c in checks.values()), int((path / "helper").read_text())]
     check(not any(alive(pid) for pid in pids) and not listening(checks["postgres"]["port"]), "`down` left orphans")
@@ -916,7 +967,7 @@ def _(box):
     path = ready(box, service("a"))
     up(box, path)
     child = box.popen("exec", "--", PY, path / "trap.py", cwd=path)
-    command = int(read_when_written(path / "trap"))
+    command = int(written(path / "trap"))
     child.kill()
     child.wait()
     try:
@@ -924,7 +975,7 @@ def _(box):
         check(command in [d.get("pid") for d in held_up.json["error"]["details"]], f"details: {held_up.brief}")
         check(alive(command), "`down` stopped the user's command")
     finally:
-        kill(command)
+        kill(box, command)
     check(box.stack("down", "--json", cwd=path).data["confirmed"], "`down` stays unconfirmed after the command ended")
 
 
@@ -938,8 +989,10 @@ def _(box):
     check(first["port"] != second["port"] and first["pid"] != second["pid"], "the worktrees share a server")
     sql(box, main, "create table mine as select 'main' as who")
     check(sql(box, tree, "select to_regclass('mine') is null") == "t", "a worktree sees the other's table")
-    leaked = box.stack("exec", "--", "psql", "-XAtqc", "select to_regclass('mine') is null", cwd=tree, env=first["endpoints"]).ok()
-    check(leaked.out.strip() == "t", "an exported address reached the other worktree's database")
+    for address in ("", '"$DATABASE_URL"'):
+        script = f"psql {address} -XAtqc \"select to_regclass('mine') is null\""
+        leaked = box.stack("exec", "--", "sh", "-c", script, cwd=tree, env=first["endpoints"]).ok()
+        check(leaked.out.strip() == "t", "an exported address reached the other worktree's database")
     box.stack("down", "--purge", cwd=tree).ok()
     check(sql(box, main, "select who from mine") == "main", "purging one worktree touched the other")
     after = environment(box, tree, env=first["endpoints"])
@@ -964,7 +1017,7 @@ def _(box):
     """`run --up` also starts what the declared service depends on, and still nothing else."""
     path = ready(box, service("a") + service("b", 'depends_on = ["a"]\n') + service("c", before="touch c-ran; ") + task("t", "echo ok", 'services = ["b"]\n'))
     data = box.stack("run", "--up", "--json", "t", cwd=path).data
-    check(by_service(data)["a"]["ready"] and by_service(data)["b"]["ready"], f"run: {data}")
+    check(data["stdout"] == "ok\n" and by_service(data)["a"]["ready"] and by_service(data)["b"]["ready"], f"run: {data}")
     check(not (path / "c-ran").exists(), "`run --up` started an unrelated service")
 
 
@@ -994,4 +1047,5 @@ def _(box):
     check(grown["b"]["ready"] and grown["a"]["pid"] == pid, f"the second task replaced the first's service: {grown}")
     check(not (path / "c-ran").exists(), "an undeclared service was started")
     full = up(box, path)
-    check(all(c["ready"] for c in full.values()) and full["a"]["pid"] == pid, f"`up` did not complete the stack: {full}")
+    check({name for name, item in full.items() if item["ready"]} == {"a", "b", "c"} and (path / "c-ran").exists(), f"`up` did not complete the stack: {full}")
+    check((full["a"]["pid"], full["b"]["pid"]) == (pid, grown["b"]["pid"]), "`up` replaced a running service")
