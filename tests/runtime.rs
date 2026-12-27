@@ -4170,7 +4170,7 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
     assert_eq!(fixture.index_files(), 1);
 
     drop(running.listener.take());
-    let mut watcher = watch(&[]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut watcher = watch(&["--max-passes", "30"]).stdout(Stdio::piped()).spawn().unwrap();
     let output = watcher.stdout.take().unwrap();
     let _watcher = Queued(Some(watcher));
     let mut passes = std::io::BufReader::new(output).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
