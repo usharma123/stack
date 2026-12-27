@@ -1748,7 +1748,7 @@ fn save_as(
                 let held = open_generation(&tmp).map_err(|e| io_error(tmp.display(), e))?;
                 let generation = Generation::new((tmp.clone(), meta.clone(), held))?;
                 let image = generation.verify()?;
-                let (_, copied) = restore_verified(ctx, &stage.targets, &generation, image.as_ref(), true, || build.recheck(ctx))?;
+                let (_, copied) = restore_verified(ctx, &stage.targets, &generation, image.as_ref(), true, true, || build.recheck(ctx))?;
                 warnings.extend(copied);
                 prepared::Pending::clear_stopped(ctx)?;
             }
@@ -1890,11 +1890,12 @@ pub(crate) struct PreparedRestore {
 
 /// Under `up`'s project lock and before the first start: restore each snapshotted service of
 /// `seed` whose data directory does not exist yet. A service that already has data keeps it
-/// (reported as skipped) unless `mode` replaces it. With the result, a warning for each service
+/// (reported as skipped), but for a prepared start (`mode`), which replaces it or refuses the whole
+/// restore, never mixing the two. With the result, a warning for each service
 /// that needed a plain copy.
 pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mode: Option<PreparedRestore>) -> Result<(Value, Vec<String>)> {
     let replace = mode.as_ref().is_some_and(|m| m.replace);
-    restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, || {
+    restore_verified(ctx, statuses, &seed.generation, seed.image.as_ref(), replace, mode.is_some(), || {
         if let Some(mode) = mode {
             let key = prepared::current_key(ctx, mode.clean_env)?;
             if seed.generation.meta.prepared_key.as_ref() != Some(&key) {
@@ -1906,9 +1907,10 @@ pub(crate) fn restore_seed(ctx: &Ctx, statuses: &[DaemonStatus], seed: Seed, mod
     })
 }
 
-/// Restores from `generation`, which this command has verified (see [`Generation::verify`]).
+/// Restores from `generation`, which this command has verified (see [`Generation::verify`]). Without
+/// `replace`, data that is there is kept, or with `whole` refuses the restore of every service.
 fn restore_verified(
-    ctx: &Ctx, statuses: &[DaemonStatus], generation: &Generation, image: Option<&packed::Image>, replace: bool,
+    ctx: &Ctx, statuses: &[DaemonStatus], generation: &Generation, image: Option<&packed::Image>, replace: bool, whole: bool,
     before_swap: impl FnOnce() -> Result<()>,
 ) -> Result<(Value, Vec<String>)> {
     let meta = &generation.meta;
@@ -1924,6 +1926,10 @@ fn restore_verified(
     for (service, snap) in &meta.services {
         let data = restore_target(ctx, statuses, service)?;
         if data.exists && !replace {
+            if whole {
+                return Err(StackError::new("snapshot_failed", format!("data appeared in {} during startup; nothing was restored", data.dir.display()))
+                    .hint("run the command again: it keeps the data that is there"));
+            }
             skipped.push(json!({ "service": service, "data_dir": data.dir, "reason": "data directory exists" }));
             continue;
         }

@@ -358,14 +358,14 @@ fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
             });
         }
         let generation = Generation::new((r.snapshot.clone(), meta, open_generation(&r.snapshot).unwrap())).unwrap();
-        let refused = restore_verified(&r.ctx, &statuses, &generation, None, true, || {
+        let refused = restore_verified(&r.ctx, &statuses, &generation, None, true, true, || {
             Err(StackError::new("snapshot_failed", "inputs changed during the copy"))
         });
         assert_eq!(refused.unwrap_err().code, "snapshot_failed");
         assert_eq!(r.identities(), before);
         assert_eq!(r.contents(), ["old-db", "old-cache"]);
         assert!(r.journal().is_none());
-        let replace = || restore_verified(&r.ctx, &statuses, &generation, None, true, || Ok(()));
+        let replace = || restore_verified(&r.ctx, &statuses, &generation, None, true, true, || Ok(()));
         inject(None, None, Some(1), false);
         let interrupted = replace();
         inject(None, None, None, false);
@@ -403,7 +403,7 @@ fn a_verified_snapshot_is_checked_for_mounts_after_its_copy() {
     write_json(&session::data_marker(&r.target("db")), &json!({ "checkout": r.token() })).unwrap();
     let restore = || {
         generation.verify().unwrap();
-        restore_verified(&r.ctx, std::slice::from_ref(&status), &generation, None, false, || Ok(()))
+        restore_verified(&r.ctx, std::slice::from_ref(&status), &generation, None, false, false, || Ok(()))
     };
     {
         let _b = Boundary::set(datadirs::tests::Mounted::new(&[(&r.snapshot.join("data/db/sub"), false, 3)]));

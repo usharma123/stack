@@ -2196,3 +2196,30 @@ fn the_mark_of_a_build_is_in_no_snapshot_and_no_later_start() {
         f.ok(at, &["down"]);
     }
 }
+
+#[test]
+fn a_hit_never_mixes_the_snapshot_with_local_data_that_came_back() {
+    let (f, dirs) = worktrees(&(PROJECT.to_owned() + CACHE), 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    f.ok(a, &["up", "--prepared"]);
+    f.ok(b, &["up"]);
+    f.ok(b, &["down"]);
+    let (db, cache) = (f.data_dir(b), f.data_of(b, "cache"));
+    fs::write(cache.join("local"), "private").unwrap();
+    fs::rename(&db, f.root.join("away-db")).unwrap();
+    fs::rename(&cache, f.root.join("away-cache")).unwrap();
+    let markers = format!("{}.markers.lock", stack::state::project_key(b));
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join("init").join(&markers)).unwrap();
+    let mut restoring = spawn_up(&f, b);
+    wait_until_open(&mut restoring, &markers);
+    fs::rename(f.root.join("away-cache"), &cache).unwrap();
+    drop(lock);
+    let refused = result(&restoring.wait_with_output().unwrap());
+    let restored = db.exists();
+    let retry = f.json(b, &["up", "--prepared"]);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert_eq!(refused["error"]["code"], "snapshot_failed", "{refused}");
+    assert!(!restored && cache.join("local").exists());
+    assert_eq!(prepared(&retry["data"])["outcome"], "existing", "{retry}");
+}
