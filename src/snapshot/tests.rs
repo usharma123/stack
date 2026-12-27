@@ -348,7 +348,7 @@ fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
             let dir = r.target(name);
             write_json(&session::data_marker(&dir), &json!({ "checkout": r.token() })).unwrap();
             statuses.push(DaemonStatus {
-                name: name.clone(), id: None, status: "stopped".into(), pid: None, port: None,
+                name: name.clone(), status: "stopped".into(), pid: None, port: None,
                 data_dir: Some(dir.to_str().unwrap().to_string()),
             });
             meta.services.insert(name.clone(), SnapService {
@@ -397,7 +397,7 @@ fn a_verified_snapshot_is_checked_for_mounts_after_its_copy() {
     };
     let generation = Generation::new((r.snapshot.clone(), meta, open_generation(&r.snapshot).unwrap())).unwrap();
     let status = DaemonStatus {
-        name: "db".into(), id: None, status: "stopped".into(), pid: None, port: None, data_dir: Some(r.target("db").to_str().unwrap().into()),
+        name: "db".into(), status: "stopped".into(), pid: None, port: None, data_dir: Some(r.target("db").to_str().unwrap().into()),
     };
     write_json(&session::data_marker(&r.target("db")), &json!({ "checkout": r.token() })).unwrap();
     let restore = || {

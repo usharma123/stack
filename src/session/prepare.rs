@@ -126,10 +126,30 @@ pub(super) struct Environment<'a> {
 }
 
 impl Prepare {
+    /// Prepare a command: verify services, withhold unverified endpoints, renew the lease, then
+    /// resolve `grant`'s secrets. The names are checked before any provider call.
     pub fn exec(self, ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
         self.plan(ctx, Target::Command { cmd, require, grant, register: true })
     }
 
+    /// A declared task, planned with the services its `services` list requires: every service when
+    /// the list is omitted, none when it is `[]`, exactly those listed otherwise (a listed service's
+    /// `depends_on` is not added). A required service that does not verify refuses the task before
+    /// anything is installed; any other unverified service has its endpoints withheld. Its body
+    /// runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
+    /// shebang script, never through the provider.
+    ///
+    /// The task is granted exactly the secrets it declares, read from the same compile, under the
+    /// same project lock, as the command and environment: a task edited while this invocation
+    /// waits for the lock runs with its new definition's grant, never its old one.
+    ///
+    /// The lock is released before the task runs, and an ordinary compile may then publish a new
+    /// definition. Nothing the task runs is read after that: its body is in the plan's command (or
+    /// its script file), its environment in the plan, and pins that were not installed are
+    /// installed under the lock against the lockfile that compile validated, before any
+    /// grant resolves. The plan runs the body, env, tool pins
+    /// and grant it was planned with, whatever is compiled while it waits or runs. What the task
+    /// itself reads is its own: a file of the project it opens is read as it is then.
     pub fn task(self, ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
         self.plan(ctx, Target::Task { name, args, captured, init: None })
     }

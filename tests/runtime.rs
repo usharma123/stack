@@ -875,7 +875,7 @@ fn cannot_start_cannot_record_holder() {
     let var = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
     let ctx = stack::project::Ctx { root: app.clone(), state: var("STACK_STATE_DIR").into(), cache: var("STACK_CACHE_DIR").into(), data: stack::runtime::data_dir() };
     let command = [var("CANNOT_RECORD_COMMAND").into_string().unwrap()];
-    let mut plan = stack::session::plan_exec(&ctx, &command, &stack::session::Require::Nothing).unwrap();
+    let mut plan = stack::session::Prepare::default().exec(&ctx, &command, &stack::session::Require::Nothing, &Default::default()).unwrap();
     let lock = stack::state::project_lock(&ctx.state, &ctx.root).unwrap();
     let error = stack::run::run_and_finish(&ctx, &mut plan, Duration::from_secs(30), "raise timeout_secs").unwrap_err();
     drop(lock);
@@ -2021,9 +2021,9 @@ fn a_captured_command_expiring_after_planning_never_starts_and_releases_its_regi
     for raise in ["raise --timeout", "raise timeout_secs"] {
         for task in [false, true] {
             let mut plan = if task {
-                stack::session::plan_task(&ctx, "probe", &[], true).unwrap()
+                stack::session::Prepare::default().task(&ctx, "probe", &[], true).unwrap()
             } else {
-                stack::session::plan_exec(&ctx, &["touch".into(), "ran".into()], &stack::session::Require::Nothing).unwrap()
+                stack::session::Prepare::default().exec(&ctx, &["touch".into(), "ran".into()], &stack::session::Require::Nothing, &Default::default()).unwrap()
             };
             assert_eq!(read_value(&index)["active_executions"].as_object().unwrap().len(), 1);
             assert_eq!(stack::commands::listed(&ctx.state, &ctx.root).unwrap().0.len(), 1);

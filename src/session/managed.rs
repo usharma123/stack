@@ -2,7 +2,7 @@
 //! The command plan keeps the successful check's binding in memory, never
 //! re-reads a later generation to build the environment, and serializes only
 //! the password-free variables.
-use super::{same_path, Check, DaemonStatus, Identity, ReasonCode, Report, VerifiedService};
+use super::{same_path, supervisor_dir, Check, Ctx, DaemonStatus, Identity, ReasonCode, Report, VerifiedService};
 use crate::manifest::{LocalEndpoints, Service};
 use crate::process::Redactor;
 use crate::security::{auth, Kind};
@@ -72,8 +72,7 @@ fn binding(dir: &Path, report: &Report, name: &str, expected: Option<&DaemonStat
 }
 
 pub(super) fn verify(
-    root: &Path,
-    dir: Option<&Path>,
+    ctx: &Ctx,
     report: &Report,
     name: &str,
     status: Option<&DaemonStatus>,
@@ -82,14 +81,15 @@ pub(super) fn verify(
 ) -> Result<VerifiedService, Failure> {
     let service = &report.stack.services[name].value;
     let port = report.ports.get(name).copied();
+    let dir = supervisor_dir(ctx);
     if report.security.endpoint(service).is_some() {
         let status = super::running(port, status)?;
-        let b = binding(dir.ok_or_else(|| failed("no native supervisor"))?, report, name, Some(status), false)?;
+        let b = binding(&dir, report, name, Some(status), false)?;
         return Ok(VerifiedService { identity: Identity::Instance, binding: Some(b), server_encoding: None });
     }
     let token = report.identities.get(name).map(String::as_str);
-    let access = if service.identity.is_some() { Some(Access::for_service(dir, report, name, false)?) } else { None };
-    super::verify_one_in(root, dir.map(|p| (p, name)), service, port, status, env, token, declared, report.clean_env, access.as_ref())
+    let access = if service.identity.is_some() { Some(Access::for_service(&dir, report, name, false)?) } else { None };
+    super::verify_one_in(&ctx.root, Some((&dir, name)), service, port, status, env, token, declared, report.clean_env, access.as_ref())
         .map(|(identity, server_encoding)| VerifiedService { identity, binding: None, server_encoding })
 }
 
@@ -113,12 +113,11 @@ pub(super) struct Access {
 impl Access {
     /// Server, setup and probes inherit only *direct*, verified connections.
     /// Only a readiness probe can additionally use the service's own binding.
-    pub(super) fn for_service(dir: Option<&Path>, report: &Report, name: &str, ready: bool) -> Result<Self, Failure> {
+    pub(super) fn for_service(dir: &Path, report: &Report, name: &str, ready: bool) -> Result<Self, Failure> {
         let mut access = Self::default();
         if report.security.local_endpoints == LocalEndpoints::Legacy {
             return Ok(access);
         }
-        let dir = dir.ok_or_else(|| failed("missing native supervisor"))?;
         let service = &report.stack.services[name].value;
         for dependency in service.depends_on.iter().map(String::as_str).chain(ready.then_some(name)) {
             if report.security.endpoint(&report.stack.services[dependency].value).is_some() {

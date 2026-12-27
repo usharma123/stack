@@ -75,7 +75,7 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     fs::write(root.join("stack.toml"), manifest(OLD, "DEPLOY_KEY", "v1")).unwrap();
     compile();
 
-    let saved = session::plan_task(&ctx, "showenv", &[], true).unwrap();
+    let saved = session::Prepare::default().task(&ctx, "showenv", &[], true).unwrap();
     assert_eq!(saved.secrets, ["DEPLOY_KEY"]);
     let script = saved.task_script.as_ref().expect("a shebang body is written for its plan").path();
     assert_eq!(saved.program, script);
@@ -100,7 +100,7 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n") && !stdout.contains("SENTRY_DSN="), "{stdout}");
     assert!(stdout.contains(&format!("\nASSET={planned}\n")) && !stdout.contains("-v2\n"), "{stdout}");
 
-    let fresh = session::plan_task(&ctx, "showenv", &[], true).unwrap();
+    let fresh = session::Prepare::default().task(&ctx, "showenv", &[], true).unwrap();
     assert_eq!(fresh.secrets, ["SENTRY_DSN"]);
     assert!(fresh.task_script.is_none(), "a shell body needs no file");
     let stdout = run(&ctx, &fresh);
@@ -112,7 +112,7 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     compile();
     assert!(run(&ctx, &fresh).starts_with("ran=new-definition\n"));
     assert!(run(&ctx, &saved).starts_with("ran=old-definition\n"));
-    let refused = session::plan_task(&ctx, "showenv", &[], true).err().expect("a deleted task is refused");
+    let refused = session::Prepare::default().task(&ctx, "showenv", &[], true).err().expect("a deleted task is refused");
     assert_eq!(refused.code, "unknown_task");
 
     sandbox.assert_untouched();

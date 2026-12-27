@@ -30,7 +30,7 @@ pub use endpoints::UNVERIFIED_HOST;
 pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
-pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
+pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -349,8 +349,6 @@ pub struct Check {
     pub checked_at: u64,
     #[serde(skip)]
     data_dir: Option<String>,
-    #[serde(skip)]
-    provider_id: Option<String>,
     /// `server_encoding` reported by Postgres during wire verification, avoiding a second
     /// connection in [`encoding_warnings`].
     #[serde(skip)]
@@ -417,29 +415,10 @@ pub enum ReasonCode {
 /// Services verified at once.
 const VERIFY_CONCURRENCY: usize = 8;
 
-/// Check every service now. They are checked concurrently; the result keeps manifest order.
-/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says which
-/// store entry each preset service runs (see [`own_program`]).
-fn verify_all(
-    root: &Path,
-    supervisor: Option<&Path>,
-    report: &Report,
-    env: &IndexMap<String, String>,
-    statuses: &[DaemonStatus],
-    timings: &Timings,
-) -> Vec<Check> {
-    verify_some(root, supervisor, report, env, statuses, timings, None)
-}
-
-/// The supervisor directory [`verify_all`] is given: the checkout's, on the native runtime.
-fn native_supervisor(ctx: &Ctx) -> Option<PathBuf> {
-    Some(supervisor_dir(ctx))
-}
-
-/// [`verify_all`] for `only` those services (all when `None`), in manifest order.
+/// Check `only` those services now (all when `None`). They are checked concurrently; the result
+/// keeps manifest order.
 fn verify_some(
-    root: &Path,
-    supervisor: Option<&Path>,
+    ctx: &Ctx,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
@@ -468,11 +447,10 @@ fn verify_some(
             watch_incomplete: false,
             checked_at: now(),
             data_dir: status.and_then(|s| s.data_dir.clone()),
-            provider_id: status.and_then(|s| s.id.clone()),
             server_encoding: None,
         };
         let started = Instant::now();
-        let verified = verify_service(root, supervisor, report, name, status, env, &declared);
+        let verified = verify_service(ctx, report, name, status, env, &declared);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
@@ -549,8 +527,7 @@ struct VerifiedService {
 
 /// Check each additional listener before advertising the service to commands or its dependents.
 fn verify_service(
-    root: &Path,
-    supervisor: Option<&Path>,
+    ctx: &Ctx,
     report: &Report,
     name: &str,
     status: Option<&DaemonStatus>,
@@ -558,7 +535,7 @@ fn verify_service(
     declared: &IndexSet<&str>,
 ) -> std::result::Result<VerifiedService, (ReasonCode, String)> {
     let service = &report.stack.services[name].value;
-    let identity = managed::verify(root, supervisor, report, name, status, env, declared)?;
+    let identity = managed::verify(ctx, report, name, status, env, declared)?;
     if let Some(preset) = service.preset.as_deref().and_then(Preset::find).filter(|p| p.requires_secondary_ports()) {
         for (role, _) in preset.roles() {
             let key = format!("{name}.{role}");
@@ -1045,12 +1022,6 @@ fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
     services
 }
 
-/// [`listing`]. A session an older Stack started under its retired supervisor is not asked
-/// about: none of its services is seen running, so none is verified.
-fn observed(ctx: &Ctx, report: &Report, _session: Option<&Session>) -> Vec<DaemonStatus> {
-    listing(ctx, report)
-}
-
 /// `start_failed` once one of `names` exited on its own since it was started. Carries the last
 /// lines it wrote, and how it ended once its supervisor recorded that ([`recorded_exits`]).
 fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
@@ -1432,13 +1403,12 @@ fn record_launch_observations(ctx: &Ctx, statuses: &[DaemonStatus]) -> Result<()
     save(ctx, &launch)
 }
 
-/// What `statuses` show of `launch`'s services: the supervisor's id, pid and data directory of
-/// each one on its recorded port.
+/// What `statuses` show of `launch`'s services: the pid and data directory of each one on its
+/// recorded port.
 fn observe(launch: &mut Session, statuses: &[DaemonStatus]) {
     for daemon in statuses {
         if let Some(record) = launch.services.get_mut(&daemon.name) {
             if daemon.port != Some(record.port) { continue; }
-            record.provider_id = daemon.id.clone().or(record.provider_id.take());
             record.pid = daemon.pid.filter(|pid| (1..=MAX_OWNER_PID).contains(pid)).or(record.pid);
             record.data_dir = daemon.data_dir.clone().or(record.data_dir.take());
         }
@@ -1968,7 +1938,7 @@ fn claim_each(
         let running = data_in_use(daemon);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
-        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.id.clone().unwrap_or_else(|| daemon.name.clone()) });
+        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.name.clone() });
         let (location, identity) = crate::datadirs::locate(&dir);
         if !running && supervisor::fresh_data_dir(&dir).unwrap_or(false) {
             if let Some(location) = &location {
@@ -2102,7 +2072,7 @@ fn start_in_order(
             writable_natively(ctx, "start_failed", name, dir, &format!("{name} was not started")).map_err(unpublished)?;
         }
         for name in wave {
-            let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
+            let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, false)
                 .map_err(|(_, why)| unpublished(StackError::new("dependency_not_ready", format!("{name}: {why}"))))?;
             specs[name].endpoint_grants = access.generations();
         }
@@ -2262,7 +2232,7 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
             sh.env("PORT", port.to_string());
         }
         cancelled(names)?;
-        let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
+        let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, false)
             .map_err(|(_, why)| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
         access.apply(&mut sh);
         let timeout = crate::process::bounded(SETUP_TIMEOUT);
@@ -2372,8 +2342,7 @@ fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
-        let own = native_supervisor(ctx);
-        let reason = match (verify_service(&ctx.root, own.as_deref(), report, name, status, env, &declared), &entry.value.ready_cmd) {
+        let reason = match (verify_service(ctx, report, name, status, env, &declared), &entry.value.ready_cmd) {
             (Ok(_), _) if !session.as_ref().is_some_and(|s| s.verified(name)) => Some((LAUNCH_INCOMPLETE.to_string(), None)),
             (Err((_, reason)), _) => Some((reason, None)),
             (Ok(_), Some(command)) => match check_ready_cmd(ctx, report, env, name, command) {
@@ -2508,7 +2477,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
         } else if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(names));
+            let checks = verify_some(ctx, report, env, &statuses, &timings, Some(names));
             names
                 .iter()
                 .filter(|n| {
@@ -2548,7 +2517,7 @@ fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nam
     if let Some(port) = report.ports.get(name) {
         sh.env("PORT", port.to_string());
     }
-    let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, true)
+    let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, true)
         .map_err(|(_, why)| std::io::Error::other(why))?;
     access.apply(&mut sh);
     crate::process::capture_filtered(&mut sh, crate::process::bounded(Duration::from_secs(5)), 4096, Some(&access.redactor))
@@ -2757,7 +2726,7 @@ fn verify_until_ready(
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting" && names.contains(&d.name)).map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(ctx, report, env, &statuses, &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -2823,7 +2792,6 @@ fn not_verified_in_time(report: &Report, name: &str) -> Check {
         watch_incomplete: false,
         checked_at: now(),
         data_dir: None,
-        provider_id: None,
         server_encoding: None,
     }
 }
@@ -3723,7 +3691,7 @@ fn record_of(check: &Check, started_at_ms: Option<u64>) -> ServiceRecord {
         identity: check.identity.unwrap_or(Identity::Liveness),
         verified_at: check.checked_at,
         started_at_ms,
-        provider_id: check.provider_id.clone(),
+        provider_id: None,
     }
 }
 
@@ -4440,7 +4408,7 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     } else if !has_compiled_output(ctx, &report, session.is_some())? {
         not_launched(&report)
     } else {
-        let (env, statuses) = (native::environment(ctx, &report)?, observed(ctx, &report, session.as_ref()));
+        let (env, statuses) = (native::environment(ctx, &report)?, listing(ctx, &report));
         verify_session(
             ctx,
             &report,
@@ -4622,7 +4590,6 @@ fn not_launched(report: &Report) -> Vec<Check> {
             watch_incomplete: false,
             checked_at: now(),
             data_dir: None,
-            provider_id: None,
             server_encoding: None,
         })
         .collect()
@@ -4672,43 +4639,11 @@ pub enum Require {
     Only(Vec<String>),
 }
 
-/// Prepare a command: verify services, withhold unverified endpoints, renew the lease.
-pub fn plan_exec(ctx: &Ctx, cmd: &[String], require: &Require) -> Result<ExecPlan> {
-    plan_exec_with(ctx, cmd, require, &Grant::default())
-}
-
-/// [`plan_exec`], resolving `grant`'s secrets once services
-/// are verified and endpoints withheld. The names are checked before any provider call.
-pub fn plan_exec_with(ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
-    Prepare::default().exec(ctx, cmd, require, grant)
-}
-
-/// The environment a command would get now (`stack env`), planned as [`plan_exec`] plans one
+/// The environment a command would get now (`stack env`), planned as [`Prepare::exec`] plans one
 /// but with no command to run: nothing is registered as running, and a lease is renewed as
 /// `status` renews it.
 pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
     Prepare::default().plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
-}
-
-/// A declared task, planned with the services its `services` list requires: every service when
-/// the list is omitted, none when it is `[]`, exactly those listed otherwise (a listed service's
-/// `depends_on` is not added). A required service that does not verify refuses the task before
-/// anything is installed; any other unverified service has its endpoints withheld. Its body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
-/// shebang script, never through the provider.
-///
-/// The task is granted exactly the secrets it declares, read from the same compile, under the
-/// same project lock, as the command and environment: a task edited while this invocation
-/// waits for the lock runs with its new definition's grant, never its old one.
-///
-/// The lock is released before the task runs, and an ordinary compile may then publish a new
-/// definition. Nothing the task runs is read after that: its body is in the plan's command (or
-/// its script file), its environment in the plan, and pins that were not installed are
-/// installed under the lock against the lockfile that compile validated, before any
-/// grant resolves. The plan runs the body, env, tool pins
-/// and grant it was planned with, whatever is compiled while it waits or runs. What the task
-/// itself reads is its own: a file of the project it opens is read as it is then.
-pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-    Prepare::default().task(ctx, name, args, captured)
 }
 
 /// Start the budget for planning and running an exec or task here, after admission and
@@ -5211,10 +5146,6 @@ pub struct GcService {
 pub struct Recovery {
     /// Shows what runs now: under the recorded supervisor id, or as the recorded pid.
     pub inspect: String,
-    /// Offered only while the supervisor still reports the recorded pid and port. Run it only
-    /// after `inspect` shows the same pid: nothing makes the check and the stop atomic.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5235,7 +5166,7 @@ impl From<String> for Unconfirmed {
 
 /// Reclaim sessions whose lease expired or whose project directory is gone.
 pub fn gc(state: &Path) -> Result<Vec<GcEntry>> {
-    gc_pass::gc_with(state, &GcOptions::default()).map(|pass| pass.reclaimed)
+    gc_with(state, false).map(|pass| pass.reclaimed)
 }
 
 /// The locked part of GC for one indexed session at `path`: re-read it, settle executions,
@@ -5754,7 +5685,6 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor:
 fn process_recovery(pid: u32, record: &ServiceRecord) -> Recovery {
     Recovery {
         inspect: format!("ps -o pid,lstart,command -p {pid}"),
-        stop: None,
         recorded_pid: Some(pid),
         recorded_port: (record.port != 0).then_some(record.port),
     }
@@ -5781,11 +5711,7 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
                 (Some(pid), None) => format!(" (recorded pid {pid})"),
                 _ => String::new(),
             };
-            let mut step = format!("  {}{recorded}:\n    {}", s.service, recovery.inspect);
-            if let Some(stop) = &recovery.stop {
-                step.push_str(&format!("\n    {stop}"));
-            }
-            Some(step)
+            Some(format!("  {}{recorded}:\n    {}", s.service, recovery.inspect))
         })
         .collect()
 }
@@ -5794,11 +5720,9 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
 /// be confirmed stopped. Ownership records are kept for a retry. Then what deleted checkouts
 /// with no session record left behind (see [`reclaim_deleted`]): their port reservations are
 /// released, and their data reported, or removed with `remove_data`.
-/// With `stop_orphans`, a deleted checkout's service is stopped when every recorded fact still
-/// matches it (see [`gc_pass::stop_orphan`]).
-pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result<Vec<GcEntry>> {
+pub fn gc_checked(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
     prune_reclaimed(state);
-    let pass = gc_with(state, &GcOptions { stop_orphans, ..GcOptions::default() })?;
+    let pass = gc_with(state, false)?;
     let mut entries = pass.reclaimed;
     entries.extend(pass.unreadable);
     entries.extend(pass.skipped.into_iter().filter(|s| s.skipped == "unavailable").map(|s| GcEntry {
@@ -5822,36 +5746,19 @@ pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result
     .details(entries.iter().map(|e| serde_json::to_value(e).expect("gc entry serializes")).collect()))
 }
 
-/// What `stack gc` did: the sessions it reclaimed (or left alone), and on Stack's own runtime
-/// what it did with the store. Without a store pass it is the list of sessions alone, as it
-/// always was.
-#[derive(Debug)]
+/// What `stack gc` did: the sessions it reclaimed (or left alone), and what it did with the
+/// store.
+#[derive(Debug, Serialize)]
 pub struct GcReport {
+    #[serde(rename = "reclaimed")]
     pub entries: Vec<GcEntry>,
-    pub store: Option<StoreGc>,
-}
-
-impl Serialize for GcReport {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match &self.store {
-            None => self.entries.serialize(serializer),
-            Some(store) => json!({ "reclaimed": self.entries, "store": store }).serialize(serializer),
-        }
-    }
+    pub store: StoreGc,
 }
 
 /// [`gc_checked`], then a pass over the store in `data` (see `native::collect`).
-pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool, stop_orphans: bool) -> Result<GcReport> {
-    let entries = gc_checked(state, remove_data, stop_orphans)?;
-    let store = Some(native::collect(state, data, false)?);
-    Ok(GcReport { entries, store })
-}
-
-/// [`gc_plan`], with the store entries a pass would remove.
-pub fn gc_plan_in(state: &Path, data: &Path, reclaim_data: bool) -> Result<GcDryRun> {
-    let mut plan = gc_plan(state, reclaim_data)?;
-    plan.store = Some(native::collect(state, data, true)?);
-    Ok(plan)
+pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool) -> Result<GcReport> {
+    let entries = gc_checked(state, remove_data)?;
+    Ok(GcReport { entries, store: native::collect(state, data, false)? })
 }
 
 fn gc_hint(entries: &[GcEntry]) -> String {
@@ -6473,7 +6380,7 @@ fn verify_session(
     session: Option<&Session>,
     timings: &Timings,
 ) -> Vec<Check> {
-    let mut checks = verify_all(&ctx.root, native_supervisor(ctx).as_deref(), report, env, statuses, timings);
+    let mut checks = verify_some(ctx, report, env, statuses, timings, None);
     let mut bindings = None;
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),

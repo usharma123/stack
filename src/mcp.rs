@@ -369,8 +369,8 @@ fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout
             fleet if fleet.active() => crate::fleet::down(ctx, &fleet, args["stop_supervisor"] != false, args["purge"] == true).map(to_value),
             _ => session::down_forgetting(ctx, args["stop_supervisor"] != false, args["purge"] == true, args["forget_unrecorded"] == true).map(to_value),
         },
-        "stack_gc" if args["dry_run"] == true => session::gc_plan_in(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),
-        "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, args["reclaim_data"] == true, args["stop_orphans"] == true).map(to_value),
+        "stack_gc" if args["dry_run"] == true => session::gc_plan(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),
+        "stack_gc" => session::gc_checked_in(&ctx.state, &ctx.data, args["reclaim_data"] == true).map(to_value),
         "stack_ps" => {
             let given = (!ctx.root.as_os_str().is_empty()).then(|| ctx.root.clone());
             let project = match (args["project"] == true, &given) {

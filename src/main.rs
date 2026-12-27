@@ -878,14 +878,14 @@ fn dispatch(cli: Cli) -> ExitCode {
             .transpose()
             .and_then(|ttl_secs| session::renew_with(&ctx, ttl_secs))
             .map(|s| emit(cli.json, &s, || outln!("renewed session {}", s.id))),
-        Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
-            gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
+        Cmd::Gc { watch: true, interval, max_passes, reclaim_data, .. } => {
+            gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data)
         }
-        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data, *stop_orphans).map(|r| {
+        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
+        Cmd::Gc { reclaim_data, stop_orphans: _, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| {
             emit(cli.json, &r, || {
                 print_gc_entries(&r.entries);
-                let store_said = r.store.as_ref().is_some_and(print_store_gc);
+                let store_said = print_store_gc(&r.store);
                 if r.entries.is_empty() && !store_said {
                     outln!("nothing to reclaim");
                 }
@@ -1216,7 +1216,7 @@ fn print_gc_plan(plan: &session::GcDryRun) {
         outln!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
     warn_each("warning", &plan.warnings);
-    let store_said = plan.store.as_ref().is_some_and(print_store_gc);
+    let store_said = print_store_gc(&plan.store);
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         outln!("nothing to reclaim");
     }
@@ -1268,7 +1268,7 @@ fn print_gc_entries(entries: &[session::GcEntry]) {
 /// line with --json). A failing pass is reported and retried at the next interval; the exit
 /// code after --max-passes reflects the last pass. With --json, a pass whose line cannot be
 /// written ends the watch with exit 70.
-fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool, stop_orphans: bool) -> Result<ExitCode> {
+fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool) -> Result<ExitCode> {
     let interval = interval.map(parse_duration).transpose()?.unwrap_or(60);
     if interval == 0 {
         return Err(StackError::new("usage", "--interval must be at least 1s"));
@@ -1278,7 +1278,7 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
         pass += 1;
         let mut this = call();
         this.started = std::time::Instant::now();
-        let result = session::gc_checked(state, reclaim_data, stop_orphans);
+        let result = session::gc_checked(state, reclaim_data);
         let ok = result.is_ok();
         if as_json {
             let line = match &result {

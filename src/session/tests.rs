@@ -642,7 +642,6 @@ fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
         watch_incomplete: false,
         checked_at: 0,
         data_dir: None,
-        provider_id: None,
         server_encoding: None,
     };
     let pg = [("DATABASE_URL", "postgresql://app:***@127.0.0.1:41000/app"), ("PGHOST", "127.0.0.1"), ("PGPORT", "41000")];
@@ -816,7 +815,6 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
         watch_incomplete: false,
         checked_at: 0,
         data_dir: Some(data_dir.into()),
-        provider_id: None,
         server_encoding: None,
     };
     let (_dir, mut env) = fake_client("psql", r#"test "$1" = -X && test "$4" = 'show server_encoding' && echo SQL_ASCII"#);
@@ -909,9 +907,9 @@ fn postgres_verification_and_encoding_warning_share_one_connection() {
             secrets: if granted { vec!["TOKEN".into()] } else { Vec::new() },
             ..Default::default()
         };
-        let status = DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+        let status = DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
         let env = IndexMap::from([("DATABASE_URL".into(), format!("postgresql://postgres@127.0.0.1:{port}/postgres"))]);
-        let checks = verify_all(&ctx.root, None, &report, &env, &[status], &Timings::new("test"));
+        let checks = verify_some(&ctx, &report, &env, &[status], &Timings::new("test"), None);
         let warnings = encoding_warnings(&report, &env, &checks);
         assert_eq!(finish(), 1, "{encoding}, granted={granted}");
         assert!(checks[0].ready && checks[0].identity == Some(Identity::Instance), "{checks:?}");
@@ -933,7 +931,7 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
         return;
     }
     let service = Service { preset: Some("postgres".into()), ..Default::default() };
-    let status = |port: u16, dir: &str| DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some(dir.into()) };
+    let status = |port: u16, dir: &str| DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some(dir.into()) };
     let env = |port: u16| IndexMap::from([("DATABASE_URL".to_string(), format!("postgresql://postgres@127.0.0.1:{port}/postgres")), ("PATH".to_string(), "/nonexistent".to_string())]);
     let root = Path::new("/");
     let (port, finish) = wire_postgres("/data/this-checkout", "UTF8");
@@ -1117,7 +1115,7 @@ fn expired_readiness_never_connects_to_a_live_port() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let status = DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+    let status = DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
     let service = Service { preset: Some("postgres".into()), ..Default::default() };
     let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
     for host in ["127.0.0.1", "localhost"] {

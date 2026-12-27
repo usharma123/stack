@@ -134,7 +134,7 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     let elsewhere = crate::checkout::Recorded { device: Some(device), location: Some(crate::checkout::Location { root: [device, location.root[1]], ..location.clone() }) };
     record(&elsewhere);
 
-    let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
+    let pass = gc_pass::gc_with(&state, false).unwrap();
     assert!(pass.reclaimed.is_empty(), "{:?}", pass.reclaimed);
     assert_eq!(pass.skipped.iter().map(|s| (s.project.as_path(), s.skipped)).collect::<Vec<_>>(), [(root.as_path(), "unavailable")]);
     assert!(pass.skipped[0].reason.contains("may not be there"), "{}", pass.skipped[0].reason);
@@ -149,19 +149,19 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
     assert_eq!(crate::identity::lookup(&state, &root).unwrap().len(), 1);
     assert_eq!(ports::lookup(&state, &root).unwrap().len(), 1);
-    let plan = gc_pass::gc_plan(&state, true).unwrap();
+    let plan = gc_pass::gc_plan(&state, &tmp.path().join("store"), true).unwrap();
     assert!(plan.deleted_checkouts.is_empty() && plan.unavailable.iter().any(|u| u.project == root), "{:?}", plan.unavailable);
-    let entries = gc_checked(&state, true, false).unwrap();
+    let entries = gc_checked(&state, true).unwrap();
     assert!(entries.iter().all(|e| e.project != root || e.left_alone), "nothing reclaimed for it");
     assert!(entries.iter().filter(|e| e.left_alone).all(|e| !e.stopped), "nothing of it is claimed stopped");
     if crate::mounts::BINDS {
         record(&crate::checkout::Recorded { device: here.device, location: None });
-        let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
+        let pass = gc_pass::gc_with(&state, false).unwrap();
         assert!(pass.reclaimed.is_empty() && pass.skipped.iter().any(|s| s.project == root && s.reason.contains("only the device")), "{:?}", pass.skipped);
     }
 
     record(&here);
-    let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
+    let pass = gc_pass::gc_with(&state, false).unwrap();
     assert!(pass.skipped.is_empty(), "{:?}", pass.skipped);
     assert_eq!(pass.reclaimed.iter().map(|e| (e.project.as_path(), e.reason.as_str(), e.stopped)).collect::<Vec<_>>(), [(root.as_path(), "project directory deleted", true)]);
     assert!(!index_path(&state, &root).exists());
@@ -212,12 +212,12 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
     record(&mounted);
     let files = || ["ports.json", "data.json", "identities.json"].map(|f| fs::read(state.join(f)).unwrap());
     let before = files();
-    gc_checked(&state, true, false).unwrap();
+    gc_checked(&state, true).unwrap();
     assert!(files() == before, "observation changed a record from the mount point");
     fs::remove_dir(&root).unwrap();
-    let plan = gc_pass::gc_plan(&state, true).unwrap();
+    let plan = gc_pass::gc_plan(&state, &tmp.path().join("store"), true).unwrap();
     assert!(plan.deleted_checkouts.is_empty() && plan.unavailable.iter().any(|u| u.project == root && u.reason.contains("on another mount")), "{:?}", plan.unavailable);
-    gc_checked(&state, true, false).unwrap();
+    gc_checked(&state, true).unwrap();
     assert!(files() == before, "a record was reclaimed by the mount its mount point was on");
     let other = tmp.path().join("other");
     fs::create_dir_all(&other).unwrap();
@@ -230,7 +230,7 @@ fn a_mount_point_left_where_a_checkout_was_is_never_taken_for_it() {
     fs::create_dir_all(&root).unwrap();
     record(&crate::checkout::Recorded::of(&root));
     fs::remove_dir(&root).unwrap();
-    let entries = gc_checked(&state, true, false).unwrap();
+    let entries = gc_checked(&state, true).unwrap();
     assert!(entries.iter().any(|e| e.project == root && e.services.iter().any(|s| s.outcome.as_deref().is_some_and(|o| o.contains("released")))), "{entries:?}");
     assert!(ports::lookup(&state, &root).unwrap().is_empty());
     crate::identity::assign(&state, &other, &["web".to_string()]).unwrap();
@@ -454,16 +454,16 @@ fn a_deleted_checkouts_session_is_kept_while_its_supervisor_record_cannot_be_rea
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(checkout_state(&session), CheckoutState::Gone("project directory deleted"), "{kind}");
 
-        let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
+        let pass = gc_pass::gc_with(&state, false).unwrap();
         let entry = pass.reclaimed.iter().find(|e| e.project == root).unwrap_or_else(|| panic!("{kind}: {pass:?}"));
         assert!(!entry.stopped && entry.error.as_deref().is_some_and(|e| e.contains("cannot be read")), "{kind}: {entry:?}");
         assert!(index_path(&state, &root).exists(), "{kind}: the session record is kept");
-        assert_eq!(gc_checked(&state, true, false).unwrap_err().code, "gc_incomplete", "{kind}");
+        assert_eq!(gc_checked(&state, true).unwrap_err().code, "gc_incomplete", "{kind}");
         assert!(index_path(&state, &root).exists(), "{kind}");
         assert_eq!(fs::read(sup.join("state.json")).unwrap(), bytes, "{kind}: the record was written over or forgotten");
 
         fs::write(sup.join("state.json"), serde_json::to_vec(&supervisor::State::default()).unwrap()).unwrap();
-        let pass = gc_pass::gc_with(&state, &GcOptions::default()).unwrap();
+        let pass = gc_pass::gc_with(&state, false).unwrap();
         assert!(pass.reclaimed.iter().any(|e| e.project == root && e.stopped), "{kind}: {pass:?}");
         assert!(!index_path(&state, &root).exists(), "{kind}");
     }

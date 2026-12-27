@@ -8,17 +8,6 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// How a GC pass treats other projects.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GcOptions {
-    /// The pass `up` runs first: never wait for another project's lock (a busy candidate is
-    /// skipped and reported), and never fail (problems become warnings).
-    pub background: bool,
-    /// Ignored: only a session an older Stack started under its retired supervisor was ever
-    /// stopped this way, and this Stack does not control those processes.
-    pub stop_orphans: bool,
-}
-
 /// What one pass did.
 #[derive(Debug, Default, Serialize)]
 pub struct GcPass {
@@ -112,10 +101,10 @@ pub(super) fn index_files(state: &Path) -> Vec<PathBuf> {
 }
 
 /// One GC pass over every indexed session. Only candidates are locked: a standalone pass
-/// waits for a busy one, a background pass skips it. A background pass also turns every
+/// waits for a busy one, a `background` pass skips it. A background pass also turns every
 /// failure (an unreadable record, a lock or stop error, a session it could not confirm
 /// stopped) into a warning instead of failing.
-pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
+pub fn gc_with(state: &Path, background: bool) -> Result<GcPass> {
     let mut pass = GcPass::default();
     for path in index_files(state) {
         let outcome = (|| -> Result<()> {
@@ -133,7 +122,7 @@ pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
                 return Ok(());
             }
             let Some(reason) = candidate(&indexed, &checkout, now()) else { return Ok(()) };
-            let _guard = if opts.background {
+            let _guard = if background {
                 match project_try_lock(state, &indexed.project)? {
                     Some(guard) => guard,
                     None => {
@@ -152,7 +141,7 @@ pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
                 other => other?,
             };
             if let Some(entry) = locked {
-                if opts.background && !entry.stopped {
+                if background && !entry.stopped {
                     pass.warnings.push(format!(
                         "{}: {} but not confirmed stopped ({}); run `stack gc` for details",
                         entry.project.display(),
@@ -166,7 +155,7 @@ pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
         })();
         match outcome {
             Ok(()) => {}
-            Err(e) if opts.background => pass.warnings.push(format!("{}: {e}", path.display())),
+            Err(e) if background => pass.warnings.push(format!("{}: {e}", path.display())),
             Err(e) => return Err(e),
         }
     }
@@ -178,7 +167,7 @@ pub fn gc_with(state: &Path, opts: &GcOptions) -> Result<GcPass> {
 /// what it skipped when anything was busy); returns what it reclaimed and the warnings for
 /// the result.
 pub(super) fn before_up(state: &Path, steps: &mut Steps) -> (Vec<GcEntry>, Vec<String>) {
-    let mut pass = gc_with(state, &GcOptions { background: true, stop_orphans: false }).unwrap_or_else(|e| GcPass {
+    let mut pass = gc_with(state, true).unwrap_or_else(|e| GcPass {
         warnings: vec![e.to_string()],
         ..GcPass::default()
     });
@@ -277,15 +266,15 @@ pub struct GcDryRun {
     pub templates: Vec<crate::pgtemplate::Unused>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// Stack's own store (see [`super::gc_plan_in`]): the entries a pass would remove.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub store: Option<super::StoreGc>,
+    /// Stack's own store: the entries a pass would remove.
+    pub store: super::StoreGc,
 }
 
 /// `gc --dry-run`: what a pass would try to reclaim, and what deleted checkouts would have
 /// released (or, with `reclaim_data`, removed), read without any lock and changing nothing
-/// (completion records are not applied, no supervisor is asked, no data directory opened).
-pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
+/// (completion records are not applied, no supervisor is asked, no data directory opened), with
+/// the entries of the store in `data` a pass would remove.
+pub fn gc_plan(state: &Path, store: &Path, reclaim_data: bool) -> Result<GcDryRun> {
     let mut planned = Vec::new();
     let mut warnings = Vec::new();
     let mut unreadable = Vec::new();
@@ -377,5 +366,5 @@ pub fn gc_plan(state: &Path, reclaim_data: bool) -> Result<GcDryRun> {
         deleted[i].ports.extend(port);
         deleted[i].data.extend(data);
     }
-    Ok(GcDryRun { dry_run: true, would_reclaim: planned, unreadable, unavailable: unavailable_checkouts, deleted_checkouts: deleted, templates: crate::pgtemplate::collect(state, true), warnings, store: None })
+    Ok(GcDryRun { dry_run: true, would_reclaim: planned, unreadable, unavailable: unavailable_checkouts, deleted_checkouts: deleted, templates: crate::pgtemplate::collect(state, true), warnings, store: super::native::collect(state, store, true)? })
 }

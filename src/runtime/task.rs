@@ -1,5 +1,5 @@
 //! The command a declared task runs: `stack run`, MCP `stack_run` and service init tasks all
-//! build it here, through `session::plan_task`, under the project lock that plans the task.
+//! build it here, through `session::Prepare::task`, under the project lock that plans the task.
 //!
 //! A task's body runs as Stack 0.1.x ran it through its old task runner, as recorded by running
 //! that runner (the parity table in this module's tests):

@@ -13,7 +13,7 @@
 //!   required service is down (before any download), installs what is missing, then composes
 //!   and verifies again; only that second pass is used.
 
-use super::{observed, verify_session, Check, Ctx, Session};
+use super::{listing, verify_session, Check, Ctx, Session};
 use crate::error::{io_error, Result, StackError};
 use crate::project::Report;
 use crate::runtime::env::{self, Located};
@@ -323,7 +323,7 @@ impl Releases<'_> {
         let checks = if self.report.stack.services.is_empty() {
             Vec::new()
         } else {
-            let statuses = observed(self.ctx, self.report, session);
+            let statuses = listing(self.ctx, self.report);
             let checks = verify_session(self.ctx, self.report, &env, &statuses, session, timings);
             timings.mark("verify");
             checks

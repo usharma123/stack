@@ -423,10 +423,6 @@ impl Instance {
 /// One supervised service as commands see it: what Stack's checks and records are made from.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct DaemonStatus {
-    /// The supervisor's id for the service, where it has one (the retired supervisor's qualified
-    /// id for a session an older Stack started; none for Stack's own supervisor).
-    #[serde(default)]
-    pub id: Option<String>,
     pub name: String,
     pub status: String,
     /// Its process, only while one with the recorded start time runs (whatever `status` says).
@@ -637,7 +633,6 @@ pub fn daemons(dir: &Path, configured: &[(String, u16)]) -> Vec<DaemonStatus> {
                 (None, s) => s.to_string(),
             };
             DaemonStatus {
-                id: None,
                 name: name.clone(),
                 status,
                 pid: live.map(|p| p.pid),
@@ -649,7 +644,6 @@ pub fn daemons(dir: &Path, configured: &[(String, u16)]) -> Vec<DaemonStatus> {
     for (name, port) in configured {
         if !out.iter().any(|d| d.name == *name) {
             out.push(DaemonStatus {
-                id: None,
                 name: name.clone(),
                 status: "available".into(),
                 pid: None,
