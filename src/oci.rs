@@ -1185,13 +1185,7 @@ impl Client {
         let (layer, blob) = self.layer(r, manifest)?;
         let (parent, name) = cache_slot(dest)?;
         let _lock = FileLock::acquire(&parent.join(format!(".{name}.lock")))?;
-        let prefix = format!(".{name}.verify-");
-        for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = remove_forcibly(&entry.path());
-            }
-        }
-        let staging = Staging(tempfile::Builder::new().prefix(&prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?.keep());
+        let staging = Staging::new(parent, &format!(".{name}.verify-"))?;
         extract(&blob, &staging.0, EXTRACT_LIMITS)?;
         let content_hash = crate::hash::hash_dir(&staging.0)?;
         if content_hash != cached {
@@ -1350,22 +1344,7 @@ fn install_with(blob: &[u8], dest: &Path, limits: ExtractLimits, before: impl Fn
     if dest.exists() {
         return Ok(());
     }
-    let prefix = format!(".{name}.staging-");
-    for entry in fs::read_dir(parent)
-        .map_err(|e| io_error(parent.display(), e))?
-        .flatten()
-    {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = remove_forcibly(&entry.path());
-        }
-    }
-    let staging = Staging(
-        tempfile::Builder::new()
-            .prefix(&prefix)
-            .tempdir_in(parent)
-            .map_err(|e| io_error(parent.display(), e))?
-            .keep(),
-    );
+    let staging = Staging::new(parent, &format!(".{name}.staging-"))?;
     extract(blob, &staging.0, limits)?;
     before(&staging.0)?;
     fs::rename(&staging.0, dest).map_err(|e| io_error(dest.display(), e))
@@ -1413,6 +1392,20 @@ impl Evidence {
 
 /// A staging directory, removed with everything in it when dropped (under the install lock).
 struct Staging(std::path::PathBuf);
+
+impl Staging {
+    /// A new directory in `parent`, named with `prefix`, once those a crashed command left there
+    /// under the same prefix are removed.
+    fn new(parent: &Path, prefix: &str) -> Result<Self> {
+        for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = remove_forcibly(&entry.path());
+            }
+        }
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?;
+        Ok(Self(dir.keep()))
+    }
+}
 
 impl Drop for Staging {
     fn drop(&mut self) {
