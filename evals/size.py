@@ -12,7 +12,7 @@ TOKEN = re.compile(r'''
 ''', re.S | re.X)
 
 
-TEST_ONLY = re.compile(r"#\[cfg\((?:all\()?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*")
+TEST_ONLY = re.compile(r"#\[cfg\((?:all\((?:[^()\]]*,\s*)?)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*")
 
 
 def blank(text):
