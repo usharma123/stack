@@ -199,9 +199,9 @@ fn logs_dir(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(file.into())
 }
 
-/// A log file `name` in the log directory `logs`, opened with `flags`: the file itself, never a
-/// link in its place, and only a regular file.
-fn log_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_int, private: bool) -> std::io::Result<fs::File> {
+/// The file `name` in the directory `logs`, opened with `flags`: the file itself, never a link in
+/// its place, and only a regular file, without waiting on anything else there.
+pub(crate) fn regular_file(logs: &std::os::fd::OwnedFd, name: &std::ffi::CStr, flags: libc::c_int, private: bool) -> std::io::Result<fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     let shown = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
@@ -1624,7 +1624,7 @@ fn open_log(dir: &Path, service: &str, older: bool) -> std::io::Result<Option<Op
         Err(e) if absent(&e) => return Ok(None),
         logs => logs?,
     };
-    let file = match log_file(&logs, &name, libc::O_RDONLY | libc::O_NONBLOCK, false) {
+    let file = match regular_file(&logs, &name, libc::O_RDONLY | libc::O_NONBLOCK, false) {
         Err(e) if absent(&e) => return Ok(None),
         file => file?,
     };
@@ -1647,17 +1647,19 @@ fn open_logs(dir: &Path, service: &str) -> std::io::Result<(Option<Opened>, Opti
 }
 
 /// The current log and the rotated one, each opened by `open`, again until no rotation came
-/// between.
+/// between. When one came between every time, the rotated one alone: what follows it is left for
+/// a read from its end, never skipped.
 fn open_together(mut open: impl FnMut(bool) -> std::io::Result<Option<Opened>>) -> std::io::Result<(Option<Opened>, Option<Opened>)> {
     let id = |log: &Option<Opened>| log.as_ref().map(|l| (l.dev, l.ino, l.gen));
     let mut older = open(true)?;
-    loop {
+    for _ in 0..4 {
         let (current, again) = (open(false)?, open(true)?);
         if id(&older) == id(&again) {
             return Ok((current, older));
         }
         older = again;
     }
+    Ok((None, older))
 }
 
 /// Where a cursor read of `service`'s whole log begins: the start of the oldest file kept (the
@@ -1788,7 +1790,7 @@ pub fn read_after(dir: &Path, service: &str, pos: LogPos, max_records: usize, ma
 
 /// The last `tail` records `service` wrote, oldest first, keeping only those read at or after
 /// `since` (Unix milliseconds) when given; whether older output was left unread; and the cursor
-/// just past the last whole record of the current file (`None` when there is none yet).
+/// just past the last whole record of the newest file read (`None` when there is none yet).
 pub fn tail(dir: &Path, service: &str, tail: usize, since: Option<u64>) -> std::io::Result<(Vec<Record>, bool, Option<LogPos>)> {
     tail_within(dir, service, tail, since, LOGS_LIMIT)
 }
@@ -1800,8 +1802,7 @@ fn tail_within(dir: &Path, service: &str, tail: usize, since: Option<u64>, limit
     let mut budget = limit;
     let mut pos = None;
     let (current, older) = open_logs(dir, service)?;
-    for (n, log) in [current, older].into_iter().enumerate() {
-        let Some(mut log) = log else { continue };
+    for (n, mut log) in [current, older].into_iter().flatten().enumerate() {
         let start = log.len.saturating_sub(budget).max(log.head);
         log.file.seek(std::io::SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
@@ -2897,10 +2898,10 @@ impl LogOut {
         use std::os::unix::fs::FileExt;
         let logs = logs_dir(dir)?;
         let name = log_name(service, false)?;
-        let mut file = match log_file(&logs, &name, libc::O_RDWR | libc::O_APPEND, private) {
+        let mut file = match regular_file(&logs, &name, libc::O_RDWR | libc::O_APPEND, private) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let fresh = std::ffi::CString::new(format!("{service}.log.new")).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                let mut file = log_file(&logs, &fresh, libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_TRUNC, private)?;
+                let mut file = regular_file(&logs, &fresh, libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_TRUNC, private)?;
                 file.write_all(&log_header(new_generation()))?;
                 if unsafe { libc::renameat(logs.as_raw_fd(), fresh.as_ptr(), logs.as_raw_fd(), name.as_ptr()) } != 0 {
                     return Err(std::io::Error::last_os_error());

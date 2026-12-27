@@ -1378,3 +1378,36 @@ fn gc_tells_a_running_command_from_a_reused_pid_whatever_identifies_the_checkout
         assert_eq!(index.exists(), case != "reused", "{case}: {gc}");
     }
 }
+
+/// A process whose details the system refuses to show is not taken to have ended: neither the
+/// coordinator the session records nor, where it records none, the command in the registry.
+#[cfg(target_os = "macos")]
+#[test]
+fn gc_keeps_a_session_whose_command_it_may_not_inspect() {
+    for registry_only in [false, true] {
+        let (reaper, fixture) = (Reaper::default(), Fixture::new());
+        let app = fixture.path("app").canonicalize().unwrap();
+        let owner = reaper.child(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+        fixture.ok(&["up", "--owner-pid", &owner.to_string()]);
+        let index = fixture.path("state/sessions").join(format!("{}.json", stack::state::project_key(&app)));
+        let pidfile = fixture.path("holder.pid");
+        reaper.child(fixture.hold("sleep", 60, &pidfile));
+        let holder = reaper.pid(pid_in(&pidfile));
+        recorded(&fixture, &app, holder);
+        unsafe { libc::kill(owner as i32, libc::SIGKILL) };
+        reaper.wait(owner);
+        if registry_only {
+            let mut session: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+            for of in ["active_executions", "coordinators"] {
+                session.as_object_mut().unwrap().remove(of).unwrap();
+            }
+            fs::write(&index, session.to_string()).unwrap();
+            fs::write(app.join(".stack/session.json"), session.to_string()).unwrap();
+        }
+        let profile = "(version 1)(allow default)(deny process-info-pidinfo)";
+        let args = ["-p", profile, &bin(), "-C", fixture.root.to_str().unwrap(), "--json", "gc"];
+        let gc = fixture.sandbox.command_of("/usr/bin/sandbox-exec", &args).output().unwrap();
+        assert!(gc.status.success(), "{gc:?}");
+        assert!(index.exists(), "registry only {registry_only}: {}", String::from_utf8_lossy(&gc.stdout));
+    }
+}

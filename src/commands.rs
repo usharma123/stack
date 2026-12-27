@@ -49,16 +49,21 @@ impl Observed {
         Self { pid: p.pid, started: p.started, boot: procinfo::boot_id() }
     }
 
-    /// The process observed, while it is still that process.
-    pub(crate) fn current(&self) -> Option<Process> {
-        if self.boot.is_some() && self.boot != procinfo::boot_id() {
+    /// The process observed, unless it is shown to have ended: another boot, another process at its
+    /// PID, or none. One whose details cannot be read is given as it was observed.
+    pub(crate) fn running(&self) -> Option<Process> {
+        if self.boot.is_some() && procinfo::boot_id().is_some_and(|now| self.boot != Some(now)) {
             return None;
         }
-        Process { pid: self.pid, parent: 0, group: 0, started: self.started }.current()
+        let observed = Process { pid: self.pid, parent: 0, group: 0, started: self.started };
+        match procinfo::process(self.pid) {
+            Some(now) => now.same(&observed).then_some(now),
+            None => (procinfo::liveness(self.pid) != procinfo::Liveness::Gone).then_some(observed),
+        }
     }
 
     fn is(&self, p: &Process) -> bool {
-        self.pid == p.pid && self.started == p.started && self.current().is_some()
+        self.pid == p.pid && self.started == p.started && self.running().is_some()
     }
 }
 
@@ -89,8 +94,8 @@ enum State {
 
 impl Entry {
     fn state(&self) -> State {
-        match (&self.command, self.coordinator.current()) {
-            (Some(command), _) => command.current().map_or(State::Over, State::Live),
+        match (&self.command, self.coordinator.running()) {
+            (Some(command), _) => command.running().map_or(State::Over, State::Live),
             (None, Some(coordinator)) => State::Live(coordinator),
             (None, None) => State::Unrecorded,
         }
@@ -499,7 +504,7 @@ pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt
         });
     }
     let (path, lock) = files(state, root)?;
-    let me = procinfo::process(std::process::id());
+    let me = std::process::id();
     let _lock = FileLock::acquire(&lock)?;
     let entries = read(&path)?;
     if let Some(e) = entries.iter().find(|e| matches!(e.state(), State::Unrecorded)) {
@@ -507,13 +512,13 @@ pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt
             .hint("check that this command no longer runs (`ps`), then run `stack down --forget-unrecorded`, which removes only such entries"));
     }
     let mut found: Vec<RunningCommand> = Vec::new();
-    let mut pids: Vec<u32> = me.iter().map(|m| m.pid).collect();
+    let mut pids: Vec<u32> = vec![me];
     for e in &entries {
         let Some(live) = e.live() else { continue };
-        let itself = me.as_ref().is_some_and(|m| match &e.command {
-            Some(c) => c.pid == m.pid,
-            None => m.parent == e.coordinator.pid,
-        });
+        let itself = match &e.command {
+            Some(c) => c.pid == me,
+            None => std::os::unix::process::parent_id() == e.coordinator.pid,
+        };
         if itself {
             continue;
         }

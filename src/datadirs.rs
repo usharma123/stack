@@ -442,14 +442,14 @@ mod imp {
 
     impl Held {
         /// The contents of `suffix`'s file beside the directory (`<name><suffix>`), read
-        /// through the held parent without following a link; `None` when unreadable.
+        /// through the held parent; `None` when unreadable or not a regular file (a link included).
         pub fn beside(&self, suffix: &str) -> Option<Vec<u8>> {
             let mut name = self.name.as_bytes().to_vec();
             name.extend_from_slice(suffix.as_bytes());
             let name = CString::new(name).ok()?;
-            let fd = open_at(Some(&self.parent), &name, libc::O_RDONLY).ok()?;
+            let mut file = crate::supervisor::regular_file(&self.parent, &name, libc::O_RDONLY, false).ok()?;
             let mut bytes = Vec::new();
-            io::Read::read_to_end(&mut std::fs::File::from(fd), &mut bytes).ok()?;
+            io::Read::read_to_end(&mut file, &mut bytes).ok()?;
             Some(bytes)
         }
 

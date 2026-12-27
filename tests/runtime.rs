@@ -7516,6 +7516,27 @@ fn down_purge_never_removes_an_earlier_checkouts_data() {
     }
 }
 
+/// What is no regular file where another checkout's marker was is not waited on.
+#[test]
+fn down_purge_does_not_wait_on_a_fifo_in_place_of_a_marker() {
+    let (fixture, _, _, actual) = linked_data();
+    let marker = actual.with_file_name("web.stack-checkout");
+    fs::remove_file(&marker).unwrap();
+    assert!(Command::new("mkfifo").arg(&marker).status().unwrap().success());
+    let mut purge = fixture.command(&["down", "--purge", "--json"]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let started = Instant::now();
+    while purge.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(20) {
+            purge.kill().unwrap();
+            purge.wait().unwrap();
+            panic!("the purge waits on the marker");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let p = json_result(&purge.wait_with_output().unwrap())["data"]["purge"].clone();
+    assert!(actual.join("rows").exists() && p["data"][0]["kept"] == true, "{p}");
+}
+
 #[test]
 fn down_purge_reports_a_copy_beside_data_it_removed_or_found_gone() {
     for gone in [false, true] {

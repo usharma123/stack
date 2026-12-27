@@ -213,9 +213,9 @@ pub struct Lease {
 }
 
 impl Session {
-    /// The tokens of the recorded executions whose coordinator runs no more.
+    /// The tokens of the recorded executions whose coordinator is shown to have ended.
     fn exited(&self) -> Vec<String> {
-        let runs = |token: &str, pid: u32| self.coordinators.get(token).map_or_else(|| pid_alive(pid), |c| c.current().is_some());
+        let runs = |token: &str, pid: u32| self.coordinators.get(token).map_or_else(|| crate::procinfo::liveness(pid) != crate::procinfo::Liveness::Gone, |c| c.running().is_some());
         self.active_executions.iter().filter(|(token, pid)| !runs(token, **pid)).map(|(token, _)| token.clone()).collect()
     }
 
