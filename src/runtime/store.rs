@@ -83,6 +83,7 @@ use crate::runtime::catalog::{Os, Platform};
 use crate::runtime::fetch;
 use crate::state::LockMode;
 use fs2::FileExt;
+use rustix::fs::{self as sys, AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -1590,78 +1591,70 @@ enum ManifestError {
     Io(std::io::Error),
 }
 
-impl From<std::io::Error> for ManifestError {
-    fn from(e: std::io::Error) -> Self {
-        ManifestError::Io(e)
+impl<E: Into<std::io::Error>> From<E> for ManifestError {
+    fn from(e: E) -> Self {
+        ManifestError::Io(e.into())
     }
 }
-
-/// The fewest bytes a manifest line takes beyond its path: ` o 0` and the newline.
-const MIN_LINE: u64 = 5;
 
 /// The manifest of the tree at `dir`: one line per path under it (its receipt and manifest aside),
 /// sorted, each `<path> d <mode>`, `<path> f <mode> <size> <sha256>`, `<path> l <mode> <target>` or
 /// `<path> o <mode>` (anything else), paths and targets escaped ([`escaped`]) and modes in octal.
 /// Held to `limit` bytes while it is collected. Nothing is followed and nothing blocks: a file is
-/// opened as [`open_regular`] opens one. A file with several names (hard links) is read once; each
-/// name still has its line.
+/// opened as [`open_regular`] opens one, from its own directory. A file with several names (hard
+/// links) is read once; each name still has its line.
 fn manifest(dir: &Path, limit: u64) -> std::result::Result<Manifest, ManifestError> {
+    const OPEN: OFlags = OFlags::RDONLY.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC).union(OFlags::NONBLOCK);
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut bytes = 0u64;
-    let mut hashed: std::collections::HashMap<(u64, u64), (u64, String)> = std::collections::HashMap::new();
-    let mut pending: Vec<PathBuf> = Vec::new();
-    let least = |rel: &Path| rel.as_os_str().len() as u64 + MIN_LINE;
-    let queue = |rel: PathBuf, pending: &mut Vec<PathBuf>, bytes: &mut u64| {
-        *bytes += least(&rel);
-        if *bytes > limit {
-            return Err(ManifestError::TooLarge);
-        }
-        #[cfg(test)]
-        tests::QUEUED.with(|n| n.set(n.get() + 1));
-        pending.push(rel);
-        Ok(())
-    };
-    for found in fs::read_dir(dir)? {
-        let name = found?.file_name();
-        if name != RECEIPT && name != MANIFEST {
-            queue(PathBuf::from(name), &mut pending, &mut bytes)?;
-        }
-    }
-    while let Some(rel) = pending.pop() {
-        let path = dir.join(&rel);
-        let meta = fs::symlink_metadata(&path)?;
-        let mode = meta.mode() & 0o7777;
-        let mut line = escaped(rel.as_os_str().as_bytes());
-        if meta.file_type().is_symlink() {
-            line.extend_from_slice(format!(" l {mode:o} ").as_bytes());
-            line.extend_from_slice(&escaped(fs::read_link(&path)?.as_os_str().as_bytes()));
-        } else if meta.is_dir() {
-            line.extend_from_slice(format!(" d {mode:o}").as_bytes());
-            for found in fs::read_dir(&path)? {
-                queue(rel.join(found?.file_name()), &mut pending, &mut bytes)?;
+    let mut hashed = std::collections::HashMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(parent) = pending.pop() {
+        let mut entries = sys::Dir::new(sys::open(dir.join(&parent), OPEN | OFlags::DIRECTORY, Mode::empty())?)?;
+        while let Some(found) = entries.read() {
+            let found = found?;
+            let name = found.file_name();
+            let rel = parent.join(OsStr::from_bytes(name.to_bytes()));
+            if matches!(name.to_bytes(), b"." | b"..") || rel == Path::new(RECEIPT) || rel == Path::new(MANIFEST) {
+                continue;
             }
-        } else if meta.is_file() {
-            let id = (meta.dev(), meta.ino());
-            let (size, sha256) = match hashed.get(&id) {
-                Some(known) => known.clone(),
-                None => {
-                    let (file, _) = open_regular(&path).map_err(std::io::Error::other)?;
-                    let digest = crate::hash::hash_file(file)?;
-                    if meta.nlink() > 1 {
-                        hashed.insert(id, digest.clone());
-                    }
-                    digest
-                }
+            #[cfg(test)]
+            tests::QUEUED.with(|n| n.set(n.get() + 1));
+            let held = entries.fd()?;
+            let look = || sys::statat(held, name, AtFlags::SYMLINK_NOFOLLOW);
+            let listed = match found.file_type() {
+                FileType::Unknown => FileType::from_raw_mode(look()?.st_mode),
+                known => known,
             };
-            line.extend_from_slice(format!(" f {mode:o} {size} {sha256}").as_bytes());
-        } else {
-            line.extend_from_slice(format!(" o {mode:o}").as_bytes());
+            let file = if listed == FileType::RegularFile { Some(fs::File::from(sys::openat(held, name, OPEN, Mode::empty())?)) } else { None };
+            let stat = file.as_ref().map_or_else(look, sys::fstat)?;
+            let mode = stat.st_mode & 0o7777;
+            let mut line = escaped(rel.as_os_str().as_bytes());
+            match (file, FileType::from_raw_mode(stat.st_mode)) {
+                (Some(file), FileType::RegularFile) => {
+                    let id = (stat.st_dev, stat.st_ino);
+                    let (size, sha256) = match hashed.get(&id) {
+                        Some(known) => known,
+                        None => &*hashed.entry(id).or_insert(crate::hash::hash_file(file)?),
+                    };
+                    line.extend_from_slice(format!(" f {mode:o} {size} {sha256}").as_bytes());
+                }
+                (None, FileType::Symlink) => {
+                    line.extend_from_slice(format!(" l {mode:o} ").as_bytes());
+                    line.extend_from_slice(&escaped(sys::readlinkat(held, name, Vec::new())?.to_bytes()));
+                }
+                (None, FileType::Directory) => {
+                    line.extend_from_slice(format!(" d {mode:o}").as_bytes());
+                    pending.push(rel);
+                }
+                _ => line.extend_from_slice(format!(" o {mode:o}").as_bytes()),
+            }
+            bytes += line.len() as u64 + 1;
+            if bytes > limit {
+                return Err(ManifestError::TooLarge);
+            }
+            lines.push(line);
         }
-        bytes += line.len() as u64 + 1 - least(&rel);
-        if bytes > limit {
-            return Err(ManifestError::TooLarge);
-        }
-        lines.push(line);
     }
     lines.sort();
     Ok(Manifest { lines, bytes })
