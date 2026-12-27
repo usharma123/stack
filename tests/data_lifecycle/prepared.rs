@@ -796,9 +796,9 @@ fn changes_to_declared_env_task_and_locked_service_have_distinct_generations() {
     }
     let list = f.ok(base, &["snapshot", "list"]);
     let kept = list["snapshots"].as_array().unwrap();
-    assert_eq!(kept.len(), 5, "{list}");
+    assert_eq!(kept.len(), 6, "{list}");
     assert!(kept.iter().any(|m| m["name"] == "prepared-mine" && m.get("prepared_key").is_none()));
-    assert_eq!(kept.iter().filter(|m| m.get("prepared_key").is_some()).count(), 4);
+    assert_eq!(kept.iter().filter(|m| m.get("prepared_key").is_some()).count(), 5);
 }
 
 #[test]
@@ -1096,6 +1096,27 @@ fn a_named_restore_losing_its_source_while_waiting_keeps_local_data() {
     assert_eq!(ino(&user_file), id);
     assert_eq!(f.applied(b), "keep me\n");
     assert_eq!(f.ok(b, &["status"])["healthy"], true);
+}
+
+#[test]
+fn six_variants_visited_twice_build_six_times_and_a_hit_dates_the_build() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let at = &dirs[0];
+    let used = |up: &Value| {
+        let meta = f.snapshot_dir(prepared(up)["snapshot"].as_str().unwrap()).join("meta.json");
+        fs::metadata(meta).unwrap().modified().unwrap()
+    };
+    let mut visits = Vec::new();
+    for variant in (0..6).chain(0..6) {
+        fs::write(at.join("migrations/001.sql"), format!("variant {variant}\n")).unwrap();
+        let up = f.ok(at, REPLACE);
+        assert_eq!(f.applied(at), format!("variant {variant}\n"));
+        visits.push((prepared(&up)["outcome"].clone(), used(&up)));
+    }
+    assert!(visits[..6].iter().all(|v| v.0 == "built") && visits[6..].iter().all(|v| v.0 == "hit"), "{visits:?}");
+    assert!(visits.windows(2).all(|v| v[0].1 < v[1].1), "{visits:?}");
+    assert_eq!(f.tasks_log().lines().count(), 6);
+    f.ok(at, &["down"]);
 }
 
 #[test]

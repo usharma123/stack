@@ -1484,7 +1484,7 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
 }
 
 /// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
-/// A plain copy adds a warning to `warnings`.
+/// A plain copy adds a warning to `warnings`. The snapshot's `meta.json` is dated to this use.
 fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
     restore_checked(ctx, name, snapshot, image, plan, warnings, || Ok(()))
 }
@@ -1567,6 +1567,7 @@ fn restore_checked(
         return Err(roll_back(&journal, &path, e, "the journal"));
     }
     let kept = commit(&ctx.state, &ctx.root, &journal, &how)?;
+    let _ = fs::File::open(snapshot.join(META)).and_then(|meta| meta.set_modified(std::time::SystemTime::now()));
     Ok(journal
         .swaps
         .iter()
@@ -1788,7 +1789,7 @@ fn save_as(
             build.recheck(ctx).inspect_err(|_| remove_tree(&tmp))?;
         }
         publish(&store(&ctx.state, &project), name, &tmp, &final_dir).inspect_err(|_| remove_tree(&tmp))?;
-        if let Err(e) = prepared::prune(&ctx.state, &project, name) {
+        if let Err(e) = prepared::prune(&ctx.state, &project, name, prepared::BUDGET) {
             warnings.push(format!("could not prune prepared snapshots: {e}"));
         }
     }

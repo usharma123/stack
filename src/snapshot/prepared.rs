@@ -5,7 +5,8 @@ use super::*;
 use crate::init_tasks::Digests;
 use std::io;
 
-const KEEP: usize = 4;
+/// The logical bytes of data one project's automatic builds may hold together.
+pub(super) const BUDGET: u64 = 20 << 30;
 
 fn checkout_lock(state: &Path, root: &Path) -> PathBuf {
     state.join("init").join(format!("{}.preparing", crate::state::project_key(root)))
@@ -400,20 +401,26 @@ fn changed() -> StackError {
         .hint("check `stack status` and the declared inputs; build again in a fresh checkout")
 }
 
-/// Under the writer lock. Keep the new generation and the most recent others.
+/// Under the writer lock, which no restore from a build overlaps. Keep `new`, then the most
+/// recently published or restored others while all kept fit in `budget` logical bytes.
 /// Older user snapshots have no prepared_key, even with the same name prefix.
-pub(super) fn prune(state: &Path, project: &ProjectId, new: &str) -> Result<()> {
+pub(super) fn prune(state: &Path, project: &ProjectId, new: &str, budget: u64) -> Result<()> {
     let base = store(state, project);
-    let mut old = Vec::new();
-    for name in names(state, project).into_iter().filter(|n| n != new && n.starts_with("prepared-")) {
-        let Some((_, meta, _)) = lookup(&base, &name)? else { continue };
+    let mut builds = Vec::new();
+    for name in names(state, project).into_iter().filter(|n| n.starts_with("prepared-")) {
+        let Some((dir, meta, _)) = lookup(&base, &name)? else { continue };
         if meta.project == project.id && meta.prepared_key.is_some() {
-            old.push((meta.created_at, name));
+            let used = fs::metadata(dir.join(META)).and_then(|m| m.modified()).map_err(|e| io_error(dir.display(), e))?;
+            builds.push((name == new, used, name, meta.services.values().map(|s| s.bytes).sum::<u64>()));
         }
     }
-    old.sort_unstable();
-    for (_, name) in old.iter().rev().skip(KEEP - 1) {
-        remove_generation(&base, name)?;
+    builds.sort_unstable();
+    let mut total = 0;
+    for (current, _, name, bytes) in builds.iter().rev() {
+        total += bytes;
+        if total > budget && !current {
+            remove_generation(&base, name)?;
+        }
     }
     Ok(())
 }
@@ -421,6 +428,37 @@ pub(super) fn prune(state: &Path, project: &ProjectId, new: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_keeps_the_most_recently_used_builds_within_the_budget() {
+        use std::time::{Duration, SystemTime};
+        let work = tempfile::tempdir().unwrap();
+        let project = project_id_offline(work.path());
+        let base = store(work.path(), &project);
+        let start = SystemTime::now();
+        let build = |name: &str, bytes: u64, used: u64, key: Option<&str>| {
+            let data = SnapService { preset: "redis".into(), version: "8".into(), major: "8".into(), files: 1, bytes, init: InitState::Done, init_digest: None, init_resume: None, marker: None };
+            let meta = Meta {
+                name: name.into(), format: 1, project: project.id.clone(), created_at: 1, source: "/src".into(),
+                services: [("db".to_string(), data)].into_iter().collect(), manifest_digest: None, prepared_key: key.map(Into::into),
+            };
+            write_json(&base.join(name).join(META), &meta).unwrap();
+            fs::File::open(base.join(name).join(META)).unwrap().set_modified(start + Duration::from_millis(used)).unwrap();
+        };
+        build("prepared-a", 40, 3, Some("a"));
+        build("prepared-b", 40, 1, Some("b"));
+        build("prepared-c", 40, 2, Some("c"));
+        build("prepared-mine", 900, 0, None);
+        build("prepared-new", 20, 0, Some("new"));
+        let left = |budget| {
+            prune(work.path(), &project, "prepared-new", budget).unwrap();
+            names(work.path(), &project)
+        };
+        assert_eq!(left(140), ["prepared-a", "prepared-b", "prepared-c", "prepared-mine", "prepared-new"]);
+        assert_eq!(left(139), ["prepared-a", "prepared-c", "prepared-mine", "prepared-new"]);
+        assert_eq!(left(60), ["prepared-a", "prepared-mine", "prepared-new"]);
+        assert_eq!(left(1), ["prepared-mine", "prepared-new"], "the build just published always stays");
+    }
 
     #[test]
     fn key_follows_the_platform_pins_and_policy_but_not_runtime_assignments() {

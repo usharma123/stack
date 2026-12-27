@@ -241,10 +241,15 @@ be prepared. Stack refuses secret grants to init tasks or service processes beca
 could affect or end up in the shared database. Keep sensitive data out of the inputs as well.
 
 `stack snapshot list` shows automatic entries as `prepared-…` with a `prepared_key` in JSON.
-Remove one by name with `stack snapshot rm <name>`. Stack keeps four automatic builds per
-project, pruning older entries on publication. Named snapshots are independent, even ones
-whose names begin with `prepared-`. A build uses a directory on a cloning filesystem and a
-packed image when copying was necessary. Allow space for a staging copy and image.
+Remove one by name with `stack snapshot rm <name>`. Each project's automatic builds may hold
+20 GiB together. When a new build is published, Stack removes the least recently used ones
+beyond that, never the new build or one being restored. Publishing or restoring a build counts
+as use. Size is the sum of the `bytes` that `stack snapshot list --json` shows for each service,
+the logical length of its files. Builds that share blocks as filesystem clones each count in
+full, so they usually take less disk space than this. Named snapshots are independent, even
+ones whose names begin with `prepared-`, and do not count. A build uses a directory on a
+cloning filesystem and a packed image when copying was necessary. Allow space for a staging
+copy and image.
 `--prepared` cannot be combined with `--from-snapshot`, `--no-init` or `--reinit`.
 
 ## Snapshots
