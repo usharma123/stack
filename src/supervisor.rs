@@ -810,54 +810,42 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
     Ok(Published { dir, spec, state, delivery })
 }
 
-/// Wake or start the supervisor and wait for the published revision.
+/// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped,
+/// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
+/// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Published<'_>) -> Result<State> {
-    let mut spawned_at = None;
-    if !signal_supervisor(&state, libc::SIGHUP) {
-        let left = recover(dir, &state, spec.token.as_deref());
-        if !left.is_empty() {
-            return Err(unconfirmed(left));
-        }
-        if spec.shutdown {
-            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-            replace_state(dir, &done)?;
-            return Ok(done);
-        }
-        spawn(dir)?;
-        spawned_at = Some(Instant::now());
-    }
-    let started_wait = Instant::now();
-    let deadline = started_wait + crate::process::bounded(APPLY_TIMEOUT);
-    let mut respawned = false;
+    signal_supervisor(&state, libc::SIGHUP);
+    let mut started_wait = Instant::now();
+    let mut spawns = 0;
     let mut pause = Duration::from_millis(1);
     loop {
         seam("apply_poll");
         delivery.send_ready()?;
         let now = read_state(dir)?.unwrap_or_default();
-        if now.applied >= spec.revision && (alive(&now) || spec.shutdown) {
+        if now.applied >= spec.revision {
             return Ok(now);
         }
-        if !alive(&now) && !respawned && spawned_at.is_none_or(|at| at.elapsed() > Duration::from_millis(500)) {
-            if now.applied >= spec.revision {
-                return Ok(now);
+        if !alive(&now) && (spawns == 0 || spawns == 1 && started_wait.elapsed() > Duration::from_millis(500)) {
+            if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                let left = recover(dir, &now, spec.token.as_deref());
+                if !left.is_empty() {
+                    return Err(unconfirmed(left));
+                }
+                if spec.shutdown {
+                    let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
+                    replace_state(dir, &done)?;
+                    return Ok(done);
+                }
+                drop(lock);
+                spawn(dir)?;
+                started_wait = Instant::now();
+                spawns += 1;
             }
-            let left = recover(dir, &now, spec.token.as_deref());
-            if !left.is_empty() {
-                return Err(unconfirmed(left));
-            }
-            if spec.shutdown {
-                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-                replace_state(dir, &done)?;
-                return Ok(done);
-            }
-            respawned = true;
-            spawn(dir)?;
-            spawned_at = Some(Instant::now());
         }
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        if Instant::now() >= deadline {
+        if started_wait.elapsed() >= APPLY_TIMEOUT {
             return Err(failed("start_failed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
         }
         std::thread::sleep(pause);
