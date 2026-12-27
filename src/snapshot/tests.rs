@@ -827,7 +827,7 @@ fn a_save_interrupted_between_its_renames_keeps_the_old_generation_readable_and_
     assert_eq!(names(state.path(), &project), ["base", "other"]);
     let meta = read_meta(state.path(), &project, "base").unwrap();
     assert_eq!(meta.created_at, 1);
-    assert!(generation(state.path(), &project, "base").unwrap().unwrap().file_name().unwrap().to_str().unwrap().starts_with(".old-base-"));
+    assert!(lookup(&base, "base").unwrap().unwrap().0.file_name().unwrap().to_str().unwrap().starts_with(".old-base-"));
 
     let mut gone = std::process::Command::new("true").spawn().unwrap();
     let gone_pid = gone.id();
@@ -881,7 +881,7 @@ fn a_published_generation_whose_metadata_is_malformed_never_hides_or_removes_the
         let _ = fs::remove_dir_all(base.join("base"));
         write(&base.join("base/data/db/PG_VERSION"), "damaged");
         write(&base.join("base").join(META), published);
-        assert!(generation(state.path(), &project, "base").unwrap().unwrap().ends_with(crashed(10)), "{published}");
+        assert!(lookup(&base, "base").unwrap().unwrap().0.ends_with(crashed(10)), "{published}");
         assert_eq!(read_meta(state.path(), &project, "base").unwrap().created_at, 3);
         assert_eq!(list_names(state.path(), &project), ["base"]);
         let recovered = recover_store(&base).unwrap();
@@ -975,7 +975,7 @@ fn a_reader_that_finds_neither_the_name_nor_a_generation_set_aside_reads_the_nam
 }
 
 fn list_names(state: &Path, project: &ProjectId) -> Vec<String> {
-    names(state, project).into_iter().filter(|n| generation(state, project, n).unwrap().is_some()).collect()
+    names(state, project).into_iter().filter(|n| lookup(&store(state, project), n).unwrap().is_some()).collect()
 }
 
 #[test]

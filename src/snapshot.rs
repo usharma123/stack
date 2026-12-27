@@ -204,7 +204,7 @@ fn open_generation(dir: &Path) -> std::io::Result<fs::File> {
 /// other directory can be given its device and inode (see [`Generation`]).
 fn meta_at(dir: &Path, name: &str) -> Result<Option<(Meta, fs::File)>> {
     use std::io::{ErrorKind, Read};
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use rustix::fs::{openat, Mode, OFlags};
     let quiet = |e: &std::io::Error| {
         matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory | ErrorKind::InvalidData) || e.raw_os_error() == Some(libc::ELOOP)
     };
@@ -215,12 +215,7 @@ fn meta_at(dir: &Path, name: &str) -> Result<Option<(Meta, fs::File)>> {
     };
     let path = dir.join(META);
     let text = (|| {
-        let file = std::ffi::CString::new(META).expect("META has no NUL");
-        let fd = unsafe { libc::openat(held.as_raw_fd(), file.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut file = fs::File::from(openat(&held, META, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         let mut text = String::new();
         file.read_to_string(&mut text).map(|_| text)
     })();
@@ -248,17 +243,12 @@ fn staging(base: &Path) -> Result<Vec<(PathBuf, Staging)>> {
     Ok(out)
 }
 
-/// The newest complete generation of `name` set aside by an interrupted `save --force`.
-fn set_aside(base: &Path, name: &str) -> Result<Option<PathBuf>> {
-    Ok(set_aside_read(base, name)?.0.map(|(path, ..)| path))
-}
-
 /// A generation's directory, with the metadata read there and the directory held open.
 type Located = (PathBuf, Meta, fs::File);
 
-/// [`set_aside`] with the metadata it read, and the staging directories of `name` it saw
-/// (valid or not), in name order.
-fn set_aside_read(base: &Path, name: &str) -> Result<(Option<Located>, Vec<PathBuf>)> {
+/// The newest complete generation of `name` set aside by an interrupted `save --force`, and the
+/// staging directories of `name` seen (valid or not), in name order.
+fn set_aside(base: &Path, name: &str) -> Result<(Option<Located>, Vec<PathBuf>)> {
     let mut old: Vec<(u64, u128, Located)> = Vec::new();
     let mut seen = Vec::new();
     for (path, s) in staging(base)? {
@@ -280,13 +270,8 @@ const LOOKUPS: usize = 100;
 
 /// Where `name`'s snapshot is: the published directory when its metadata is valid, else,
 /// while a `save --force` without an exchange has it renamed aside (or crashed with it so),
-/// the newest valid generation set aside. Read only (see [`lookup`]).
-fn generation(state: &Path, project: &ProjectId, name: &str) -> Result<Option<PathBuf>> {
-    Ok(lookup(&store(state, project), name)?.map(|(path, ..)| path))
-}
-
-/// [`generation`] with the metadata it read there, which is what callers use: the directory is
-/// never read a second time. This goes round while the generations set aside it saw change, at most
+/// the newest valid generation set aside. Read only, and with the metadata read there, so the
+/// directory is never read a second time. This goes round while the generations set aside it saw change, at most
 /// [`LOOKUPS`] times, and finds none only when two rounds in a row saw the same: no generation at
 /// the name and none valid set aside.
 fn lookup(base: &Path, name: &str) -> Result<Option<Located>> {
@@ -296,7 +281,7 @@ fn lookup(base: &Path, name: &str) -> Result<Option<Located>> {
         if let Some((meta, held)) = meta_at(&published, name)? {
             return Ok(Some((published, meta, held)));
         }
-        let (aside, seen) = set_aside_read(base, name)?;
+        let (aside, seen) = set_aside(base, name)?;
         if aside.is_some() {
             return Ok(aside);
         }
@@ -343,7 +328,7 @@ fn recover_store(base: &Path) -> Result<Vec<Value>> {
         if meta_at(&published, &name)?.is_some() {
             continue;
         }
-        let Some(old) = set_aside(base, &name)? else { continue };
+        let (Some((old, ..)), _) = set_aside(base, &name)? else { continue };
         let failed = |e: StackError| {
             StackError::new("snapshot_failed", format!("snapshot '{name}' cannot be put back: {}; its last complete generation is kept at {}", e.message, old.display()))
                 .hint("retry; the next snapshot command puts it back")
@@ -380,7 +365,7 @@ fn publish(base: &Path, name: &str, tmp: &Path, published: &Path) -> Result<&'st
         store_rename(tmp, published, "publish").map_err(|e| io_error(published.display(), e))?;
         return Ok("rename");
     }
-    if exchange(tmp, published).map_err(|e| io_error(published.display(), e))? {
+    if datadirs::exchange(tmp, published).map_err(|e| io_error(published.display(), e))? {
         remove_tree(tmp);
         return Ok("exchange");
     }
@@ -519,7 +504,7 @@ impl Generation {
     }
 }
 
-/// `name`'s snapshot (see [`generation`]), whose metadata must name it.
+/// `name`'s snapshot (see [`lookup`]), whose metadata must name it.
 fn read_generation(state: &Path, project: &ProjectId, name: &str) -> Result<Generation> {
     if let Some(found) = lookup(&store(state, project), name)? {
         return Generation::new(found);
@@ -1108,11 +1093,6 @@ fn remove_tree(path: &Path) {
     }
 }
 
-/// Exchange two existing paths in one step (see [`datadirs::exchange`]).
-fn exchange(a: &Path, b: &Path) -> std::io::Result<bool> {
-    datadirs::exchange(a, b)
-}
-
 /// One service's part of a restore, as the journal records it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Swap {
@@ -1200,7 +1180,7 @@ fn undo(swap: &Swap) -> std::result::Result<&'static str, String> {
     if target.is_none() && aside == Some(old) {
         rename(&swap.aside, &swap.target)?;
     } else if target == Some(swap.new) && fresh == Some(old) {
-        if !exchange(&swap.fresh, &swap.target).map_err(|e| format!("exchanging {} back: {e}", swap.target.display()))? {
+        if !datadirs::exchange(&swap.fresh, &swap.target).map_err(|e| format!("exchanging {} back: {e}", swap.target.display()))? {
             rename(&swap.target, &swap.aside)?;
             if let Err(e) = rename(&swap.fresh, &swap.target) {
                 let _ = fs::rename(&swap.aside, &swap.target);
@@ -1726,7 +1706,7 @@ fn save_as(
     let report = compile_readonly(ctx)?;
     let services = chosen(&report, named)?;
     let final_dir = store(&ctx.state, &project).join(name);
-    if generation(&ctx.state, &project, name)?.is_some() && !force {
+    if lookup(&store(&ctx.state, &project), name)?.is_some() && !force {
         return Err(StackError::new("snapshot_exists", format!("snapshot '{name}' already exists for this project"))
             .hint(format!("pick another name, `stack snapshot rm {name}`, or `stack snapshot save {name} --force` to replace it")));
     }
