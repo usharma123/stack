@@ -1644,7 +1644,8 @@ fn usage_text(rendered: &str) -> (String, String) {
         if let Some(usage) = line.strip_prefix("Usage: ") {
             hint.push(format!("usage: {usage}"));
         } else if let Some(tip) = line.strip_prefix("tip: ") {
-            hint.push(tip.to_string());
+            let known: Vec<&str> = tip.strip_prefix("some similar").unwrap_or_default().split('\'').skip(1).step_by(2).collect();
+            hint.push(stack::error::did_you_mean(message.split('\'').nth(1).unwrap_or_default(), &known) + tip);
         }
     }
     hint.push("run `stack --help` for usage".into());

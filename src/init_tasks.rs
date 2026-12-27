@@ -490,7 +490,7 @@ pub fn check_options(stack: &Composed, options: &UpOptions) -> Result<()> {
         if !stack.services.contains_key(service) {
             let known: Vec<&str> = stack.services.keys().map(String::as_str).collect();
             return Err(StackError::new("unknown_service", format!("no service named '{service}'"))
-                .hint(format!("services: {}", known.join(", "))));
+                .hint(format!("{}services: {}", crate::error::did_you_mean(service, &known), known.join(", "))));
         }
         if declared(stack, service).is_none() {
             return Err(StackError::new("init_invalid", format!("service '{service}' declares no init tasks"))

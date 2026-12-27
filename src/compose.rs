@@ -384,7 +384,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
                     format!("service '{name}' ({}) depends on '{dependency}', which no layer defines", service.origin),
                 )
                 .about("service", name, &service.origin)
-                .hint(format!("services: {}", known.join(", "))));
+                .hint(format!("{}services: {}", crate::error::did_you_mean(dependency, &known), known.join(", "))));
             }
         }
     }
@@ -454,7 +454,7 @@ fn validate_tasks(out: &Composed) -> Result<()> {
                 .hint(if known.is_empty() {
                     "this stack defines no services; use services = [] if this task needs none".to_string()
                 } else {
-                    format!("services: {}", known.join(", "))
+                    format!("{}services: {}", crate::error::did_you_mean(service, &known), known.join(", "))
                 }));
             }
         }

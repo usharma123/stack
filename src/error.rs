@@ -244,7 +244,7 @@ pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
 }
 
 /// "did you mean `<name>`? " for the one of `known` that `given` most likely meant, or nothing.
-pub(crate) fn did_you_mean(given: &str, known: &[&str]) -> String {
+pub fn did_you_mean(given: &str, known: &[&str]) -> String {
     closest(given, known).map(|near| format!("did you mean `{near}`? ")).unwrap_or_default()
 }
 
@@ -740,6 +740,7 @@ mod tests {
         }
         assert_eq!(closest("purge_dry_run", &["dir", "purge"]), None);
         assert_eq!(closest("update_if_missing", &["dir", "update"]), None);
+        assert_eq!(did_you_mean("compil", &["mcp", "completions", "compile"]), "did you mean `compile`? ");
     }
 
     #[test]

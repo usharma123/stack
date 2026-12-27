@@ -3608,7 +3608,7 @@ fn unknown_service(report: &Report, name: &str) -> StackError {
         let flags: Vec<String> = name.split(',').map(|n| format!("--require {}", n.trim())).collect();
         format!("name one service per flag: {} (services: {})", flags.join(" "), known.join(", "))
     } else {
-        format!("services: {}", known.join(", "))
+        format!("{}services: {}", crate::error::did_you_mean(name, &known), known.join(", "))
     })
 }
 
@@ -4696,7 +4696,7 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
         StackError::new("unknown_task", format!("no task named '{name}'")).hint(if known.is_empty() {
             "this project defines no tasks; add one under [tasks.<name>] in stack.toml".to_string()
         } else {
-            format!("tasks: {}", known.join(", "))
+            format!("{}tasks: {}", crate::error::did_you_mean(name, &known), known.join(", "))
         })
     })
 }
