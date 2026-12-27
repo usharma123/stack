@@ -1200,6 +1200,8 @@ struct Steps {
     /// `None` between steps: an error is then returned as it is.
     at: Option<&'static str>,
     changed: bool,
+    /// Whether the command stopped a service: every later error then says `changed`.
+    stopped: bool,
 }
 
 impl Steps {
@@ -1257,12 +1259,13 @@ impl Steps {
     /// Attach the steps that already ran, and whether repeating the command is safe, to an error of the current step.
     fn fail(&mut self, err: StackError) -> StackError {
         let Some(step) = self.at else { return err };
+        let changed = self.changed || self.stopped;
         crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code) });
         self.done
             .push(json!({ "step": step, "status": "failed", "code": err.code }));
         let mut err =
-            err.with_detail(json!({ "steps": self.done, "retry_safe": true, "changed": self.changed }));
-        if self.changed && err.hint.is_none() {
+            err.with_detail(json!({ "steps": self.done, "retry_safe": true, "changed": changed }));
+        if changed && err.hint.is_none() {
             err.hint = Some(
                 "services may be running; `stack status` shows them, `stack down` stops them"
                     .into(),
@@ -1485,12 +1488,20 @@ pub fn up(ctx: &Ctx, lease: LeaseOptions, timeout: Duration) -> Result<UpReport>
 }
 
 fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpReport> {
+    let mut stopped = false;
     loop {
-        if let Some(up) = Steps::run(|steps| up_attempt(ctx, &lease, opts, steps))? {
+        let up = Steps::run(|steps| {
+            (steps.at, steps.stopped) = (stopped.then_some("prepared"), stopped);
+            let up = up_attempt(ctx, &lease, opts, steps)?;
+            stopped = steps.stopped;
+            if up.is_none() && crate::process::expired() {
+                steps.at = stopped.then_some("prepared");
+                return Err(StackError::new("timed_out", "the project changed while waiting for prepared data"));
+            }
+            Ok(up)
+        })?;
+        if let Some(up) = up {
             return Ok(up);
-        }
-        if crate::process::expired() {
-            return Err(StackError::new("timed_out", "the project changed while waiting for prepared data"));
         }
     }
 }
@@ -1513,7 +1524,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
     steps.at("lock", false);
     let _guard = project_lock(&ctx.state, &ctx.root)?;
-    steps.at = None;
+    steps.at = steps.stopped.then_some("prepared");
     crate::snapshot::prepared::require_idle(ctx)?;
     timings.mark("lock");
     let mut previous = load(ctx)?;
@@ -1524,6 +1535,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
     }
     let previous = previous;
     steps.at("recover_prepared", false);
+    steps.stopped |= crate::snapshot::prepared::Pending::read(ctx)?.is_some();
     recover_preparation(ctx, previous.as_ref())?;
     steps.begin("compile", false);
     let mut report = ctx.compile_locked(true)?;
@@ -1577,6 +1589,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
         }
         steps.at("stop_previous", true);
         let down = down_locked(ctx)?;
+        steps.stopped |= !down.stopped.is_empty();
         if restart || !down.stopped.is_empty() {
             let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
             let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
@@ -1610,6 +1623,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
             state = settled_state(&dir, &mut unsupervised, until)?;
         };
         let survivors = stop_strays(&mine, &[], None);
+        steps.stopped |= !mine.is_empty();
         if !survivors.is_empty() {
             return Err(StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
                 .hint("run `stack down`, then `stack up`")
@@ -1637,13 +1651,13 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
                 Decision::Restart => return Ok(None),
                 Decision::Existing => steps.ok("prepared", json!({ "outcome": "existing" })),
                 Decision::Build(build) => {
-                    stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
+                    steps.stopped |= stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
                     builder = Some(build);
                 }
                 Decision::Hit { seed: found, replace: replacing } => {
                     replace = replacing;
                     if replace {
-                        stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
+                        steps.stopped |= stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
                     }
                     seed = Some(*found);
                 }
@@ -1739,7 +1753,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
                 ..identified.clone()
             };
             observe(&mut launch, &before);
-            save(ctx, &launch)?;
+            save(ctx, &launch).inspect_err(|_| steps.changed = matches!(session_record(&ctx.index_file()), Ok(Some(s)) if s.id == launch.id))?;
         } else if let Some(previous) = previous.as_ref().filter(|p| p.provider != provider || !starting.is_empty()) {
             let moved = Session { provider: provider.clone(), config_digest: recorded_digest(&report, &records), services: records.clone(), ..previous.clone() };
             save(ctx, &moved)?;
@@ -2436,10 +2450,11 @@ fn dependents_of(services: &IndexMap<String, Entry<Service>>, names: &[String]) 
 
 /// A prepared replacement swaps all covered databases. Quiesce the entire
 /// launch, including applications which could reconnect to the builder.
-fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, statuses: &mut Vec<DaemonStatus>) -> Result<()> {
+/// Stop every running service before prepared data is built or restored: whether there was one.
+fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, statuses: &mut Vec<DaemonStatus>) -> Result<bool> {
     let stopping: Vec<_> = statuses.iter().filter(|d| may_run(d)).map(|d| d.name.clone()).collect();
     if stopping.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(mut session) = session.cloned() {
         for (_, record) in session.services.iter_mut().filter(|(name, _)| stopping.contains(name)) {
@@ -2450,7 +2465,7 @@ fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, s
     }
     stop_and_wait(ctx, &stopping, session)?;
     *statuses = listing(ctx, report);
-    confirm_preparation_stopped(ctx, statuses, &stopping)
+    confirm_preparation_stopped(ctx, statuses, &stopping).map(|()| true)
 }
 
 fn confirm_preparation_stopped(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {

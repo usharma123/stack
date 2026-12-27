@@ -2005,3 +2005,83 @@ fn local_data_put_back_after_the_decision_to_build_is_never_started_or_published
     assert_eq!(prepared(&second)["outcome"], "built");
     assert_eq!(prepared(&retry)["outcome"], "existing");
 }
+
+/// What `up --prepared --replace-stale` answers when `change` is made to the checkout after its
+/// database stopped and before the prepared copy replaces it.
+fn replacement_changed_after_the_stop(change: impl FnOnce(&Fixture, &Path)) -> Value {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    edit(a);
+    f.ok(a, &["up", "--prepared"]);
+    let pid = f.ok(b, &["up"])["checks"][0]["pid"].as_u64().unwrap() as u32;
+    write_local(&f, b);
+    edit(b);
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut replacing = f.command(b, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while stack::state::pid_alive(pid) && Instant::now() < until {
+        assert!(replacing.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!stack::state::pid_alive(pid), "did not reach the stopped replacement");
+    std::thread::sleep(Duration::from_millis(300));
+    change(&f, b);
+    drop(pause);
+    let failed = result(&replacing.wait_with_output().unwrap());
+    assert_eq!(f.applied(b), "schema v1\nLOCAL_ROW\n");
+    f.ok(a, &["down"]);
+    failed["error"].clone()
+}
+
+#[test]
+fn a_replacement_whose_last_input_check_fails_says_a_service_was_stopped() {
+    let error = replacement_changed_after_the_stop(|_, at| fs::write(at.join("stack.lock"), "this is not a valid lockfile").unwrap());
+    assert_eq!(error["code"], "lock_invalid", "{error}");
+    assert_eq!(error["details"].as_array().unwrap().last().unwrap()["changed"], true, "{error}");
+}
+
+#[test]
+fn a_replacement_that_starts_over_and_fails_says_a_service_was_stopped() {
+    let error = replacement_changed_after_the_stop(|f, at| f.rewrite_stack(at, &PROJECT.replace("inputs = [\"migrations/**\"]\n", "")));
+    assert_eq!(error["code"], "init_invalid", "{error}");
+    assert_eq!(error["details"].as_array().unwrap().last().unwrap()["changed"], true, "{error}");
+}
+
+#[test]
+fn a_launch_recorded_only_in_the_index_is_reported_as_a_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let at = &dirs[0];
+    f.ok(at, &["up"]);
+    f.ok(at, &["down"]);
+    let refused = |dir: PathBuf| {
+        let mode = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = f.json(at, &["up"]);
+        fs::set_permissions(&dir, mode).unwrap();
+        let progress = failed["error"]["details"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(progress["steps"].as_array().unwrap().last().unwrap()["step"], "record_launch", "{failed}");
+        progress["changed"].clone()
+    };
+    let without_index = refused(f.sandbox.state().join("sessions"));
+    let without_copy = refused(at.join(".stack"));
+    f.ok(at, &["down"]);
+    assert_eq!(without_index, false);
+    assert_eq!(without_copy, true);
+}
+
+#[test]
+fn a_failed_init_after_a_configuration_change_reports_its_steps_once() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let at = &dirs[0];
+    f.ok(at, &["up", "--no-init"]);
+    f.rewrite_stack(at, &PROJECT.replace("[env]", "[env]\nRESTART='yes'").replace("set -eu", "exit 4"));
+    let failed = f.json(at, &["up"]);
+    f.ok(at, &["down"]);
+    let error = &failed["error"];
+    assert_eq!(error["code"], "init_failed", "{failed}");
+    let progress: Vec<&Value> = error["details"].as_array().unwrap().iter().filter(|d| d.get("steps").is_some()).collect();
+    assert_eq!(progress.len(), 1, "{failed}");
+    assert_eq!(progress[0]["steps"].as_array().unwrap().last().unwrap()["step"], "init", "{failed}");
+    assert_eq!(progress[0]["changed"], true, "{failed}");
+}
