@@ -5485,6 +5485,48 @@ time.sleep(600)'"#;
 }
 
 /// `web`'s setup of a killed `up` still runs, on the data a restore replaces.
+/// Nothing `up` can read names the running service: the supervisor has not recorded it yet, and the
+/// session is the one saved before the start, or none. The stop `up` asks for still ends it.
+#[test]
+fn an_up_that_fails_after_it_stopped_a_service_no_record_named_says_that_services_changed() {
+    for saved in [true, false] {
+        let fixture = Fixture::with_bundle(WEB);
+        supervise_listener(&fixture, assigned_port(&fixture, "web"));
+        fixture.ok(&["up"]);
+        let service = service_pid(&fixture);
+        let mut session = fixture.session();
+        session["launching"] = json!(true);
+        for field in ["pid", "started_at_ms", "data_dir"] {
+            session["services"]["web"].as_object_mut().unwrap().remove(field);
+        }
+        session["services"]["web"]["verified_at"] = json!(0);
+        for path in fixture.session_paths() {
+            fs::write(path, session.to_string()).unwrap();
+        }
+        if !saved {
+            fixture.remove_session_records();
+        }
+        let paused = Paused::new(&fixture);
+        fs::rename(fixture.supervisor_dir().join("state.json"), fixture.dir.path().join("aside.json")).unwrap();
+        fixture.reassign_ports();
+        let _squatter = std::net::TcpListener::bind(("127.0.0.1", assigned_port(&fixture, "web"))).unwrap();
+
+        let up = fixture.command(&["up", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+        let asked = || serde_json::from_slice::<Value>(&fs::read(fixture.supervisor_dir().join("spec.json")).unwrap()).unwrap()["shutdown"] == true;
+        wait_until("up asks the supervisor to stop", asked, String::new);
+        assert!(pid_alive(service), "saved {saved}: the service ended before the supervisor went on");
+        drop(paused);
+        let up = json_result(&up.wait_with_output().unwrap());
+        assert_eq!(up["error"]["code"], "port_conflict", "saved {saved}: {up}");
+        assert!(!pid_alive(service), "saved {saved}: {up}");
+        assert_eq!(up["error"]["details"].as_array().unwrap().last().unwrap()["changed"], true, "saved {saved}: {up}");
+        fixture.ok(&["down"]);
+        let after_down = json_result(&fixture.command(&["up", "--json"]).output().unwrap());
+        assert_eq!(after_down["error"]["code"], "port_conflict", "saved {saved}: {after_down}");
+        assert_eq!(after_down["error"]["details"].as_array().unwrap().last().unwrap()["changed"], false, "saved {saved}: nothing ran: {after_down}");
+    }
+}
+
 #[test]
 fn a_snapshot_is_never_restored_under_a_setup_whose_up_was_killed() {
     let fixture = Fixture::with_bundle(&format!("{WEB}setup='test ! -f hold || {{ echo $$ > setup-pid.new; mv setup-pid.new setup-pid; exec sleep 20; }}'\n"));

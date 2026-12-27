@@ -1589,6 +1589,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
             replacement = Some(service_grants(ctx, &report, &names, tools)?);
         }
         steps.at("stop_previous", true);
+        steps.stopped |= restart || supervisor::read_spec(&supervisor_dir(ctx))?.is_some_and(|spec| !spec.shutdown);
         let down = down_locked(ctx)?;
         steps.stopped |= !down.stopped.is_empty();
         if restart || !down.stopped.is_empty() {
