@@ -1175,7 +1175,6 @@ pub(crate) mod tests {
             let mut asked = self.asked.borrow_mut();
             let n = asked.entry(ino).or_default();
             *n += 1;
-            let real = imp::Mount { id: real.id.or(Some(0)), ..real };
             match self.at.iter().find(|(i, _, after)| *i == ino && *n > *after) {
                 Some((_, true, _)) => imp::Mount { id: real.id.map(|i| i + 1000), ..real },
                 Some((_, false, _)) => imp::Mount { dev: real.dev.wrapping_add(1), id: real.id.map(|i| i + 2000) },
