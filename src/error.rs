@@ -50,13 +50,14 @@ impl StackError {
         self.with_detail(serde_json::json!({ (kind): name, "origin": origin }))
     }
 
-    /// One error for `errors` (at least one): a single one unchanged, several under the first one's
-    /// code with `hint`, each listed in `details` with its own code, hint and message.
+    /// One error for `errors` (at least one): a single one unchanged, several under the code of the
+    /// first that is not retryable (of the first when all are) with `hint`, each listed in `details`
+    /// with its own code, hint and message.
     pub(crate) fn combined(mut errors: Vec<StackError>, hint: &str) -> Self {
         if errors.len() == 1 {
             return errors.remove(0);
         }
-        let code = errors[0].code;
+        let code = errors.iter().find(|e| !e.retryable()).unwrap_or(&errors[0]).code;
         let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
         let details = errors.into_iter().map(|mut e| {
             let mut detail = e.details.pop().unwrap_or_else(|| serde_json::json!({}));

@@ -1066,6 +1066,20 @@ fn an_override_replaces_a_request_with_any_unsupported_option() {
 }
 
 #[test]
+fn several_errors_can_be_retried_only_when_each_of_them_can() {
+    let sb = Sandbox::new();
+    for (tools, code, retryable) in [
+        ("node = \"nightly\"\nruby = \"3\"", "tool_unsupported", false),
+        ("node = \"nightly\"\npython = \"nightly\"", "resolve_failed", true),
+    ] {
+        let e = sb.compile(&sb.project(&format!("[tools]\n{tools}\n")), Mode::UseLock).unwrap_err();
+        assert_eq!((e.code, e.retryable()), (code, retryable), "{tools}: {e:?}");
+        assert!(e.message.starts_with("tools.node ") && e.message.lines().count() == 2, "{tools}: {}", e.message);
+        assert_eq!((e.details[0]["tool"].as_str(), e.details[0]["code"].as_str()), (Some("node"), Some("resolve_failed")), "{tools}: {e:?}");
+    }
+}
+
+#[test]
 fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
     let sb = Sandbox::new();
     let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";

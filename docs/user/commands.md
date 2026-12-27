@@ -190,9 +190,10 @@ checksums](#artifact-checksums) in `stack.lock`, and assigns this checkout's por
 nothing if resolution fails (`resolve_failed`).
 
 Stack checks the composed tools and preset versions before fetching releases. If several
-requests fail that check, the CLI lists them together. JSON and MCP return the first error
-code and one entry per problem in `error.details`. After validation, Stack reports independent
-version lookup failures together. A transport or integrity failure stops further lookups.
+requests fail that check, the CLI lists them together. JSON and MCP return one entry per
+problem in `error.details`, under the code of the first that is not retryable, or of the
+first when all are. After validation, Stack reports independent version lookup failures
+together. A transport or integrity failure stops further lookups.
 
 - A plain `compile` resolves only new or changed requests. `--update` re-resolves everything
   and reports what moved. `--locked` resolves nothing and fails with `lock_outdated` if
