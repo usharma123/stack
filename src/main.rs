@@ -635,9 +635,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                         stack::diagnostic!("warning: {}: {missing}", image.image);
                     }
                 }
-                for warning in &r.warnings {
-                    stack::diagnostic!("warning: {warning}");
-                }
+                warn_each("warning", &r.warnings);
                 outln!("wrote {}", r.path.display());
                 outln!("next: {}", r.next.join(", then "));
             })
@@ -684,9 +682,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                         outln!("{service:<12} init {}{ran}", o.status);
                     }
                     outln!("session {}", r.session.id);
-                    for w in &r.warnings {
-                        stack::diagnostic!("warning: {w}");
-                    }
+                    warn_each("warning", &r.warnings);
                 })
             }),
         Cmd::Install => session::install(&ctx).map(|r| {
@@ -713,9 +709,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                     }
                 }
                 outln!("installed; nothing started");
-                for w in &r.warnings {
-                    stack::diagnostic!("warning: {w}");
-                }
+                warn_each("warning", &r.warnings);
             })
         }),
         Cmd::Logs { services, tail, since_start, since, grep, ignore_case, follow, cursor, project, labels } => fleet_filter(&root, project.as_ref(), labels, false).and_then(|fleet| logs(
@@ -842,9 +836,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                     outln!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);
                 }
                 outln!("stopped {} service(s); confirmed", r.stopped.len());
-                for w in &r.warnings {
-                    stack::diagnostic!("warning: {w}");
-                }
+                warn_each("warning", &r.warnings);
                 for record in &r.removed_unreadable {
                     outln!("removed unreadable session record {}", record.display());
                 }
@@ -1162,9 +1154,7 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
         if !r.restarted.is_empty() {
             outln!("restarted and verified {}", r.restarted.join(", "));
         }
-        for w in &r.warnings {
-            stack::diagnostic!("warning: {w}");
-        }
+        warn_each("warning", &r.warnings);
     };
     match action {
         SnapshotCmd::Save { name, services, force, packed } => {
@@ -1225,9 +1215,7 @@ fn print_gc_plan(plan: &session::GcDryRun) {
     for t in &plan.templates {
         outln!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
-    for w in &plan.warnings {
-        stack::diagnostic!("warning: {w}");
-    }
+    warn_each("warning", &plan.warnings);
     let store_said = plan.store.as_ref().is_some_and(print_store_gc);
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         outln!("nothing to reclaim");
@@ -1244,16 +1232,14 @@ fn print_store_gc(store: &session::StoreGc) -> bool {
     if let Some(why) = &store.held_back {
         outln!("store: nothing removed: {why}");
     }
-    for w in &store.warnings {
-        stack::diagnostic!("warning: store: {w}");
-    }
+    warn_each("warning: store", &store.warnings);
     !store.removed.is_empty() || store.held_back.is_some()
 }
 
-fn print_gc(entries: &[session::GcEntry]) {
-    print_gc_entries(entries);
-    if entries.is_empty() {
-        outln!("nothing to reclaim");
+/// Prints each warning on stderr after `prefix`.
+fn warn_each(prefix: &str, warnings: &[String]) {
+    for warning in warnings {
+        stack::diagnostic!("{prefix}: {warning}");
     }
 }
 
@@ -1310,7 +1296,7 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
         } else {
             match &result {
                 Ok(entries) if entries.is_empty() => {}
-                Ok(entries) => print_gc(entries),
+                Ok(entries) => print_gc_entries(entries),
                 Err(e) => print_error(e),
             }
             let _ = out::flush();
@@ -1399,9 +1385,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
                 _ => outln!("skill {}{at} {status}{}", k.tool, k.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
             }
         }
-        for w in &r.warnings {
-            stack::diagnostic!("warning: {w}");
-        }
+        warn_each("warning", &r.warnings);
         if r.written {
             outln!("wrote {}", r.output.display());
         }
