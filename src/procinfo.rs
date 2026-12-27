@@ -578,6 +578,7 @@ fn parse_namespace(link: &str) -> Option<u64> {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::Process;
+    use std::sync::{LazyLock, Mutex, PoisonError};
 
     pub fn pid_namespace() -> Option<u64> {
         None
@@ -693,16 +694,9 @@ mod imp {
     /// `KERN_PROCARGS2`: argc, the executable path, padding, the arguments, then the environment,
     /// each NUL-terminated.
     fn procargs(pid: u32) -> Option<Vec<u8>> {
+        static BUFFER: LazyLock<Mutex<Vec<u8>>> = LazyLock::new(|| Mutex::new(vec![0; unsafe { libc::sysconf(libc::_SC_ARG_MAX) }.max(0) as usize]));
         let pid = libc::c_int::try_from(pid).ok()?;
-        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
-        let mut max: libc::c_int = 0;
-        let mut size = std::mem::size_of::<libc::c_int>();
-        unsafe {
-            if libc::sysctl(mib.as_mut_ptr(), 2, (&mut max as *mut libc::c_int).cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
-                return None;
-            }
-        }
-        let mut buf = vec![0u8; usize::try_from(max).ok()?];
+        let mut buf = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
         let mut size = buf.len();
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
         unsafe {
@@ -710,8 +704,7 @@ mod imp {
                 return None;
             }
         }
-        buf.truncate(size);
-        Some(buf)
+        Some(buf.get(..size)?.to_vec())
     }
 
     /// Where the arguments start in a `KERN_PROCARGS2` buffer (see [`parse_procargs`]), with argc.
