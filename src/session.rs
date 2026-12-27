@@ -17,6 +17,7 @@ use crate::secrets::{self, Grant};
 use crate::shell::sh_quote;
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
+use crate::wire::Asked;
 use crate::lease::LeaseSummary;
 
 mod endpoints;
@@ -678,14 +679,9 @@ fn verify_one_in(
     if !direct {
         check_port()?;
     }
-    let asked = if bin == "psql" {
-        crate::wire::postgres_probe_in(url, env, query, clean, direct)
-    } else {
-        match crate::wire::redis_dir_in(url, env, clean) {
-            crate::wire::Asked::Answer(output) => crate::wire::Probe::Answer { output, server_encoding: None },
-            crate::wire::Asked::Fallback(why) => crate::wire::Probe::Fallback(why),
-            crate::wire::Asked::Failed(why) => crate::wire::Probe::Failed(why),
-        }
+    let (asked, server_encoding) = match bin {
+        "psql" => crate::wire::postgres(url, env, query, clean, direct),
+        _ => (crate::wire::redis_dir(url, env, clean), None),
     };
     let probe_error = |why: String| {
         if service.secrets.is_empty() {
@@ -694,18 +690,18 @@ fn verify_one_in(
             (R::ProbeFailed, format!("{bin} identity query failed (output withheld)"))
         }
     };
-    let (out, server_encoding) = match asked {
-        crate::wire::Probe::Answer { output, server_encoding } => (output, server_encoding),
-        crate::wire::Probe::Fallback(_) => {
+    let out = match asked {
+        Asked::Answer(output) => output,
+        Asked::Fallback(_) => {
             if direct { check_port()?; }
             let program = match own {
                 Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
                 None => bin.to_string(),
             };
-            (run_probe(env, &program, &args, declared, clean).map_err(probe_error)?, None)
+            run_probe(env, &program, &args, declared, clean).map_err(probe_error)?
         }
-        crate::wire::Probe::ConnectFailed(_) if direct => return Err(closed()),
-        crate::wire::Probe::ConnectFailed(why) | crate::wire::Probe::Failed(why) => return Err(probe_error(why)),
+        Asked::ConnectFailed(_) if direct => return Err(closed()),
+        Asked::ConnectFailed(why) | Asked::Failed(why) => return Err(probe_error(why)),
     };
     let reported = out
         .lines()
@@ -1886,17 +1882,17 @@ fn encoding_warning(env: &IndexMap<String, String>, check: &Check, declared: &In
     let query = "show server_encoding";
     let encoding = if let Some(b) = &check.binding {
         let value = crate::wire::managed::encoding(&b.creds, &b.process).ok()?;
-        if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if !crate::wire::is_encoding(&value) {
             return None;
         }
         value
     } else if let Some(enc) = &check.server_encoding {
         enc.clone()
     } else {
-        match crate::wire::postgres_in(url, env, query, clean) {
-            crate::wire::Asked::Answer(out) => out,
-            crate::wire::Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query], declared, clean).ok()?,
-            crate::wire::Asked::Failed(_) => return None,
+        match crate::wire::postgres(url, env, query, clean, false).0 {
+            Asked::Answer(out) => out,
+            Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query], declared, clean).ok()?,
+            Asked::ConnectFailed(_) | Asked::Failed(_) => return None,
         }
     };
     let encoding = encoding.lines().map(str::trim).rfind(|l| !l.is_empty())?;

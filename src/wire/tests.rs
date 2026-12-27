@@ -152,9 +152,14 @@ fn pg_url(addr: SocketAddr) -> String {
 
 const QUERY: &str = "select current_setting('data_directory')";
 
+/// The answer of [`postgres_seeing`], connecting within the usual limit.
+fn ask_seeing(url: &str, vars: &[String], query: &str) -> Asked {
+    postgres_seeing(url, vars, query, CONNECT_TIMEOUT).0
+}
+
 fn ask_pg(script: Vec<Step>) -> Asked {
     let (addr, server) = scripted(script);
-    let asked = postgres_seeing(&pg_url(addr), &[], QUERY);
+    let asked = ask_seeing(&pg_url(addr), &[], QUERY);
     server.join().unwrap();
     asked
 }
@@ -206,7 +211,7 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
         "",
     ] {
         assert_eq!(postgres_target(url), None, "{url}");
-        assert!(matches!(postgres_seeing(url, &[], QUERY), Asked::Fallback(_)), "{url}");
+        assert!(matches!(ask_seeing(url, &[], QUERY), Asked::Fallback(_)), "{url}");
     }
     assert_eq!(redis_target("redis://127.0.0.1:6379"), Some("127.0.0.1:6379".parse().unwrap()));
     assert_eq!(redis_target("redis://127.0.0.1:6379/"), Some("127.0.0.1:6379".parse().unwrap()));
@@ -230,13 +235,13 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
 fn client_variables_that_could_change_the_connection_leave_the_question_to_the_client() {
     let url = "postgresql://postgres@127.0.0.1:1/postgres";
     for var in ["PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPASSFILE", "PGOPTIONS", "PGSERVICE", "PGGSSENCMODE", "PGAPPNAME"] {
-        assert_eq!(postgres_seeing(url, &[var.to_string()], QUERY), Asked::Fallback(format!("{var} is set")));
+        assert_eq!(ask_seeing(url, &[var.to_string()], QUERY), Asked::Fallback(format!("{var} is set")));
     }
     let overridden: Vec<String> = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT", "PATH"].map(String::from).to_vec();
-    assert!(matches!(postgres_seeing(url, &overridden, QUERY), Asked::Failed(_)));
+    assert!(matches!(ask_seeing(url, &overridden, QUERY), Asked::ConnectFailed(_)));
     assert_eq!(redis_dir_seeing("redis://127.0.0.1:1", &["REDISCLI_AUTH".into()]), Asked::Fallback("REDISCLI_AUTH is set".into()));
     let env = IndexMap::from([("PGSSLMODE".to_string(), "require".to_string())]);
-    assert_eq!(postgres(url, &env, QUERY), Asked::Fallback("PGSSLMODE is set".into()));
+    assert_eq!(postgres(url, &env, QUERY, false, false).0, Asked::Fallback("PGSSLMODE is set".into()));
 }
 
 #[test]
@@ -305,7 +310,7 @@ fn every_postgres_failure_fails_closed() {
         failed(&ask_pg(vec![Step::ReadStartup, Step::Trickle(connected(), Duration::from_millis(60))]), "no complete answer");
     }
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    failed(&postgres_seeing(&pg_url(closed), &[], QUERY), "cannot connect");
+    assert!(matches!(ask_seeing(&pg_url(closed), &[], QUERY), Asked::ConnectFailed(why) if why.contains("cannot connect")));
 }
 
 #[test]
@@ -415,7 +420,7 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
     let asked = {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            match postgres_seeing(&url, &[], QUERY) {
+            match ask_seeing(&url, &[], QUERY) {
                 Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
                 other => break other,
             }
@@ -428,14 +433,14 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
         Asked::Answer(text) => assert_eq!(std::fs::canonicalize(text.trim()).unwrap(), std::fs::canonicalize(&data).unwrap()),
         other => panic!("{other:?}"),
     }
-    assert_eq!(postgres_seeing(&url, &[], "show server_encoding"), Asked::Answer("UTF8\n".into()));
-    let refused = |url: String, says: &str| match postgres_seeing(&url, &[], QUERY) {
+    assert_eq!(ask_seeing(&url, &[], "show server_encoding"), Asked::Answer("UTF8\n".into()));
+    let refused = |url: String, says: &str| match ask_seeing(&url, &[], QUERY) {
         Asked::Fallback(why) => assert!(why.contains(says), "{why}"),
         other => panic!("{other:?}"),
     };
     refused(format!("postgresql://nobody@127.0.0.1:{port}/postgres"), "nobody");
     refused(format!("postgresql://postgres@127.0.0.1:{port}/nothing"), "nothing");
-    failed(&postgres_seeing(&url, &[], "select current_setting('no_such_setting')"), "answered an error");
+    failed(&ask_seeing(&url, &[], "select current_setting('no_such_setting')"), "answered an error");
 }
 
 #[test]
@@ -466,7 +471,7 @@ fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
     let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
     let until = Instant::now() + Duration::from_secs(20);
     let asked = loop {
-        match postgres_seeing(&url, &[], QUERY) {
+        match ask_seeing(&url, &[], QUERY) {
             Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             other => break other,
         }
@@ -549,7 +554,7 @@ fn the_startup_asks_for_no_client_encoding_and_text_that_is_not_utf8_goes_to_psq
         c.read_exact(&mut startup).unwrap();
         startup
     });
-    let _ = postgres_seeing(&pg_url(addr), &[], QUERY);
+    let _ = ask_seeing(&pg_url(addr), &[], QUERY);
     let startup = server.join().unwrap();
     let text = String::from_utf8_lossy(&startup);
     assert!(text.contains("user\0postgres\0database\0postgres\0"), "{text:?}");
@@ -585,7 +590,7 @@ fn a_real_latin1_cluster_under_a_non_ascii_path_answers_as_psql_prints_it() {
     let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
     let until = Instant::now() + Duration::from_secs(20);
     let asked = loop {
-        match postgres_seeing(&url, &[], QUERY) {
+        match ask_seeing(&url, &[], QUERY) {
             Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             other => break other,
         }
@@ -690,9 +695,9 @@ fn one_postgres_connection_proves_identity_and_reports_startup_encoding() {
     assert!(probes_endpoint(&url, addr));
     assert!(!probes_endpoint(&url, SocketAddr::from(([127, 0, 0, 1], 0))));
     assert!(!probes_endpoint(&format!("{url}?host=elsewhere"), addr));
-    let answer = postgres_probe_seeing(&url, &[], QUERY, PORT_TIMEOUT);
+    let answer = postgres_seeing(&url, &[], QUERY, PORT_TIMEOUT);
     server.join().unwrap();
-    assert_eq!(answer, Probe::Answer { output: "/data/pg\n".into(), server_encoding: Some("UTF8".into()) });
+    assert_eq!(answer, (Asked::Answer("/data/pg\n".into()), Some("UTF8".into())));
 }
 
 #[test]
