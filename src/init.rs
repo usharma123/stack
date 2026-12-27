@@ -66,13 +66,12 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     let mut found = if detect { scan(root) } else { Found::default() };
     if detect {
         let named_tools: Vec<&str> = tools.iter().map(|t| t.split_once('=').map_or(t.as_str(), |(n, _)| n).trim()).collect();
-        let named_services: Vec<&str> = services.iter().map(|s| service_name(s)).collect();
-        let named_presets: Vec<&str> = services.iter().map(|s| service_preset(s)).collect();
+        let named_services: Vec<(&str, &str, Option<&str>)> = services.iter().map(|s| service_spec(s)).collect();
         found.items.retain(|d| {
             if d.kind == "tool" {
                 !named_tools.contains(&d.name.as_str())
             } else {
-                !named_services.contains(&d.name.as_str()) && !named_presets.contains(&d.name.as_str())
+                !named_services.iter().any(|(name, preset, _)| d.name == *name || d.name == *preset)
             }
         });
     }
@@ -94,12 +93,7 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     }
     let mut service_table = Table::new();
     for spec in &services {
-        let (named, version) = match spec.split_once('@') {
-            Some((named, version)) => (named, Some(version.trim())),
-            None => (spec.as_str(), None),
-        };
-        let (name, preset) = named.split_once('=').unwrap_or((named, named));
-        let (name, preset) = (name.trim(), preset.trim());
+        let (name, preset, version) = service_spec(spec);
         if preset == "pgvector" {
             return Err(usage("--service", spec, crate::runtime::preset::PGVECTOR_HINT.into()));
         }
@@ -170,16 +164,15 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     })
 }
 
-/// The name a `--service` spec gives its service: before `@` and `=`.
-fn service_name(spec: &str) -> &str {
-    let named = spec.split_once('@').map_or(spec, |(n, _)| n);
-    named.split_once('=').map_or(named, |(n, _)| n).trim()
-}
-
-/// The preset a `--service` spec asks for: after `=` when present, else the service name.
-fn service_preset(spec: &str) -> &str {
-    let named = spec.split_once('@').map_or(spec, |(n, _)| n);
-    named.split_once('=').map_or(named, |(_, p)| p).trim()
+/// The service name, preset (the name when none is given) and version of a `--service` spec,
+/// `NAME[=PRESET][@VERSION]`.
+fn service_spec(spec: &str) -> (&str, &str, Option<&str>) {
+    let (named, version) = match spec.split_once('@') {
+        Some((named, version)) => (named, Some(version.trim())),
+        None => (spec, None),
+    };
+    let (name, preset) = named.split_once('=').unwrap_or((named, named));
+    (name.trim(), preset.trim(), version)
 }
 
 /// The most of one file detection reads. A larger file counts as present, but its contents are
@@ -394,8 +387,8 @@ fn scan(root: &Path) -> Found {
 
     for image in compose::images(&tree) {
         if let Some(spec) = &image.proposed {
-            let preset = service_preset(spec);
-            found.service(preset, spec.split_once('@').map(|(_, version)| version.to_string()), image.source);
+            let (_, preset, version) = service_spec(spec);
+            found.service(preset, version.map(String::from), image.source);
         }
         found.images.push(image);
     }

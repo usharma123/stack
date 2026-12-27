@@ -48,7 +48,7 @@ pub(super) fn conflicts(tree: &Tree, report: &Report, out: &mut Vec<String>) {
     });
     for image in read_images(tree, setup) {
         let Some(proposed) = &image.proposed else { continue };
-        let preset = super::service_preset(proposed);
+        let (_, preset, _) = super::service_spec(proposed);
         let name = match (preset, postgres) {
             ("postgres", Some((name, _))) => name.as_str(),
             _ => preset,
