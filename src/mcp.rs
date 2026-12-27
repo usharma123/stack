@@ -492,9 +492,9 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
 fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::ExecPlan>) -> Result<Value> {
     let timeout = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
     let (mut plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;
-    let result = run_and_finish(ctx, &mut plan, timeout, "raise timeout_secs")?;
+    let (result, cleanup) = run_and_finish(ctx, &mut plan, timeout, "raise timeout_secs")?;
     if result["timed_out"] == true {
-        return Err(timed_out(timeout, result, "raise timeout_secs"));
+        return Err(timed_out(timeout, result, &cleanup, "raise timeout_secs"));
     }
     Ok(result)
 }

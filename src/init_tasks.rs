@@ -670,7 +670,7 @@ fn run_task(ctx: &Ctx, task: &str, clean_env: bool, init: Invocation<'_>) -> Tas
         Box::new((StackError::new("init_failed", message).hint(retry_hint(task)).with_detail(json!({ "cause": e })), None))
     };
     let mut plan = session::Prepare { clean_env, ..Default::default() }.init_task(ctx, task, init).map_err(failed)?;
-    let result = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
+    let (result, _) = crate::run::run_and_finish(ctx, &mut plan, remaining.max(Duration::from_secs(1)), "raise `stack up --timeout`").map_err(failed)?;
     if result["timed_out"] == true {
         return Err(Box::new((StackError::new("timed_out", format!("init task '{task}' did not finish before `up`'s deadline")), Some(result))));
     }

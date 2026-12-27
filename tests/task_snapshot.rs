@@ -45,7 +45,7 @@ const NEW: &str = "echo ran=new-definition\nenv | sort";
 
 /// Run the plan as MCP runs it: its standard output, which names the definition that ran.
 fn run(ctx: &Ctx, plan: &session::ExecPlan) -> String {
-    let result = stack::run::run_captured(ctx, plan, Duration::from_secs(20), "raise timeout_secs").unwrap();
+    let (result, _) = stack::run::run_captured(ctx, plan, Duration::from_secs(20), "raise timeout_secs").unwrap();
     assert_eq!(result["exit_code"], 0, "{result}");
     let text = result.to_string();
     for sentinel in SENTINELS {

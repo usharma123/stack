@@ -1522,9 +1522,9 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
 /// The process exits with the command's code (124 on timeout, like `timeout(1)`).
 fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
-    let result = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
+    let (result, cleanup) = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
     if result["timed_out"] == true {
-        result_line(&call().failure(&run::timed_out(timeout, result, "raise --timeout")));
+        result_line(&call().failure(&run::timed_out(timeout, result, &cleanup, "raise --timeout")));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
     let code = contract::child_exit(result["exit_code"].as_i64(), result["signal"].as_i64());
