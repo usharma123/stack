@@ -1924,3 +1924,84 @@ time.sleep(600)' '''
     f.ok(b, &["down"]);
     assert!(stopped && failed["error"]["code"] == "timed_out" && restart["error"]["code"] == "session_stale");
 }
+
+fn spawn_waiting_for_the_store(f: &Fixture, at: &Path, args: &[&str]) -> (stack::state::FileLock, Child) {
+    let id = f.ok(at, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
+    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
+    let mut waiting = f.command(at, &["--json"]).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while stack::state::project_try_lock(&f.sandbox.state(), at).unwrap().is_some() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(waiting.try_wait().unwrap().is_none());
+    (lock, waiting)
+}
+
+/// A stopped database of `at` holding a local file, moved out of its place: where it is now.
+fn set_local_data_aside(f: &Fixture, at: &Path) -> PathBuf {
+    f.ok(at, &["up", "--no-init"]);
+    f.ok(at, &["down"]);
+    write_local(f, at);
+    let aside = f.root.join("aside");
+    fs::rename(f.data_dir(at), &aside).unwrap();
+    aside
+}
+
+fn local_data_put_back_while_waiting_for_the_store(edited: bool) {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let aside = set_local_data_aside(&f, a);
+    let (lock, waiting) = spawn_waiting_for_the_store(&f, a, &["up", "--prepared"]);
+    fs::rename(&aside, f.data_dir(a)).unwrap();
+    if edited {
+        edit(a);
+        edit(b);
+    }
+    drop(lock);
+    let first = wait_up(waiting);
+    let second = f.ok(b, &["up", "--prepared"]);
+    let leaked = f.data_dir(b).join("local").exists();
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert!(!leaked, "first={} second={}", prepared(&first), prepared(&second));
+    assert!(f.data_dir(a).join("local").exists());
+    assert_eq!(prepared(&first)["outcome"], "existing");
+    assert_eq!(prepared(&second)["outcome"], "built");
+}
+
+#[test]
+fn local_data_put_back_during_the_wait_for_the_store_is_never_published() {
+    local_data_put_back_while_waiting_for_the_store(false);
+}
+
+#[test]
+fn local_data_put_back_with_an_edit_during_the_wait_for_the_store_is_never_published() {
+    local_data_put_back_while_waiting_for_the_store(true);
+}
+
+#[test]
+fn local_data_put_back_after_the_decision_to_build_is_never_started_or_published() {
+    let (f, dirs) = worktrees(PROJECT, 2);
+    let [a, b] = &dirs[..] else { unreachable!() };
+    let aside = set_local_data_aside(&f, a);
+    fs::remove_file(f.data_of(a, "db.stack-checkout")).unwrap();
+    let pause = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
+    let mut building = spawn_up(&f, a);
+    wait_for_file(&mut building, &f.data_of(a, "db.stack-checkout"));
+    fs::rename(&aside, f.data_dir(a)).unwrap();
+    drop(pause);
+    let refused = result(&building.wait_with_output().unwrap());
+    let kept = f.applied(a);
+    let second = f.ok(b, &["up", "--prepared"]);
+    let leaked = f.data_dir(b).join("local").exists();
+    let retry = f.ok(a, &["up", "--prepared"]);
+    f.ok(a, &["down"]);
+    f.ok(b, &["down"]);
+    assert!(!leaked && refused["ok"] == false, "first={refused} second={}", prepared(&second));
+    assert!(refused.to_string().contains("while a prepared snapshot was being built"), "{refused}");
+    assert_eq!(kept, "schema v1\nLOCAL_ROW\n");
+    assert_eq!(prepared(&second)["outcome"], "built");
+    assert_eq!(prepared(&retry)["outcome"], "existing");
+}

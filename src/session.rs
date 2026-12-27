@@ -1100,8 +1100,9 @@ fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
 }
 
 /// Each preset runs its own release first on PATH. The supervisor leases every
-/// store entry left on a service's final PATH, including tools from the project.
-fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: Option<&crate::snapshot::prepared::Stage>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+/// store entry left on a service's final PATH, including tools from the project. The services of
+/// `build` start only on empty data.
+fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, build: Option<&crate::snapshot::prepared::Build>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
     let declared = secrets::declared(&report.stack);
     let base: IndexMap<String, String> = inherited_env(report.clean_env).into_iter()
@@ -1132,7 +1133,8 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: 
                     StackError::new("start_failed", format!("services.{name} uses preset {name_of:?}, which Stack does not run"))
                         .hint(format!("use one of {}, or give the service a `run` command", Preset::names()))
                 })?;
-                let dir = match stage.filter(|s| s.targets.iter().any(|d| d.name == *name)) {
+                let build = build.filter(|b| b.services.contains(name));
+                let dir = match build.and_then(|b| b.stage.as_ref()).filter(|s| s.targets.iter().any(|d| d.name == *name)) {
                     Some(stage) => stage.directory(name),
                     None => data_dir_for(ctx, name),
                 };
@@ -1146,7 +1148,9 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, stage: 
                     None => supervisor::preset_ready(preset, port, &secondary)?,
                 };
                 let bin = tools.own_bin(name);
-                (supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal(), Some(dir))
+                let mut argv = supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?;
+                argv.extend(build.map(|_| supervisor::EMPTY_ARG.into()));
+                (argv, ready, preset.stop_signal(), Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
@@ -1758,7 +1762,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
         steps.begin("start", true);
         if !settled {
-            start_or_explain(ctx, &report, &names, &mut tools, grants, stage, steps)?;
+            start_or_explain(ctx, &report, &names, &mut tools, grants, builder.as_deref(), steps)?;
         }
         steps.ok("start", json!(null));
         timings.mark("start");
@@ -2069,7 +2073,7 @@ fn service_grants<'a>(
 fn start_in_order(
     ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv,
     mut grants: IndexMap<String, secrets::Resolved>,
-    stage: Option<&crate::snapshot::prepared::Stage>,
+    build: Option<&crate::snapshot::prepared::Build>,
 ) -> Result<()> {
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
@@ -2087,7 +2091,7 @@ fn start_in_order(
         if ran_setup {
             tools.refresh_local().map_err(unpublished)?;
         }
-        let mut specs = service_specs(ctx, report, tools, stage).map_err(unpublished)?;
+        let mut specs = service_specs(ctx, report, tools, build).map_err(unpublished)?;
         for (name, dir) in names.iter().filter_map(|name| Some((name, specs[name].data_dir.as_ref()?))) {
             writable_natively(ctx, "start_failed", name, dir, &format!("{name} was not started")).map_err(unpublished)?;
         }
@@ -2585,9 +2589,9 @@ fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, nam
 /// [`start_in_order`]; when it fails, what it launched is recorded and the error says which requested services are not ready.
 fn start_or_explain(
     ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv, grants: IndexMap<String, secrets::Resolved>,
-    stage: Option<&crate::snapshot::prepared::Stage>, steps: &mut Steps,
+    build: Option<&crate::snapshot::prepared::Build>, steps: &mut Steps,
 ) -> Result<()> {
-    start_in_order(ctx, report, names, tools, grants, stage).map_err(|start_error| {
+    start_in_order(ctx, report, names, tools, grants, build).map_err(|start_error| {
         if let Err(error) = record_after_failed_start(ctx, report) {
             steps.at("record_partial_start", true);
             return error.with_detail(json!({ "start_error": start_error }));

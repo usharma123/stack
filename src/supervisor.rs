@@ -3329,7 +3329,7 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{WARM_ARG}<ms>,<parent pid>]");
+        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{EMPTY_ARG}] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3345,8 +3345,9 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut warm = None;
     let mut record = None;
     let mut bin = None;
+    let empty = rest.iter().any(|arg| arg == EMPTY_ARG);
     for arg in rest.iter().skip(1) {
-        if arg == MARKER_ARG {
+        if arg == MARKER_ARG || arg == EMPTY_ARG {
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
@@ -3408,6 +3409,10 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
         return warm_template(&p, pinned, templates.as_deref(), budget, parent);
     }
     let dir = PathBuf::from(data_dir);
+    if empty && !fresh_data_dir(&dir).unwrap_or(false) {
+        crate::diagnostic!("stack: data appeared in {} while a prepared snapshot was being built. It was not opened or published; run `stack up --prepared` again to use it", dir.display());
+        return 1;
+    }
     if let Err(e) = init_data(&p, &dir, pinned, templates.as_deref()) {
         crate::diagnostic!("stack: {e}");
         return 1;
@@ -3434,6 +3439,9 @@ pub const TEMPLATES_ARG: &str = "templates=";
 /// absolute `bin` directory of the store entry the service runs, which the preset's programs
 /// are run from and nowhere else (see [`from_entry`]).
 pub const BIN_ARG: &str = "bin=";
+/// Appended to a preset's argv for a prepared build: the preset refuses to open a data directory
+/// that is not missing or empty.
+pub const EMPTY_ARG: &str = "data=empty";
 
 /// `bin` must contain the server and its helpers, and lead the service's PATH.
 pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsStr>) -> std::result::Result<PathBuf, String> {

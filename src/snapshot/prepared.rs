@@ -264,23 +264,26 @@ pub(crate) fn stale<'a>(ctx: &Ctx, digests: &Digests, statuses: &'a [DaemonStatu
 
 /// Called under this checkout's init and project locks. Never wait for a builder while holding the
 /// snapshot store lock. The kernel releases the key lock on exit, including SIGKILL. Waiting
-/// readers wake together and recheck the store, electing a new writer only on a miss.
+/// readers wake together and recheck the store, electing a new writer only on a miss. Data found
+/// after a wait where there was none restarts the decision.
 pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses: &[DaemonStatus], replace_stale: bool) -> Result<Decision> {
     let services = chosen(report, &[])?;
-    let mut existing = false;
-    for service in &services {
-        let missing = || StackError::new("snapshot_failed", format!("cannot determine the data directory of '{service}'"));
-        let status = statuses.iter().find(|d| d.name == *service).ok_or_else(missing)?;
-        let dir = status.data_dir.as_deref().ok_or_else(missing)?;
-        if session::may_run(status) {
-            existing = true;
+    let look = || -> Result<bool> {
+        let mut existing = false;
+        for service in &services {
+            let missing = || StackError::new("snapshot_failed", format!("cannot determine the data directory of '{service}'"));
+            let status = statuses.iter().find(|d| d.name == *service).ok_or_else(missing)?;
+            let dir = status.data_dir.as_deref().ok_or_else(missing)?;
+            existing |= session::may_run(status);
+            match fs::symlink_metadata(dir) {
+                Ok(_) => existing = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(dir, e)),
+            }
         }
-        match fs::symlink_metadata(dir) {
-            Ok(_) => existing = true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error(dir, e)),
-        }
-    }
+        Ok(existing)
+    };
+    let existing = look()?;
     if existing {
         let Some(service) = stale(ctx, digests, statuses)? else { return Ok(Decision::Existing) };
         if !replace_stale {
@@ -296,7 +299,7 @@ pub(crate) fn begin(ctx: &Ctx, report: &Report, digests: &mut Digests, statuses:
     let project = project_id(&ctx.root);
     loop {
         let reader = seed_lock(&ctx.state, &project)?;
-        if !still_current(ctx, report)? {
+        if !still_current(ctx, report)? || (!existing && look()?) {
             return Ok(Decision::Restart);
         }
         *digests = Digests::read(&ctx.root, &report.stack, &services)?;
