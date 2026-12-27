@@ -131,7 +131,7 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
 }
 
 /// `text` from the layer `origin`, escaped and bounded when that is a bundle.
-fn shown(text: &str, origin: &str) -> String {
+pub(crate) fn shown(text: &str, origin: &str) -> String {
     if origin.starts_with("bundle:") {
         crate::error::shown_archive_text(text)
     } else {
@@ -159,7 +159,8 @@ const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
 /// - `system` and `path:<dir>` are accepted for any name;
 /// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
 pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
-    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": shown(&spec.version, origin) });
+    let requested = shown(&spec.version, origin);
+    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": requested });
     let catalog_hint = || {
         format!(
             "{}use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
@@ -175,10 +176,10 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
     let version = spec.version.as_str();
     let retired = RETIRED_SELECTORS.iter().find(|p| version.starts_with(**p)).map(|p| p.to_string()).or_else(|| {
         let (head, _) = version.split_once(':')?;
-        head.strip_prefix("sub-").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map(|_| format!("{head}:"))
+        head.strip_prefix("sub-").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map(|_| shown(&format!("{head}:"), origin))
     });
     if let Some(selector) = retired {
-        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = {version:?} uses the `{selector}` selector, which Stack's own runtime does not support"))
+        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = \"{requested}\" uses the `{selector}` selector, which Stack's own runtime does not support"))
             .hint("pin a release (`1.2`, `1.2.3` or `latest`) and run `stack compile`")
             .with_detail(detail()));
     }
@@ -186,7 +187,7 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
         return Ok(());
     }
     let invalid = |why: String| {
-        StackError::new("resolve_failed", format!("tools.{name} ({origin}) = {version:?}: {why}"))
+        StackError::new("resolve_failed", format!("tools.{name} ({origin}) = \"{requested}\": {why}"))
             .hint(format!("correct tools.{name} and run `stack compile` again"))
             .with_detail(detail())
     };

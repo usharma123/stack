@@ -1,6 +1,6 @@
 //! Durations as users write them on the command line, in MCP arguments and in stack.toml.
 
-use crate::error::{Result, StackError};
+use crate::error::{shown_archive_text, Result, StackError};
 
 /// `90`, `90s`, `30m`, `2h`, `1d`.
 pub fn parse_duration(s: &str) -> Result<u64> {
@@ -9,7 +9,7 @@ pub fn parse_duration(s: &str) -> Result<u64> {
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = num
         .parse()
-        .map_err(|_| StackError::new("usage", format!("invalid duration '{s}'")).hint(HINT))?;
+        .map_err(|_| StackError::new("usage", format!("invalid duration '{}'", shown_archive_text(s))).hint(HINT))?;
     let mult = match unit {
         "" | "s" => 1,
         "m" => 60,
@@ -18,7 +18,7 @@ pub fn parse_duration(s: &str) -> Result<u64> {
         _ => {
             return Err(StackError::new(
                 "usage",
-                format!("invalid duration unit in '{s}'; use s, m, h or d"),
+                format!("invalid duration unit in '{}'; use s, m, h or d", shown_archive_text(s)),
             )
             .hint(HINT))
         }

@@ -109,9 +109,9 @@ fn fish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-/// `text` as a comment line every supported shell reads; a newline in it does not end the comment.
+/// `text` as a comment line every supported shell reads, each control character in it a space.
 fn comment(text: &str) -> String {
-    format!("# {}\n", text.replace(['\n', '\r'], " "))
+    format!("# {}\n", text.replace(char::is_control, " "))
 }
 
 /// Lines a shell can `eval`.

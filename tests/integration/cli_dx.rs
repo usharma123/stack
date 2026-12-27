@@ -131,6 +131,67 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
 }
 
 #[test]
+fn text_from_a_bundle_is_shown_without_its_control_characters_and_bounded() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let show = |rest: &str, args: &[&str]| {
+        fs::write(fixture.root().join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n{rest}")).unwrap();
+        let _ = fs::remove_file(fixture.app().join("stack.lock"));
+        fixture.command_in(&fixture.app(), args).output().unwrap()
+    };
+    for (rest, ok) in [
+        ("[tools]\nfoo = \"path:missing\\u001b[31mMARK\"\n", true),
+        ("[services.db]\npreset='redis'\nversion=\"x\\u001b[31mMARK\"\n", false),
+        ("[services.db]\nrun='true'\nidentity={ command='true', timeout=\"1x\\u001b[31mMARK\" }\n", false),
+    ] {
+        let out = show(rest, &["inspect"]);
+        assert_eq!(out.status.success(), ok, "{rest}: {out:?}");
+        let shown = [stdout(&out), String::from_utf8(out.stderr).unwrap()];
+        for text in &shown {
+            assert!(!text.contains(|c: char| c.is_control() && c != '\n' && c != '\t'), "{rest}: {text:?}");
+        }
+        assert!(shown[1].contains("\\u{1b}[31mMARK") && shown[1].lines().count() > 1, "{rest}: {shown:?}");
+        assert_eq!(shown[0].contains("\\u{1b}[31mMARK"), ok, "{rest}: {shown:?}");
+    }
+    let json = json_result(&show("[tools]\nfoo = \"path:missing\\u001b[31mMARK\"\n", &["inspect", "--json"]));
+    assert_eq!(json["data"]["versions"][0]["requested"], "path:missing\u{1b}[31mMARK", "{json}");
+
+    let long = "9".repeat(500);
+    for rest in [
+        format!("[tools]\njq = 'ref:{long}'\n"),
+        format!("[tools]\njq = 'sub-{long}:1'\n"),
+        format!("[tools]\njq = 'x{long}'\n"),
+        format!("[tools]\nt = {{ version = '1', github = '{long}', asset = 't' }}\n"),
+        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}/' }}\n"),
+        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}{{x}}' }}\n"),
+        format!("[tools]\nt = {{ version = '1', github = 'a/b', asset = '{long}.7z' }}\n"),
+        format!("[tools]\nt = {{ version = '1', url = '{long}' }}\n"),
+        format!("[tools]\nt = {{ version = '1', url = 'https://x/t', bin = ['../{long}'] }}\n"),
+        format!("[tools]\nt = {{ version = 'x{long}', url = 'https://x/t' }}\n"),
+        format!("[services.db]\npreset = '{long}'\n"),
+        format!("[services.db]\npreset = 'redis'\nversion = '{long}'\n"),
+        format!("[services.db]\npreset = 'postgres'\nversion = 'x{long}'\n"),
+        format!("[services.db]\nrun = 'true'\nport = '{long}'\n"),
+        format!("[services.db]\nrun = 'true'\nport = ['{long}']\n"),
+        format!("[services.db]\nrun = 'true'\nidentity = {{ command = 'true', timeout = '{long}x' }}\n"),
+    ] {
+        let error = json_result(&show(&rest, &["inspect", "--json"]))["error"].clone();
+        let message = error["message"].as_str().unwrap_or_else(|| panic!("{rest}: {error}"));
+        assert!(message.contains("...") && !message.contains(&"9".repeat(201)), "{rest}: {error}");
+    }
+}
+
+#[test]
+fn output_of_programs_and_services_keeps_its_control_characters() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let raw = "\u{1b}[31mred\u{1b}[0m\u{7}\r";
+    let out = fixture.ok(&["exec", "--", "sh", "-c", "printf '\\033[31mred\\033[0m\\007\\r'; printf '\\033[1m' >&2"]);
+    assert_eq!(stdout(&out), raw);
+    assert!(out.stderr.ends_with(b"\x1b[1m"), "{out:?}");
+    fixture.logs("web", &format!("{raw}|"));
+    assert_eq!(stdout(&fixture.ok(&["logs", "web"])), format!("{raw}|\n"));
+}
+
+#[test]
 fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
     let fixture = Fixture::new("[bundle]\nname='test'\n");
     fs::remove_file(fixture.app().join("stack.toml")).unwrap();

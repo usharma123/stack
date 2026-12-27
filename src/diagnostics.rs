@@ -62,9 +62,9 @@ pub(crate) fn bytes(bytes: Vec<u8>) {
     }
 }
 
-/// Write one diagnostic line, preserving the command's outcome if stderr fails.
+/// Write one diagnostic line (see [`crate::out::shown`]), preserving the command's outcome if stderr fails.
 pub fn note(line: std::fmt::Arguments<'_>) {
-    bytes(format!("{line}\n").into_bytes());
+    bytes(crate::out::shown(line).into_bytes());
 }
 
 /// Let clap choose the stream, styling and exit code.

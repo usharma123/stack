@@ -1358,7 +1358,7 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
         }
         for (name, entry) in &s.services {
             if let Some(transport) = r.security.transport(&entry.value) {
-                println!("service {name}: {transport}");
+                outln!("service {name}: {transport}");
             }
             if !r.versions.iter().any(|v| v.kind == "service" && v.name == *name) {
                 let kind = if entry.value.preset.is_some() { "preset" } else { "custom" };

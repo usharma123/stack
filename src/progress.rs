@@ -86,7 +86,7 @@ impl Terminal {
     /// A printer when stderr is a terminal; `None` otherwise (pipes and files stay clean).
     pub fn if_tty() -> Option<Observer> {
         let printer = std::io::stderr().is_terminal().then(|| Self::new(color_allowed()))?;
-        Some(Rc::new(move |event| crate::diagnostic!("{}", printer.render(event))))
+        Some(Rc::new(move |event| crate::diagnostics::bytes(format!("{}\n", printer.render(event)).into_bytes())))
     }
 
     pub fn new(color: bool) -> Self {

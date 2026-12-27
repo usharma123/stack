@@ -113,8 +113,22 @@ pub(crate) fn with_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) 
     write(&mut *out)
 }
 
+/// Write `args` exactly: a script, a document or shell code. A line for people is [`outln!`].
 pub fn print(args: std::fmt::Arguments<'_>) {
     let _ = with_stdout(|out| out.write_fmt(args));
+}
+
+/// `line` and a newline as people see it: each control character but newline and tab is escaped.
+pub fn shown(line: std::fmt::Arguments<'_>) -> String {
+    let mut shown = String::new();
+    for c in format!("{line}\n").chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            shown.extend(c.escape_debug());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// Flush a final fragment and return the first error, if any.
@@ -138,11 +152,11 @@ impl Write for Completions {
     }
 }
 
-/// A line of human-readable output on stdout.
+/// A line of human-readable output on stdout (see [`shown`]).
 #[macro_export]
 macro_rules! outln {
     ($($arg:tt)*) => {
-        $crate::out::print(format_args!("{}\n", format_args!($($arg)*)))
+        $crate::out::print(format_args!("{}", $crate::out::shown(format_args!($($arg)*))))
     };
 }
 

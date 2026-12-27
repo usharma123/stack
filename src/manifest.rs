@@ -1,6 +1,6 @@
 //! `bundle.toml` (a shareable definition) and `stack.toml` (a project that uses bundles).
 
-use crate::error::{Result, StackError};
+use crate::error::{shown_archive_display, shown_archive_text, Result, StackError};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -337,9 +337,10 @@ impl Service {
             Some(toml::Value::String(s)) if s == "auto" => {}
             Some(toml::Value::Integer(p)) if (1..=65535).contains(p) => {}
             Some(other) => {
+                let shown = other.as_str().map_or_else(|| shown_archive_display(other), |s| format!("\"{}\"", shown_archive_text(s)));
                 return Err(StackError::new(
                     "invalid_service",
-                    format!("service '{name}' in {origin} has port {other}; use \"auto\" or 1-65535"),
+                    format!("service '{name}' in {origin} has port {shown}; use \"auto\" or 1-65535"),
                 ));
             }
         }
@@ -580,7 +581,7 @@ fn parse_failure(text: &str, untrusted: bool, e: &toml::de::Error) -> ParseFailu
 /// which serde words from the schema and puts last, is kept (itself bounded to half the limit) and
 /// the echoed bundle text before it is cut to the rest. It splits at the last `, expected `.
 fn shown_parser_message(raw: &str) -> String {
-    use crate::error::{shown_archive_text, shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
+    use crate::error::{shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
     const SERDE_FORMS: [&str; 5] = ["invalid type: ", "invalid value: ", "invalid length ", "unknown field `", "unknown variant `"];
     let fits = raw.chars().try_fold(0, |n, c| Some(n + c.escape_debug().count()).filter(|n| *n <= MAX_SHOWN_ARCHIVE_TEXT)).is_some();
     let split = raw.rsplit_once(", expected ").filter(|(found, _)| SERDE_FORMS.iter().any(|form| found.starts_with(form)));

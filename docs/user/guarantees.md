@@ -286,7 +286,8 @@ the lease is kept and `owner_unknown` says
   and every error has a stable, [registered](errors.md) `code` and a `message`, a `hint`
   (the site's own, or the code's default), `retryable`, `details` with the specifics where
   there are any and, where the fix is unambiguous, a machine-readable `next` step.
-  Argument errors are `usage` and exit 2. `stack mcp` returns the same object as each tool call's `structuredContent`. Git never prompts.
+  Argument errors are `usage` and exit 2. Text for people shows a control character other than newline and tab escaped;
+  JSON, printed documents and scripts, and what `exec`, `run` and `logs` pass through are not changed. `stack mcp` returns the same object as each tool call's `structuredContent`. Git never prompts.
 
 ## Security model
 
