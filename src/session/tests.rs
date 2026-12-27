@@ -95,8 +95,8 @@ fn an_interrupted_warm_keeps_the_completed_install_step() {
     let mut steps = Steps::default();
     let detail = json!({ "locked": ["postgres"], "plain": [], "artifacts": { "verified": ["postgres@17.12"] }, "postgres_template": { "postgres": { "status": "skipped", "reason": "ended by signal 2" } } });
     steps.ok("install", detail.clone());
-    assert!(warm_interrupted(steps.clone(), None, &[]).is_ok());
-    let e = warm_interrupted(steps, Some(2), &["postgres template for postgres: its warm's cleanup could not be confirmed (x)".to_string()]).unwrap_err();
+    assert!(warm_interrupted(&mut steps, None, &[]).is_ok());
+    let e = warm_interrupted(&mut steps, Some(2), &["postgres template for postgres: its warm's cleanup could not be confirmed (x)".to_string()]).unwrap_err();
     assert_eq!(e.code, "cancelled");
     assert!(e.message.contains("the install step completed"), "{}", e.message);
     assert_eq!(e.details[0]["warnings"][0], "postgres template for postgres: its warm's cleanup could not be confirmed (x)", "an unconfirmed cleanup is said");

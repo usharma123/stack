@@ -57,11 +57,6 @@ const RECORD_GRACE: Duration = Duration::from_secs(10);
 const RELEASE_GRACE: Duration = Duration::from_secs(1);
 
 impl Ctx {
-    /// The locked, writing compile of `install` and `up`; its failure is the `compile` step's.
-    fn compile_to_install(&self) -> std::result::Result<Report, (&'static str, StackError)> {
-        self.compile_locked(true).map_err(|e| ("compile", e))
-    }
-
     fn session_file(&self) -> PathBuf {
         self.root.join(".stack").join("session.json")
     }
@@ -1181,25 +1176,43 @@ pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-struct Steps(Vec<Value>);
+/// The steps a command completed, and the one it is at: an error [`Steps::run`] sees is that step's.
+#[derive(Debug, Default)]
+struct Steps {
+    done: Vec<Value>,
+    /// `None` between steps: an error is then returned as it is.
+    at: Option<&'static str>,
+    changed: bool,
+}
 
 impl Steps {
+    /// What `work` returns, its error with the steps that ran (see [`Steps::fail`]).
+    fn run<T>(work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut steps = Self::default();
+        work(&mut steps).map_err(|e| steps.fail(e))
+    }
+
+    /// The command is at `step` from here on; `changed` is whether services may have changed when it fails.
+    fn at(&mut self, step: &'static str, changed: bool) {
+        (self.at, self.changed) = (Some(step), changed);
+    }
+
     fn ok(&mut self, step: &str, detail: Value) {
         crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Ok, code: None });
-        self.0
+        self.done
             .push(json!({ "step": step, "status": "ok", "detail": detail }));
     }
 
     /// A step that completed with warnings: the command still succeeds.
     fn warn(&mut self, step: &str, detail: Value) {
         crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Warning, code: None });
-        self.0
+        self.done
             .push(json!({ "step": step, "status": "warning", "detail": detail }));
     }
 
-    /// A step is starting: only observers hear of it (see `progress`); the record is unchanged.
-    fn begin(&self, step: &str) {
+    /// [`Steps::at`] a step observers hear is starting (see `progress`); the record is unchanged.
+    fn begin(&mut self, step: &'static str, changed: bool) {
+        self.at(step, changed);
         crate::progress::started(step);
     }
 
@@ -1219,14 +1232,15 @@ impl Steps {
         warnings
     }
 
-    /// Attach the steps that already ran, and whether repeating the command is safe.
-    fn fail(mut self, step: &str, err: StackError, changed: bool) -> StackError {
+    /// Attach the steps that already ran, and whether repeating the command is safe, to an error of the current step.
+    fn fail(&mut self, err: StackError) -> StackError {
+        let Some(step) = self.at else { return err };
         crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code) });
-        self.0
+        self.done
             .push(json!({ "step": step, "status": "failed", "code": err.code }));
         let mut err =
-            err.with_detail(json!({ "steps": self.0, "retry_safe": true, "changed": changed }));
-        if changed && err.hint.is_none() {
+            err.with_detail(json!({ "steps": self.done, "retry_safe": true, "changed": self.changed }));
+        if self.changed && err.hint.is_none() {
             err.hint = Some(
                 "services may be running; `stack status` shows them, `stack down` stops them"
                     .into(),
@@ -1450,7 +1464,7 @@ pub fn up(ctx: &Ctx, lease: LeaseOptions, timeout: Duration) -> Result<UpReport>
 
 fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpReport> {
     loop {
-        if let Some(up) = up_attempt(ctx, &lease, opts)? {
+        if let Some(up) = Steps::run(|steps| up_attempt(ctx, &lease, opts, steps))? {
             return Ok(up);
         }
         if crate::process::expired() {
@@ -1461,65 +1475,59 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
 
 /// A changed prepared checkout must start again from compilation, with the
 /// same absolute deadline and without holding the old project's locks.
-fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Option<UpReport>> {
+fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Steps) -> Result<Option<UpReport>> {
     crate::snapshot::prepared::require_idle(ctx)?;
     if let Some(pid) = lease.owner_pid {
         owner_pid(pid.into())?;
     }
-    let mut steps = Steps::default();
     let mut timings = Timings::new("up");
     let (reaped, gc_warnings) = if opts.checkout_only {
         (Vec::new(), Vec::new())
     } else {
-        gc_pass::before_up(&ctx.state, &mut steps)
+        gc_pass::before_up(&ctx.state, steps)
     };
     timings.mark("gc");
 
     let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
-    let _guard = project_lock(&ctx.state, &ctx.root).map_err(|e| steps.clone().fail("lock", e, false))?;
+    steps.at("lock", false);
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    steps.at = None;
     crate::snapshot::prepared::require_idle(ctx)?;
     timings.mark("lock");
     let mut previous = load(ctx)?;
+    steps.at("session", false);
     if let Some(session) = previous.as_mut() {
-        settle_executions(ctx, session).map_err(|e| steps.clone().fail("session", e, false))?;
+        settle_executions(ctx, session)?;
     }
     let previous = previous;
     if let Some(session) = previous.as_ref().filter(|s| has_active_executions(s)) {
-        return Err(steps.fail("session", busy(session, "up"), false));
+        return Err(busy(session, "up"));
     }
-    require_current(ctx, previous.as_ref()).map_err(|e| steps.clone().fail("session", e, false))?;
-    recover_preparation(ctx, previous.as_ref()).map_err(|e| steps.clone().fail("recover_prepared", e, false))?;
-    steps.begin("compile");
-    let mut report = match ctx.compile_to_install() {
-        Ok(r) => r,
-        Err((step, e)) => return Err(steps.fail(step, e, false)),
-    };
+    require_current(ctx, previous.as_ref())?;
+    steps.at("recover_prepared", false);
+    recover_preparation(ctx, previous.as_ref())?;
+    steps.begin("compile", false);
+    let mut report = ctx.compile_locked(true)?;
     report.clean_env |= opts.clean_env;
     steps.ok("compile", json!({ "ports": report.ports }));
     timings.mark("compile");
-    if let Err(e) = refuse_root(&report) {
-        return Err(steps.fail("install", e, false));
-    }
-    if let Err(e) = crate::init_tasks::check_options(&report.stack, opts).and_then(|()| crate::snapshot::check_up(ctx, &report, opts)) {
-        return Err(steps.fail("compile", e, false));
-    }
+    steps.at("install", false);
+    refuse_root(&report)?;
+    steps.at("compile", false);
+    crate::init_tasks::check_options(&report.stack, opts)?;
+    crate::snapshot::check_up(ctx, &report, opts)?;
     let mut names = needed(&report.stack, opts.task.as_deref());
-    let mut digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, &names)
-        .map_err(|e| steps.clone().fail("compile", e, false))?;
+    let mut digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, &names)?;
 
-    steps.begin("install");
-    let releases = match native::install(ctx, &report, native::Trust::Lookup) {
-        Ok((detail, releases)) => {
-            steps.ok("install", detail);
-            releases
-        }
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
+    steps.begin("install", false);
+    let (detail, releases) = native::install(ctx, &report, native::Trust::Lookup)?;
+    steps.ok("install", detail);
     timings.mark("install");
+    steps.at("start", false);
     let services = if report.stack.services.is_empty() {
         None
     } else {
-        Some(releases.service_env().map_err(|e| steps.clone().fail("start", e, false))?)
+        Some(releases.service_env()?)
     };
     let mut warnings = steps.skills(ctx, &report);
     let provider = (!report.stack.services.is_empty()).then(|| ProviderRecord::native(supervisor_dir(ctx)));
@@ -1533,32 +1541,27 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
     });
 
     if !report.stack.services.is_empty() {
-        if let Err(e) = supervisor::readable(&supervisor_dir(ctx)) {
-            return Err(steps.fail("stop_previous", e, false));
-        }
+        steps.at("stop_previous", false);
+        supervisor::readable(&supervisor_dir(ctx))?;
     }
     let restart = previous.as_ref().is_some_and(|s| !same_config(s, &report));
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
     let mut builder = None;
-    let mut seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
-        Ok(seed) => seed,
-        Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
-    };
+    steps.at("restore_snapshot", false);
+    let mut seed = opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose()?;
     let mut replacement = None;
     if restart || unrecorded {
         if let Some(tools) = &services {
             names = with_affected(&report.stack.services, previous.as_ref().map_or_else(|| names.clone(), |p| [&names[..], &p.with_running(&[])].concat()), |_| true);
-            replacement = Some(service_grants(ctx, &report, &names, tools)
-                .map_err(|e| steps.clone().fail("start", e, false))?);
+            steps.at("start", false);
+            replacement = Some(service_grants(ctx, &report, &names, tools)?);
         }
-        match down_locked(ctx) {
-            Err(e) => return Err(steps.fail("stop_previous", e, true)),
-            Ok(down) if !restart && down.stopped.is_empty() => {}
-            Ok(down) => {
-                let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
-                let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
-                steps.ok("stop_previous", detail);
-            }
+        steps.at("stop_previous", true);
+        let down = down_locked(ctx)?;
+        if restart || !down.stopped.is_empty() {
+            let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
+            let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
+            steps.ok("stop_previous", detail);
         }
         timings.mark("stop_previous");
     }
@@ -1578,45 +1581,41 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 (mine, others)
             },
         );
+        steps.at("ports", false);
         let survivors = stop_strays(&mine, &[], None);
         if !survivors.is_empty() {
-            let e = StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
+            return Err(StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
                 .hint("run `stack down`, then `stack up`")
-                .details(survivors);
-            return Err(steps.fail("ports", e, false));
+                .details(survivors));
         }
         if !conflicts.is_empty() {
-            return Err(steps.fail("ports", port_conflict_error(conflicts), false));
+            return Err(port_conflict_error(conflicts));
         }
         steps.ok("ports", if mine.is_empty() { json!(null) } else { json!({ "stopped": mine.iter().map(Stray::json).collect::<Vec<_>>() }) });
         timings.mark("ports");
-        if let Err(e) = legacy_data(ctx, &report, &names) {
-            return Err(steps.fail("data", e, false));
-        }
-        match crate::snapshot::recover_before_start(ctx, &statuses) {
-            Ok(Some(detail)) => steps.ok("recover_restore", detail),
-            Ok(None) => {}
-            Err(e) => return Err(steps.fail("recover_restore", e, false)),
+        steps.at("data", false);
+        legacy_data(ctx, &report, &names)?;
+        steps.at("recover_restore", false);
+        if let Some(detail) = crate::snapshot::recover_before_start(ctx, &statuses)? {
+            steps.ok("recover_restore", detail);
         }
         let mut replace = false;
         if opts.prepared {
             use crate::snapshot::prepared::{begin, Decision};
-            steps.begin("prepared");
-            let decision = begin(ctx, &report, &mut digests, &statuses, opts.replace_stale)
-                .map_err(|e| steps.clone().fail("prepared", e, false))?;
+            steps.begin("prepared", false);
+            let decision = begin(ctx, &report, &mut digests, &statuses, opts.replace_stale)?;
+            steps.at("stop", true);
             match decision {
                 Decision::Restart => return Ok(None),
                 Decision::Existing => steps.ok("prepared", json!({ "outcome": "existing" })),
                 Decision::Build(build) => {
-                    stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)
-                        .map_err(|e| steps.clone().fail("stop", e, true))?;
+                    stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
                     builder = Some(build);
                 }
                 Decision::Hit { seed: found, replace: replacing } => {
                     replace = replacing;
                     if replace {
-                        stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)
-                            .map_err(|e| steps.clone().fail("stop", e, true))?;
+                        stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
                     }
                     seed = Some(*found);
                 }
@@ -1624,12 +1623,10 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         }
         let replacing = replace || builder.as_ref().is_some_and(|b| b.stage.is_some());
         let claiming: Vec<_> = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
-        match claim_data(ctx, &report, &claiming, provider.as_ref()) {
-            Ok(moved) => warnings.extend(moved),
-            Err(e) => return Err(steps.fail("data", e, replacing)),
-        }
-        if replacing && crate::snapshot::prepared::stale(ctx, &digests, &statuses)
-            .map_err(|e| steps.clone().fail("prepared", e, true))?.is_none() {
+        steps.at("data", replacing);
+        warnings.extend(claim_data(ctx, &report, &claiming, provider.as_ref())?);
+        steps.at("prepared", true);
+        if replacing && crate::snapshot::prepared::stale(ctx, &digests, &statuses)?.is_none() {
             return Ok(None);
         }
         if let Some((names, stage)) = builder.as_mut().and_then(|b| b.stage.as_mut().map(|stage| (&b.services, stage))) {
@@ -1638,25 +1635,23 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
             for d in &mut scratch {
                 d.data_dir = Some(stage.directory(&d.name).to_string_lossy().into_owned());
             }
-            claim_data(&stage.data, &report, &scratch, provider.as_ref()).map_err(|e| steps.clone().fail("data", e, false))?;
+            steps.at("data", false);
+            claim_data(&stage.data, &report, &scratch, provider.as_ref())?;
         }
         timings.mark("data");
         if let Some(seed) = seed {
-            if opts.prepared && !crate::snapshot::prepared::still_matches(ctx, &report, &digests)
-                .map_err(|e| steps.clone().fail("prepared", e, false))? {
+            steps.at("prepared", false);
+            if opts.prepared && !crate::snapshot::prepared::still_matches(ctx, &report, &digests)? {
                 return Ok(None);
             }
             let mode = opts.prepared.then_some(crate::snapshot::PreparedRestore { replace, clean_env: report.clean_env });
-            match crate::snapshot::restore_seed(ctx, &statuses, seed, mode) {
-                Ok((detail, copied_in_full)) => {
-                    warnings.extend(copied_in_full);
-                    if opts.prepared {
-                        steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"], "replaced_stale": replace }));
-                    }
-                    steps.ok("restore_snapshot", detail);
-                }
-                Err(e) => return Err(steps.fail("restore_snapshot", e, replace)),
+            steps.at("restore_snapshot", replace);
+            let (detail, copied_in_full) = crate::snapshot::restore_seed(ctx, &statuses, seed, mode)?;
+            warnings.extend(copied_in_full);
+            if opts.prepared {
+                steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"], "replaced_stale": replace }));
             }
+            steps.ok("restore_snapshot", detail);
         }
         if mine.is_empty() {
             listed = Some(statuses);
@@ -1703,6 +1698,7 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 record.verified_at = 0;
             }
         }
+        steps.at("record_launch", false);
         if unverified {
             let mut launch = Session {
                 id: new_session_id(ctx),
@@ -1715,43 +1711,41 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
                 ..identified.clone()
             };
             observe(&mut launch, &before);
-            save(ctx, &launch).map_err(|e| steps.clone().fail("record_launch", e, false))?;
+            save(ctx, &launch)?;
         } else if let Some(previous) = previous.as_ref().filter(|p| p.provider != provider || !starting.is_empty()) {
             let moved = Session { provider: provider.clone(), config_digest: recorded_digest(&report, &records), services: records.clone(), ..previous.clone() };
-            save(ctx, &moved).map_err(|e| steps.clone().fail("record_launch", e, false))?;
+            save(ctx, &moved)?;
         }
-        record_launch_observations(ctx, &before).map_err(|e| steps.clone().fail("record_launch", e, false))?;
+        record_launch_observations(ctx, &before)?;
         timings.mark("record_launch");
+        steps.at("start", false);
         let grants = match replacement {
             Some(grants) => grants,
-            None => service_grants(ctx, &report, starting.iter().chain(&stale), &tools)
-                .map_err(|e| steps.clone().fail("start", e, false))?,
+            None => service_grants(ctx, &report, starting.iter().chain(&stale), &tools)?,
         };
         if !stale.is_empty() {
-            match stop_and_wait(ctx, &stale, previous.as_ref()) {
-                Ok(()) => steps.ok("stop_dependents", json!(stale)),
-                Err(e) => return Err(steps.fail("stop_dependents", e, true)),
-            }
+            steps.at("stop_dependents", true);
+            stop_and_wait(ctx, &stale, previous.as_ref())?;
+            steps.ok("stop_dependents", json!(stale));
         }
         let settled = !unverified
             && dependency_waves(&report.stack.services, &names).len() <= 1
             && previous.as_ref().is_some_and(|p| p.provider == provider)
             && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
-        steps.begin("start");
+        steps.begin("start", true);
         let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants, stage) };
         if let Err(start_error) = started {
-            let observed = record_after_failed_start(ctx, &report);
-            if let Err(error) = observed {
-                return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
+            if let Err(error) = record_after_failed_start(ctx, &report) {
+                steps.at("record_partial_start", true);
+                return Err(error.with_detail(json!({ "start_error": start_error })));
             }
-            return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
+            return Err(with_readiness_unless_cancelled(ctx, &report, &names, start_error));
         }
         steps.ok("start", json!(null));
         timings.mark("start");
 
-        steps.begin("verify");
-        checks = verify_launch(ctx, &report, &tools.env, &names, "up_verify")
-            .map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+        steps.begin("verify", true);
+        checks = verify_launch(ctx, &report, &tools.env, &names, "up_verify", steps).map_err(|e| with_readiness(ctx, &report, &names, e))?;
         steps.ok(
             "verify",
             json!(checks
@@ -1788,12 +1782,14 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
         ..identified
     };
     let durable = !previous.as_ref().is_some_and(|p| same_instance(p, &session));
-    save_with(ctx, &session, durable).map_err(|e| steps.clone().fail("record_session", e, true))?;
+    steps.at("record_session", true);
+    save_with(ctx, &session, durable)?;
+    steps.at = None;
     timings.mark("record_session");
     let mut up = UpReport {
         session,
         checks,
-        steps: steps.0,
+        steps: std::mem::take(&mut steps.done),
         reaped,
         warnings: gc_warnings.into_iter().chain(warnings).chain(unconfirmed_down(ctx).map(|_| {
             "the last `stack down` here was not confirmed: what it reported may still run beside these services, holding their ports or data; `stack down` checks again".to_string()
@@ -1814,16 +1810,16 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions) -> Result<Optio
             });
         }
         let result = build.finish(ctx, &mut up).map_err(explain);
-        let mut steps = Steps(up.steps);
-        match result {
-            Ok(detail) => steps.ok("prepared", detail),
-            Err(e) => return Err(steps.fail("prepared", e, true)),
-        }
-        up.steps = steps.0;
+        steps.done = std::mem::take(&mut up.steps);
+        steps.at("prepared", true);
+        steps.ok("prepared", result?);
+        up.steps = std::mem::take(&mut steps.done);
     } else {
         init?;
         if let Some((service, _)) = up.init.iter().find(|(_, outcome)| opts.prepared && outcome.status == crate::init_tasks::InitState::Stale) {
-            return Err(Steps(up.steps).fail("prepared", crate::init_tasks::stale_error(service), true));
+            steps.done = up.steps;
+            steps.at("prepared", true);
+            return Err(crate::init_tasks::stale_error(service));
         }
     }
     Ok(Some(up))
@@ -2563,13 +2559,10 @@ fn declared_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, na
     }
 }
 
-/// The passing check of each service asked about, or the step that failed and its error.
-type Verified = std::result::Result<Vec<Check>, (&'static str, StackError)>;
-
 /// Verify what a start launched, recording each supervisor listing as it is seen. Should the
 /// deadline end verification before any listing was seen, what launched is recorded anyway.
-fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String], timings: &'static str) -> Verified {
-    verify_until_ready(ctx, report, env, names, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
+fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String], timings: &'static str, steps: &mut Steps) -> Result<Vec<Check>> {
+    verify_until_ready(ctx, report, env, names, timings, steps).inspect_err(|_| {
         if crate::process::expired() {
             let _ = record_after_failed_start(ctx, report);
         }
@@ -2722,16 +2715,16 @@ fn unready_hint(error: &StackError) -> Option<String> {
 }
 
 /// Verify `names` until all pass, or fail with `not_ready` after READY_TIMEOUT (or
-/// earlier, at the caller's deadline). `observe` sees each supervisor listing before it is
-/// checked. Errors name their step.
+/// earlier, at the caller's deadline). Each supervisor listing is recorded before it is checked;
+/// one that cannot be fails the `record_observed` step.
 fn verify_until_ready(
     ctx: &Ctx,
     report: &Report,
     env: &IndexMap<String, String>,
     names: &[String],
     timings: &'static str,
-    mut observe: impl FnMut(&[DaemonStatus]) -> Result<()>,
-) -> Verified {
+    steps: &mut Steps,
+) -> Result<Vec<Check>> {
     let window = Instant::now() + READY_TIMEOUT;
     let deadline = crate::process::deadline().map_or(window, |d| d.min(window));
     let timings = Timings::new(timings);
@@ -2741,10 +2734,12 @@ fn verify_until_ready(
     loop {
         let statuses = listing(ctx, report);
         if seen.as_ref() != Some(&statuses) {
-            observe(&statuses).map_err(|e| ("record_observed", e))?;
+            steps.at("record_observed", true);
+            record_launch_observations(ctx, &statuses)?;
             seen = Some(statuses.clone());
         }
-        exited_on_start(ctx, &statuses, names).map_err(|e| ("verify", e))?;
+        steps.at("verify", true);
+        exited_on_start(ctx, &statuses, names)?;
         let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting" && names.contains(&d.name)).map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
@@ -2762,7 +2757,7 @@ fn verify_until_ready(
         let now = Instant::now();
         if now >= deadline || crate::process::expired() {
             let checks: Vec<Check> = names.iter().map(|n| last.shift_remove(n).unwrap_or_else(|| not_verified_in_time(report, n))).collect();
-            return Err(("verify", not_ready(&checks)));
+            return Err(not_ready(&checks));
         }
         sleep(pause.next(!starting.is_empty()).min(deadline - now));
     }
@@ -2847,7 +2842,7 @@ impl Serialize for RestartReport {
 /// running and the session is left incomplete (unverified) with what was launched recorded.
 pub fn restart(ctx: &Ctx, services: &[String], timeout: Duration) -> Result<RestartReport> {
     let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
-    restart_within(ctx, services, false).map_err(|e| startup_timed_out(e, "restart", timeout))
+    Steps::run(|steps| restart_within(ctx, services, false, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))
 }
 
 /// [`restart`] of exactly the services whose `watch` paths changed after they started (what
@@ -2855,11 +2850,10 @@ pub fn restart(ctx: &Ctx, services: &[String], timeout: Duration) -> Result<Rest
 /// restarted, and the result is the stack verified as it runs.
 pub fn restart_changed(ctx: &Ctx, timeout: Duration) -> Result<RestartReport> {
     let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
-    restart_within(ctx, &[], true).map_err(|e| startup_timed_out(e, "restart", timeout))
+    Steps::run(|steps| restart_within(ctx, &[], true, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))
 }
 
-fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<RestartReport> {
-    let mut steps = Steps::default();
+fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mut Steps) -> Result<RestartReport> {
     crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     crate::snapshot::prepared::require_idle(ctx)?;
@@ -2910,7 +2904,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
             let (env, statuses) = (native::environment(ctx, &report)?, listing(ctx, &report));
             let checks = verify_session(ctx, &report, &env, &statuses, Some(&session), &Timings::new("restart"));
             steps.ok("changed", json!([]));
-            return Ok(RestartReport { session, restarted: Vec::new(), checks, steps: steps.0 });
+            return Ok(RestartReport { session, restarted: Vec::new(), checks, steps: std::mem::take(&mut steps.done) });
         }
         steps.ok("changed", json!(names));
     }
@@ -2932,35 +2926,35 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
         names.extend(dependents);
     }
 
-    let preflight = |e| steps.clone().fail("stop", e, false);
-    let releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
-    let mut tools = releases.service_env().map_err(preflight)?;
-    if let Err(e) = prerequisites_ready(ctx, &report, &tools.env, &names, &names) {
-        return Err(steps.fail("dependencies", e, false));
-    }
-    let grants = service_grants(ctx, &report, &names, &tools).map_err(preflight)?;
-    steps.begin("stop");
-    if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
-        return Err(steps.fail("stop", e, true));
-    }
+    steps.at("stop", false);
+    let releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup)?;
+    let mut tools = releases.service_env()?;
+    steps.at("dependencies", false);
+    prerequisites_ready(ctx, &report, &tools.env, &names, &names)?;
+    steps.at("stop", false);
+    let grants = service_grants(ctx, &report, &names, &tools)?;
+    steps.begin("stop", true);
+    stop_and_wait(ctx, &names, Some(&session))?;
     steps.ok("stop", json!(names));
     let started_at = now_ms();
 
     session.forget_processes(&names);
     session.launching = true;
     session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
-    save(ctx, &session).map_err(|e| steps.clone().fail("record_launch", e, true))?;
-    steps.begin("start");
+    steps.at("record_launch", true);
+    save(ctx, &session)?;
+    steps.begin("start", true);
     if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants, None) {
-        let observed = record_after_failed_start(ctx, &report);
-        if let Err(error) = observed {
-            return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
+        if let Err(error) = record_after_failed_start(ctx, &report) {
+            steps.at("record_partial_start", true);
+            return Err(error.with_detail(json!({ "start_error": start_error })));
         }
-        return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
+        return Err(with_readiness_unless_cancelled(ctx, &report, &names, start_error));
     }
     steps.ok("start", json!(names));
-    steps.begin("verify");
-    let checks = verify_launch(ctx, &report, &tools.env, &session.with_running(&names), "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
+    steps.begin("verify", true);
+    let checks = verify_launch(ctx, &report, &tools.env, &session.with_running(&names), "restart_verify", steps)
+        .map_err(|e| with_readiness(ctx, &report, &names, e))?;
     steps.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
     bind_data(ctx, &checks);
 
@@ -2975,8 +2969,9 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     if let Some(lease) = session.lease.as_mut() {
         lease.renewed_at = now();
     }
-    save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
-    Ok(RestartReport { session, restarted: names, checks, steps: steps.0 })
+    steps.at("record_session", true);
+    save(ctx, &session)?;
+    Ok(RestartReport { session, restarted: names, checks, steps: std::mem::take(&mut steps.done) })
 }
 
 /// What [`with_stopped`] did around its operation.
@@ -3086,18 +3081,17 @@ pub(crate) fn with_stopped_for(
             )
             .hint("run `stack up` (or `stack down`) first, then retry"));
         }
-        let preflight = |e| steps.clone().fail("stop", e, false);
-        releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
-        let tools = releases.service_env().map_err(preflight)?;
-        prerequisites_ready(ctx, &report, &tools.env, &stopping, &stopping).map_err(preflight)?;
-        let grants = service_grants(ctx, &report, &stopping, &tools).map_err(preflight)?;
+        steps.at("stop", false);
+        releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(|e| steps.fail(e))?;
+        let tools = releases.service_env().map_err(|e| steps.fail(e))?;
+        prerequisites_ready(ctx, &report, &tools.env, &stopping, &stopping).map_err(|e| steps.fail(e))?;
+        let grants = service_grants(ctx, &report, &stopping, &tools).map_err(|e| steps.fail(e))?;
         resume = Some((tools, grants));
-        steps.begin("stop");
-        if let Err(e) = stop_and_wait(ctx, &stopping, session.as_ref()) {
-            return Err(steps.fail("stop", e, true));
-        }
+        steps.begin("stop", true);
+        stop_and_wait(ctx, &stopping, session.as_ref()).map_err(|e| steps.fail(e))?;
         steps.ok("stop", json!(stopping));
     }
+    steps.at("confirm_stopped", !stopping.is_empty());
     let stopped = listing(ctx, &report);
     let still: Vec<&str> = confirm
         .iter()
@@ -3107,14 +3101,14 @@ pub(crate) fn with_stopped_for(
     if !still.is_empty() {
         let err = StackError::new("stop_unconfirmed", format!("the supervisor still reports {} running; no data was touched", still.join(", ")))
             .hint("run `stack down`, then retry");
-        return Err(steps.fail("confirm_stopped", err, !stopping.is_empty()));
+        return Err(steps.fail(err));
     }
     let unresolved = supervisor::unresolved(&supervisor_dir(ctx));
     if !unresolved.is_empty() {
         let err = StackError::new("stop_unconfirmed", "processes of this checkout's services may still run; no data was touched")
             .hint("run `stack down`, which stops what it can show is this checkout's and names the rest, then retry")
             .details(unresolved);
-        return Err(steps.fail("confirm_stopped", err, !stopping.is_empty()));
+        return Err(steps.fail(err));
     }
     let outcome = operation(&report, &stopped, &confirm);
     let result = match &outcome {
@@ -3123,7 +3117,7 @@ pub(crate) fn with_stopped_for(
             v.clone()
         }
         Err(e) => {
-            steps.0.push(json!({ "step": "copy", "status": "failed", "code": e.code }));
+            steps.done.push(json!({ "step": "copy", "status": "failed", "code": e.code }));
             Value::Null
         }
     };
@@ -3152,15 +3146,16 @@ pub(crate) fn with_stopped_for(
         session.forget_processes(&stopping);
         session.launching = true;
         session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
+        steps.at("record_launch", true);
         let restarted = save(ctx, &session)
-            .map_err(|e| ("record_launch", e))
             .and_then(|()| {
+                steps.at("start", true);
                 start_in_order(ctx, &report, &stopping, &mut tools, grants, None).map_err(|e| {
                     let _ = record_after_failed_start(ctx, &report);
-                    ("start", with_readiness_unless_cancelled(ctx, &report, &stopping, e))
+                    with_readiness_unless_cancelled(ctx, &report, &stopping, e)
                 })
             })
-            .and_then(|()| verify_launch(ctx, &report, &tools.env, &session.with_running(&stopping), "snapshot_verify"));
+            .and_then(|()| verify_launch(ctx, &report, &tools.env, &session.with_running(&stopping), "snapshot_verify", &mut steps));
         match restarted {
             Ok(verified) => {
                 steps.ok("start", json!(stopping));
@@ -3175,27 +3170,27 @@ pub(crate) fn with_stopped_for(
                 }
                 session.config_digest = recorded_digest(&report, &session.services);
                 session.launching = false;
-                save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
+                steps.at("record_session", true);
+                save(ctx, &session).map_err(|e| steps.fail(e))?;
                 if let Some((up, _)) = startup {
                     up.session = session;
                     up.checks = verified.clone();
                 }
                 checks = verified;
             }
-            Err((step, e)) => {
-                let e = match outcome {
+            Err(e) => {
+                return Err(steps.fail(match outcome {
                     Err(first) => first.with_detail(json!({ "restart_error": e })),
                     Ok(_) => e,
-                };
-                return Err(steps.fail(step, e, true));
+                }));
             }
         }
     }
     match outcome {
-        Ok(_) => Ok(StoppedReport { steps: steps.0, restarted: stopping, checks, result }),
+        Ok(_) => Ok(StoppedReport { steps: steps.done, restarted: stopping, checks, result }),
         Err(e) => {
             let changed = !stopping.is_empty();
-            let mut progress = json!({ "steps": steps.0, "retry_safe": true, "changed": changed });
+            let mut progress = json!({ "steps": steps.done, "retry_safe": true, "changed": changed });
             if left_stopped {
                 progress["left_stopped"] = json!(stopping);
             }
@@ -3229,40 +3224,35 @@ fn install_for(ctx: &Ctx, clean_env: bool) -> Result<InstallReport> {
     crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     crate::snapshot::prepared::require_idle(ctx)?;
-    steps.begin("compile");
-    let mut report = match ctx.compile_to_install() {
-        Ok(r) => r,
-        Err((step, e)) => return Err(steps.fail(step, e, false)),
-    };
+    steps.begin("compile", false);
+    let mut report = ctx.compile_locked(true).map_err(|e| steps.fail(e))?;
     report.clean_env |= clean_env;
     steps.ok("compile", json!({ "ports": report.ports }));
-    steps.begin("install");
-    let (mut detail, releases) = match native::install(ctx, &report, native::Trust::Verify) {
-        Ok(installed) => installed,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
+    steps.begin("install", false);
+    let (mut detail, releases) = native::install(ctx, &report, native::Trust::Verify).map_err(|e| steps.fail(e))?;
     let (templates, mut warnings) = warm_templates(ctx, &report, &releases);
     if !templates.is_empty() {
         detail["postgres_template"] = json!(templates);
     }
     steps.ok("install", detail);
-    warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
+    warm_interrupted(&mut steps, crate::process::passed_on(), &warnings)?;
     warnings.extend(steps.skills(ctx, &report));
-    Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
+    Ok(InstallReport { steps: steps.done, ports: report.ports, versions: report.versions, warnings })
 }
 
 /// `cancelled` when stack passed `signal` on to a Postgres template warm: the install step,
 /// recorded in `steps` with what it installed, completed; the warm (its own failed
 /// `postgres_template` step) was interrupted, and nothing after it runs. The warm's `warnings`
 /// (a cleanup it could not confirm among them) go with it.
-fn warm_interrupted(steps: Steps, signal: Option<i32>, warnings: &[String]) -> Result<()> {
+fn warm_interrupted(steps: &mut Steps, signal: Option<i32>, warnings: &[String]) -> Result<()> {
     let Some(signal) = signal else { return Ok(()) };
     let mut e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped there; the install step completed"))
         .hint("`stack install` again builds the template, or the first `stack up` does");
     if !warnings.is_empty() {
         e = e.with_detail(json!({ "warnings": warnings }));
     }
-    Err(steps.fail("postgres_template", e, false))
+    steps.at("postgres_template", false);
+    Err(steps.fail(e))
 }
 
 /// How long `stack install` gives the lookup and build of one Postgres template.
