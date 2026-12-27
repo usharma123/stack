@@ -25,6 +25,8 @@ pub(crate) use checksum::{find as find_checksum, ChecksumError};
 use crate::runtime::lock::{Checksum, Format, Role};
 use crate::runtime::platform::Host;
 use crate::runtime::resolve::{Error, Session};
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
+use base64::{alphabet, Engine};
 use std::collections::BTreeMap;
 use version::Spec;
 
@@ -450,30 +452,11 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     }
 }
 
-/// Decodes standard base64 (with or without padding); `None` for anything else.
+/// Decodes standard base64, with any amount of `=` at its end and any trailing bits; `None` for
+/// anything else.
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for b in text.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    (bits < 6).then_some(out)
+    let lenient = GeneralPurpose::new(&alphabet::STANDARD, NO_PAD.with_decode_allow_trailing_bits(true));
+    lenient.decode(text.trim_end_matches('=')).ok()
 }
 
 #[cfg(test)]

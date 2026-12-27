@@ -21,6 +21,7 @@
 use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
 use crate::hash::{is_executable, list_files, sha256_hex};
 use crate::state::FileLock;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Compression, GzBuilder};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -761,26 +762,7 @@ fn registry_origin(value: &str) -> Option<String> {
 }
 
 fn basic(user: &str, pass: &str) -> String {
-    use std::fmt::Write;
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let input = format!("{user}:{pass}").into_bytes();
-    let mut out = String::from("Basic ");
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                let _ = out.write_char('=');
-            }
-        }
-    }
-    out
+    format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
 }
 
 /// Bound DNS, connection and response body reads by the caller's remaining time.

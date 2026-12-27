@@ -1,5 +1,6 @@
 use super::version::{compare, Spec};
 use super::*;
+use base64::engine::general_purpose::STANDARD;
 use crate::runtime::lock::{Artifact, Pin, Target};
 use crate::runtime::resolve::tests::{defaults, Recorded};
 use crate::runtime::resolve::{resolve, Wanted};
@@ -211,29 +212,45 @@ fn an_fnox_attestation_for_another_release_or_asset_url_is_refused() {
     let payload = base64_decode(bundle["dsseEnvelope"]["payload"].as_str().unwrap()).unwrap();
     let tampered = String::from_utf8(payload).unwrap().replace("releases/download/v1.39.0/fnox-aarch64-apple-darwin", "releases/download/v1.39.0/../evil");
     let mut bundle = bundle;
-    bundle["dsseEnvelope"]["payload"] = serde_json::Value::String(base64_encode(tampered.as_bytes()));
+    bundle["dsseEnvelope"]["payload"] = serde_json::Value::String(STANDARD.encode(&tampered));
     assert!(github::parse_fnox_attestation(&bundle.to_string(), "1.39.0").unwrap_err().contains("release download URL"));
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
-        }
-    }
-    out
 }
 
 #[test]
 fn base64_round_trips_and_refuses_other_alphabets() {
     for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
-        assert_eq!(base64_decode(&base64_encode(text.as_bytes())).unwrap(), text.as_bytes());
+        assert_eq!(base64_decode(&STANDARD.encode(text)).unwrap(), text.as_bytes());
     }
     assert_eq!(base64_decode("-_8"), None);
     assert_eq!(base64_decode("Z"), None);
+}
+
+#[test]
+fn base64_accepts_any_padding_and_trailing_bits_and_nothing_else() {
+    let accepted: [(&str, &[u8]); 16] = [
+        ("Zg==", b"f"),
+        ("Zg=", b"f"),
+        ("Zg", b"f"),
+        ("Zg======", b"f"),
+        ("Zm8=", b"fo"),
+        ("Zm8", b"fo"),
+        ("Zm9v", b"foo"),
+        ("Zm9v=", b"foo"),
+        ("Zm9v====", b"foo"),
+        ("Zh==", b"f"),
+        ("Zv", b"f"),
+        ("Zm9=", b"fo"),
+        ("Zm+", b"fo"),
+        ("+/+/", b"\xfb\xff\xbf"),
+        ("", b""),
+        ("====", b""),
+    ];
+    for (text, bytes) in accepted {
+        assert_eq!(base64_decode(text).as_deref(), Some(bytes), "{text:?}");
+    }
+    for text in ["Z", "Z===", "Zm9vZ", "Zg==Zg==", "=Zg", "Z=g=", "Zg== ", " Zg==", "Zg==\n", "Zm\n9v", "Zm9_", "Zm9-", "Zm.v", "Zm9\0", "Zmé"] {
+        assert_eq!(base64_decode(text), None, "{text:?}");
+    }
 }
 
 #[test]
