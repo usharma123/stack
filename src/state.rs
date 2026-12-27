@@ -211,7 +211,7 @@ impl SharedLock {
 }
 
 /// Whether `file` is the file now at `path`.
-fn still_at(file: &File, path: &Path) -> bool {
+pub(crate) fn still_at(file: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (file.metadata(), fs::metadata(path)) {
         (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),

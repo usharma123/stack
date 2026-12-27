@@ -376,6 +376,30 @@ fn one_supervisor_per_directory_and_it_exits_when_its_directory_goes() {
     assert!(gone_soon(first) && gone_soon(a));
 }
 
+/// The first supervisor has opened its lock file when the directory is removed and made again for
+/// a new request, which the second one, locking the new file, serves.
+#[test]
+fn a_supervisor_whose_lock_file_was_removed_before_it_locked_it_starts_nothing() {
+    let sup = Supervisor::new();
+    fs::create_dir(sup.path()).unwrap();
+    let removed = fs::File::create(sup.path().join("lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&removed).unwrap();
+    sup.start();
+    sup.until_file(5, "sup/logs", "the first supervisor never came to its lock");
+    thread::sleep(Duration::from_millis(300));
+    fs::remove_dir_all(sup.path()).unwrap();
+    sup.spec(json!({ "web": sup.service("echo $$ >> \"$OUT/started\"; exec sleep 60") }), false);
+    sup.start();
+    sup.until_file(5, "started", "the second supervisor never started the service");
+    drop(removed);
+    thread::sleep(Duration::from_millis(700));
+    let started = fs::read_to_string(sup.dir.path().join("started")).unwrap();
+    let extra: Vec<u32> = started.lines().skip(1).map(|p| p.parse().unwrap()).collect();
+    extra.iter().for_each(|&pid| end(pid));
+    sup.spec(json!({}), true);
+    assert_eq!(extra, [0u32; 0], "started by a supervisor holding a removed lock file: {started:?}");
+}
+
 #[test]
 fn output_is_kept_per_service_with_when_each_line_was_read() {
     let sup = Supervisor::new();

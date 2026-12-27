@@ -1971,6 +1971,9 @@ fn spec_stamp(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
+/// Run the services `dir`'s spec asks for while holding `dir/lock`. The records are neither read nor
+/// written, and nothing starts, when another supervisor keeps that lock or when the file locked is
+/// no longer the one at its path.
 fn supervise(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir.join("logs"))?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("lock"))?;
@@ -1983,6 +1986,9 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    if !crate::state::still_at(&lock, &dir.join("lock")) {
+        return Ok(());
     }
     let _ = std::os::fd::IntoRawFd::into_raw_fd(lock);
     let store = told_store(std::env::var_os(STORE_VAR));
