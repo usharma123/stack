@@ -401,8 +401,8 @@ fn changed() -> StackError {
         .hint("check `stack status` and the declared inputs; build again in a fresh checkout")
 }
 
-/// Under the writer lock, which no restore from a build overlaps. Keep `new`, then the most
-/// recently published or restored others while all kept fit in `budget` logical bytes.
+/// Under the writer lock, which no restore from a build overlaps. Remove the least recently
+/// published or restored builds first, never `new`, until those left fit in `budget` logical bytes.
 /// Older user snapshots have no prepared_key, even with the same name prefix.
 pub(super) fn prune(state: &Path, project: &ProjectId, new: &str, budget: u64) -> Result<()> {
     let base = store(state, project);
@@ -415,12 +415,13 @@ pub(super) fn prune(state: &Path, project: &ProjectId, new: &str, budget: u64) -
         }
     }
     builds.sort_unstable();
-    let mut total = 0;
-    for (current, _, name, bytes) in builds.iter().rev() {
-        total += bytes;
-        if total > budget && !current {
-            remove_generation(&base, name)?;
+    let mut total: u64 = builds.iter().map(|b| b.3).sum();
+    for (current, _, name, bytes) in &builds {
+        if *current || total <= budget {
+            break;
         }
+        remove_generation(&base, name)?;
+        total -= bytes;
     }
     Ok(())
 }
@@ -456,6 +457,15 @@ mod tests {
         };
         assert_eq!(left(140), ["prepared-a", "prepared-b", "prepared-c", "prepared-mine", "prepared-new"]);
         assert_eq!(left(139), ["prepared-a", "prepared-c", "prepared-mine", "prepared-new"]);
+        #[cfg(target_os = "macos")]
+        {
+            let flag = |flag| std::process::Command::new("/usr/bin/chflags").arg(flag).arg(base.join("prepared-c")).status().unwrap().success();
+            assert!(flag("uchg"));
+            let stuck = prune(work.path(), &project, "prepared-new", 0);
+            assert!(flag("nouchg"));
+            stuck.unwrap_err();
+            assert!(base.join("prepared-a").exists(), "the oldest goes first, or none");
+        }
         assert_eq!(left(60), ["prepared-a", "prepared-mine", "prepared-new"]);
         assert_eq!(left(1), ["prepared-mine", "prepared-new"], "the build just published always stays");
     }

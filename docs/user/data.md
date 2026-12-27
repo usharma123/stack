@@ -174,7 +174,8 @@ The `prepared` step in `stack up --json` reports one of three outcomes.
 
 - **`built`** means that this checkout started fresh, ran init, stopped the databases to copy
   them and verified them again after restarting. Only then does Stack publish the snapshot.
-  Checkouts waiting for the same key share that build. If the builder exits or fails before
+  Checkouts waiting for the same key share that build. One too large to stay beside newer
+  builds within the 20 GiB below may be rebuilt. If the builder exits or fails before
   publishing, another waiter can build. After waiting, Stack rechecks the manifest, lock
   and inputs. A changed configuration restarts startup within the same deadline. The
   idle lease starts after the save and restart finish.
@@ -249,7 +250,8 @@ the logical length of its files. Builds that share blocks as filesystem clones e
 full, so they usually take less disk space than this. Named snapshots are independent, even
 ones whose names begin with `prepared-`, and do not count. A build uses a directory on a
 cloning filesystem and a packed image when copying was necessary. Allow space for a staging
-copy and image.
+copy and image. On a filesystem without cloning, building therefore needs room for a further
+full copy of the data beyond what is kept.
 `--prepared` cannot be combined with `--from-snapshot`, `--no-init` or `--reinit`.
 
 ## Snapshots
