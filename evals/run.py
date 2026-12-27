@@ -28,7 +28,8 @@ def attempt(binary, name):
     except Exception as error:
         text = str(error) or repr(error)
         where = traceback.extract_tb(error.__traceback__)
-        line = next((f"{Path(f.filename).name}:{f.lineno}" for f in reversed(where) if "cases" in f.filename), "")
+        own = function.__code__.co_filename
+        line = next((f"{Path(own).name}:{f.lineno}" for f in reversed(where) if f.filename == own), "")
         failure = f"{type(error).__name__} {line}: {text}"[:1500]
     finally:
         left = box.close()

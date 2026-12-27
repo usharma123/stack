@@ -77,8 +77,8 @@ class Result:
         if exit_code is not None:
             check(self.code == exit_code, f"expected exit {exit_code}: {self.brief}")
         if code is not None:
-            found = self.json["error"]["code"] if "--json" in self.args else re.findall(r"error\[(\w+)\]", self.err)
-            check(found == code or code in found, f"expected error {code}: {self.brief}")
+            found = [self.json["error"]["code"]] if "--json" in self.args else re.findall(r"error\[(\w+)\]", self.err)
+            check(code in found, f"expected error {code}: {self.brief}")
         return self
 
 
@@ -172,9 +172,19 @@ class Sandbox:
         return Mcp(self, args, roots)
 
     def processes(self):
-        """Processes whose command line or working paths name this sandbox."""
+        """PIDs whose command line or working directory is inside this sandbox, with their commands."""
         listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-        return [line.strip() for line in listing.splitlines() if str(self.root) in line and str(os.getpid()) != line.split()[0]]
+        commands = dict(line.strip().split(None, 1) for line in listing.splitlines() if " " in line.strip())
+        found = {pid for pid, command in commands.items() if self.root.name in command}
+        pid = ""
+        open_directories = ["lsof", "-nPbw", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"]
+        for line in subprocess.run(open_directories, capture_output=True, text=True).stdout.splitlines():
+            if line.startswith("p"):
+                pid = line[1:]
+            elif line.startswith("n") and self.root.name in line:
+                found.add(pid)
+        found.discard(str(os.getpid()))
+        return [f"{pid} {commands[pid]}" for pid in sorted(found) if pid in commands]
 
     def close(self):
         """Stop everything, remove the sandbox and return processes that survived `down`."""
