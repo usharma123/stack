@@ -130,7 +130,8 @@ commented examples of a service of your own and a task. It never replaces an exi
 one pointing nowhere, counts as an existing file and is never followed. The file appears whole
 or not at all, and of several `init`s at once exactly one writes it; the others get
 `project_exists`. A tool without a version is `latest`, pinned to an exact release at the first
-compile.
+compile. A request `compile` is certain to refuse, such as a misspelled tool, is written with a
+warning that says why.
 
 ```sh
 stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=redis

@@ -7,7 +7,9 @@ pub use compose::Image;
 
 use crate::error::{io_error, shown_archive_text, Result, StackError};
 use crate::manifest::PROJECT_FILE;
+use crate::project::Options;
 use crate::runtime::preset::Preset;
+use crate::source::Mode;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -137,8 +139,13 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
         task_services.join(", ")
     );
     let check = tempfile::tempdir().map_err(|e| io_error("temporary directory", e))?;
-    std::fs::write(check.path().join(PROJECT_FILE), &text).map_err(|e| io_error("temporary directory", e))?;
-    crate::manifest::read_project(check.path())?;
+    let dir = check.path().to_path_buf();
+    std::fs::write(dir.join(PROJECT_FILE), &text).map_err(|e| io_error("temporary directory", e))?;
+    crate::manifest::read_project(&dir)?;
+    let preview = Options { root: dir.clone(), mode: Mode::UseLock, write: false, cache: dir.clone(), state: dir.clone(), reassign_ports: false };
+    if let Err(e) = crate::project::compile_in(&preview, &dir) {
+        found.warnings.push(format!("`stack compile` will refuse this stack.toml: {}; {}", e.message, e.effective_hint().unwrap_or_default()));
+    }
     let mut staged = tempfile::Builder::new();
     staged.prefix(".stack.toml.");
     #[cfg(unix)]
@@ -730,6 +737,22 @@ run = "secret-command"
                 item("tool", "go", "1.23.1", ".tool-versions"),
             ]
         );
+    }
+
+    #[test]
+    fn a_request_the_first_compile_would_refuse_is_written_with_a_warning() {
+        let init = |tools: &[&str], services: &[&str]| {
+            let dir = project(&[]);
+            let list = |specs: &[&str]| specs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let report = init(dir.path(), &list(tools), &list(services), false).unwrap();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            report.warnings
+        };
+        assert_eq!(init(&["python=3.13", "mine=path:bin"], &["postgres@17", "redis"]), Vec::<String>::new());
+        let warned = init(&["pyhton=3.13"], &[]);
+        assert!(warned.len() == 1 && warned[0].contains("`stack compile` will refuse") && warned[0].contains("did you mean `python`?"), "{warned:?}");
+        let warned = init(&[], &["postgres", "db=postgres"]);
+        assert!(warned.len() == 1 && warned[0].contains("2 services use preset 'postgres'"), "{warned:?}");
     }
 
     #[test]
