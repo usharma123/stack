@@ -2841,8 +2841,9 @@ impl Serialize for RestartReport {
     }
 }
 
-/// Stop and start the named services (every one it launched when none are named) of the running,
-/// current session, then verify them and the others, which keep running. The session keeps its id: the configuration is unchanged, only processes are new.
+/// Stop and start the named services and those that depend on them (every one it launched when none
+/// are named) of the running, current session, then verify them and the others, which keep running.
+/// The session keeps its id: the configuration is unchanged, only processes are new.
 ///
 /// Everything happens within `timeout`, as for [`up`]. When it passes, services not named keep
 /// running and the session is left incomplete (unverified) with what was launched recorded.

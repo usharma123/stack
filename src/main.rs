@@ -160,7 +160,7 @@ enum Cmd {
     },
     /// Restart services of the running session (all when none are named), then verify again
     Restart {
-        /// Services to restart; the others keep running
+        /// Services to restart, with those that depend on them; the others keep running
         services: Vec<String>,
         /// Restart only the services whose `watch` files changed since they started, and those that depend on them
         #[arg(long, conflicts_with = "services")]

@@ -2550,14 +2550,16 @@ fn restart_changed_restarts_the_services_whose_watched_files_changed_and_those_t
     );
     let help = String::from_utf8(fixture.ok(&["restart", "--help"]).stdout).unwrap();
     assert!(help.contains("changed since they started, and those that depend on them"), "{help}");
+    assert!(help.contains("Services to restart, with those that depend on them"), "{help}");
     fs::write(fixture.dir.path().join("app/main.py"), "v1").unwrap();
     supervise_listener(&fixture, assigned_port(&fixture, "web"));
     let up = json_result(&fixture.ok(&["up", "--json"]));
     let before = up["data"]["checks"][0]["pid"].clone();
     let none = json_result(&fixture.ok(&["restart", "--changed", "--json"]));
     assert_eq!((none["data"]["restarted"].clone(), none["data"]["checks"][0]["pid"].clone()), (json!([]), before.clone()), "{none}");
-    thread::sleep(Duration::from_millis(1100));
-    fs::write(fixture.dir.path().join("app/main.py"), "v2").unwrap();
+    let start = fixture.session()["services"]["web"]["started_at_ms"].as_u64().unwrap();
+    let file = fs::File::options().write(true).open(fixture.dir.path().join("app/main.py")).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(start + 1)).unwrap();
     let changed = json_result(&fixture.ok(&["restart", "--changed", "--json"]));
     assert_eq!(changed["data"]["restarted"], json!(["web", "api"]), "{changed}");
     assert_ne!(changed["data"]["checks"][0]["pid"], before, "{changed}");
