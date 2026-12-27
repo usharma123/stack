@@ -1667,7 +1667,7 @@ fn the_writer_notes_dropped_output_in_the_log() {
 fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("logs")).unwrap();
-    let (reader, mut writer) = output_pipe().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
     let q = LogQueue::new(LOG_QUEUE_BYTES);
     let (written, output) = std::sync::mpsc::sync_channel(1);
     let pumping = {
@@ -1693,7 +1693,7 @@ fn the_end_of_a_process_output_is_acknowledged_only_once_the_log_holds_it() {
 
 #[test]
 fn a_long_line_is_stored_as_bounded_records_and_a_last_partial_line_completed() {
-    let (reader, mut writer) = output_pipe().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
     let q = LogQueue::new(LOG_QUEUE_BYTES);
     let pumping = {
         let s = q.sender();

@@ -2281,17 +2281,13 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
 }
 
 fn wake_pipe() -> std::io::Result<(i32, i32)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    use std::os::fd::IntoRawFd;
+    let (read, write) = std::io::pipe()?;
+    let (read, write) = (read.into_raw_fd(), write.into_raw_fd());
+    for fd in [read, write] {
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
     }
-    for fd in fds {
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    Ok((fds[0], fds[1]))
+    Ok((read, write))
 }
 
 /// Empty the wake-up pipe. Whether anything was in it.
@@ -2483,20 +2479,6 @@ fn child_setup(stop_signal: i32, parent: libc::pid_t) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A pipe whose ends are closed on exec: the read end for the supervisor, the write end for the
-/// child's output (which `Command` duplicates onto its stdout and stderr).
-fn output_pipe() -> std::io::Result<(fs::File, fs::File)> {
-    use std::os::fd::FromRawFd;
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    for fd in fds {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    Ok(unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) })
-}
-
 /// Spawn `s`, its output pumped to `log`. Returns the process and what is told once the log
 /// holds all of its output (see [`OUTPUT_WRITTEN_WAIT`]).
 fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender, redactor: crate::process::Redactor) -> std::io::Result<(Proc, std::sync::mpsc::Receiver<()>)> {
@@ -2510,7 +2492,7 @@ fn spawn_service(name: &str, s: &ServiceSpec, log: LogSender, redactor: crate::p
             .and_then(|p| std::env::split_paths(p).map(|d| d.join(program)).find(|p| p.is_file()))
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{program} is not on the service's PATH")))?,
     };
-    let (reader, writer) = output_pipe()?;
+    let (reader, writer) = std::io::pipe()?;
     let mut command = s.command(&program);
     let stop_signal = s.stop_signal;
     let parent = std::process::id() as libc::pid_t;
