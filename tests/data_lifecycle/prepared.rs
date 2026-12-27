@@ -2258,3 +2258,19 @@ fn a_start_that_ended_an_expired_session_says_a_service_was_stopped() {
     assert_eq!(progress["steps"][0]["detail"]["reaped"], 1, "{failed}");
     assert_eq!(progress["changed"], true, "{failed}");
 }
+
+#[test]
+fn a_damaged_init_record_fails_with_the_steps_that_ran_even_without_init() {
+    let (f, dirs) = worktrees(PROJECT, 1);
+    let at = &dirs[0];
+    f.ok(at, &["up"]);
+    f.ok(at, &["down"]);
+    fs::write(f.sandbox.state().join(format!("init/{}.json", stack::state::project_key(at))), "not json").unwrap();
+    let failures = [&["up"][..], &["up", "--no-init"]].map(|args| f.json(at, args));
+    f.ok(at, &["down"]);
+    for failed in failures {
+        let progress = failed["error"]["details"].as_array().and_then(|d| d.last()).unwrap_or_else(|| panic!("no steps: {failed}"));
+        assert_eq!(progress["steps"].as_array().and_then(|s| s.last()).unwrap()["step"], "init", "{failed}");
+        assert_eq!(progress["changed"], true, "{failed}");
+    }
+}

@@ -509,7 +509,7 @@ pub(crate) fn run(
     };
     let data_dir = |service: &str| report.session.services.get(service).and_then(|r| r.data_dir.clone());
     if options.no_init {
-        let markers = read_markers(marker_state, &ctx.root)?;
+        let markers = read_markers(marker_state, &ctx.root).map_err(|e| progress(report, "init", e, None))?;
         for service in &services {
             let status = digests.classify(service, markers.get(service), data_dir(service).as_deref());
             report.init.insert(service.clone(), Outcome { status, ran: Vec::new(), resumed_after: Vec::new(), note: Some("skipped: --no-init".into()) });
