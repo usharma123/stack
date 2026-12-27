@@ -1030,19 +1030,19 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     }
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
-    if !crate::supervisor::forget(&old_supervisor) {
-        if let Some(held) = supervised() {
-            return Err(refused(vec![held]));
-        }
-        if old_supervisor.join("auth").symlink_metadata().is_ok() {
-            return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
-                .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
-        }
-    }
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
     let recorded = (|| {
         for m in moves {
             done.push(move_data(m, new_token.as_deref().unwrap_or_default())?);
+        }
+        if !crate::supervisor::forget(&old_supervisor) {
+            if let Some(held) = supervised() {
+                return Err(refused(vec![held]));
+            }
+            if old_supervisor.join("auth").symlink_metadata().is_ok() {
+                return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
+                    .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
+            }
         }
         let ports = ports::rekey(state, &old, &new)?;
         let tokens = identity::rekey(state, &old, &new)?;
@@ -1434,11 +1434,15 @@ mod tests {
                 fs::set_permissions(&place, fs::Permissions::from_mode(0o555)).unwrap();
             }
             write_json(&session::index_path(&state, &old), &Session { id: "s".into(), project: old.clone(), ..Session::default() }).unwrap();
+            let log = crate::supervisor::dir(&state, &old).join("logs/web.log");
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, "").unwrap();
             let before = fs::read_to_string(state.join("ports.json")).unwrap();
             let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
             assert!(fs::read_dir(&new).unwrap().next().is_none(), "{cause}: something was put in the checkout");
             assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "mv_data_unmovable" }, "{refused:?}");
             assert_eq!(fs::read_to_string(state.join("ports.json")).unwrap(), before, "{cause}");
+            assert!(log.exists(), "{cause}: the supervisor's logs were removed");
             if cause == "data" {
                 fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).unwrap();
                 assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1, "retried");
