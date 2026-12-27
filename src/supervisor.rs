@@ -853,6 +853,7 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
         // A state that exists but cannot be read (damaged, a newer Stack's, not a file) says
         // nothing of what runs: never a dead supervisor to replace, nor one to settle.
         let now = read_state(dir)?.unwrap_or_default();
+        seam("apply_read");
         if now.applied >= spec.revision {
             return Ok(now);
         }
@@ -1068,6 +1069,7 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     loop {
         seam("ack_poll");
         let now = evidence(dir, expected)?;
+        seam("ack_read");
         if now.applied >= spec.revision {
             break;
         }
@@ -1248,6 +1250,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         seam("wait_poll");
         // One that cannot be read is no evidence that anything stopped.
         let state = look()?;
+        seam("wait_read");
         let left: Vec<serde_json::Value> = state
             .services
             .iter()

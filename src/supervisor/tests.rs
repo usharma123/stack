@@ -1049,6 +1049,27 @@ fn a_shutdown_waits_for_the_lock_of_a_supervisor_that_is_gone_as_long_as_for_wha
     });
 }
 
+/// Between a look at a dead supervisor's record and the lock, the record comes to name another
+/// process: that one is stopped, not the one it named before.
+#[test]
+fn what_a_dead_supervisor_left_is_read_again_once_its_lock_is_held() {
+    let (asked, project) = mine();
+    let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+    for read in ["apply_read", "ack_read", "wait_read"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (child(false), child(false));
+        write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(first.id()), None, 1));
+        let (target, next) = (state_path(dir.path()), record("/checkouts/mine", "mine-token", Proc::observe(second.id()), None, 1).1);
+        let result = at_seam(read, 1, move || replace(&target, &record_bytes(&next)), || match read {
+            "apply_read" => shutdown(dir.path()),
+            "ack_read" => shutdown_accounted(dir.path(), &expected),
+            _ => wait_gone(dir.path(), None),
+        });
+        assert_eq!((stop(first), stop(second)), (true, false), "{read}: which of the two still runs");
+        result.unwrap();
+    }
+}
+
 #[test]
 fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
     for names in [Some(vec!["web".to_string()]), None] {
