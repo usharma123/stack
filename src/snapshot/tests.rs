@@ -1973,3 +1973,20 @@ fn packed_save_refuses_setid_files() {
     let mut saved = indexed(&r);
     assert_eq!(packed::seal(&r.snapshot, &mut saved.meta).unwrap_err().code, "snapshot_unsupported");
 }
+
+#[test]
+fn a_restore_never_fills_a_directory_that_took_its_copys_place() {
+    use std::os::unix::fs::symlink;
+    let r = Restore::new(&["db", "cache"], true);
+    let (data, live) = (r.ctx.data.clone(), r.target("cache"));
+    fs::rename(live.join("file"), live.join("local")).unwrap();
+    write(&r.snapshot.join("data/db/trigger"), "");
+    let replace = move || {
+        let copy = fs::read_dir(&data).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".cache.stack-restore-")).unwrap().path();
+        fs::rename(&copy, data.join("parked")).unwrap();
+        symlink(data.join("cache"), copy).unwrap();
+    };
+    let _boundary = Boundary::set(ReplaceOnLookup { name: c"trigger", skip: 1.into(), replace: std::cell::RefCell::new(Some(Box::new(replace))) });
+    assert!(r.run().is_err());
+    assert!(r.ctx.data.join("parked").exists() && live.join("local").exists() && !live.join("file").exists());
+}

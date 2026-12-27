@@ -1553,7 +1553,7 @@ fn restore_checked(
     }
     let copy = |swap: &Swap| match image {
         Some(image) => image.restore(&swap.service, &swap.fresh, swap.new),
-        None => fill_one_mount(Tree::Stored(snapshot, &swap.service), &swap.fresh),
+        None => check_copy(swap).and_then(|()| fill_one_mount(Tree::Stored(snapshot, &swap.service), &swap.fresh)),
     };
     let copied = write_json(&path, &journal).and_then(|()| {
         let copies = journal.swaps.iter().map(copy).collect::<Result<Vec<_>>>()?;
