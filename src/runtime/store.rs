@@ -78,6 +78,7 @@
 //! takes both.
 
 use crate::error::{io_error, Result, StackError};
+use crate::hash::is_sha256_hex;
 use crate::runtime::archive::{self, Extractor, Format, Limits, Unpack};
 use crate::runtime::catalog::{Os, Platform};
 use crate::runtime::fetch;
@@ -517,7 +518,7 @@ impl Store {
             return Err(invalid("no artifacts".into()));
         }
         for a in &req.artifacts {
-            if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if !is_sha256_hex(&a.sha256) {
                 return Err(invalid(format!("{} has no lowercase SHA-256", a.url)));
             }
             if let Some(i) = a.include.iter().find(|i| !relative_path(i)) {
@@ -617,8 +618,7 @@ impl Store {
         if !component(tool) || !component(version) || RESERVED.iter().any(|r| tool.eq_ignore_ascii_case(r)) {
             return Err(refused("its tool or version is not a plain store name"));
         }
-        let hex = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !entry_name(name) || !hex || !name.ends_with(&format!("-{}", &key[..16])) {
+        if !entry_name(name) || !is_sha256_hex(key) || !name.ends_with(&format!("-{}", &key[..16])) {
             return Err(refused("its name is not an entry's name for its key"));
         }
         if !self.real_dirs(&[tool, version])? {
@@ -1247,7 +1247,7 @@ fn try_exclusive(file: &fs::File, path: &Path) -> Result<bool> {
 }
 
 /// When `meta`'s inode last changed (`ctime`), which no one can set back; `None` before 1970.
-fn changed_at(meta: &fs::Metadata) -> Option<SystemTime> {
+pub(crate) fn changed_at(meta: &fs::Metadata) -> Option<SystemTime> {
     let secs = u64::try_from(meta.ctime()).ok()?;
     let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
     SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
@@ -1710,17 +1710,11 @@ fn write_sealed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// cache for everything written before (the tree's files, flushed with `fsync`); `fsync`
 /// elsewhere, which is that already.
 fn full_flush(file: &fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
     #[cfg(target_os = "macos")]
-    {
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
-            return Ok(());
-        }
+    if sys::fcntl_fullfsync(file).is_ok() {
+        return Ok(());
     }
-    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    archive::flush(file)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {

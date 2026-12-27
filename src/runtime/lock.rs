@@ -519,7 +519,7 @@ fn target(t: &Target) -> Result<(), Error> {
         if !a.url.starts_with("https://") || a.url.chars().any(|c| !c.is_ascii_graphic()) {
             return err(format!("{:?} is not an https URL", a.url));
         }
-        if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if !crate::hash::is_sha256_hex(&a.sha256) {
             return err(format!("{}: sha256 must be 64 lowercase hex digits", a.url));
         }
         if a.size == 0 {

@@ -19,6 +19,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// Whether `value` is a SHA-256 as Stack writes one: 64 lowercase hex digits.
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Size and SHA-256 of an already opened regular file, with bounded memory.
 pub(crate) fn hash_file(file: fs::File) -> std::io::Result<(u64, String)> {
     use std::io::{BufRead, BufReader};

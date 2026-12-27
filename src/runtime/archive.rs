@@ -833,11 +833,7 @@ fn stripped(rel: &Path, strip: usize) -> Option<PathBuf> {
 
 /// `fsync`, not `F_FULLFSYNC`: the store flushes the drive's cache once, at its receipt.
 pub(crate) fn flush(file: &fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    Ok(rustix::fs::fsync(file)?)
 }
 
 #[cfg(test)]

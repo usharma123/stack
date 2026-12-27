@@ -19,7 +19,7 @@
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
 use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
-use crate::hash::{is_executable, list_files, sha256_hex};
+use crate::hash::{is_executable, is_sha256_hex, list_files, sha256_hex};
 use crate::runtime::store::remove_forcibly;
 use crate::state::FileLock;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -159,7 +159,7 @@ impl Reference {
 /// Whether `value` is a SHA-256 digest as registries and stack.lock write it: `sha256:` and 64
 /// lowercase hex digits. Nothing else may name a cache directory or a registry path.
 pub fn is_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.strip_prefix("sha256:").is_some_and(is_sha256_hex)
 }
 
 /// `value`, checked to be a digest (see [`is_digest`]); `code` and `what` (where it came from)

@@ -54,6 +54,8 @@
 //! `stack gc` removes templates whose install changed or is gone, and templates no clone was
 //! made from in [`UNUSED`].
 
+use crate::runtime::archive::flush;
+use crate::runtime::store::changed_at;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -185,12 +187,6 @@ fn describe(meta: &fs::Metadata) -> String {
         meta.ctime(),
         meta.ctime_nsec()
     )
-}
-
-fn changed_at(meta: &fs::Metadata) -> Option<SystemTime> {
-    let secs = u64::try_from(meta.ctime()).ok()?;
-    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
 /// What a fingerprint has seen so far.
@@ -757,8 +753,7 @@ fn unpublishable(data: &Path) -> Option<String> {
 fn full_flush(file: &fs::File) -> bool {
     #[cfg(target_os = "macos")]
     {
-        use std::os::fd::AsRawFd;
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) != -1 }
+        rustix::fs::fcntl_fullfsync(file).is_ok()
     }
     #[cfg(target_os = "linux")]
     {
@@ -1191,16 +1186,6 @@ pub fn layout(control: &[u8]) -> Result<&'static Layout, String> {
 fn new_system_identifier() -> u64 {
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     (now.as_secs() << 32) | (u64::from(now.subsec_micros()) << 12) | (u64::from(std::process::id()) & 0xFFF)
-}
-
-/// `fsync`, as `initdb` flushes what it writes (on macOS not `F_FULLFSYNC`, which
-/// `File::sync_all` asks for and which flushes the whole drive's cache).
-fn flush(file: &fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Give the cluster in `data` (a copy of a template, never started) its own system identifier
