@@ -2182,3 +2182,35 @@ fn private_log_rotation_and_a_hard_link_in_the_staging_slot() {
         assert_eq!(fs::metadata(dir.join("logs").join(name)).unwrap().mode() & 0o777, 0o600);
     }
 }
+
+/// A rotation while the two log files are opened neither hides the lines it moved to the rotated
+/// file nor returns them twice.
+#[test]
+fn logs_opened_across_a_rotation_are_the_files_of_one_moment() {
+    for (earlier, rotate_at) in [(false, 1), (true, 1), (true, 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("logs")).unwrap();
+        let mut writer = LogOut::open(dir, "web", false).unwrap();
+        if earlier {
+            writer.append(b"100 gone\n").unwrap();
+            writer = writer.rotate(dir, "web").unwrap();
+        }
+        writer.append(b"200 retained\n").unwrap();
+        let (mut writer, mut opened) = (Some(writer), 0);
+        let (current, older) = open_together(|older| {
+            if opened == rotate_at {
+                writer.take().unwrap().rotate(dir, "web")?.append(b"300 new\n")?;
+            }
+            opened += 1;
+            open_log(dir, "web", older)
+        })
+        .unwrap();
+        let text = |log: Option<Opened>| {
+            let mut log = log.unwrap();
+            let records = records_from(&mut log, HEADER_LEN as u64, 10, LOGS_LIMIT, LOGS_LIMIT, true).unwrap().0;
+            records.into_iter().map(|(r, ..)| r.line).collect::<Vec<_>>()
+        };
+        assert_eq!((text(older), text(current)), (vec!["retained".to_string()], vec!["new".to_string()]), "earlier {earlier}, rotated at open {rotate_at}");
+    }
+}

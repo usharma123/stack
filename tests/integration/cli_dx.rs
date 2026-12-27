@@ -529,6 +529,10 @@ fn an_empty_cursor_begins_with_the_oldest_line_kept_and_pages_to_the_last() {
     let found = fixture.logs_json(&["web", "--grep", "3", "--tail", "1", "--cursor", ""]);
     assert_eq!((&found["lines"], &found["more"]), (&json!(["3"]), &json!(true)), "{found}");
     assert_eq!(fixture.logs_json(&["web", "--tail", "2"])["lines"], json!(["3", "5"]), "without a cursor, the last lines");
+
+    fs::remove_file(fixture.log_file("web")).unwrap();
+    fs::write(app.join("stack.toml"), "this is not toml [[[").unwrap();
+    assert_eq!(fixture.logs_json(&["web", "--cursor", ""])["lines"], json!(["1", "2"]), "only the rotated file is left, and nothing is compiled");
 }
 
 #[test]

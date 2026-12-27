@@ -171,13 +171,16 @@ impl Serialize for Logs {
     }
 }
 
+/// What `q` selects of one service. A first cursor read compiles the project only to say why there
+/// is no log.
 fn one(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
     if let Some(cursor) = &q.cursor {
         let entry = cursor.entry(service);
-        if entry.is_none() {
+        let report = after(ctx, service, entry.flatten(), q)?;
+        if entry.is_none() && report.pos.is_none() {
             session::logs_since(ctx, service, 0, false, None)?;
         }
-        return after(ctx, service, entry.flatten(), q);
+        return Ok(report);
     }
     let mut r = session::logs_since(ctx, service, q.window(), q.since_start, q.since())?;
     if q.grep.is_some() {
@@ -297,23 +300,6 @@ pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std
     })
 }
 
-/// Lines of `cur` written after the ones `prev` ended with. Both are windows of one output, and
-/// `cur` was read later: the new lines start after the longest suffix of `prev` that `cur`
-/// holds. Without timestamps, identical lines can make this undercount; with no overlap at all
-/// (the window moved past `prev`), every line of `cur` is new.
-pub fn new_lines<'a>(prev: &[String], cur: &'a [String]) -> &'a [String] {
-    if prev.is_empty() {
-        return cur;
-    }
-    for end in (1..=cur.len()).rev() {
-        let m = end.min(prev.len());
-        if cur[end - m..end] == prev[prev.len() - m..] {
-            return &cur[end..];
-        }
-    }
-    cur
-}
-
 /// Print what `q` selects, then keep printing new lines every `interval` until stdout is
 /// gone (a closed pipe), or an error. Ctrl-C ends it as it ends `tail -f`: Stack installs no
 /// handler for it, and each batch of lines is flushed as it is printed.
@@ -400,20 +386,6 @@ fn poll(dir: &std::path::Path, name: &str, pos: Option<LogPos>, from_ms: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn v(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn new_lines_follow_the_overlap_of_successive_windows() {
-        assert_eq!(new_lines(&v(&["a", "b", "c"]), &v(&["b", "c", "d", "e"])), v(&["d", "e"]));
-        assert_eq!(new_lines(&v(&["a", "b"]), &v(&["a", "b"])), Vec::<String>::new());
-        assert_eq!(new_lines(&[], &v(&["x"])), v(&["x"]));
-        assert_eq!(new_lines(&v(&["c", "d"]), &v(&["a", "b", "c", "d", "e"])), v(&["e"]));
-        assert_eq!(new_lines(&v(&["a"]), &v(&["y", "z"])), v(&["y", "z"]));
-        assert_eq!(new_lines(&v(&["a"]), &[]), Vec::<String>::new());
-    }
 
     #[test]
     fn cursors_round_trip_and_refuse_anything_else() {

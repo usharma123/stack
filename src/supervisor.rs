@@ -1641,16 +1641,30 @@ fn open_log(dir: &Path, service: &str, older: bool) -> std::io::Result<Option<Op
     Ok(Some(Opened { dev: meta.dev(), ino: meta.ino(), len: meta.len(), gen, head, file }))
 }
 
+/// `service`'s current log and the rotated one, as they were together at one moment.
+fn open_logs(dir: &Path, service: &str) -> std::io::Result<(Option<Opened>, Option<Opened>)> {
+    open_together(|older| open_log(dir, service, older))
+}
+
+/// The current log and the rotated one, each opened by `open`, again until no rotation came
+/// between.
+fn open_together(mut open: impl FnMut(bool) -> std::io::Result<Option<Opened>>) -> std::io::Result<(Option<Opened>, Option<Opened>)> {
+    let id = |log: &Option<Opened>| log.as_ref().map(|l| (l.dev, l.ino, l.gen));
+    let mut older = open(true)?;
+    loop {
+        let (current, again) = (open(false)?, open(true)?);
+        if id(&older) == id(&again) {
+            return Ok((current, older));
+        }
+        older = again;
+    }
+}
+
 /// Where a cursor read of `service`'s whole log begins: the start of the oldest file kept (the
 /// rotated one, else the current one); `None` while there is no log.
 pub fn log_start(dir: &Path, service: &str) -> std::io::Result<Option<LogPos>> {
-    let Some(log) = (match open_log(dir, service, true)? {
-        Some(older) => Some(older),
-        None => open_log(dir, service, false)?,
-    }) else {
-        return Ok(None);
-    };
-    log.pos(log.head).map(Some)
+    let (current, older) = open_logs(dir, service)?;
+    older.or(current).map(|log| log.pos(log.head)).transpose()
 }
 
 /// Records with the offset just past each and its check, the offset after the last, and whether
@@ -1722,7 +1736,7 @@ fn records_from(log: &mut Opened, offset: u64, max_records: usize, max_bytes: u6
 /// Records of `service`'s log written after `pos`, oldest first, at most `max_records` in at most
 /// `max_bytes` (see the section above).
 pub fn read_after(dir: &Path, service: &str, pos: LogPos, max_records: usize, max_bytes: u64) -> std::io::Result<LogRead> {
-    let (current, older) = (open_log(dir, service, false)?, open_log(dir, service, true)?);
+    let (current, older) = open_logs(dir, service)?;
     if current.is_none() && older.is_none() {
         return Ok(LogRead { pos: Some(pos), ..LogRead::default() });
     }
@@ -1785,8 +1799,9 @@ fn tail_within(dir: &Path, service: &str, tail: usize, since: Option<u64>, limit
     let mut chunks: Vec<(String, bool)> = Vec::new();
     let mut budget = limit;
     let mut pos = None;
-    for (n, older) in [false, true].into_iter().enumerate() {
-        let Some(mut log) = open_log(dir, service, older)? else { continue };
+    let (current, older) = open_logs(dir, service)?;
+    for (n, log) in [current, older].into_iter().enumerate() {
+        let Some(mut log) = log else { continue };
         let start = log.len.saturating_sub(budget).max(log.head);
         log.file.seek(std::io::SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
