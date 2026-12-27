@@ -846,6 +846,7 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery, expect
         seam("apply_poll");
         delivery.send_ready()?;
         let now = state_of(dir, expected)?;
+        seam("apply_read");
         if now.applied >= spec.revision {
             return Ok(now);
         }
@@ -1172,6 +1173,7 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     loop {
         seam("wait_poll");
         let state = state_of(dir, accounted)?;
+        seam("wait_read");
         let left: Vec<serde_json::Value> = state
             .services
             .iter()
