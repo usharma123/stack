@@ -1590,17 +1590,8 @@ fn a_waiter_whose_inputs_went_back_ignores_a_damaged_snapshot_it_no_longer_needs
     f.ok(b, &["up"]);
     write_local(&f, b);
     edit(b);
-    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
     fs::write(f.snapshot_dir(name).join("manifest.json"), b"not an index").unwrap();
-    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
-    let mut waiting = f.command(b, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(waiting.try_wait().unwrap().is_none());
+    let (lock, waiting) = spawn_waiting_for_the_store(&f, b, REPLACE);
     fs::write(b.join("migrations/001.sql"), "schema v1\n").unwrap();
     drop(lock);
     let v = result(&waiting.wait_with_output().unwrap());
@@ -1777,16 +1768,7 @@ fn an_edit_is_noticed_when_every_target_is_already_there() {
     let built = f.ok(a, &["up", "--prepared"]);
     assert_eq!(prepared(&built)["outcome"], "built");
     f.ok(b, &["install"]);
-    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
-    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
-    let mut waiting = spawn_up(&f, b);
-    let until = Instant::now() + Duration::from_secs(5);
-    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(waiting.try_wait().unwrap().is_none());
+    let (lock, waiting) = spawn_waiting_for_the_store(&f, b, &["up", "--prepared", "--timeout", "60s"]);
     fs::create_dir_all(f.data_dir(b)).unwrap();
     f.rewrite_stack(b, &project.replace("echo old", "echo new"));
     drop(lock);
