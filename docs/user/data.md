@@ -434,8 +434,8 @@ layouts on your worker before switching.
     metadata): restored data is `failed`, and the next `up` resumes from the failed task,
     skipping the completed ones whose definitions and inputs have not changed, as it would have
     in the checkout it was saved from.
-  - saved `pending`, or failed before completing a task: restored data is `pending`, and the next
-    `up` runs the whole init list against it.
+  - saved `pending`, or failed before completing a task: restored data has no init marker, and
+    the next `up` runs the whole init list against it.
 
   The marker names the restored directory, so a data directory recreated later runs init again.
   A restore that fails or is rolled back leaves every marker as it was.

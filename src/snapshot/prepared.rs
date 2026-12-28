@@ -90,6 +90,19 @@ fn matches(meta: &Meta, project: &ProjectId, services: &[String], report: &Repor
         })
 }
 
+/// The key of the prepared build that filled the data of `services`, each given with its data
+/// directory. `None` in doubt: when an init marker of this checkout names anything else, when a
+/// service here has none, or when that build is no longer stored.
+pub(crate) fn filled<'a>(ctx: &Ctx, report: &Report, mut services: impl Iterator<Item = (&'a String, &'a Path)>) -> Option<String> {
+    let markers = init_tasks::read_markers(&ctx.state, &ctx.root).ok()?;
+    let source = &markers.values().next()?.source;
+    let known = markers.values().all(|m| m.status == "done" && m.source == *source)
+        && report.init.keys().all(|service| markers.contains_key(service))
+        && services.all(|(service, dir)| init_tasks::applicable(markers.get(service), dir.to_str()).is_some());
+    let name = source.strip_prefix("snapshot:").filter(|_| known)?;
+    lookup(&store(&ctx.state, &project_id_offline(&ctx.root)), name).ok()??.1.prepared_key
+}
+
 pub(crate) enum Decision {
     /// Drop the old compilation, including its installation and port checks.
     Restart,
@@ -118,9 +131,8 @@ pub(crate) fn still_matches(ctx: &Ctx, report: &Report, digests: &Digests) -> Re
 
 /// Both the last check before swapping and the last check before publication
 /// must use the original environment policy and the current checkout.
-pub(crate) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
+pub(super) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
     let mut report = ctx.compile_locked(false)?;
-    check(&report)?;
     report.clean_env |= clean_env;
     let inputs = Digests::read(&ctx.root, &report.stack, report.stack.services.keys())?;
     Ok(key(&report, &inputs))
@@ -378,6 +390,11 @@ impl Build {
             return Err(changed());
         }
         let saved = save_as(ctx, &self.name, &self.services, false, false, Some((&self, up)))?;
+        if self.stage.is_none() {
+            let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?.into_iter().filter(|(service, _)| self.services.contains(service));
+            let markers = markers.map(|(service, m)| (service, Some(Marker { source: format!("snapshot:{}", self.name), ..m }))).collect();
+            init_tasks::set_markers(&ctx.state, &ctx.root, &markers)?;
+        }
         up.warnings.extend(saved.warnings);
         if up.session.lease.is_some() {
             up.session = session::renew_with(ctx, None)?;
@@ -454,7 +471,7 @@ mod tests {
         let base = store(work.path(), &project);
         let start = SystemTime::now();
         let build = |name: &str, bytes: u64, used: u64, key: Option<&str>| {
-            let data = SnapService { preset: "redis".into(), version: "8".into(), major: "8".into(), files: 1, bytes, init: InitState::Done, init_digest: None, init_resume: None, init_marker: None, marker: None };
+            let data = SnapService { preset: "redis".into(), version: "8".into(), major: "8".into(), files: 1, bytes, init: InitState::Done, init_digest: None, init_resume: None, marker: None };
             let meta = Meta {
                 name: name.into(), format: 1, project: project.id.clone(), created_at: 1, source: "/src".into(),
                 services: [("db".to_string(), data)].into_iter().collect(), manifest_digest: None, prepared_key: key.map(Into::into),

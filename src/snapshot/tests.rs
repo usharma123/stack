@@ -86,7 +86,7 @@ fn each_fallback_reports_a_clone_only_when_every_file_is_one() {
 #[test]
 fn a_copied_restore_warns_with_its_bytes() {
     let r = Restore::new(&["db"], true);
-    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, init_marker: None, marker: None };
+    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
     let mut warnings = Vec::new();
     let restored = restore_services(&r.ctx, "base", &r.snapshot, None, &r.plan(&snap), &mut warnings).unwrap();
     let how = restored[0]["copy"].as_str().unwrap();
@@ -105,7 +105,7 @@ fn a_sparse_restore_warns_once_with_the_logical_size_of_all_copied_files() {
     let sparse = r.snapshot.join("data/db/sparse");
     fs::File::create(&sparse).unwrap().write_all_at(b"hello", len - 5).unwrap();
     let bytes = len + b"new-db".len() as u64;
-    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 2, bytes, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, init_marker: None, marker: None };
+    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 2, bytes, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
     let mut warnings = Vec::new();
     let _denied = crate::cow::deny(&[Step::TreeClone, Step::FileClone]);
     let restored = restore_services(&r.ctx, "base", &r.snapshot, None, &r.plan(&snap), &mut warnings).unwrap();
@@ -187,7 +187,7 @@ impl Restore {
     }
 
     fn run(&self) -> Result<Vec<Value>> {
-        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, init_marker: None, marker: None };
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::Done, init_digest: Some("d1".into()), init_resume: None, marker: None };
         restore_services(&self.ctx, "base", &self.snapshot, None, &self.plan(&snap), &mut Vec::new())
     }
 
@@ -269,7 +269,7 @@ fn a_restore_replaces_every_service_and_records_them_at_once() {
 fn a_swap_failing_midway_puts_back_every_service_it_replaced() {
     both_ways(|_| {
         let r = Restore::new(&["db", "cache", "queue"], true);
-        init_tasks::set_marker(&r.ctx.state, &r.ctx.root, "db", Some(Marker { data_dir: None, status: "done".into(), digest: "mine".into(), completed: Vec::new(), failed_task: None, ran_with: None, source: "up".into(), at: 1 })).unwrap();
+        init_tasks::set_marker(&r.ctx.state, &r.ctx.root, "db", Some(Marker { data_dir: None, status: "done".into(), digest: "mine".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 })).unwrap();
         let before = r.identities();
         inject(Some(2), None, None, false);
         let e = r.run().unwrap_err();
@@ -296,7 +296,7 @@ fn a_swap_failing_midway_puts_back_every_service_it_replaced() {
 #[test]
 fn a_data_directory_replaced_after_its_check_is_never_swapped() {
     let r = Restore::new(&["db", "cache"], true);
-    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, init_marker: None, marker: None };
+    let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None };
     let plan = r.plan(&snap);
     fs::rename(r.target("cache"), r.ctx.state.parent().unwrap().join("moved")).unwrap();
     write(&r.target("cache").join("file"), "intruder");
@@ -354,7 +354,7 @@ fn prepared_replacement_recovers_the_whole_set_on_either_side_of_commit() {
             });
             meta.services.insert(name.clone(), SnapService {
                 preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1,
-                init: InitState::Done, init_digest: Some("new".into()), init_resume: None, init_marker: None, marker: None,
+                init: InitState::Done, init_digest: Some("new".into()), init_resume: None, marker: None,
             });
         }
         let generation = Generation::new((r.snapshot.clone(), meta, open_generation(&r.snapshot).unwrap())).unwrap();
@@ -571,7 +571,7 @@ fn a_restore_goes_ahead_only_with_the_generation_whose_services_were_stopped() {
     let with_db = |path: &Path, created_at: u64, services: &[&str]| {
         snapshot_dir(path, "base", created_at, "data");
         let mut meta: Meta = serde_json::from_str(&fs::read_to_string(path.join(META)).unwrap()).unwrap();
-        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, init_marker: None, marker: None };
+        let snap = SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None };
         meta.services = services.iter().map(|s| (s.to_string(), snap.clone())).collect();
         write(&path.join(META), &serde_json::to_string(&meta).unwrap());
     };
@@ -706,7 +706,6 @@ fn restored_data_carries_the_init_state_it_was_saved_with() {
         init,
         init_digest: digest.map(String::from),
         init_resume: resume,
-        init_marker: None,
         marker: None,
     };
     let done = restored_marker("s", &snap(InitState::Done, Some("d"), None), id.clone()).unwrap();
@@ -1142,7 +1141,7 @@ fn held_data() -> (Restore, DataDir) {
 }
 
 fn plain() -> SnapService {
-    SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, init_marker: None, marker: None }
+    SnapService { preset: "postgres".into(), version: "17.1".into(), major: "17".into(), files: 1, bytes: 1, init: InitState::None, init_digest: None, init_resume: None, marker: None }
 }
 
 fn tree(data: &DataDir) -> Tree<'_> {

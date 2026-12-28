@@ -10,7 +10,7 @@ use crate::project::{Ctx, Report};
 use crate::session::{self, Check};
 use crate::snapshot::prepared;
 use crate::supervisor::{self, Proc};
-use crate::{init_tasks, process, procinfo};
+use crate::{process, procinfo};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::sync::mpsc::channel;
@@ -27,6 +27,7 @@ pub struct Receipt {
     args: Vec<String>,
     /// The checkout as it was compiled for the command.
     report: Report,
+    /// The key of the prepared build its data came from.
     data: Option<String>,
     /// The services verified for the command.
     services: IndexMap<String, Option<Serving>>,
@@ -42,9 +43,8 @@ impl Receipt {
         let services = ready()
             .map(|c| (c.service.clone(), Serving::of(&state, &c.service).filter(|s| Some(s.process.pid) == c.pid)))
             .collect();
-        let data_dirs = ready().map(|c| (&c.service, state.services.get(&c.service).and_then(|i| i.data_dir.as_deref())));
-        let built = init_tasks::built_with(&ctx.state, &ctx.root, &report.stack, data_dirs);
-        let data = built.map(|digests| prepared::key(&report, &digests));
+        let data_dirs = ready().filter_map(|c| Some((&c.service, state.services.get(&c.service)?.data_dir.as_deref()?)));
+        let data = prepared::filled(ctx, &report, data_dirs);
         Self { task: task.into(), args: args.to_vec(), report, data, services, code }
     }
 

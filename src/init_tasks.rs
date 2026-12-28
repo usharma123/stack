@@ -22,8 +22,8 @@
 //! have: the snapshot records the marker's state when it was saved, and the restore writes a
 //! marker naming the restored directory with that state: `done` for the digest it completed (no
 //! task runs; `stale` when the definitions changed since), `failed` with the tasks it completed
-//! (the next `up` resumes from the failed one), or one without any when init had not completed a
-//! task (the next `up` runs the whole list against the restored data). The markers of every restored
+//! (the next `up` resumes from the failed one), or no marker when init had not completed a task
+//! (the next `up` runs the whole list against the restored data). The markers of every restored
 //! service are written in one write once every service's data is in place, never before, and
 //! a restore that fails or is undone leaves them as they were.
 
@@ -35,7 +35,6 @@ use crate::hash::sha256_hex;
 use crate::manifest::Service;
 use crate::project::Ctx;
 use crate::session::{self, UpOptions};
-use crate::snapshot::prepared;
 use crate::state::{now, project_key, read_json, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -278,10 +277,6 @@ pub struct Marker {
     pub completed: Vec<CompletedTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_task: Option<String>,
-    /// The key of what a finished init ran with ([`prepared::current_key`]), when that is all of
-    /// it: no other init had begun on this data before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_with: Option<String>,
     /// `up`, or `snapshot:<name>` for data restored from a snapshot.
     pub source: String,
     pub at: u64,
@@ -443,27 +438,11 @@ impl Digests {
         let Some(digest) = self.lists.get(service) else { return InitState::None };
         match applicable(marker, data_dir) {
             None => InitState::Pending,
-            Some(m) if m.status == "failed" && m.failed_task.is_none() && m.completed.is_empty() => InitState::Pending,
             Some(m) if m.status == "failed" => InitState::Failed,
             Some(m) if m.digest == *digest => InitState::Done,
             Some(_) => InitState::Stale,
         }
     }
-}
-
-/// What each init that ran on the data of `services` ran with, also one that is not declared any
-/// more, each service given with its data directory. `None` when that is not known of one, or when
-/// one that declares init has not finished it.
-pub(crate) fn built_with<'a>(state: &Path, root: &Path, stack: &Composed, services: impl Iterator<Item = (&'a String, Option<&'a Path>)>) -> Option<Digests> {
-    let markers = read_markers(state, root).ok()?;
-    let mut lists = IndexMap::new();
-    for (service, data_dir) in services {
-        let marker = applicable(markers.get(service), data_dir.and_then(Path::to_str));
-        if marker.is_some() || declared(stack, service).is_some() {
-            lists.insert(service.clone(), marker?.ran_with.clone()?);
-        }
-    }
-    (!lists.is_empty()).then(|| Digests { lists, ..Digests::default() })
 }
 
 /// Per-service init state, given the data directory the supervisor reports for each service.
@@ -585,11 +564,8 @@ pub(crate) fn run(
                 .hint("run `stack status`; the service may have been reset while `up` ran");
             return Err(progress(report, "init", e, None));
         }
-        let begun = Marker { data_dir: identity, status: "failed".into(), digest: digest.clone(), completed: Vec::new(), failed_task: None, ran_with: None, source: "up".into(), at: now() };
-        let key = || prepared::current_key(ctx, options.clean_env).ok();
-        let ran_with = if marker.is_none() { key() } else { None };
-        if forced || marker.is_none() {
-            set_marker(marker_state, &ctx.root, service, Some(begun.clone())).map_err(|e| progress(report, "init", e, None))?;
+        if forced && marker.is_some() {
+            set_marker(marker_state, &ctx.root, service, None).map_err(|e| progress(report, "init", e, None))?;
         }
         for task in list.iter().skip(completed.len()) {
             let started = Instant::now();
@@ -597,7 +573,7 @@ pub(crate) fn run(
                 Ok(result) => {
                     completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
-                    let marker = Marker { completed: completed.clone(), at: now(), ..begun.clone() };
+                    let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
                     if completed.len() < list.len() {
                         set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
                     }
@@ -607,7 +583,7 @@ pub(crate) fn run(
                 }
                 Err(failure) => {
                     let (e, result) = *failure;
-                    let marker = Marker { completed: completed.clone(), failed_task: Some(task.clone()), at: now(), ..begun };
+                    let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: Some(task.clone()), source: "up".into(), at: now() };
                     let recorded = set_marker(marker_state, &ctx.root, service, Some(marker));
                     outcome.status = InitState::Failed;
                     report.init.insert(service.clone(), outcome);
@@ -623,7 +599,7 @@ pub(crate) fn run(
                 }
             }
         }
-        let marker = Marker { status: "done".into(), completed, ran_with: ran_with.filter(|before| key().as_ref() == Some(before)), at: now(), ..begun };
+        let marker = Marker { data_dir: identity, status: "done".into(), digest: digest.clone(), completed, failed_task: None, source: "up".into(), at: now() };
         set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
         outcome.status = InitState::Done;
         report.init.insert(service.clone(), outcome);
@@ -715,7 +691,7 @@ mod tests {
     use super::*;
 
     fn marker(data_dir: Option<DirIdentity>) -> Marker {
-        Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, ran_with: None, source: "up".into(), at: 0 }
+        Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 0 }
     }
 
     #[test]

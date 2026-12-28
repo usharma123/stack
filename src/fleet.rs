@@ -1409,7 +1409,7 @@ mod tests {
     /// Record a finished init of `service` for the checkout at `root`, against `data` when it has any.
     fn initialised(state: &Path, root: &Path, service: &str, data: Option<&Path>) {
         let data_dir = data.map(|d| crate::init_tasks::DirIdentity::of(d).unwrap());
-        let marker = crate::init_tasks::Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, ran_with: None, source: "up".into(), at: 1 };
+        let marker = crate::init_tasks::Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
         crate::init_tasks::set_marker(state, root, service, Some(marker)).unwrap();
     }
 
