@@ -2628,3 +2628,143 @@ fn forgetting_a_supervisor_uses_only_the_lock_file_that_is_there() {
     fs::set_permissions(dir.join("lock"), fs::Permissions::from_mode(0o444)).unwrap();
     assert!(forget(&dir) && !dir.exists(), "a lock file that can only be read is still one");
 }
+
+/// The supervisor answered and died, and so did the service's leader: of the group it led, a process
+/// carrying the checkout's token is stopped, and one shown to be nobody's is named, never signalled.
+#[test]
+fn a_stop_is_not_confirmed_while_the_group_of_a_dead_leader_was_not_searched() {
+    for (names, stranger) in [(None, false), (None, true), (Some(vec!["web".to_string()]), false), (Some(vec!["web".to_string()]), true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let token = format!("worker-{}", dir.path().display());
+        let (supervisor, leader) = (child(true), child(false));
+        write(dir.path(), &record("/checkouts/mine", &token, Proc::observe(leader.id()), Proc::observe(supervisor.id()), 1));
+        let group = leader.id() as i32;
+        let worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["procinfo::tests::sleeper", "--exact", "--ignored"])
+            .env(crate::checkout::TOKEN_VAR, &token)
+            .stdout(std::process::Stdio::null())
+            .process_group(group)
+            .spawn()
+            .unwrap();
+        let other = stranger.then(|| std::process::Command::new("sleep").arg("30").process_group(group).spawn().unwrap());
+        assert!(stop(supervisor) && stop(leader));
+        let result = wait_gone(dir.path(), names.as_deref());
+        assert!(!stop(worker), "{names:?}: the worker still runs, after {result:?}");
+        match other {
+            None => result.unwrap(),
+            Some(other) => {
+                let pid = other.id();
+                assert!(stop(other), "{names:?}: a process not shown to be the checkout's was signalled");
+                let e = result.expect_err("confirmed while a process of the group runs");
+                assert_eq!((e.code, &e.details[0]["pid"]), ("stop_unconfirmed", &serde_json::json!(pid)), "{names:?}");
+            }
+        }
+    }
+}
+
+/// A stop of `web` alone, whose supervisor died, clears up everything that supervisor left: `db`, and
+/// a worker that left `web`'s group and carries the checkout's token, whether `web`'s leader lives.
+#[test]
+fn a_named_stop_clears_up_everything_a_dead_supervisor_left() {
+    for leader_died in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let token = format!("named-{}", dir.path().display());
+        let (supervisor, web, db) = (child(true), child(false), child(false));
+        let worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["procinfo::tests::sleeper", "--exact", "--ignored"])
+            .env(crate::checkout::TOKEN_VAR, &token)
+            .stdout(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (spec, mut state) = record(dir.path().to_str().unwrap(), &token, Proc::observe(web.id()), Proc::observe(supervisor.id()), 1);
+        state.services.insert("db".into(), Instance { process: Proc::observe(db.id()), group: Some(db.id()), ..state.services["web"].clone() });
+        write(dir.path(), &(spec, state));
+        stop(supervisor);
+        if leader_died {
+            unsafe { libc::kill(web.id() as libc::pid_t, libc::SIGKILL) };
+        }
+        let result = wait_gone(dir.path(), Some(&["web".into()]));
+        let left = [web, db, worker].map(stop);
+        assert_eq!(left, [false; 3], "leader died {leader_died}: which of web, db and the worker still runs, after {result:?}");
+        result.unwrap();
+    }
+}
+
+/// `web`'s port is let go only while `up` waits for the recorded process to exit; nothing lets go of
+/// `other`'s.
+#[test]
+fn up_waits_for_recorded_processes_to_exit_before_it_looks_at_the_ports() {
+    use crate::session::{config_digest, save_at, up_with, Session, UpOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().canonicalize().unwrap();
+    let ctx = crate::project::Ctx { root: top.join("app"), cache: top.join("cache"), state: top.join("state"), data: top.join("data") };
+    fs::create_dir_all(&ctx.root).unwrap();
+    fs::write(ctx.root.join("stack.toml"), "[services.web]\nrun='true'\n[services.other]\nrun='true'\n").unwrap();
+    let report = ctx.compile(crate::source::Mode::UseLock, true).unwrap();
+    let session = Session { id: "s1".into(), project: ctx.root.clone(), config_digest: config_digest(&report).to_owned(), ..Default::default() };
+    save_at(&ctx.state, &ctx.root, &session).unwrap();
+    let dir = super::dir(&ctx.state, &ctx.root);
+    fs::create_dir_all(&dir).unwrap();
+    let ended = Proc { pid: u32::MAX, started: 1, boot: procinfo::boot_id() };
+    write(&dir, &record(ctx.root.to_str().unwrap(), &crate::checkout::token(&ctx.root).unwrap(), Some(ended), None, 1));
+    let listen = |name: &str| std::net::TcpListener::bind(("127.0.0.1", report.ports[name])).unwrap();
+    let (web, _other) = (listen("web"), listen("other"));
+    let options = UpOptions { checkout_only: true, ..Default::default() };
+    let result = at_seam("wait_exit", 1, move || drop(web), || up_with(&ctx, Default::default(), Duration::from_secs(5), options));
+    let e = result.map(drop).expect_err("other's port is taken");
+    assert_eq!(e.code, "port_conflict", "{e:?}");
+    assert!(e.message.contains("other") && !e.message.contains("web"), "{e:?}");
+}
+
+/// A child leading its own group that holds the lock at `path` and 256 MB, which take the kernel a
+/// moment to give up. Only system calls run in it.
+fn large_holder(path: &Path) -> Proc {
+    use std::os::unix::ffi::OsStrExt;
+    const SIZE: usize = 256 << 20;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let (mut ready, told) = std::io::pipe().unwrap();
+    let written = std::os::fd::AsRawFd::as_raw_fd(&told);
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::setpgid(0, 0);
+            let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600);
+            let memory = libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0);
+            if fd < 0 || libc::flock(fd, libc::LOCK_EX) != 0 || memory == libc::MAP_FAILED {
+                libc::_exit(1);
+            }
+            libc::memset(memory, 1, SIZE);
+            libc::write(written, c"x".as_ptr().cast(), 1);
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    assert!(pid > 0);
+    drop(told);
+    if let Err(e) = ready.read_exact(&mut [0]) {
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        panic!("the child could not hold its lock and memory: {e}");
+    }
+    Proc::observe(pid as u32).unwrap()
+}
+
+/// The leader is killed, and looked for once it is no longer described.
+#[test]
+fn a_leader_that_is_just_exiting_is_waited_for_before_nothing_is_said_to_be_left() {
+    for round in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        let leader = large_holder(&held);
+        write(dir.path(), &record("/checkouts/mine", "mine-token", Some(leader.clone()), None, 1));
+        unsafe { libc::kill(leader.pid as libc::pid_t, libc::SIGKILL) };
+        while leader.alive() {
+            std::hint::spin_loop();
+        }
+        let left = unresolved(dir.path());
+        let free = crate::state::FileLock::try_acquire(&held).unwrap().is_some();
+        unsafe { libc::waitpid(leader.pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        assert!(left.is_empty() && free, "round {round}: left {left:?}, its lock free {free}");
+    }
+}

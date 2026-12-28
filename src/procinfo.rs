@@ -28,7 +28,7 @@ impl Process {
     pub fn ended(&self) -> bool {
         match process(self.pid) {
             Some(now) => !now.same(self),
-            None => !imp::exiting(self.pid),
+            None => !exiting(self.pid),
         }
     }
 
@@ -42,6 +42,13 @@ impl Process {
 /// The process `pid` now. A zombie (exited, not yet reaped) is no process.
 pub fn process(pid: u32) -> Option<Process> {
     imp::process(pid)
+}
+
+/// Whether `pid`, which [`process`] does not describe, still gives up its files, locks and ports
+/// (see [`imp::exiting`]). Which process it was cannot be told any more: only ever a reason to
+/// wait, never to signal it.
+pub fn exiting(pid: u32) -> bool {
+    process(pid).is_none() && imp::exiting(pid)
 }
 
 /// A process with the names it can be known by, as `--owner-pid ancestor:<name>` matches them.

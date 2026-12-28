@@ -480,15 +480,16 @@ repository. See [service data](data.md#snapshots).
 ## restart
 
 Stops the named services (all the session launched when none are named), waits until they are
-gone, starts them again and verifies them and the others still running, which keep running. The [startup deadline](#up)
-applies here too, including time spent stopping services. Fails with `no_session`
-before `up`, `session_stale` when the configuration changed since `up` or a service it would
-restart has not verified since it was launched (run `up`), and
-`session_busy` while commands are running in the session. `session_busy` (from `up` too)
-lists each Stack process running a command (`details[].pid` and `command`), or a `setup` whose
-Stack process was killed (`pid`, `null` when it was not recorded yet, and `started_by`; see
-[commands still running](#commands-still-running)). `down` is not refused while commands run: it is
-how you stop everything, and those commands lose their services.
+gone, starts them again and verifies them and the others still running, which keep running. If the
+supervisor dies meanwhile, everything it ran is stopped: `stack up` starts and verifies the others
+again. The [startup deadline](#up) applies here too, including time spent stopping services.
+Fails with `no_session` before `up`, `session_stale` when the configuration changed since `up` or a
+service it would restart has not verified since it was launched (run `up`), and `session_busy` while
+commands are running in the session. `session_busy` (from `up` too) lists each Stack process running
+a command (`details[].pid` and `command`), or a `setup` whose Stack process was killed (`pid`,
+`null` when it was not recorded yet, and `started_by`; see [commands still
+running](#commands-still-running)). `down` is not refused while commands run: it is how you stop
+everything, and those commands lose their services.
 
 `restart` also restarts every launched service that `depends_on` one it restarts, and starts
 nothing else. A service it would restart that depends on one outside that set needs that service

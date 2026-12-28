@@ -80,6 +80,8 @@ fn next_signal(sent: i32) -> Option<(i32, Duration)> {
 
 /// How long a command waits for the supervisor to apply a change.
 pub(crate) const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long processes that are just exiting are waited for, all together (see [`Proc::wait_exit`]).
+pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// How long a command waits for stopped services to be gone: past [`STOP_GRACE`], the kill.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 /// A `ready_cmd` (or a preset's readiness command) run longer than this has failed once.
@@ -388,6 +390,20 @@ impl Proc {
     /// start time.
     pub fn alive(&self) -> bool {
         self.current().is_some()
+    }
+
+    /// Wait until `until`, and no longer than the command may run, while the recorded process is
+    /// just exiting (see [`procinfo::exiting`]). Whether it has given up its files, locks and ports,
+    /// unless it runs.
+    pub fn wait_exit(&self, until: Instant) -> bool {
+        seam("wait_exit");
+        while self.this_boot() && procinfo::exiting(self.pid) {
+            if Instant::now() >= until || crate::process::expired() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// The process the record names, observed now, when it still runs.
@@ -1173,14 +1189,15 @@ pub(crate) fn try_lock(dir: &Path) -> Lock {
     }
 }
 
-/// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
-/// is held, so never behind another that took over. With `None`, the
-/// supervisor is gone once its record says so, a probe of its lifetime lock shows it free
+/// Wait until the named services' processes (every one's, and the supervisor, with `None`) are
+/// gone. What a supervisor that died meanwhile left, a group whose leader is gone too included, is
+/// stopped here as a whole, the services not named too: nothing supervises them any more. Its
+/// lifetime lock is held for that, so it is never done behind another that took over. With `None`,
+/// the supervisor is gone once its record says so, a probe of its lifetime lock shows it free
 /// ([`try_lock`]) and the record, read again after that, is unchanged: it writes its last one
 /// before it exits, and a lock held, or one whose state is unknown, never confirms. Past the
-/// deadline that is `stop_unconfirmed`, naming the last supervisor pid a look saw during this
-/// wait, or `null` when none did.
+/// deadline that is `stop_unconfirmed`, naming the last supervisor pid a look saw during this wait,
+/// or `null` when none did.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1195,19 +1212,16 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         seam("wait_poll");
         let state = state_of(dir, accounted)?;
         seam("wait_read");
-        let left: Vec<serde_json::Value> = state
-            .services
-            .iter()
-            .filter(|(n, _)| names.is_none_or(|names| names.contains(n)))
-            .filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid })))
-            .collect();
+        let recorded = || state.services.iter().filter(|(n, i)| i.process.is_some() && names.is_none_or(|names| names.contains(n)));
+        let left: Vec<serde_json::Value> = recorded().filter_map(|(n, i)| i.live().map(|p| serde_json::json!({ "service": n, "pid": p.pid }))).collect();
         last_supervisor = state.supervisor.as_ref().map(|p| p.pid).or(last_supervisor);
         let gone = !alive(&state);
+        let unsearched = gone && recorded().next().is_some();
         let supervisor = names.is_none() && !gone;
         let exiting = names.is_none() && gone && !matches!(try_lock(dir), Lock::Free(_));
         let pending_probes = names.is_none() && !state.unconfirmed_probe_groups.is_empty();
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
-        if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
+        if left.is_empty() && !unsearched && !supervisor && !exiting && !retiring && !pending_probes {
             if names.is_some() || state_of(dir, accounted)? == state {
                 return cleanup_stopped(dir, names);
             }
@@ -1301,7 +1315,8 @@ fn owned(p: &procinfo::Process, token: Option<&str>, started_at_ms: u64, exempt:
 /// still leads; every process of a recorded group whose leader is gone, and every process
 /// carrying the checkout's token outside those groups, that is shown to be the checkout's
 /// (see [`owned`]); and, not to be signalled, what is in a recorded group but cannot be shown
-/// to be the checkout's.
+/// to be the checkout's, or a recorded leader still exiting after a wait (see
+/// [`Proc::wait_exit`]).
 ///
 /// A record from another boot names nothing. A leader pid in use by a process with another
 /// start time means the recorded group has no member left (a pid is not handed out while a
@@ -1309,6 +1324,7 @@ fn owned(p: &procinfo::Process, token: Option<&str>, started_at_ms: u64, exempt:
 /// is not found.
 fn scan(state: &State, token: Option<&str>, exempt: &crate::commands::Exempt) -> (Vec<crate::stopping::Stray>, Vec<procinfo::Process>, Vec<serde_json::Value>) {
     let (mut strays, mut others, mut unverified) = (Vec::new(), Vec::<procinfo::Process>::new(), state.unresolved_probes());
+    let until = Instant::now() + EXIT_WAIT;
     let mut earliest: Option<u64> = None;
     let mut any = false;
     for (name, i) in &state.services {
@@ -1331,6 +1347,9 @@ fn scan(state: &State, token: Option<&str>, exempt: &crate::commands::Exempt) ->
             }
             Some(_) => {}
             None => {
+                if !record.wait_exit(until) {
+                    unverified.push(serde_json::json!({ "service": name, "pid": record.pid, "reason": "still exiting; not signalled" }));
+                }
                 for member in procinfo::in_group(group) {
                     if owned(&member, token, i.started_at_ms, exempt) {
                         others.push(member);

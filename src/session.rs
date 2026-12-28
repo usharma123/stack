@@ -1577,6 +1577,10 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
         let (mut seen, mut unsupervised) = (Vec::<Stray>::new(), None);
         let (mut statuses, mine, conflicts) = loop {
             let statuses = listing_in(ctx, &report, &state);
+            let exits = Instant::now() + supervisor::EXIT_WAIT;
+            if let Some((name, p)) = state.services.iter().filter_map(|(n, i)| Some((n, i.process.as_ref()?))).find(|(_, p)| !p.wait_exit(exits)) {
+                return Err(StackError::new("stop_unconfirmed", format!("the last process of service '{name}' (pid {}) is still exiting", p.pid)).hint("retry `stack up`"));
+            }
             names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
             let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
             for c in port_conflicts(&report, &statuses, &names) {
@@ -6301,7 +6305,7 @@ fn recorded_digest(report: &Report, services: &IndexMap<String, ServiceRecord>) 
 
 /// A launch and every verification use the lock snapshot that selected their binaries,
 /// even if an editor replaces stack.lock between planning and recording the session.
-fn config_digest(report: &Report) -> &str {
+pub(crate) fn config_digest(report: &Report) -> &str {
     report.config_digest.get_or_init(|| digest_of(report, false, true))
 }
 
