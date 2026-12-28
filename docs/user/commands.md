@@ -860,8 +860,7 @@ checkout but lost track of (its environment carries the checkout's token) is sto
 listed with `"unrecorded": true`.
 
 A session record that cannot be read (left empty by a machine crash, say, or written by Stack
-0.1.23 or earlier) makes every other
-command in the checkout fail `state_invalid`. `down` then stops what the checkout's supervisor
+0.1.23 or earlier) makes every other command in the checkout fail `state_invalid`. `down` then stops what the checkout's supervisor
 recorded, with the same checks, and removes the record once that is confirmed
 (`removed_unreadable`). With no supervisor directory there is nothing to stop, and the record
 is cleared when there is no supervisor record, no port reserved for this checkout, and no

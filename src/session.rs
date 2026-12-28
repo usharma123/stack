@@ -5733,10 +5733,10 @@ fn gc_hint(entries: &[GcEntry]) -> String {
 
 /// A session record, the machine index's or the project copy: `None` when there is none. One
 /// that exists but cannot be read or parsed (left empty or partial by a machine crash, say, or
-/// naming a supervisor that is not Stack's) is unreadable, a state of its own: never taken as no session, an expired or a stale one, and
-/// never overridden by the other copy. Every command that would use it fails `state_invalid`;
-/// `gc` reports it and leaves that checkout alone; only `stack down` recovers it (see
-/// [`recover_unreadable`]).
+/// naming a supervisor that is not Stack's) is unreadable, a state of its own: never taken as no
+/// session, an expired or a stale one, and never overridden by the other copy. Every command that
+/// would use it fails `state_invalid`; `gc` reports it and leaves that checkout alone; only
+/// `stack down` recovers it (see [`recover_unreadable`]).
 pub(crate) fn session_record(path: &Path) -> Result<Option<Session>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
