@@ -234,7 +234,7 @@ test.alone('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its
 
 test.alone('isolated-stack.sh kills what the command left in its group after a signal', async () => {
   const command = ['bash', '-c', `bash -c 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/grandchild.pid"; exec sleep 20' | cat &
-    touch "$DOCS_STUB_DIR/started"; wait`];
+    until test -s "$DOCS_STUB_DIR/grandchild.pid"; do sleep 0.05; done; touch "$DOCS_STUB_DIR/started"; wait`];
   await isolatedRun({ command: () => command, interrupt: signalAfter('started', 'SIGTERM') }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
     assert.ok(elapsed < 9_000, `${elapsed}ms`);
