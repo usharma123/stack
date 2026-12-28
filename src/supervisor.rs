@@ -838,25 +838,15 @@ fn publish(dir: &Path, start: bool, delivery: grants::Delivery, change: impl FnO
     Ok(Published { dir, spec, state, delivery })
 }
 
-/// Wake or start the supervisor and wait for the published revision.
+/// Wake or start the supervisor and wait for the published revision. What a dead one left is stopped,
+/// and one started, only while its lifetime lock is free and held here: a supervisor holding it may
+/// have started services it has not recorded yet. Each one started has [`APPLY_TIMEOUT`] to answer.
+/// A shutdown that found none alive waits [`STOP_WAIT`] from its start, `stop_unconfirmed` past it.
 pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Published<'_>) -> Result<State> {
-    let mut spawned_at = None;
-    if !signal_supervisor(&state, libc::SIGHUP) {
-        let left = recover(dir, &state, spec.token.as_deref());
-        if !left.is_empty() {
-            return Err(unconfirmed(left));
-        }
-        if spec.shutdown {
-            // Nothing to start: record that the dead supervisor's services are gone.
-            let done = State { supervisor: None, applied: spec.revision, services: settled(&state.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-            replace_state(dir, &done)?;
-            return Ok(done);
-        }
-        spawn(dir)?;
-        spawned_at = Some(Instant::now());
-    }
-    let deadline = Instant::now() + crate::process::bounded(APPLY_TIMEOUT);
-    let mut respawned = false;
+    signal_supervisor(&state, libc::SIGHUP);
+    let mut started_wait = Instant::now();
+    let mut spawns = 0;
+    let mut gone = false;
     let mut pause = Duration::from_millis(1);
     loop {
         seam("apply_poll");
@@ -864,32 +854,37 @@ pub(crate) fn apply_published(Published { dir, spec, state, mut delivery }: Publ
         // A state that exists but cannot be read (damaged, a newer Stack's, not a file) says
         // nothing of what runs: never a dead supervisor to replace, nor one to settle.
         let now = read_state(dir)?.unwrap_or_default();
-        if now.applied >= spec.revision && (alive(&now) || spec.shutdown) {
+        seam("apply_read");
+        if now.applied >= spec.revision {
             return Ok(now);
         }
         // A supervisor exiting as the change was written never sees it: start another once.
-        if !alive(&now) && !respawned && spawned_at.is_none_or(|at| at.elapsed() > Duration::from_millis(500)) {
-            if now.applied >= spec.revision {
-                return Ok(now);
+        if !alive(&now) && (spawns == 0 || spawns == 1 && started_wait.elapsed() > Duration::from_millis(500)) {
+            if let Some(lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                if read_state(dir)?.unwrap_or_default() == now {
+                    let left = recover(dir, &now, spec.token.as_deref());
+                    if !left.is_empty() {
+                        return Err(unconfirmed(left));
+                    }
+                    if spec.shutdown {
+                        let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
+                        replace_state(dir, &done)?;
+                        return Ok(done);
+                    }
+                    drop(lock);
+                    spawn(dir)?;
+                    started_wait = Instant::now();
+                    spawns += 1;
+                }
             }
-            let left = recover(dir, &now, spec.token.as_deref());
-            if !left.is_empty() {
-                return Err(unconfirmed(left));
-            }
-            if spec.shutdown {
-                let done = State { supervisor: None, applied: spec.revision, services: settled(&now.services), project: spec.project.clone(), token: spec.token.clone(), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None };
-                replace_state(dir, &done)?;
-                return Ok(done);
-            }
-            respawned = true;
-            spawn(dir)?;
-            spawned_at = Some(Instant::now());
         }
         if crate::process::expired() {
             return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
         }
-        if Instant::now() >= deadline {
-            return Err(failed("start_failed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
+        gone |= spec.shutdown && !alive(&now);
+        let (limit, code) = if gone { (STOP_WAIT, "stop_unconfirmed") } else { (APPLY_TIMEOUT, "start_failed") };
+        if started_wait.elapsed() >= limit {
+            return Err(failed(code, format!("the service supervisor in {} did not answer within {}s", dir.display(), limit.as_secs()), dir));
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(10));
@@ -1070,37 +1065,43 @@ pub fn shutdown_accounted(dir: &Path, expected: &Expected) -> Result<()> {
     ours(dir, &again, expected).map_err(|why| not_evidence(dir, why))?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
     // The pid signalled is the one the checked state names.
-    if !signal_supervisor(&state, libc::SIGHUP) {
-        settle_dead(dir, expected, &state, spec.revision)?;
-    } else {
-        let deadline = Instant::now() + crate::process::bounded(APPLY_TIMEOUT);
-        let mut pause = Duration::from_millis(1);
-        loop {
-            seam("ack_poll");
-            let now = identified_state(dir, expected)?;
-            if now.applied >= spec.revision {
-                break;
-            }
-            if !alive(&now) {
-                settle_dead(dir, expected, &now, spec.revision)?;
-                break;
-            }
-            if crate::process::expired() {
-                return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
-            }
-            if Instant::now() >= deadline {
-                return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), APPLY_TIMEOUT.as_secs()), dir));
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(10));
+    signal_supervisor(&state, libc::SIGHUP);
+    let started_wait = Instant::now();
+    let mut gone = false;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        seam("ack_poll");
+        let now = evidence(dir, expected)?;
+        seam("ack_read");
+        if now.applied >= spec.revision {
+            break;
         }
+        if !alive(&now) {
+            if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                if evidence(dir, expected)? == now {
+                    settle_dead(dir, expected, &now, spec.revision)?;
+                    break;
+                }
+            }
+        }
+        if crate::process::expired() {
+            return Err(StackError::new("timed_out", "the deadline passed while the service supervisor applied a change"));
+        }
+        gone |= !alive(&now);
+        let limit = if gone { STOP_WAIT } else { APPLY_TIMEOUT };
+        if started_wait.elapsed() >= limit {
+            return Err(failed("stop_unconfirmed", format!("the service supervisor in {} did not answer within {}s", dir.display(), limit.as_secs()), dir));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(10));
     }
     wait_gone_with(dir, None, Some(expected))
 }
 
-/// For a recovering shutdown whose supervisor is dead (`state`, read and identified): stop what
-/// it left by the expected token, then record its services gone at `revision`, after reading
-/// the state about to be replaced again and finding it still this checkout's.
+/// For a recovering shutdown whose supervisor is dead (`state`, read and identified, and its
+/// lifetime lock held by the caller): stop what it left by the expected token, then record its
+/// services gone at `revision`, after reading the state about to be replaced again and finding it
+/// still this checkout's.
 fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) -> Result<()> {
     let left = recover(dir, state, Some(expected.token));
     if !left.is_empty() {
@@ -1111,13 +1112,13 @@ fn settle_dead(dir: &Path, expected: &Expected, state: &State, revision: u64) ->
 }
 
 /// Write `state` in a recovering shutdown: staged completely (mode included), then the state
-/// about to be replaced read again and required to name this checkout, then only the rename.
+/// about to be replaced read again and required to be [`evidence`] still, then only the rename.
 fn publish_state_checked(dir: &Path, expected: &Expected, state: &State) -> Result<()> {
     let path = state_path(dir);
     let bytes = record_bytes(state);
     let staged = stage(&path, &bytes).map_err(|e| io_error(path.display(), e))?;
     seam("state_staged");
-    identified_state(dir, expected)?;
+    evidence(dir, expected)?;
     staged.persist(&path).map_err(|e| io_error(path.display(), e.error))?;
     Ok(())
 }
@@ -1227,11 +1228,13 @@ fn lock_held(dir: &Path) -> Lock {
 }
 
 /// Wait until the named services' processes (every one's, and the supervisor, with `None`)
-/// are gone. What a supervisor that died meanwhile left is stopped here. With `None`, the
-/// supervisor is gone once its record says so and a probe of its lifetime lock shows it free
-/// ([`lock_held`]): it records itself gone before it exits, and a lock held, or one whose
-/// state is unknown, never confirms. Past the deadline that is `stop_unconfirmed`, naming the
-/// last supervisor pid a look saw during this wait, or `null` when none did.
+/// are gone. What a supervisor that died meanwhile left is stopped here, while its lifetime lock
+/// is held, so never behind another that took over. With `None`, the
+/// supervisor is gone once its record says so, a probe of its lifetime lock shows it free
+/// ([`lock_held`]) and the record, read again after that, is unchanged: it writes its last one
+/// before it exits, and a lock held, or one whose state is unknown, never confirms. Past the
+/// deadline that is `stop_unconfirmed`, naming the last supervisor pid a look saw during this
+/// wait, or `null` when none did.
 fn wait_gone(dir: &Path, names: Option<&[String]>) -> Result<()> {
     wait_gone_with(dir, names, None)
 }
@@ -1244,13 +1247,15 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     // The last supervisor pid a look of this wait found (none from before it), named if the
     // supervisor outlives the deadline.
     let mut last_supervisor = None;
+    let look = || match accounted {
+        Some(expected) => evidence(dir, expected),
+        None => read_state(dir).map(Option::unwrap_or_default),
+    };
     loop {
         seam("wait_poll");
         // One that cannot be read is no evidence that anything stopped.
-        let state = match accounted {
-            Some(expected) => evidence(dir, expected)?,
-            None => read_state(dir)?.unwrap_or_default(),
-        };
+        let state = look()?;
+        seam("wait_read");
         let left: Vec<serde_json::Value> = state
             .services
             .iter()
@@ -1270,26 +1275,30 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
         // and its output. A selective stop must not race that cleanup.
         let retiring = !gone && names.is_some_and(|names| names.iter().any(|n| state.services.get(n).is_some_and(|i| i.generation.is_some())));
         if left.is_empty() && !supervisor && !exiting && !retiring && !pending_probes {
-            return cleanup_stopped(dir, names);
-        }
-        if gone && !exiting {
-            // Recovering: the expected token, never what the spec says now.
-            let token = match accounted {
-                Some(expected) => Some(expected.token.to_string()),
-                None => read_spec(dir)?.and_then(|s| s.token),
-            };
-            let survivors = recover(dir, &state, token.as_deref());
-            if !survivors.is_empty() {
-                return Err(unconfirmed(survivors));
+            if names.is_some() || look()? == state {
+                return cleanup_stopped(dir, names);
             }
-            if names.is_none() {
-                let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
-                match accounted {
-                    Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
-                    None => replace_state(dir, &settled_state)?,
+        } else if gone && !exiting {
+            if let Some(_lock) = crate::state::FileLock::try_acquire(&dir.join("lock"))? {
+                if look()? == state {
+                    let token = match accounted {
+                        Some(expected) => Some(expected.token.to_string()),
+                        None => read_spec(dir)?.and_then(|s| s.token),
+                    };
+                    let survivors = recover(dir, &state, token.as_deref());
+                    if !survivors.is_empty() {
+                        return Err(unconfirmed(survivors));
+                    }
+                    if names.is_none() {
+                        let settled_state = State { supervisor: None, applied: state.applied, services: settled(&state.services), unconfirmed_probe_groups: Vec::new(), probe_groups_boot: None, ..state.clone() };
+                        match accounted {
+                            Some(expected) => publish_state_checked(dir, expected, &settled_state)?,
+                            None => replace_state(dir, &settled_state)?,
+                        }
+                    }
+                    return cleanup_stopped(dir, names);
                 }
             }
-            return cleanup_stopped(dir, names);
         }
         if Instant::now() >= deadline {
             let mut details = left;

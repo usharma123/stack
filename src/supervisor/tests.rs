@@ -863,6 +863,220 @@ fn an_unversioned_state_acknowledging_a_change_is_read_as_before_while_it_is_wai
     assert_eq!(state.unwrap().applied, 2);
 }
 
+/// The supervisor of a request takes its lock and starts `web` at the first look, and records both
+/// only 800 ms later: past the time after which one that never started is replaced. `web` is this test
+/// binary, whose environment macOS shows, so that a stop by token would find it.
+#[test]
+fn a_supervisor_slow_to_record_what_it_started_is_waited_for_and_its_service_not_stopped() {
+    let state = tempfile::tempdir().unwrap();
+    let (dir, project) = (state.path().join("supervisors/mine"), state.path().join("mine"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&project).unwrap();
+    let project = project.to_str().unwrap().to_string();
+    let token = format!("slow-{project}");
+    let mut ended = child(false);
+    let old = Proc::observe(ended.id());
+    ended.kill().unwrap();
+    ended.wait().unwrap();
+    write(&dir, &record(&project, &token, old, None, 1));
+    let web = std::rc::Rc::new(RefCell::new(None));
+    let (started, target, carried, mut since) = (web.clone(), dir.clone(), token.clone(), None);
+    let mut held = None;
+    EVIDENCE_SEAM.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move |at| {
+            if at != "apply_poll" {
+                return;
+            }
+            let since = *since.get_or_insert_with(|| {
+                held = crate::state::FileLock::try_acquire(&target.join("lock")).unwrap();
+                let mut web = std::process::Command::new(std::env::current_exe().unwrap());
+                web.args(["procinfo::tests::sleeper", "--exact", "--ignored"]).env(crate::checkout::TOKEN_VAR, &carried).stdout(std::process::Stdio::null());
+                *started.borrow_mut() = Some(web.spawn().unwrap());
+                Instant::now()
+            });
+            if held.is_some() && since.elapsed() >= Duration::from_millis(800) {
+                let service = Proc::observe(started.borrow().as_ref().unwrap().id());
+                let state = record(&project, &carried, service, Proc::observe(std::process::id()), 2).1;
+                replace(&state_path(&target), &serde_json::to_vec(&state).unwrap());
+            }
+        }))
+    });
+    let applied = apply(&dir, |_| {});
+    EVIDENCE_SEAM.with(|seam| *seam.borrow_mut() = None);
+    let web = web.borrow_mut().take().unwrap();
+    let runs = procinfo::environ_has(web.id(), crate::checkout::TOKEN_VAR, &token);
+    stop(web);
+    assert_eq!(applied.unwrap().applied, 2);
+    assert_eq!(runs, Some(true), "the service the starting supervisor had started was stopped");
+}
+
+/// What the dead supervisor left ignores its stop signal, so stopping it takes [`STOP_GRACE`], as
+/// long as a supervisor has to answer.
+#[test]
+fn a_supervisor_started_after_a_slow_stop_still_has_its_time_to_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut left = std::process::Command::new("sh").args(["-c", "trap '' TERM; echo; while :; do sleep 1; done"]).stdout(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(left.stdout.take().unwrap()), &mut String::new()).unwrap();
+    write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(left.id()), None, 1));
+    let target = state_path(dir.path());
+    let answer = move || {
+        let state = record("/checkouts/mine", "mine-token", None, Proc::observe(std::process::id()), 2).1;
+        replace(&target, &serde_json::to_vec(&state).unwrap());
+    };
+    let applied = at_seam("apply_poll", 2, answer, || apply(dir.path(), |_| {}));
+    assert!(!stop(left), "the service left behind still runs");
+    assert_eq!(applied.unwrap().applied, 2);
+}
+
+/// The supervisor holds its lock and has started `web`, but `state.json` is still the one a dead
+/// supervisor left. `web` is this test binary, whose environment macOS shows, so that a stop by
+/// token would find it.
+#[test]
+fn a_shutdown_leaves_what_a_supervisor_has_started_but_not_recorded_to_that_supervisor() {
+    for accounted in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let (dir, project) = (state.path().join("supervisors/mine"), state.path().join("mine"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&project).unwrap();
+        let token = format!("unrecorded-{}", project.display());
+        let ended = child(false);
+        let old = Proc::observe(ended.id());
+        stop(ended);
+        write(&dir, &record(project.to_str().unwrap(), &token, old, None, 1));
+        let before = files(&dir).1;
+        let _held = crate::state::FileLock::try_acquire(&dir.join("lock")).unwrap().unwrap();
+        let mut web = std::process::Command::new(std::env::current_exe().unwrap());
+        web.args(["procinfo::tests::sleeper", "--exact", "--ignored"]).env(crate::checkout::TOKEN_VAR, &token).stdout(std::process::Stdio::null());
+        let web = web.spawn().unwrap();
+        let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(300)));
+        let result = match accounted {
+            true => shutdown_accounted(&dir, &Expected { project: &project, token: &token, asked: &["web".to_string()] }),
+            false => shutdown(&dir),
+        };
+        let runs = procinfo::environ_has(web.id(), crate::checkout::TOKEN_VAR, &token);
+        stop(web);
+        assert_eq!(runs, Some(true), "accounted {accounted}: the service was stopped behind its supervisor");
+        assert_eq!(files(&dir).1, before, "accounted {accounted}: a record was written for a supervisor that runs");
+        assert_eq!(result.unwrap_err().code, "timed_out", "accounted {accounted}");
+    }
+}
+
+#[test]
+fn a_recovering_shutdown_stops_nothing_on_a_record_that_lost_its_evidence_after_the_first_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = child(false);
+    write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(web.id()), None, 1));
+    let path = state_path(dir.path());
+    let lost = record("/checkouts/mine", "mine-token", None, None, 0).1;
+    let (asked, project) = mine();
+    let result = at_seam("spec_staged", 1, move || replace(&path, &record_bytes(&lost)), || {
+        shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked })
+    });
+    assert!(stop(web), "the service was stopped");
+    assert_eq!(result.unwrap_err().code, "state_invalid");
+    assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 0, "the record was replaced");
+}
+
+/// A supervisor that answered a stop and then died, leaving `web` running.
+fn died_after_its_answer(dir: &Path, shutdown: bool) -> std::process::Child {
+    let (first, web) = (child(true), child(false));
+    let (mut spec, mut state) = record("/checkouts/mine", "mine-token", Proc::observe(web.id()), Proc::observe(first.id()), 2);
+    spec.shutdown = shutdown;
+    spec.services["web"].want = false;
+    state.services["web"].status = "stopping".into();
+    write(dir, &(spec, state));
+    stop(first);
+    web
+}
+
+#[test]
+fn no_supervisor_takes_over_while_what_a_dead_one_left_is_stopped_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = died_after_its_answer(dir.path(), true);
+    let (path, taken) = (dir.path().join("lock"), std::rc::Rc::new(RefCell::new(None)));
+    let takeover = taken.clone();
+    let (asked, project) = mine();
+    let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+    let result = at_seam("state_staged", 1, move || *takeover.borrow_mut() = Some(crate::state::FileLock::try_acquire(&path).unwrap().is_some()), || {
+        wait_gone_with(dir.path(), None, Some(&expected))
+    });
+    assert!(!stop(web), "the service left behind still runs");
+    result.unwrap();
+    assert_eq!(*taken.borrow(), Some(false), "the lock was free while the record was replaced");
+}
+
+#[test]
+fn a_named_stop_leaves_what_a_dead_supervisor_left_to_the_one_that_took_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = died_after_its_answer(dir.path(), false);
+    let _held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+    let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(150)));
+    let result = wait_gone(dir.path(), Some(&["web".into()]));
+    assert!(stop(web), "the service was stopped behind the new supervisor");
+    assert_eq!(result.unwrap_err().code, "stop_unconfirmed");
+}
+
+/// The record names no supervisor, but one holds its lock past [`APPLY_TIMEOUT`]: it exits, or first
+/// records itself with an earlier revision and answers a second later, before [`STOP_WAIT`] and the
+/// shutdown is confirmed; or it stays, and the shutdown is not.
+#[test]
+fn a_shutdown_waits_for_the_lock_of_a_supervisor_that_is_gone_as_long_as_for_what_it_stops() {
+    std::thread::scope(|scope| {
+        for (accounted, holder) in [false, true].into_iter().flat_map(|a| ["exits", "answers", "stays"].map(|h| (a, h))) {
+            scope.spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let publish = |dir: &Path, supervisor, applied| write_state(dir, &record("/checkouts/mine", "mine-token", None, supervisor, applied).1).unwrap();
+                write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
+                let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+                let started = Instant::now();
+                let (path, (returned, wait)) = (dir.path().to_path_buf(), std::sync::mpsc::channel::<()>());
+                let holding = scope.spawn(move || {
+                    let _ = wait.recv_timeout(if holder == "stays" { STOP_WAIT * 2 } else { APPLY_TIMEOUT + Duration::from_millis(500) });
+                    if holder == "answers" {
+                        let supervisor = child(true);
+                        publish(&path, Proc::observe(supervisor.id()), 1);
+                        std::thread::sleep(Duration::from_secs(1));
+                        publish(&path, None, 2);
+                        stop(supervisor);
+                    }
+                    drop(held);
+                });
+                let (asked, project) = mine();
+                let result = match accounted {
+                    true => shutdown_accounted(dir.path(), &Expected { project: &project, token: "mine-token", asked: &asked }),
+                    false => shutdown(dir.path()),
+                };
+                let waited = started.elapsed();
+                drop(returned);
+                holding.join().unwrap();
+                assert_eq!(result.map_err(|e| e.code), if holder == "stays" { Err("stop_unconfirmed") } else { Ok(()) }, "accounted {accounted}, the holder {holder}");
+                assert!(waited >= if holder == "stays" { STOP_WAIT } else { APPLY_TIMEOUT }, "accounted {accounted}, the holder {holder}: given up early");
+            });
+        }
+    });
+}
+
+/// Between a look at a dead supervisor's record and the lock, the record comes to name another
+/// process: that one is stopped, not the one it named before.
+#[test]
+fn what_a_dead_supervisor_left_is_read_again_once_its_lock_is_held() {
+    let (asked, project) = mine();
+    let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+    for read in ["apply_read", "ack_read", "wait_read"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (child(false), child(false));
+        write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(first.id()), None, 1));
+        let (target, next) = (state_path(dir.path()), record("/checkouts/mine", "mine-token", Proc::observe(second.id()), None, 1).1);
+        let result = at_seam(read, 1, move || replace(&target, &record_bytes(&next)), || match read {
+            "apply_read" => shutdown(dir.path()),
+            "ack_read" => shutdown_accounted(dir.path(), &expected),
+            _ => wait_gone(dir.path(), None),
+        });
+        assert_eq!((stop(first), stop(second)), (true, false), "{read}: which of the two still runs");
+        result.unwrap();
+    }
+}
+
 #[test]
 fn a_state_that_becomes_unreadable_while_services_are_waited_for_is_no_evidence_they_stopped() {
     for names in [Some(vec!["web".to_string()]), None] {
@@ -2336,5 +2550,72 @@ fn private_log_rotation_and_a_hard_link_in_the_staging_slot() {
     let _log = log.rotate(dir, "db").unwrap();
     for name in ["db.log", "db.log.1"] {
         assert_eq!(fs::metadata(dir.join("logs").join(name)).unwrap().mode() & 0o777, 0o600);
+    }
+}
+
+fn kill_and_wait(pid: u32) {
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    while !has_exited(pid) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The last state, naming a probe group with a live process, is published after the wait read one
+/// with no service left; the supervisor then exits and its lock is free.
+#[test]
+fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one() {
+    use std::process::{Command, Stdio};
+    for accounted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = child(true);
+        let mut leader = Command::new("sh").args(["-c", "read line"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
+        let group = leader.id();
+        let member = Command::new("sleep").arg("30").process_group(group as i32).spawn().unwrap();
+        release_probe_child(&mut leader);
+        leader.wait().unwrap();
+        let running = record("/checkouts/mine", "mine-token", None, Proc::observe(supervisor.id()), 1);
+        write(dir.path(), &running);
+        let last = State { supervisor: None, unconfirmed_probe_groups: vec![group], probe_groups_boot: procinfo::boot_id(), ..running.1 };
+        let held = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+        let (target, supervisor_pid) = (dir.path().to_path_buf(), supervisor.id());
+        let exits = move || {
+            write_state(&target, &last).unwrap();
+            kill_and_wait(supervisor_pid);
+            drop(held);
+        };
+        let (asked, project) = mine();
+        let expected = Expected { project: &project, token: "mine-token", asked: &asked };
+        let result = at_seam("wait_read", 1, exits, || wait_gone_with(dir.path(), None, accounted.then_some(&expected)));
+        let left = unresolved(dir.path());
+        stop(supervisor);
+        assert!(stop(member), "the probe group was signalled");
+        assert_eq!(left[0]["probe_group"], group, "accounted {accounted}: {left:?}");
+        let e = result.expect_err("confirmed while a probe group runs");
+        assert_eq!((e.code, &e.details[0]["probe_group"]), ("stop_unconfirmed", &serde_json::json!(group)), "accounted {accounted}");
+    }
+}
+
+/// Between the two looks a clean state is replaced by another clean one, or goes with its directory:
+/// there is nothing to recover, so no lock is taken for it.
+#[test]
+fn a_clean_state_that_changed_is_only_looked_at_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for case in ["no lock file", "read-only lock file", "directory removed"] {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("supervisors/mine");
+        fs::create_dir_all(&dir).unwrap();
+        write(&dir, &record("/checkouts/mine", "mine-token", None, None, 1));
+        if case == "read-only lock file" {
+            fs::write(dir.join("lock"), "").unwrap();
+            fs::set_permissions(dir.join("lock"), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let (target, next) = (dir.clone(), record("/checkouts/mine", "mine-token", None, None, 2).1);
+        let changes = move || match case {
+            "directory removed" => fs::remove_dir_all(&target).unwrap(),
+            _ => replace(&state_path(&target), &record_bytes(&next)),
+        };
+        at_seam("wait_read", 1, changes, || wait_gone(&dir, None)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(dir.exists(), case != "directory removed", "{case}: made again");
+        assert_eq!(dir.join("lock").exists(), case == "read-only lock file", "{case}: a lock file was made");
     }
 }
