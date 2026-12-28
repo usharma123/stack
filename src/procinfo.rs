@@ -77,7 +77,7 @@ pub fn named(pid: u32) -> Option<Named> {
 }
 
 /// Most ancestors [`ancestors`] walks.
-const ANCESTOR_LIMIT: usize = 64;
+const ANCESTOR_LIMIT: usize = 4096;
 
 /// The parents of this process, nearest first, up to the first one whose parent is 0 or that
 /// cannot be read.

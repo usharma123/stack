@@ -3073,6 +3073,13 @@ fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Output>
     })
 }
 
+/// All a command of stack's own writes to its standard output, however much, if it succeeds within
+/// this thread's deadline. It gets signals as for [`output`], and leaves nothing in its group.
+pub(crate) fn answer(command: &mut Command) -> Option<Vec<u8>> {
+    let (child, piped) = run_piped(command, Duration::MAX, usize::MAX, None, Capture::Provider).ok()?;
+    (!piped.timed_out && child.status?.success()).then(|| piped.stdout.into_bytes())
+}
+
 /// Start a command in a session of its own, with no input or output, and wait up to `wait` for
 /// it to exit. A command still running then is left to finish on its own, never signalled: for
 /// commands that may start a process outliving them which nothing here may stop. A cancellation

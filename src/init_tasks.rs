@@ -277,7 +277,8 @@ pub struct Marker {
     pub completed: Vec<CompletedTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_task: Option<String>,
-    /// `up`, or `snapshot:<name>` for data restored from a snapshot.
+    /// `up`, `snapshot:<name>` for data restored from a snapshot, or `prepared:<key>` for data
+    /// that a prepared build made or that was restored from one.
     pub source: String,
     pub at: u64,
 }
@@ -424,7 +425,7 @@ pub(crate) fn stale_error(service: &str) -> StackError {
 
 /// The marker that applies to the service's current data directory, if any. `data_dir` is
 /// what the supervisor reports for it; `None` for a service without one.
-fn applicable<'a>(marker: Option<&'a Marker>, data_dir: Option<&str>) -> Option<&'a Marker> {
+pub(crate) fn applicable<'a>(marker: Option<&'a Marker>, data_dir: Option<&str>) -> Option<&'a Marker> {
     let marker = marker?;
     match (data_dir, &marker.data_dir) {
         (None, None) => Some(marker),

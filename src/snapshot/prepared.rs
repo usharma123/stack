@@ -61,7 +61,7 @@ pub(crate) fn check(report: &Report) -> Result<()> {
 /// selects the build. Include runtime and policy changes, but never allocated ports,
 /// paths substituted for {{project_root}} or {{bundle_dir}}, credentials or session IDs.
 /// Like a migration itself, init must be deterministic given these declarations.
-fn key(report: &Report, digests: &Digests) -> String {
+pub(crate) fn key(report: &Report, digests: &Digests) -> String {
     let stack = &report.stack;
     let env: IndexMap<_, _> = stack.env.iter().map(|(k, e)| (k, stack.templates.env.get(k).unwrap_or(&e.value))).collect();
     let services: IndexMap<_, _> = stack.services.iter().map(|(k, e)| (k, stack.templates.services.get(k).unwrap_or(e))).collect();
@@ -88,6 +88,21 @@ fn matches(meta: &Meta, project: &ProjectId, services: &[String], report: &Repor
             data.init == state && data.init_digest.as_ref() == expected && data.init_resume.is_none()
                 && locked_version(report, service).as_ref() == Some(&data.version)
         })
+}
+
+/// The key of the prepared build that filled data of `services`, each given with its data
+/// directory, and which of them it filled: those with an init marker. `None` in doubt: when the
+/// marker of a declared service names anything else, or when one that declares init has none for
+/// its data.
+pub(crate) fn filled<'a>(ctx: &Ctx, report: &Report, services: impl Iterator<Item = (&'a String, &'a Path)>) -> Option<(String, Vec<&'a String>)> {
+    let mut markers = init_tasks::read_markers(&ctx.state, &ctx.root).ok()?;
+    markers.retain(|service, _| report.stack.services.contains_key(service));
+    let source = &markers.values().next()?.source;
+    let marked = services.filter(|(service, _)| markers.contains_key(*service));
+    let filled: Vec<_> = marked.map(|(service, dir)| init_tasks::applicable(markers.get(service), dir.to_str()).map(|_| service)).collect::<Option<_>>()?;
+    let known = !filled.is_empty() && markers.values().all(|m| m.status == "done" && m.source == *source)
+        && report.init.keys().all(|service| markers.contains_key(service));
+    Some((source.strip_prefix("prepared:").filter(|_| known)?.into(), filled))
 }
 
 pub(crate) enum Decision {
@@ -377,6 +392,11 @@ impl Build {
             return Err(changed());
         }
         let saved = save_as(ctx, &self.name, &self.services, false, false, Some((&self, up)))?;
+        if self.stage.is_none() {
+            let markers = init_tasks::read_markers(&ctx.state, &ctx.root)?.into_iter().filter(|(service, _)| self.services.contains(service));
+            let markers = markers.map(|(service, m)| (service, Some(Marker { source: format!("prepared:{}", self.key), ..m }))).collect();
+            init_tasks::set_markers(&ctx.state, &ctx.root, &markers)?;
+        }
         up.warnings.extend(saved.warnings);
         if up.session.lease.is_some() {
             up.session = session::renew_with(ctx, None)?;

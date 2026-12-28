@@ -92,11 +92,12 @@ fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (fs::read(spec_path(dir)).unwrap(), fs::read(state_path(dir)).unwrap())
 }
 
-/// A child in a process group of its own: `sleep`, or one that ignores SIGHUP.
+/// A child in a process group of its own, ready to be signalled: `sleep`, or one that ignores SIGHUP.
 fn child(ignore_hup: bool) -> std::process::Child {
-    let script = if ignore_hup { "trap '' HUP; exec sleep 30" } else { "exec sleep 30" };
-    let child = std::process::Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    let script = if ignore_hup { "trap '' HUP; echo; exec sleep 30" } else { "echo; exec sleep 30" };
+    let mut command = std::process::Command::new("sh");
+    let mut child = command.args(["-c", script]).process_group(0).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     child
 }
 
@@ -2548,6 +2549,22 @@ fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one()
     }
 }
 
+/// A process that holds the lock at `path`. This one never has it open, so no child that another
+/// test starts can hold a copy of it.
+fn holds_lock(path: &Path) -> std::process::Child {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let lock = move || {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+        if fd < 0 || unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    let mut command = std::process::Command::new("sleep");
+    unsafe { command.arg("60").pre_exec(lock) }.spawn().unwrap()
+}
+
 #[test]
 fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     let dir = tempfile::tempdir().unwrap();
@@ -2555,10 +2572,11 @@ fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     assert!(forget(&supervisor) && !supervisor.parent().unwrap().exists(), "nothing there is nothing to remove, or to create");
     fs::create_dir_all(&supervisor).unwrap();
     write(&supervisor, &record("/checkouts/mine", "mine-token", None, None, 1));
-    let held = crate::state::FileLock::try_acquire(&supervisor.join("lock")).unwrap().unwrap();
+    let mut holder = holds_lock(&supervisor.join("lock"));
     assert!(!forget(&supervisor) && supervisor.join("lock").exists(), "removed under the supervisor holding its lock");
-    drop(held);
-    assert!(forget(&supervisor) && !supervisor.exists());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(forget(&supervisor) && !supervisor.exists(), "kept though nothing holds its lock");
 }
 
 /// Between the two looks a clean state is replaced by another clean one, or goes with its directory:

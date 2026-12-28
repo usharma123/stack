@@ -325,6 +325,68 @@ discovery omit this field. For example, this command ran in the API checkout and
   `stdout_truncated` and `stderr_truncated` say whether anything was dropped, and
   `stdout_bytes` and `stderr_bytes` give each stream's full size.
 
+## Run receipts
+
+`stack run --json` and `stack_run` add `data.receipt`: what produced the result, and whether it
+stayed the same while the command ran. When the run timed out, it is in
+`error.details[0].receipt`. Plain `run` and `exec` do not make one.
+
+```json
+{"outcome": "code_changed",
+ "changed": {"services": [], "configuration": false, "code": ["src/app.py"]},
+ "task": "test", "run": "pytest -q", "args": ["-k", "login"],
+ "tree": null, "environment": "3f1c…",
+ "data": {"key": "9ab0…", "services": ["postgres"]}}
+```
+
+| `outcome` | Meaning | What to do |
+|---|---|---|
+| `passed` | Exit code 0, and nothing below changed | Use the result |
+| `failed` | Any other end, and nothing below changed | Look for the cause in the code or the task |
+| `environment_changed` | A service stopped, crashed, restarted or no longer verifies, or the configuration changed | Check `status`, then run the task again |
+| `code_changed` | A file was edited, added or removed, and the environment stayed the same | Run the task again once the edits are done |
+| `null` | Nothing changed that Stack saw, but Git did not list the code in time or failed | Treat the result as unconfirmed; check that `git status` works |
+
+The last three do not say whether the command succeeded: `data.exit_code` and `passed` do, and
+they mean what they always have. When both changed, `outcome` is `environment_changed` and
+`changed` lists everything.
+
+- **`tree`** is the Git tree the checkout would have if everything in it were committed,
+  uncommitted and new files included. A clean checkout has the tree of its commit
+  (`git rev-parse 'HEAD^{tree}'`). It is `null` when the code changed, outside Git, when Git did
+  not answer, and in a repository with `core.filemode` or `core.symlinks` turned off.
+- **`environment`** is a key of the locked configuration, with its tools and services.
+- **`data`** has a `key` only for data that came from a [prepared build](data.md#prepared-databases),
+  and is `null` for any other: start with `stack up --prepared` or `stack run --up --prepared` to
+  get one. The key speaks only for the listed `services`, and only for what they were built from,
+  not for later writes. A service without `init` is not listed. `data` becomes `null` when an init
+  task runs afterwards and when another snapshot replaces the data of a listed service.
+- **`changed.services`** covers the services that were verified when the command started,
+  whether or not the task lists them. They are verified again when it ends, so one that failed
+  and recovered in between without a restart is not seen. `changed.configuration` covers what
+  the `environment` key does and the declaration of the task that ran.
+- **`changed.code`** covers every file Git tracks or would add, in the whole repository and its
+  submodules, and names at most 20 of them. An edit that was undone counts. Ignored files do
+  not count, nor do other repositories inside this one. It is `null` outside Git, where code is
+  not watched, and when `outcome` is `null`.
+
+A task that writes files Git does not ignore, such as a formatter or a snapshot update, reports
+`code_changed` whenever it writes one. If a generated file is not source, add it to `.gitignore`.
+
+A receipt is a record of what Stack saw, not proof. Whoever can run the command can also
+imitate its result, and Stack does not watch everything a command can depend on: a secret, a
+remote service or a file outside the repository can change unnoticed.
+
+Making a receipt never fails a run. It can delay the start by up to 5 seconds, and by about a
+quarter of the time left before `--timeout` at most. With hundreds of thousands of files, going
+through their list can add a few tenths of a second to that. It can delay the result by up to 5 seconds
+for the code and the configuration, or for as long as the services take to verify if that is
+longer: a slow identity probe gets the time it declares, also after `--timeout`.
+
+To answer quickly in large repositories, Stack keeps what Git listed in a file named
+`stack-receipt` in the worktree's own Git directory. Deleting it only makes the next run
+slower, as does a change of an ignore file, of attributes or of Git's configuration.
+
 ## Timeouts
 
 `exec` and `run` start the timeout when planning begins. Over MCP this happens after the
@@ -334,6 +396,11 @@ Stack checks the deadline again immediately before launch on the CLI (including 
 and over MCP. A `timed_out` saying "nothing ran" means the requested command never started,
 though preparation (`up: true`, `install: true`) may already have run. In that case there
 is no command session to clean up.
+
+Where [run slots](commands.md#run-slots) are on, a task first waits for one, at most as long as
+its timeout, and the timeout then starts anew. `data.waited_ms` is that wait. To keep many agents
+from starting their tests all at once, set `STACK_RUN_SLOTS` for each of them. Calls for the same
+checkout over one MCP connection wait behind a `stack_run` that is waiting, as they do behind one that runs.
 
 On the CLI, `--timeout` has no default. Over MCP the default is
 600 seconds (10 minutes), giving an unattended call a default command budget subject to

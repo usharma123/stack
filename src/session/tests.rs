@@ -1069,6 +1069,8 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
         dir: None,
         command: None,
         store_leases: Vec::new(),
+        receipt: None,
+        slot: None,
     }
 }
 

@@ -461,6 +461,11 @@ pub enum ReasonCode {
 /// Services verified at once.
 const VERIFY_CONCURRENCY: usize = 8;
 
+/// Check every service of the checkout as commands do before they start.
+pub(crate) fn checks_now(ctx: &Ctx, report: &Report) -> Result<Vec<Check>> {
+    Ok(native::Releases::lookup(ctx, report, native::Trust::Lookup)?.check(load(ctx)?.as_ref(), &mut Timings::new("receipt"))?.1)
+}
+
 /// Check `only` those services now (all when `None`). They are checked concurrently; the result
 /// keeps manifest order.
 fn verify_some(
@@ -4637,6 +4642,10 @@ pub struct ExecPlan {
     /// ends so `stack gc` leaves them in place.
     #[allow(dead_code, reason = "held, never read: dropping the plan releases the leases")]
     pub(crate) store_leases: Vec<crate::runtime::store::Lease>,
+    /// What the result's receipt will say; a captured task has one.
+    pub(crate) receipt: Option<crate::receipt::Receipt>,
+    /// The task's [run slot](crate::slots), held as long as the plan.
+    pub slot: Option<crate::slots::Slot>,
 }
 
 /// Which services a command needs. Unverified services are always withheld; required ones
@@ -4706,7 +4715,9 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
     })
 }
 
-fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
+/// `code` reads the checkout's code for a receipt. It is done before anything is recorded for the
+/// command, so a signal that ends Stack meanwhile leaves nothing to clean up.
+fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare, code: Option<std::thread::ScopedJoinHandle<'_, Option<crate::receipt::Code>>>) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
     const INIT_EXECUTION: &str = "STACK_PREPARED_INIT";
     let internal = matches!(target, Target::Task { init: Some(_), .. });
@@ -4887,6 +4898,12 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         }
     };
 
+    let code = code.and_then(|code| code.join().expect("reading the code does not panic"));
+    let report = std::sync::Arc::new(report);
+    let receipt = match target {
+        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, report.clone(), &checks, name, args, code)),
+        _ => None,
+    };
     let mut execution = None;
     let _writing = write_lock()?;
     if shared {
@@ -4975,6 +4992,8 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         dir: None,
         command,
         store_leases,
+        receipt,
+        slot: None,
     }))
 }
 

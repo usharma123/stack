@@ -138,6 +138,11 @@ struct Restore {
     names: Vec<String>,
 }
 
+/// [`restore_checked`] of a named snapshot with nothing to check before the swap.
+fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
+    restore_checked(ctx, name, None, snapshot, image, plan, warnings, false, || Ok(()))
+}
+
 impl Restore {
     fn new(names: &[&str], existing: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -1950,7 +1955,7 @@ fn a_journal_from_before_the_swaps_puts_the_old_data_back() {
         let path = journal_path(&r.ctx.state, &r.ctx.root);
         let mut backup = Vec::new();
         inject(None, None, Some(1), false);
-        let interrupted = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
+        let interrupted = restore_checked(&r.ctx, "base", None, &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
             backup = fs::read(&path).unwrap();
             Ok(())
         });
@@ -1982,7 +1987,7 @@ fn a_copy_or_journal_that_cannot_be_removed_is_named_and_retried_with_no_data_to
         if killed {
             killed_copying(&r);
         } else {
-            let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
+            let e = restore_checked(&r.ctx, "base", None, &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || Err(StackError::new("snapshot_failed", "inputs changed"))).unwrap_err();
             only_removal_failed(&e, &r.journal().unwrap().swaps[0].fresh);
         }
         mode(&source, 0o755);
@@ -2016,7 +2021,7 @@ fn a_copy_or_journal_that_cannot_be_removed_is_named_and_retried_with_no_data_to
 
     let r = Restore::new(&["db", "cache"], true);
     let path = journal_path(&r.ctx.state, &r.ctx.root);
-    let e = restore_checked(&r.ctx, "base", &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
+    let e = restore_checked(&r.ctx, "base", None, &r.snapshot, None, &r.plan(&plain()), &mut Vec::new(), false, || {
         mode(path.parent().unwrap(), 0o555);
         Err(StackError::new("snapshot_failed", "inputs changed"))
     });

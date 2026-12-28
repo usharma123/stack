@@ -135,6 +135,11 @@ pub struct Head {
     pub commit: Option<String>,
 }
 
+/// The commit `HEAD` names, in full.
+pub(crate) fn commit(dirs: &GitDirs) -> Option<String> {
+    resolve(dirs, "HEAD", 0)
+}
+
 /// Most `ref:` indirections followed, as Git limits symbolic ref chains.
 const MAX_DEPTH: usize = 5;
 
