@@ -239,8 +239,9 @@ impl Files {
                 self.untracked(&[])
             }));
             let tracked = if afresh || !rules.is_empty() { Some(self.tracked(afresh)?) } else { None };
-            if let Some((files, _)) = tracked.as_ref().filter(|_| !afresh) {
+            if let Some((files, submodules)) = tracked.as_ref().filter(|_| !afresh) {
                 unknown.extend(next.files.keys().filter(|name| !files.contains_key(*name)).cloned());
+                unknown.extend(next.submodules.keys().filter(|name| !submodules.contains_key(*name)).cloned());
             }
             let untracked = match everything {
                 Some(everything) => everything.join().ok()??,
