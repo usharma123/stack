@@ -176,67 +176,56 @@ test('a parallel run that is stopped stops every TLC it started', () => {
   } finally { rmSync(fake.dir, { recursive: true, force: true }); }
 });
 
-const FAKE_CARGO = `#!/usr/bin/env bash
-dir=
-while [ $# -gt 0 ] && [ "$1" != --exact ]; do
-  [ "$1" = --target-dir ] && dir=$2
-  shift
-done
-echo "$dir" >>"$FAKE_DIR/target-dirs"
-shift
-for name in "$@"; do
-  [ "$name" = "$FAKE_FAIL" ] && { echo "test $name ... FAILED"; exit 101; }
-  echo "test $name ... ok"
-done
-`;
 const SKILLS = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
-const listed = skill => readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8')
-  .split('\n').filter(line => line !== '' && !line.startsWith('#'));
-const rustOnly = (env, args = []) => {
+const listed = SKILLS.flatMap(skill => readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8')
+  .split('\n').filter(line => line !== '' && !line.startsWith('#')));
+
+test('a local run fails when a listed Rust test does not pass', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-rust-'));
-  writeFileSync(path.join(dir, 'cargo'), FAKE_CARGO, { mode: 0o755 });
-  const result = spawnSync('verification/check.sh', args, {
-    env: { ...process.env, CARGO: path.join(dir, 'cargo'), FAKE_DIR: dir, FAKE_FAIL: '', VERIFY_SKIP_MODELS: '1', VERIFY_SKIP_RUST: '', VERIFY_TARGET_DIR: undefined, ...env },
-    encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
-  for (const [, evidence] of result.stdout.matchAll(/^Evidence: (.*)$/gm)) rmSync(evidence, { recursive: true, force: true });
-  const dirs = existsSync(path.join(dir, 'target-dirs')) ? readFileSync(path.join(dir, 'target-dirs'), 'utf8').trim().split('\n') : [];
-  rmSync(dir, { recursive: true, force: true });
-  return { ...result, dirs };
-};
-
-test('VERIFY_SKIP_MODELS=1 runs every skill\'s Rust list, checks no model, and reports each skill\'s count', () => {
-  const result = rustOnly({ VERIFY_TARGET_DIR: '/elsewhere/target' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal((result.stdout.match(/^Models skipped \(VERIFY_SKIP_MODELS=1\)$/gm) ?? []).length, SKILLS.length);
-  const summary = result.stdout.split('Rust regressions passed, by skill:\n')[1].split('\n').slice(0, SKILLS.length);
-  assert.deepEqual(summary, SKILLS.map(skill => `  ${skill}: ${listed(skill).length}`));
-  for (const skill of SKILLS) assert.ok(listed(skill).length > 0, `${skill} lists no Rust test`);
-  assert.ok(result.dirs.length > 0 && result.dirs.every(d => d === '/elsewhere/target'), `built in ${result.dirs}`);
-  assert.match(result.stdout, new RegExp(`^All verification passed: ${SKILLS.join(' ')}$`, 'm'));
+  try {
+    const cargo = path.join(dir, 'cargo');
+    const run = result => {
+      writeFileSync(cargo, `#!/bin/sh\nwhile [ "$1" != --exact ]; do shift; done\nshift\nfor name; do echo "test $name ... ${result}"; done\n`, { mode: 0o755 });
+      return spawnSync('bash', ['-c', 'source verification/lib.sh && EVIDENCE=$EV && verify_rust_list .cursor/skills/verify-stack-session/rust-tests.txt'],
+        { env: { ...process.env, CARGO: cargo, EV: dir, VERIFY_SKIP_RUST: '' }, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    };
+    const passed = run('ok');
+    assert.equal(passed.status, 0, passed.stderr);
+    const ignored = run('ignored');
+    assert.equal(ignored.status, 1);
+    assert.match(ignored.stderr, /did not pass/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('without VERIFY_TARGET_DIR the Rust tests build in target/verification/build, as always', () => {
-  const result = rustOnly({}, ['pgtemplate']);
-  assert.equal(result.status, 0, result.stderr);
-  const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout.trim();
-  assert.deepEqual(result.dirs, [path.join(root, 'target/verification/build')]);
-});
-
-test('in the Rust-only run, a listed test that does not pass fails the run', () => {
-  const [failing] = listed('session');
-  const result = rustOnly({ FAKE_FAIL: failing.replace(/^(tests\/\S+|src\/main\.rs) /, '') });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /^Rust regressions failed: session$/m);
-  for (const skill of ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp']) {
-    assert.match(result.stdout, new RegExp(`^== ${skill}$`, 'm'));
-  }
-  assert.doesNotMatch(result.stdout, /All verification passed|Rust regressions passed/);
-});
-
-test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', () => {
-  const result = rustOnly({ VERIFY_SKIP_RUST: '1' });
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /would check nothing/);
+test('Checks fails unless its Nextest report shows every listed Rust test passed', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-junit-'));
+  try {
+    const report = path.join(dir, 'junit.xml');
+    const cases = listed.map(entry => {
+      const [, target, name] = entry.match(/^(?:tests\/(\S+)\.rs |(?=src\/main\.rs ))?(?:src\/main\.rs )?(\S+)$/);
+      const binary = target ? `stack::${target}` : entry.startsWith('src/main.rs ') ? 'stack::bin/stack' : 'stack';
+      return `        <testcase name="${name}" classname="${binary}" timestamp="2026-12-28T14:09:16.103-05:00" time="0.016"/>`;
+    });
+    const ran = lines => {
+      writeFileSync(report, `<testsuites name="nextest-run">\n    <testsuite name="stack">\n${lines.join('\n')}\n    </testsuite>\n</testsuites>\n`);
+      return spawnSync('verification/rust-ran.sh', [report], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    };
+    const all = ran(cases);
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(all.stdout, `${new Set(listed).size} tests of ${SKILLS.length} verify skills passed\n`);
+    writeFileSync(report, readFileSync(report, 'utf8').replace('</testsuites>\n', ''));
+    assert.equal(spawnSync('verification/rust-ran.sh', [report], { timeout: 60000 }).status, 2, 'a report cut short');
+    const name = cases[0].match(/name="([^"]+)"/)[1];
+    for (const [why, lines] of [
+      ['absent', cases.filter(line => !line.includes(`"${name}"`))],
+      ['failed', cases.map(line => line.includes(`"${name}"`) ? line.replace('/>', '>\n            <failure type="test failure"/>\n        </testcase>') : line)],
+      ['in another binary', cases.map(line => line.includes(`"${name}"`) ? line.replace('classname="', 'classname="other') : line)],
+    ]) {
+      const result = ran(lines);
+      assert.equal(result.status, 1, why);
+      assert.ok(result.stderr.includes(name), why);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('every skill\'s check fails when its model does', () => {

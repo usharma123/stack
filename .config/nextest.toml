@@ -3,6 +3,7 @@ test-threads = 8
 fail-fast = false
 retries = 0
 slow-timeout = { period = "60s", terminate-after = 4 }
+junit = { path = "junit.xml" }
 
 [test-groups]
 tight-deadline = { max-threads = 4 }

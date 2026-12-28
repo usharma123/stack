@@ -590,10 +590,10 @@ test('each Services leg compiles exactly the test targets its later steps run', 
 });
 
 test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
-  const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
+  const builds = /cargo \+1\.93\.1 (?:test|build|nextest) /;
   const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(cacheAction));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
-    ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
+    ['checks', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
   for (const [name, job] of cached) {
     const using = job.steps.filter(step => cacheAction(step) || builds.test(String(step.run ?? '')));
     const [cache] = using;
@@ -740,6 +740,15 @@ test('checks run the whole Rust suite once under nextest\'s ci profile, which re
   assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail']);
 });
 
+test('both Linux Checks require psql before Nextest runs and check its report afterwards', () => {
+  const { checks } = validate.jobs;
+  for (const leg of legs('checks', checks).filter(leg => leg.platform.startsWith('linux-'))) {
+    const steps = ran('checks', checks, leg).map(step => step.run ?? '');
+    const order = [/^psql --version\necho STACK_REQUIRE_PSQL=1 >> "\$GITHUB_ENV"$/m, /^cargo \S+ nextest run /, /^verification\/rust-ran\.sh target\/nextest\/ci\/junit\.xml$/].map(run => steps.findIndex(step => run.test(step)));
+    assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], `${leg.platform}: ${order}`);
+  }
+});
+
 test('only Intel Macs finish installing Rust before Node tests, and either failure fails the step', () => {
   const step = validate.jobs.checks.steps.find(step => step.run?.includes('node --test'));
   const files = readdirSync('tests').filter(f => f.endsWith('.test.mjs')).sort().map(f => `tests/${f}`);
@@ -840,7 +849,7 @@ test('no run has more than four macOS jobs in progress at once', () => {
 test('"CI passed" requires every validation job to succeed, none skipped', () => {
   const { verdict } = validate.jobs;
   assert.deepEqual(Object.keys(validate.jobs).toSorted(), [
-    'build-darwin-arm64', 'build-darwin-x64', 'build-linux-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal', 'formal-rust',
+    'build-darwin-arm64', 'build-darwin-x64', 'build-linux-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal',
     'install-darwin-arm64', 'install-darwin-x64', 'install-linux', 'lint', 'oci', 'package',
     'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64', 'verdict',
   ]);
@@ -1031,21 +1040,14 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .filter(name => name.startsWith('verify-stack-') && existsSync(`${skillRoot}/${name}/check.sh`))
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
-  const { formal, 'formal-rust': rust } = validate.jobs;
+  const { formal } = validate.jobs;
   const checked = legs('formal', formal).flatMap(leg => ran('formal', formal, leg).filter(step => /^verification\//.test(step.run ?? ''))
     .map(step => interpolate({ ...formal.env, ...step.env }.SKILL, { matrix: leg })));
   assert.deepEqual(checked.sort(), onDisk);
   assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
-  assert.ok(!('VERIFY_SKIP_MODELS' in formal.env), 'the model legs check their models');
   assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);
-  assert.equal(rust.strategy, undefined, 'one job, one build');
-  assert.deepEqual(rust.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh']);
-  assert.equal(rust.env.VERIFY_SKIP_MODELS, '1');
-  assert.ok(!('VERIFY_SKIP_RUST' in rust.env), 'the Rust job runs the Rust tests');
-  assert.equal(rust.env.STACK_REQUIRE_PSQL, '1');
   for (const skill of onDisk) {
     const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
     assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
   }
-  assert.equal(interpolate(rust.env.VERIFY_TARGET_DIR, { github: { workspace: '/w' } }), '/w/target');
 });

@@ -35,7 +35,8 @@ builds the artifact that releases promote and does the following:
 - Model-checks each TLA+ verify skill in its own job. Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
-  One separate job runs every skill's linked Rust regressions and requires `psql`.
+  The Rust tests each skill links run in Checks with all others. On Linux, Checks requires
+  `psql` and fails unless its Nextest report shows every linked test passed.
 - Tests OCI publication, digest replay, moved-tag updates, and rejected uploads
   against a real Docker registry, with assertions and nonzero failure exits.
 - Runs the packaged binary of Linux x64, Linux arm64 and macOS arm64 (checked against its
@@ -60,7 +61,7 @@ release. Builds use Cargo.lock and no
 release build on a main push or a manual dispatch restores cached dependencies. After
 uploading its verified binary, a main build can seed that platform's dependency cache
 for pull requests. Separately, Checks writes the debug dependency cache for each OS and
-CPU. Services, OCI and the Rust verification job can read it and build normally on a miss.
+CPU. Services and OCI can read it and build normally on a miss.
 CI verifies the SHA-256 of each Nextest archive before extracting it.
 
 The PostgreSQL 18.7 fixture comes from [theseus-rs/postgresql-binaries 18.7.0](https://github.com/theseus-rs/postgresql-binaries/releases/tag/18.7.0).
