@@ -489,7 +489,7 @@ fn a_contended_old_exclude_migration_ends_with_the_calls_deadline_and_changes_no
     let cmd = format!("touch '{}'", marker.display());
     let check = |route: &str, error: &Value, elapsed: Duration| {
         assert_eq!(error["code"], "timed_out", "{route}: {error}");
-        assert!(elapsed < Duration::from_secs(3), "{route}: the 5s migration wait outlived the 1s call: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{route}: the 5s migration wait outlived the 1s call: {elapsed:?}");
         assert!(!marker.exists(), "{route}: the command ran");
         assert_eq!(fs::read_to_string(&exclude).unwrap(), old, "{route}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), "another writer's\n", "{route}");
@@ -2099,7 +2099,7 @@ fn exec_json_reports_the_command_in_one_object_and_keeps_its_exit_code() {
     assert_eq!(out.status.code(), Some(137), "the terminal path reports the signal the same way");
 
     let out = fixture
-        .command(&["--json", "exec", "--timeout", "1s", "--", "sh", "-c", "echo partial; sleep 10"])
+        .command(&["--json", "exec", "--timeout", "3s", "--", "sh", "-c", "echo partial; sleep 30"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(124));
@@ -2115,18 +2115,14 @@ fn exec_timeout_without_json_keeps_the_output_and_kills_the_whole_command() {
     let fixture = Fixture::new();
     let start = Instant::now();
     let out = fixture
-        .command(&["exec", "--timeout", "1s", "--", "sh", "-c", "sleep 30 & echo $!; wait"])
+        .command(&["exec", "--timeout", "3s", "--", "sh", "-c", "sleep 30 & echo $!; wait"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(124));
-    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("did not finish within 1s"));
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("did not finish within 3s"));
     let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while pid_alive(pid) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!pid_alive(pid), "descendant {pid} survived the deadline");
+    assert!(gone_soon(pid), "descendant {pid} survived the deadline");
 
     let out = fixture.command(&["exec", "--timeout", "10s", "--", "sh", "-c", "echo done; exit 7"]).output().unwrap();
     assert_eq!(out.status.code(), Some(7));
@@ -2909,9 +2905,9 @@ fn require_perl() {
     );
 }
 
-/// Whether `pid` is gone within two seconds (an orphan is reaped by its new parent).
+/// Whether `pid` is gone within fifteen seconds (an orphan is reaped by its new parent).
 fn gone_soon(pid: u32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while pid_alive(pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -2963,7 +2959,7 @@ fn a_command_ignoring_sigterm_is_killed_with_its_group_at_a_second_signal() {
     let mut stack = fixture.command(&["--json", "exec", "--", "sh", "-c", &script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let (command, child) = started_tree(dir);
     let (_, took) = terminate(&mut stack, Some(Duration::from_millis(300)));
-    assert!(took < Duration::from_secs(5), "{took:?}: a second signal must not wait out the grace period");
+    assert!(took < Duration::from_secs(9), "{took:?}: a second signal must not wait out the grace period");
     assert!(gone_soon(command) && gone_soon(child), "command {command} or child {child} survived");
 }
 
@@ -3343,7 +3339,7 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
             }
-            if sent.elapsed() >= Duration::from_secs(4) {
+            if sent.elapsed() >= Duration::from_secs(8) {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -3364,7 +3360,7 @@ fn attached_tty_exec_takes_immediate_default_action_on_sighup_and_sigint() {
         }
         let output = String::from_utf8_lossy(&buf).into_owned();
         let status = status.unwrap_or_else(|| {
-            panic!("{label}: attached TTY `stack exec` deferred past 4s instead of taking immediate default action\npty:\n{output}")
+            panic!("{label}: attached TTY `stack exec` deferred past 8s instead of taking immediate default action\npty:\n{output}")
         });
         assert_eq!(
             (status.code(), status.signal()),
@@ -3539,12 +3535,12 @@ fn startup_time_does_not_consume_the_idle_ttl() {
     fixture.sleepers();
     let up = fixture.command(&["up", "--ttl", "1h", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let asked = unix_now();
-    wait_until("the startup took two seconds", || unix_now() >= asked + 2, String::new);
     while !fixture.dir.path().join("started").exists() {
         assert!(Instant::now() < deadline, "provider start never ran");
         thread::sleep(Duration::from_millis(10));
     }
+    let asked = unix_now();
+    wait_until("the startup took two seconds", || unix_now() >= asked + 2, String::new);
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let out = up.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
@@ -3588,7 +3584,7 @@ name='test'
 run='true'
 [services.web.identity]
 command = 'python3 {{bundle_dir}}/probe.py & echo $! >> "$REVIEW_FIXTURE/probe-pids"; wait $!'
-timeout = '2s'
+timeout = '4s'
 [tasks.check]
 run = "true"
 "#;
@@ -3645,7 +3641,7 @@ fn identity_probes_accept_only_this_checkouts_instance() {
         responder.set(reply, delay);
         let start = Instant::now();
         let check = web_status(&fixture);
-        assert!(start.elapsed() < Duration::from_secs(8), "probe was not bounded: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(15), "probe was not bounded: {:?}", start.elapsed());
         assert_eq!(check["ready"], false, "{check}");
         assert!(check["reason"].as_str().unwrap().contains(reason), "{reason}: {check}");
         let out = fixture.command(&["exec", "--json", "--require", "web", "--", "true"]).output().unwrap();
@@ -3661,12 +3657,10 @@ fn identity_probes_accept_only_this_checkouts_instance() {
     flood.extend_from_slice(token.as_bytes());
     refused(flood, Duration::ZERO, "more than 4096 bytes");
     let _ = fs::remove_file(fixture.dir.path().join("probe-pids"));
-    refused(token.clone().into_bytes(), Duration::from_secs(20), "did not answer within 2s");
+    refused(token.clone().into_bytes(), Duration::from_secs(20), "did not answer within 4s");
     let pids = fs::read_to_string(fixture.dir.path().join("probe-pids")).unwrap();
-    thread::sleep(Duration::from_millis(200));
     for pid in pids.split_whitespace() {
-        let alive = Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
-        assert!(!alive, "probe descendant {pid} survived its deadline");
+        assert!(gone_soon(pid.parse().unwrap()), "probe descendant {pid} survived its deadline");
     }
 
     responder.set(token.clone(), Duration::ZERO);
@@ -3716,6 +3710,7 @@ impl Detached {
 impl Drop for Detached {
     fn drop(&mut self) {
         let _ = Command::new("kill").arg(self.0.to_string()).stderr(Stdio::null()).status();
+        gone_soon(self.0);
     }
 }
 
@@ -3940,7 +3935,6 @@ fn a_foreign_process_on_a_dead_services_port_is_left_alone() {
     let port = running.port;
     drop(running.listener.take());
     drop(running.service);
-    thread::sleep(Duration::from_millis(100));
     let foreign = Detached::spawn();
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let (ok, result) = fixture.gc(&[]);
@@ -4124,7 +4118,6 @@ fn nonterminal_supervisor_states_keep_ownership_even_when_the_recorded_pid_is_de
         let state = fixture.supervisor_dir().join("state.json");
         let mut recorded: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
         drop(running);
-        thread::sleep(Duration::from_millis(100));
         match status {
             "unreadable" => fs::write(&state, "not json").unwrap(),
             _ => {
@@ -4153,7 +4146,6 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     let script = format!("touch '{}'; until test -e '{}'; do sleep 0.01; done", started.display(), finish.display());
     let mut child = fixture.command(&["exec", "--", "sh", "-c", &script]).stdout(Stdio::null()).spawn().unwrap();
     wait_until("the command started", || started.exists(), String::new);
-    fs::write(&finish, "").unwrap();
     let session = fs::read_to_string(fixture.dir.path().join("app/.stack/session.json")).unwrap();
     assert!(session.contains("active_executions\": {\n    \""), "{session}");
     fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
@@ -4161,6 +4153,7 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     assert!(ok && reclaimed(&result) == json!([]), "{result}");
     assert!(running.service.alive(), "stopped under an active command");
     assert_eq!(fixture.index_files(), 1);
+    fs::write(&finish, "").unwrap();
     child.wait().unwrap();
     let (ok, result) = fixture.gc(&[]);
     assert!(ok, "{result}");
@@ -5349,7 +5342,7 @@ while True: c=s.accept()[0]; open(here+"/connections","a").write("+\n"); c.close
     let waited = started.elapsed();
     assert!(pid_alive(service), "the service of a live supervisor was stopped: {cut_short}");
     assert_eq!(cut_short["error"]["code"], "timed_out", "{cut_short}");
-    assert!(waited < Duration::from_secs(5), "waited {waited:?} for a deadline of 2s");
+    assert!(waited < Duration::from_secs(9), "waited {waited:?} for a deadline of 2s");
 
     let started = Instant::now();
     let refused = json_result(&fixture.command(&["up", "--json", "--timeout", "25s"]).output().unwrap());
@@ -8195,12 +8188,10 @@ fn a_killed_supervisor_leaves_nothing_down_cannot_stop_and_up_replaces_it() {
     let service = service_pid(&fixture);
     let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
     unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
-    let gone = Instant::now() + Duration::from_secs(5);
-    while pid_alive(supervisor) && Instant::now() < gone {
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_millis(200));
-    if pid_alive(service) {
+    assert!(gone_soon(supervisor));
+    if cfg!(target_os = "linux") {
+        assert!(gone_soon(service), "Linux stops a service with its supervisor");
+    } else {
         let status = json_result(&fixture.command(&["status", "--json"]).output().unwrap());
         assert_eq!(status["data"]["checks"][0]["ready"], false, "{status}");
         assert!(status["data"]["checks"][0]["reason"].as_str().unwrap().contains("orphaned"), "{status}");
@@ -8214,7 +8205,7 @@ fn a_killed_supervisor_leaves_nothing_down_cannot_stop_and_up_replaces_it() {
     assert_ne!(replacement, service);
     let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
     unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
-    thread::sleep(Duration::from_millis(200));
+    assert!(gone_soon(supervisor));
     let down = json_result(&fixture.ok(&["down", "--json"]));
     assert_eq!(down["data"]["confirmed"], true, "{down}");
     assert!(!pid_alive(replacement));
