@@ -98,7 +98,7 @@ pub fn ancestors() -> Vec<Named> {
 /// `Some(true)` is an answer to rely on.
 pub fn environ_has(pid: u32, key: &str, value: &str) -> Option<bool> {
     let wanted = format!("{key}={value}");
-    imp::environ(pid).filter(|vars| !vars.is_empty()).map(|vars| vars.iter().any(|v| v.as_slice() == wanted.as_bytes()))
+    imp::environ(pid).filter(|vars| !vars.is_empty()).map(|vars| vars.split(|b| *b == 0).any(|v| v == wanted.as_bytes()))
 }
 
 /// The value `pid`'s environment sets `key` to: `Some(None)` when it does not set it, `None`
@@ -107,8 +107,27 @@ pub fn environ_value(pid: u32, key: &str) -> Option<Option<String>> {
     let prefix = format!("{key}=");
     imp::environ(pid)
         .filter(|vars| !vars.is_empty())
-        .map(|vars| vars.iter().find_map(|v| v.strip_prefix(prefix.as_bytes()).map(|value| String::from_utf8_lossy(value).into_owned())))
+        .map(|vars| vars.split(|b| *b == 0).find_map(|v| v.strip_prefix(prefix.as_bytes()).map(|value| String::from_utf8_lossy(value).into_owned())))
 }
+
+/// What every variable Stack finds processes by starts with.
+const OURS: &str = "STACK_";
+
+/// Which run of a program a process is: its PID, the number the kernel gives no other process,
+/// and the version it changes at each `fork` and `exec`. While it stays the same, so does the
+/// environment the process was started with.
+type Generation = (u32, u64, i32);
+
+/// The generations that were read and name no variable of Stack's ([`OURS`]), or whose environment
+/// the platform hides, all noted since `since`.
+struct Unmarked {
+    since: std::time::Instant,
+    known: std::collections::HashSet<Generation>,
+}
+
+/// How long a search relies on what earlier ones read, so that no answer outlives the command it
+/// was for by more than this in a process that serves many.
+const UNMARKED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Every process whose environment sets `key` to `value` (see [`environ_has`]), other than this
 /// one, each observed before and after its environment was read, so a process that replaced
@@ -119,16 +138,34 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 
 /// [`carrying`] for several `(key, value)` pairs at once: every process whose environment sets
 /// any of them, each environment read once.
+///
+/// Processes are listed anew each time. One is passed over unread only while it is the same
+/// [`Generation`] as when a search read that nothing it shows, its arguments included, names a
+/// variable of Stack's, or that the platform hides its environment. One that names any, that could
+/// not be read, or whose generation the platform does not tell is read every time.
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
+    static UNMARKED: std::sync::LazyLock<std::sync::Mutex<Unmarked>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Unmarked { since: std::time::Instant::now(), known: Default::default() }));
+    let mut unmarked = UNMARKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unmarked.since.elapsed() > UNMARKED_FOR {
+        *unmarked = Unmarked { since: std::time::Instant::now(), known: Default::default() };
+    }
+    let ours = pairs.iter().all(|(key, _)| key.starts_with(OURS));
     let me = std::process::id();
     let wanted: Vec<String> = pairs.iter().map(|(key, value)| format!("{key}={value}")).collect();
-    imp::pids()
+    imp::readable_pids()
         .into_iter()
         .filter(|pid| *pid != me && *pid > 1)
         .filter_map(|pid| {
+            let generation = imp::generation(pid);
+            if ours && generation.is_some_and(|g| unmarked.known.contains(&g)) && unmarked.since.elapsed() <= UNMARKED_FOR {
+                return None;
+            }
             let before = process(pid)?;
-            let vars = imp::environ(pid).filter(|vars| !vars.is_empty())?;
-            let carries = vars.iter().any(|v| wanted.iter().any(|w| v.as_slice() == w.as_bytes()));
+            let (vars, named) = imp::environ_naming(pid, OURS.as_bytes())?;
+            if !named {
+                unmarked.known.extend(generation.filter(|_| imp::generation(pid) == generation));
+            }
+            let carries = vars.split(|b| *b == 0).any(|v| wanted.iter().any(|w| v == w.as_bytes()));
             (carries && before.current().is_some()).then_some(before)
         })
         .collect()
@@ -428,27 +465,42 @@ mod imp {
     }
 
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
+        list(PROC_ALL_PIDS, 0)
+    }
+
+    /// The processes whose environment this one may read: all of them for root, otherwise those
+    /// with its own effective user, which is what the kernel compares for both.
+    pub fn readable_pids() -> Vec<u32> {
+        let user = unsafe { libc::geteuid() };
+        list(if user == 0 { PROC_ALL_PIDS } else { PROC_UID_ONLY }, user).map(|(pids, _)| pids).unwrap_or_default()
+    }
+
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+
+    /// The PIDs `proc_listpids` returns for `kind` and its argument `id`.
+    fn list(kind: u32, id: u32) -> Result<(Vec<u32>, Option<String>), String> {
+        const PID: usize = std::mem::size_of::<libc::pid_t>();
         unsafe {
-            let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
-            if count <= 0 {
-                return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
+            let size = libc::proc_listpids(kind, id, std::ptr::null_mut(), 0);
+            if size <= 0 {
+                return Err(format!("proc_listpids failed ({})", std::io::Error::last_os_error()));
             }
-            let mut cap = count as usize * 2 + 64;
+            let mut cap = size as usize / PID * 2 + 64;
             for _ in 0..2 {
                 let mut pids = vec![0 as libc::pid_t; cap];
-                let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-                let n = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
+                let n = libc::proc_listpids(kind, id, pids.as_mut_ptr().cast(), (pids.len() * PID) as libc::c_int);
                 if n <= 0 {
-                    return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
+                    return Err(format!("proc_listpids failed ({})", std::io::Error::last_os_error()));
                 }
-                let n = n as usize;
+                let n = n as usize / PID;
                 if n < pids.len() {
                     pids.truncate(n);
                     return Ok((pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect(), None));
                 }
                 cap = cap.saturating_mul(4);
             }
-            Err("proc_listallpids result was truncated".into())
+            Err("proc_listpids result was truncated".into())
         }
     }
 
@@ -501,6 +553,16 @@ mod imp {
         })
     }
 
+    /// `pid`'s generation, from `PROC_PIDUNIQIDENTIFIERINFO`: a UUID, then its number at 16 and
+    /// its version at 32, of 56 bytes.
+    pub fn generation(pid: u32) -> Option<super::Generation> {
+        const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+        let mut info = [0u64; 7];
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let n = unsafe { libc::proc_pidinfo(libc::c_int::try_from(pid).ok()?, PROC_PIDUNIQIDENTIFIERINFO, 0, info.as_mut_ptr().cast(), size) };
+        (n == size).then_some((pid, info[2], info[4] as i32))
+    }
+
     /// `started` is microseconds since the epoch.
     pub fn started_unix_ms(started: u64) -> Option<u64> {
         Some(started / 1000)
@@ -513,17 +575,29 @@ mod imp {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub fn environ(pid: u32) -> Option<Vec<Vec<u8>>> {
-        parse_procargs(&procargs(pid)?)
+    /// `pid`'s environment, NUL-separated: empty only when macOS hides it; `None` when it
+    /// cannot be read, holds no entry or its layout is unknown.
+    pub fn environ(pid: u32) -> Option<Vec<u8>> {
+        procargs(pid, |buf| parse_procargs(buf).map(<[u8]>::to_vec))
+    }
+
+    /// [`environ`], and whether `name` is anywhere in what macOS shows of `pid`, its arguments
+    /// included: they are in the process's own memory, and which of them an entry is read as
+    /// depends on what it wrote there.
+    pub fn environ_naming(pid: u32, name: &[u8]) -> Option<(Vec<u8>, bool)> {
+        procargs(pid, |buf| {
+            let named = buf.windows(name.len()).any(|w| w == name);
+            Some((parse_procargs(buf)?.to_vec(), named))
+        })
     }
 
     pub fn argv0(pid: u32) -> Option<Vec<u8>> {
-        parse_argv0(&procargs(pid)?)
+        procargs(pid, parse_argv0)
     }
 
-    /// `KERN_PROCARGS2`: argc, the executable path, padding, the arguments, then the environment,
-    /// each NUL-terminated.
-    fn procargs(pid: u32) -> Option<Vec<u8>> {
+    /// `parse` of `KERN_PROCARGS2`: argc, the executable path, padding, the arguments, then the
+    /// environment, each NUL-terminated.
+    fn procargs<T>(pid: u32, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         static BUFFER: LazyLock<Mutex<Vec<u8>>> = LazyLock::new(|| Mutex::new(vec![0; unsafe { libc::sysconf(libc::_SC_ARG_MAX) }.max(0) as usize]));
         let pid = libc::c_int::try_from(pid).ok()?;
         let mut buf = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
@@ -534,7 +608,7 @@ mod imp {
                 return None;
             }
         }
-        Some(buf.get(..size)?.to_vec())
+        parse(buf.get(..size)?)
     }
 
     /// Where the arguments start in a `KERN_PROCARGS2` buffer (see [`parse_procargs`]), with argc.
@@ -563,12 +637,14 @@ mod imp {
     /// NULs to a pointer-size boundary (measured on macOS 15 arm64: arguments start at
     /// `round_up(len + 1, 8)` after argc, whatever they are), exactly argc arguments, then the
     /// environment up to an empty entry. A layout that does not match is unknown.
-    pub(super) fn parse_procargs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    pub(super) fn parse_procargs(buf: &[u8]) -> Option<&[u8]> {
         let (argc, rest, mut at) = arguments(buf)?;
         for _ in 0..argc {
             at += rest.get(at..)?.iter().position(|b| *b == 0)? + 1;
         }
-        Some(rest.get(at..)?.split(|b| *b == 0).take_while(|f| !f.is_empty()).map(<[u8]>::to_vec).collect())
+        let vars = rest.get(at..)?;
+        let end = vars.windows(2).position(|w| w == [0, 0]).unwrap_or(vars.len());
+        (vars.first() != Some(&0)).then_some(&vars[..end])
     }
 }
 
@@ -597,6 +673,11 @@ mod imp {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
         super::linux_session::View::open()?.verified_pids(|| false)
+    }
+
+    /// Every PID: whether an environment may be read is only told by opening it.
+    pub fn readable_pids() -> Vec<u32> {
+        pids()
     }
 
     /// Best-effort PID listing for callers outside session-cleanup confirmation (group and
@@ -632,9 +713,22 @@ mod imp {
         super::procfs::parse_linux_stat_is_dead_zombie(&stat)
     }
 
-    pub fn environ(pid: u32) -> Option<Vec<Vec<u8>>> {
-        let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        Some(bytes.split(|b| *b == 0).filter(|f| !f.is_empty()).map(<[u8]>::to_vec).collect())
+    /// Never told: a start time stays the same through `exec`, and nothing else in `/proc` is
+    /// sure to change.
+    pub fn generation(_pid: u32) -> Option<super::Generation> {
+        None
+    }
+
+    /// `pid`'s environment, NUL-separated: empty when it holds no entry, `None` when it cannot be
+    /// read.
+    pub fn environ(pid: u32) -> Option<Vec<u8>> {
+        let vars = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(if vars.iter().all(|b| *b == 0) { Vec::new() } else { vars })
+    }
+
+    /// [`environ`], as if it named `name`: no generation is told, so none is to be remembered.
+    pub fn environ_naming(pid: u32, _name: &[u8]) -> Option<(Vec<u8>, bool)> {
+        environ(pid).map(|vars| (vars, true))
     }
 
     /// The kernel's command name (at most 15 bytes).
@@ -863,9 +957,9 @@ mod tests {
             buf.extend_from_slice(b"/bin/x\0\0");
             buf.extend_from_slice(args);
             buf.extend_from_slice(b"A=1\0B=2\0\0junk\0");
-            imp::parse_procargs(&buf)
+            imp::parse_procargs(&buf).map(<[u8]>::to_vec)
         };
-        let env = Some(vec![b"A=1".to_vec(), b"B=2".to_vec()]);
+        let env = Some(b"A=1\0B=2".to_vec());
         assert_eq!(parse(2, b"x\0y\0"), env);
         assert_eq!(parse(2, b"\0y\0"), env, "an empty argv[0]");
         assert_eq!(parse(3, b"\0\0\0"), env, "only empty arguments");
@@ -945,6 +1039,40 @@ mod tests {
         assert_ne!(environ_has(child.id(), "STACK_PROCINFO_ARG", "yes"), Some(true));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// [`carrying_any`] finds what a plain reading of every environment on the machine finds, also
+    /// when it searched before, and never a process that only names a pair in its arguments.
+    #[test]
+    fn a_search_finds_what_reading_every_environment_finds() {
+        let (token, mark) = (format!("token-{}", std::process::id()), format!("mark-{}", std::process::id()));
+        let pairs = [("STACK_SEARCH_TOKEN", token.as_str()), ("STACK_SEARCH_MARK", mark.as_str())];
+        let sets: [&[usize]; 4] = [&[0], &[1], &[0, 1], &[]];
+        let mut children: Vec<_> = sets.iter().map(|set| child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").envs(set.iter().map(|i| pairs[*i])); })).collect();
+        children.push(child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").arg(format!("STACK_SEARCH_TOKEN={token}")); }));
+        children.push(child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").env("STACK_SEARCH_TOKEN", format!("{token}-longer")); }));
+        children.push(child_with(|c| { c.env_clear(); }));
+        let started = |c: &std::process::Child| imp::argv0(c.id()).is_some_and(|a| a == std::env::current_exe().unwrap().as_os_str().as_encoded_bytes()) && environ_has(c.id(), "STACK_PROCINFO_TEST", "search") != Some(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !children.iter().all(started) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sorted = |mut pids: Vec<u32>| {
+            pids.sort_unstable();
+            pids
+        };
+        let search = |pairs: &[(&str, &str)]| sorted(carrying_any(pairs).iter().map(|p| p.pid).collect());
+        let one: Vec<_> = pairs.iter().map(|pair| search(&[*pair])).collect();
+        let both = [search(&pairs), search(&pairs)];
+        let plain = sorted(imp::pids().into_iter().filter(|pid| pairs.iter().any(|(k, v)| environ_has(*pid, k, v) == Some(true))).collect());
+        for child in &mut children {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let expected = |of: &[usize]| sorted(of.iter().map(|n| children[*n].id()).collect());
+        assert_eq!(plain, expected(&[0, 1, 2]));
+        assert_eq!(both, [plain.clone(), plain]);
+        assert_eq!(one, [expected(&[0, 2]), expected(&[1, 2])]);
     }
 
     #[test]

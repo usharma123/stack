@@ -280,6 +280,10 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     inherited by what it starts, rejected in `[env]`, and removed from every service
     environment. `down` searches environments for it until two passes
     agree (at most 5).
+    A search lists every process anew. On macOS it does not read
+    one again that an earlier search found without any `STACK_` variable, or with an environment
+    macOS hides, less than 5 seconds before, while the kernel's version for it, which `fork` and
+    `exec` change, is the same.
   - *Token*: a process carrying the checkout's service token that is exempt (below) is always
     reported: another checkout's with `another_checkout`, a coordinator without its PID in the
     hint.
