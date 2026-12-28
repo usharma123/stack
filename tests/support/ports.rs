@@ -1,8 +1,9 @@
 //! Ports that no two tests of a user are given at once, whatever binary or worktree they run in.
 
 use serde_json::Value;
-use stack::ports::{assign, Request};
+use stack::ports::{assign, Request, RANGE_END, RANGE_START};
 use std::collections::BTreeMap;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,17 +21,10 @@ pub struct FixturePorts(Mutex<BTreeMap<u16, stack::state::FileLock>>);
 
 #[allow(dead_code)]
 impl FixturePorts {
-    /// A port nothing listens on, assigned as Stack assigns one, and claimed.
+    /// A port nothing listens on, claimed before it is tried.
     pub fn free(&self) -> u16 {
-        loop {
-            let (dir, claim) = (tempfile::tempdir().unwrap(), FixturePorts::default());
-            let request = Request { service: "free".into(), fixed: None };
-            let port = assign(dir.path(), dir.path(), &[request], false, |_| false).unwrap()["free"];
-            if claim.hold([port]).is_ok() {
-                self.0.lock().unwrap().append(&mut claim.0.into_inner().unwrap());
-                return port;
-            }
-        }
+        let untried = |port: &u16| !self.0.lock().unwrap().contains_key(port) && self.hold([*port]).is_ok();
+        (RANGE_START..=RANGE_END).cycle().skip(std::process::id() as usize % 10_000).find(|port| untried(port) && TcpStream::connect(("127.0.0.1", *port)).is_err()).unwrap()
     }
 
     /// Claim the whole set or return the contended port and drop all new locks.
