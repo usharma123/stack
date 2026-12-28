@@ -528,7 +528,7 @@ def _(box):
     check(pin["requested"] == "17" and pin["resolved"] is None and not data["written"], f"preview: {pin}")
     check(tree(path) == before, "inspect wrote into the checkout")
     written = box.stack("compile", "--json", cwd=path).data
-    data = box.stack("inspect", "--json", "--all-skills", cwd=path).data
+    data = box.stack("inspect", "--json", cwd=path).data
     check(all(data[key] == written[key] for key in ("stack", "ports", "versions")), "inspect and compile disagree")
     check(set(data["stack"]["tasks"]) == {"hello"} and set(data["ports"]) == {"postgres", "web"}, f"inspect: {data}")
     (path / "stack.toml").write_text(LOCK + REDIS)
@@ -838,7 +838,7 @@ def _(box):
 @case("project.setup.gc_agent_file_comes_and_goes")
 def _(box):
     """Plain setup changes nothing; --gc-agent writes the printed file without loading it and --remove deletes it."""
-    data = box.stack("setup", "--force", "--json").data
+    data = box.stack("setup", "--json").data
     check(data["runtime"] == "native" and data["installed"] is False and not tree(box.home), "setup did something")
     shown = box.stack("setup", "--gc-agent", "--print", "--json").data
     for _ in range(2):

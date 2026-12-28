@@ -688,37 +688,15 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
     f.assert_untouched();
 }
 
-/// `down --keep-supervisor` and `--stop-supervisor`, MCP `stop_supervisor` either way, and
-/// `inspect --all-skills` (MCP `all_skills`) are accepted and change nothing until 0.3.0:
-/// `down` stops the services and Stack's supervisor exits with them whatever was asked.
+/// Flags Stack 0.2 accepted and ignored are unknown options.
 #[test]
-fn the_retired_supervisor_and_skills_flags_are_accepted_and_change_nothing() {
-    let f = Fixture::new(&sleeper("web"));
-    f.ok(&["--json", "compile"]);
-    let plain = f.ok(&["--json", "inspect"]);
-    let all = f.ok(&["--json", "inspect", "--all-skills"]);
-    assert_eq!(plain["data"]["skills"], all["data"]["skills"]);
-    assert!(all["data"].get("provider_skills").is_none_or(|v| v.as_array().is_none_or(Vec::is_empty)), "{all}");
-    let [mcp_all]: [Value; 1] = f.mcp(&[("stack_inspect", json!({ "all_skills": true }))]).try_into().unwrap();
-    assert_eq!(mcp_all["data"]["skills"], plain["data"]["skills"]);
-    let downs: [&dyn Fn() -> Value; 4] = [
-        &|| f.ok(&["--json", "down", "--keep-supervisor"]),
-        &|| f.ok(&["--json", "down", "--stop-supervisor"]),
-        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": false }))]).remove(0),
-        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": true }))]).remove(0),
-    ];
-    for (i, down) in downs.iter().enumerate() {
-        let listeners = f.up(&["web"]);
-        drop(listeners);
-        let report = down();
-        assert_eq!(report["ok"], true, "{i}: {report}");
-        assert_eq!(report["data"]["supervisor"]["stopped"], true, "{i}: {report}");
-        assert!(!f.app().join(".stack/session.json").exists(), "{i}: {report}");
-        let supervisors = f.work().join("state/supervisors");
-        assert!(fs::read_dir(&supervisors).map_or(true, |d| d.flatten().all(|e| !e.path().join("sock").exists())), "{i}: a supervisor was kept");
-        let _ = fs::remove_file(f.work().join("started-web"));
+fn the_flags_removed_in_0_3_0_are_usage_errors() {
+    let f = Fixture::new(TASKS);
+    for args in [["down", "--keep-supervisor"], ["down", "--stop-supervisor"], ["inspect", "--all-skills"], ["gc", "--stop-orphans"], ["setup", "--force"]] {
+        let out = f.command(&["--json", args[0], args[1]]).output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((out.status.code(), &result["error"]["code"]), (Some(2), &json!("usage")), "{args:?}: {result}");
     }
-    f.assert_untouched();
 }
 
 #[test]

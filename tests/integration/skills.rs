@@ -184,7 +184,6 @@ fn inspect_lists_the_skills_of_exactly_the_locked_releases() {
     let v = f.json(&["inspect"]);
     let data = &v["data"];
     assert_eq!(statuses(&data["skills"]), EXPECTED, "{data}");
-    assert!(data.get("provider_skills").is_none(), "provider skills listed without asking");
     assert!(data["warnings"].as_array().is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().starts_with("skills_"))), "{data}");
     let fnox = &data["skills"][0];
     assert_eq!(fnox["origin"], "project");
@@ -194,10 +193,6 @@ fn inspect_lists_the_skills_of_exactly_the_locked_releases() {
     let db = &data["skills"][4];
     assert_eq!(db["services"], json!(["db"]));
     assert!(db["reason"].as_str().unwrap().contains("stack install"));
-
-    let all = f.json(&["inspect", "--all-skills"]);
-    assert!(all["data"]["provider_skills"].as_array().is_none_or(|a| a.is_empty()), "{all}");
-    assert_eq!(statuses(&all["data"]["skills"]), EXPECTED);
 
     assert_eq!(statuses(&f.json(&["compile"])["data"]["skills"]), EXPECTED);
 }
@@ -266,9 +261,6 @@ fn mcp_lists_and_returns_skills_but_never_the_providers() {
 
     let inspect = mcp.call("stack_inspect", json!({}));
     assert_eq!(statuses(&inspect["data"]["skills"]), EXPECTED);
-    assert!(inspect["data"].get("provider_skills").is_none());
-    let all = mcp.call("stack_inspect", json!({ "all_skills": true }));
-    assert!(all["data"]["provider_skills"].as_array().is_none_or(|a| a.is_empty()), "{all}");
 
     let text = mcp.call("stack_skill", json!({ "tool": "mbx", "name": "mbx-advanced" }));
     assert_eq!(text["ok"], true, "{text}");

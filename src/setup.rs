@@ -13,10 +13,8 @@ pub struct NativeReport {
     pub detail: &'static str,
 }
 
-/// Bare `stack setup` (without `--gc-agent`), `force` or not: nothing is downloaded and nothing
-/// is written. `--force` is accepted for scripts written for Stack 0.1.x (TEMPORARY: removed in
-/// 0.3.0).
-pub fn run(_force: bool) -> Result<NativeReport> {
+/// Bare `stack setup` (without `--gc-agent`): nothing is downloaded and nothing is written.
+pub fn run() -> Result<NativeReport> {
     Ok(NativeReport {
         runtime: "native",
         installed: false,
@@ -54,12 +52,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_is_an_informational_no_op_even_when_forced() {
-        for force in [false, true] {
-            let r = run(force).unwrap();
-            assert_eq!((r.runtime, r.installed), ("native", false));
-            assert_eq!(serde_json::to_value(&r).unwrap()["runtime"], "native");
-        }
+    fn setup_is_an_informational_no_op() {
+        let r = run().unwrap();
+        assert_eq!((r.runtime, r.installed), ("native", false));
+        assert_eq!(serde_json::to_value(&r).unwrap()["runtime"], "native");
     }
 
     fn find_tool(paths: &std::ffi::OsStr, dir: &Path) -> Option<PathBuf> {

@@ -68,7 +68,6 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ("stack_restart", "timeout", "timeout_secs"),
     ("stack_exec", "timeout", "timeout_secs"),
     ("stack_run", "timeout", "timeout_secs"),
-    ("stack_gc", "dry_run", "stop_orphans"),
     ("stack_up", "no_init", "reinit"),
     ("stack_up", "prepared", "no_init"),
     ("stack_up", "prepared", "reinit"),
@@ -318,7 +317,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Preview tools, skills, tasks, services, ports and env.",
-            schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
+            schema(json!({}), &[])),
         tool("stack_skill", annotations("Read tool skill", true, None, true, false),
             "Read a tool's SKILL.md.",
             schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string" } }), &["tool"])),
@@ -409,7 +408,6 @@ fn tool_definitions() -> Vec<Value> {
         tool("stack_down", annotations("Stop services", false, Some(true), true, false),
             "Stop services. Keeps data unless purge. Active commands cause stop_unconfirmed.",
             schema(fleet_props(json!({
-                "stop_supervisor": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },
                 "forget_unrecorded": { "type": "boolean", "description": "Forget dead unrecorded cmds" }
             }), "Stop", false), &[])),
@@ -417,7 +415,6 @@ fn tool_definitions() -> Vec<Value> {
             "Reclaim expired sessions and deleted checkouts machine-wide.",
             dir_schema(json!({
                 "reclaim_data": { "type": "boolean", "description": "Delete their data" },
-                "stop_orphans": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "dry_run": { "type": "boolean" }
             }), &[], REPORTED_DIR)),
         tool("stack_ps", annotations("List checkouts", true, None, true, false),

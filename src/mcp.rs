@@ -287,7 +287,7 @@ fn to_value<T: Serialize>(v: T) -> Value {
 /// command, as the CLI's `exec` runs where it was called from.
 fn dispatch(name: &str, args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> Result<Value> {
     match name {
-        "stack_inspect" => ctx.inspect(args["all_skills"] == true).map(to_value),
+        "stack_inspect" => ctx.inspect().map(to_value),
         "stack_skill" => skill(args, ctx).map(to_value),
         "stack_init" => crate::init::init(&ctx.root, &strings(args, "tools"), &strings(args, "services"), args["detect"] == true).map(to_value),
         "stack_compile" => ctx

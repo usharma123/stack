@@ -33,10 +33,6 @@
 | `stack errors [--markdown]` | List every [error code](errors.md) with its meaning, default hint and whether a retry can succeed |
 | `stack mcp [--profile core] [--scope DIR \| --allow-host-purge]` | Serve over stdio. `--scope DIR` restricts checkout selection and disables fleet and shared snapshot operations. `--profile core` offers the daily loop. `--allow-host-purge` lets an unscoped server purge checkouts selected by label. See [coding agents](agents.md) |
 
-Some flags are accepted and ignored until Stack 0.3.0, where they are removed: `down
---keep-supervisor` and `--stop-supervisor`, `inspect --all-skills`, `gc --stop-orphans` and `setup
---force` (and the matching MCP arguments `stop_supervisor`, `all_skills` and `stop_orphans`).
-
 Every command accepts `-C <dir>` (the project directory), `--json` (from a command that returns a result, one result object on one line of
 stdout, or one per pass for `gc --watch`; the commands that print text still do; `stack mcp` speaks JSON-RPC instead; see [reading results](agents.md#reading-results)) and `--quiet` (`-q`).
 
@@ -1389,7 +1385,6 @@ for display. Bytes that are not UTF-8 appear as the Unicode replacement characte
 
 `setup` has nothing to set up: Stack installs tools into its store when a command needs them.
 It prints that and exits 0 (`--json`: `{runtime: "native", installed: false, detail}`).
-`--force` is accepted and ignored until 0.3.0.
 
 `setup --gc-agent` writes a per-user service that runs `stack gc --watch`, and prints the
 command that loads it. It loads nothing unless you add `--enable`.

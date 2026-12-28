@@ -261,7 +261,6 @@ fn compile_texts(opts: &Options, native: &Native, preflight: Preflight, manifest
         output,
         written: opts.write,
         skills: None,
-        provider_skills: None,
         default_ttl_secs: project.default_ttl_secs()?,
         security: project.security,
         clean_env: project.security.clean_env,
