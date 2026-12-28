@@ -41,3 +41,33 @@ a change directly.
 
 Stack pull requests for one workstream in a single chain. Describe the checks performed
 and identify any commits that received independent review.
+
+## Cloud sandboxes (Boat)
+
+Use a Boat sandbox for full Linux test suites, untrusted code, Docker, and long jobs.
+macOS tests, speed measurements and an author's own targeted builds stay on this Mac.
+Docs: https://docs.boat.dev/llms.txt. Prices and limits: run `boat limits`; never quote prices from memory.
+
+- Create: `id=$(boat new --json | jq -r 'select(.event=="ready") | .id')`
+- One-shot job: `boat run --push . -- npm test` (new sandbox, run, cost, delete; exits with the test exit code; copies files as `boat push` does)
+- Run: `boat exec "$id" --cwd my-app "npm test"` (30 s timeout; `--timeout 0` = no limit)
+- Server: `boat exec "$id" --detach "npm run dev"`, then `boat exec "$id" --status <pid>`
+- Copy files: `boat push "$id" ./my-app` (to /home/user/my-app; in a git repository every file git does not ignore, **untracked ones such as `.env` too**) or clone the repo inside the sandbox
+- Public URL for a port: `boat ssh "$id" "host 3000 --private"`
+- Always pass the sandbox id. `current` does not work in a non-interactive shell.
+- When done: `boat stop "$id"` (keeps the disk for at least 14 days) or `boat delete "$id" --yes` (erases it)
+
+### Linux checks of a commit
+
+`scripts/ci/linux-vm.sh [<commit>]` checks one local commit on Linux: clippy, the Rust suite and
+the Node tests, on a Boat VM. It prints the failing tests and the times, and exits 0 only when
+everything passed. Prefer it to a full suite on this Mac.
+
+- It sends only what git tracks in the commit. Commit first; a local commit is enough.
+- It resumes the VM and stops it again. Leave that to it: an idle VM costs money.
+  `STACK_VM_KEEP=1` keeps the VM for the next run, for an hour at most.
+- Every worktree on this Mac shares one VM, `stack-suite`, and runs wait for each other. To replace a
+  lost one: `boat new --name stack-suite --personal --no-env --ttl 3600`. The first run prepares it.
+- Never put credentials, `.env` files or keys on the VM, and never buy or upgrade a Boat plan.
+- It covers x64 Linux on ext4 only. macOS code, ARM Linux, filesystems that clone files, and the
+  OCI, Services and Formal verification jobs of `.github/workflows/validate.yml` are left to CI.
