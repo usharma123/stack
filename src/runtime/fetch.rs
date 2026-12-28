@@ -148,6 +148,9 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
+/// How long a server that cannot answer for now is left alone before it is asked again.
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
+
 /// Each GET or HEAD has one deadline across all its redirects. Check the caller's deadline at each
 /// hop.
 pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, String> {
@@ -162,7 +165,7 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
 /// The response to `request` at `url` and the URL that gave it, after up to `max` checked
 /// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
 /// no connection in time, or a server that cannot answer for now (502, 503 or 504), is made once
-/// more. Each redirect response is dropped unread. `no_location` is the error for a redirect that
+/// more, the latter after [`RETRY_PAUSE`] if that much time is left. Each redirect response is dropped unread. `no_location` is the error for a redirect that
 /// names no target.
 pub(super) fn follow(
     request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
@@ -180,8 +183,8 @@ pub(super) fn follow(
         };
         let resp = match send()? {
             Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send()?,
-            Ok(resp) if matches!(resp.status().as_u16(), 502..=504) => {
-                std::thread::sleep(crate::process::bounded(Duration::from_millis(500)));
+            Ok(resp) if matches!(resp.status().as_u16(), 502..=504) && hop_timeout(deadline).is_ok_and(|left| left.is_none_or(|left| left > RETRY_PAUSE)) => {
+                std::thread::sleep(RETRY_PAUSE);
                 send()?
             }
             result => result,

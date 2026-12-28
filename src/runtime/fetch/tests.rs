@@ -530,6 +530,20 @@ fn a_request_to_a_server_that_cannot_answer_for_now_is_made_once_more() {
     }
 }
 
+#[test]
+fn a_busy_server_is_not_asked_again_without_the_time_for_it() {
+    for scoped in [false, true] {
+        let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        let short = Duration::from_millis(400);
+        let _deadline = crate::process::deadline_scope(scoped.then(|| Instant::now() + short));
+        let config = if scoped { plain_http() } else { ureq::Agent::config_builder().timeout_global(Some(short)).build() };
+        let began = Instant::now();
+        let error = download_with(&format!("http://{}/tool", server.addr), config).unwrap_err().to_string();
+        assert!(error.contains("503") && began.elapsed() < short, "scoped {scoped}: {error} after {:?}", began.elapsed());
+        assert_eq!(server.served(), 1);
+    }
+}
+
 /// Finds no connection in time, counting the attempts and firing `cancel` during each.
 #[derive(Debug)]
 struct NoConnection {
