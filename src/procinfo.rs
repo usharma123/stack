@@ -98,7 +98,7 @@ pub fn ancestors() -> Vec<Named> {
 /// `Some(true)` is an answer to rely on.
 pub fn environ_has(pid: u32, key: &str, value: &str) -> Option<bool> {
     let wanted = format!("{key}={value}");
-    imp::environ(pid).filter(|vars| !vars.is_empty()).map(|vars| vars.iter().any(|v| v.as_slice() == wanted.as_bytes()))
+    imp::environ(pid).filter(|vars| !vars.is_empty()).map(|vars| vars.split(|b| *b == 0).any(|v| v == wanted.as_bytes()))
 }
 
 /// The value `pid`'s environment sets `key` to: `Some(None)` when it does not set it, `None`
@@ -107,7 +107,7 @@ pub fn environ_value(pid: u32, key: &str) -> Option<Option<String>> {
     let prefix = format!("{key}=");
     imp::environ(pid)
         .filter(|vars| !vars.is_empty())
-        .map(|vars| vars.iter().find_map(|v| v.strip_prefix(prefix.as_bytes()).map(|value| String::from_utf8_lossy(value).into_owned())))
+        .map(|vars| vars.split(|b| *b == 0).find_map(|v| v.strip_prefix(prefix.as_bytes()).map(|value| String::from_utf8_lossy(value).into_owned())))
 }
 
 /// Every process whose environment sets `key` to `value` (see [`environ_has`]), other than this
@@ -122,13 +122,13 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
     let me = std::process::id();
     let wanted: Vec<String> = pairs.iter().map(|(key, value)| format!("{key}={value}")).collect();
-    imp::pids()
+    imp::readable_pids()
         .into_iter()
         .filter(|pid| *pid != me && *pid > 1)
         .filter_map(|pid| {
             let before = process(pid)?;
             let vars = imp::environ(pid).filter(|vars| !vars.is_empty())?;
-            let carries = vars.iter().any(|v| wanted.iter().any(|w| v.as_slice() == w.as_bytes()));
+            let carries = vars.split(|b| *b == 0).any(|v| wanted.iter().any(|w| v == w.as_bytes()));
             (carries && before.current().is_some()).then_some(before)
         })
         .collect()
@@ -428,27 +428,42 @@ mod imp {
     }
 
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
+        list(PROC_ALL_PIDS, 0)
+    }
+
+    /// The processes whose environment this one may read: all of them for root, otherwise those
+    /// with its own effective user, which is what the kernel compares for both.
+    pub fn readable_pids() -> Vec<u32> {
+        let user = unsafe { libc::geteuid() };
+        list(if user == 0 { PROC_ALL_PIDS } else { PROC_UID_ONLY }, user).map(|(pids, _)| pids).unwrap_or_default()
+    }
+
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+
+    /// The PIDs `proc_listpids` returns for `kind` and its argument `id`.
+    fn list(kind: u32, id: u32) -> Result<(Vec<u32>, Option<String>), String> {
+        const PID: usize = std::mem::size_of::<libc::pid_t>();
         unsafe {
-            let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
-            if count <= 0 {
-                return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
+            let size = libc::proc_listpids(kind, id, std::ptr::null_mut(), 0);
+            if size <= 0 {
+                return Err(format!("proc_listpids failed ({})", std::io::Error::last_os_error()));
             }
-            let mut cap = count as usize * 2 + 64;
+            let mut cap = size as usize / PID * 2 + 64;
             for _ in 0..2 {
                 let mut pids = vec![0 as libc::pid_t; cap];
-                let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-                let n = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
+                let n = libc::proc_listpids(kind, id, pids.as_mut_ptr().cast(), (pids.len() * PID) as libc::c_int);
                 if n <= 0 {
-                    return Err(format!("proc_listallpids failed ({})", std::io::Error::last_os_error()));
+                    return Err(format!("proc_listpids failed ({})", std::io::Error::last_os_error()));
                 }
-                let n = n as usize;
+                let n = n as usize / PID;
                 if n < pids.len() {
                     pids.truncate(n);
                     return Ok((pids.into_iter().filter_map(|p| u32::try_from(p).ok()).collect(), None));
                 }
                 cap = cap.saturating_mul(4);
             }
-            Err("proc_listallpids result was truncated".into())
+            Err("proc_listpids result was truncated".into())
         }
     }
 
@@ -513,17 +528,19 @@ mod imp {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    pub fn environ(pid: u32) -> Option<Vec<Vec<u8>>> {
-        parse_procargs(&procargs(pid)?)
+    /// `pid`'s environment, NUL-separated: empty when macOS hides it, `None` when it cannot be
+    /// read or its layout is unknown.
+    pub fn environ(pid: u32) -> Option<Vec<u8>> {
+        procargs(pid, |buf| parse_procargs(buf).map(<[u8]>::to_vec))
     }
 
     pub fn argv0(pid: u32) -> Option<Vec<u8>> {
-        parse_argv0(&procargs(pid)?)
+        procargs(pid, parse_argv0)
     }
 
-    /// `KERN_PROCARGS2`: argc, the executable path, padding, the arguments, then the environment,
-    /// each NUL-terminated.
-    fn procargs(pid: u32) -> Option<Vec<u8>> {
+    /// `parse` of `KERN_PROCARGS2`: argc, the executable path, padding, the arguments, then the
+    /// environment, each NUL-terminated.
+    fn procargs<T>(pid: u32, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         static BUFFER: LazyLock<Mutex<Vec<u8>>> = LazyLock::new(|| Mutex::new(vec![0; unsafe { libc::sysconf(libc::_SC_ARG_MAX) }.max(0) as usize]));
         let pid = libc::c_int::try_from(pid).ok()?;
         let mut buf = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
@@ -534,7 +551,7 @@ mod imp {
                 return None;
             }
         }
-        Some(buf.get(..size)?.to_vec())
+        parse(buf.get(..size)?)
     }
 
     /// Where the arguments start in a `KERN_PROCARGS2` buffer (see [`parse_procargs`]), with argc.
@@ -563,12 +580,14 @@ mod imp {
     /// NULs to a pointer-size boundary (measured on macOS 15 arm64: arguments start at
     /// `round_up(len + 1, 8)` after argc, whatever they are), exactly argc arguments, then the
     /// environment up to an empty entry. A layout that does not match is unknown.
-    pub(super) fn parse_procargs(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    pub(super) fn parse_procargs(buf: &[u8]) -> Option<&[u8]> {
         let (argc, rest, mut at) = arguments(buf)?;
         for _ in 0..argc {
             at += rest.get(at..)?.iter().position(|b| *b == 0)? + 1;
         }
-        Some(rest.get(at..)?.split(|b| *b == 0).take_while(|f| !f.is_empty()).map(<[u8]>::to_vec).collect())
+        let vars = rest.get(at..)?;
+        let end = if vars.first() == Some(&0) { 0 } else { vars.windows(2).position(|w| w == [0, 0]).unwrap_or(vars.len()) };
+        Some(&vars[..end])
     }
 }
 
@@ -597,6 +616,11 @@ mod imp {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_pids_verified() -> Result<(Vec<u32>, Option<String>), String> {
         super::linux_session::View::open()?.verified_pids(|| false)
+    }
+
+    /// Every PID: whether an environment may be read is only told by opening it.
+    pub fn readable_pids() -> Vec<u32> {
+        pids()
     }
 
     /// Best-effort PID listing for callers outside session-cleanup confirmation (group and
@@ -632,9 +656,11 @@ mod imp {
         super::procfs::parse_linux_stat_is_dead_zombie(&stat)
     }
 
-    pub fn environ(pid: u32) -> Option<Vec<Vec<u8>>> {
-        let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-        Some(bytes.split(|b| *b == 0).filter(|f| !f.is_empty()).map(<[u8]>::to_vec).collect())
+    /// `pid`'s environment, NUL-separated: empty when it holds no entry, `None` when it cannot be
+    /// read.
+    pub fn environ(pid: u32) -> Option<Vec<u8>> {
+        let vars = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        Some(if vars.iter().all(|b| *b == 0) { Vec::new() } else { vars })
     }
 
     /// The kernel's command name (at most 15 bytes).
@@ -863,9 +889,9 @@ mod tests {
             buf.extend_from_slice(b"/bin/x\0\0");
             buf.extend_from_slice(args);
             buf.extend_from_slice(b"A=1\0B=2\0\0junk\0");
-            imp::parse_procargs(&buf)
+            imp::parse_procargs(&buf).map(<[u8]>::to_vec)
         };
-        let env = Some(vec![b"A=1".to_vec(), b"B=2".to_vec()]);
+        let env = Some(b"A=1\0B=2".to_vec());
         assert_eq!(parse(2, b"x\0y\0"), env);
         assert_eq!(parse(2, b"\0y\0"), env, "an empty argv[0]");
         assert_eq!(parse(3, b"\0\0\0"), env, "only empty arguments");
