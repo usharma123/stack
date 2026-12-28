@@ -141,9 +141,8 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 ///
 /// Processes are listed anew each time. One is passed over unread only while it is the same
 /// [`Generation`] as when a search read that nothing it shows, its arguments included, names a
-/// variable of Stack's, or that the platform hides them (which only an `exec` changes). One that
-/// names any, that could not be read, or whose generation the platform does not tell is read
-/// every time.
+/// variable of Stack's, or that the platform hides its environment. One that names any, that could
+/// not be read, or whose generation the platform does not tell is read every time.
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
     static UNMARKED: std::sync::LazyLock<std::sync::Mutex<Unmarked>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Unmarked { since: std::time::Instant::now(), known: Default::default() }));
     let mut unmarked = UNMARKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -158,7 +157,7 @@ pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
         .filter(|pid| *pid != me && *pid > 1)
         .filter_map(|pid| {
             let generation = imp::generation(pid);
-            if ours && generation.is_some_and(|g| unmarked.known.contains(&g)) {
+            if ours && generation.is_some_and(|g| unmarked.known.contains(&g)) && unmarked.since.elapsed() <= UNMARKED_FOR {
                 return None;
             }
             let before = process(pid)?;
@@ -576,21 +575,19 @@ mod imp {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// `pid`'s environment, NUL-separated: empty only when macOS hides it, as it then does until
-    /// the next `exec`; `None` when it cannot be read, holds no entry or its layout is unknown.
+    /// `pid`'s environment, NUL-separated: empty only when macOS hides it; `None` when it
+    /// cannot be read, holds no entry or its layout is unknown.
     pub fn environ(pid: u32) -> Option<Vec<u8>> {
         procargs(pid, |buf| parse_procargs(buf).map(<[u8]>::to_vec))
     }
 
-    /// [`environ`], and whether `name` starts one of its entries or is anywhere in what macOS
-    /// shows around it: a process can rewrite its arguments so that they take in an entry.
+    /// [`environ`], and whether `name` is anywhere in what macOS shows of `pid`, its arguments
+    /// included: they are in the process's own memory, and which of them an entry is read as
+    /// depends on what it wrote there.
     pub fn environ_naming(pid: u32, name: &[u8]) -> Option<(Vec<u8>, bool)> {
         procargs(pid, |buf| {
-            let vars = parse_procargs(buf)?;
-            let start = vars.as_ptr() as usize - buf.as_ptr() as usize;
-            let around = [&buf[..start], &buf[start + vars.len()..]];
-            let named = vars.split(|b| *b == 0).any(|v| v.starts_with(name)) || around.iter().any(|part| part.windows(name.len()).any(|w| w == name));
-            Some((vars.to_vec(), named))
+            let named = buf.windows(name.len()).any(|w| w == name);
+            Some((parse_procargs(buf)?.to_vec(), named))
         })
     }
 

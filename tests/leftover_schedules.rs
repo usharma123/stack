@@ -26,6 +26,8 @@ const HIDDEN: &str = "hidden";
 
 /// Show its arguments as separate again, joined since it started.
 const TITLE: &str = "title";
+/// Move the end of its last argument back to where it was, from inside that argument.
+const SHIFTED: &str = "shifted";
 
 thread_local! { static CASE: RefCell<Option<Case>> = const { RefCell::new(None) }; }
 
@@ -77,11 +79,23 @@ impl Case {
         assert_eq!(self.carries(self.children.len() - 1), (false, false));
     }
 
-    /// Start a command whose title joins its arguments, so that its mark is read as one of them,
-    /// until it is told otherwise.
-    fn spawn_titled(&mut self) {
+    /// Start a command whose title moved the ends of its arguments, so that its mark is not read as
+    /// a variable of its own until it is told to undo that.
+    fn spawn_titled(&mut self, title: &str) {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", "child", "--ignored", "--nocapture"]).env_clear().env("THEN", TITLE).env(COMMAND_VAR, &self.mark);
+        cmd.args(["--exact", "child", "--ignored", "--nocapture"]).env_clear().env(COMMAND_VAR, &self.mark).env("THEN", title);
+        self.start_unmarked(cmd);
+    }
+
+    /// Start one of macOS's own programs, whose environment is hidden until it empties its title
+    /// when told to.
+    fn spawn_perl(&mut self) {
+        let mut cmd = Command::new("/usr/bin/perl");
+        cmd.args(["-e", r#"$| = 1; print "!"; <STDIN>; $0 = ""; print "!"; <STDIN>"#]).env_clear().env("A", "1").env(COMMAND_VAR, &self.mark);
+        self.start_unmarked(cmd);
+    }
+
+    fn start_unmarked(&mut self, mut cmd: Command) {
         self.children.push(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
         self.ready(self.children.len() - 1);
         assert_eq!(self.carries(self.children.len() - 1), (false, false));
@@ -187,10 +201,16 @@ fn child() {
         std::io::stdout().flush().unwrap();
     };
     let then = std::env::var("THEN").unwrap();
-    let separate = |with: u8| unsafe { (*(*libc::_NSGetArgv()).add(1)).sub(1).write(with as libc::c_char) };
-    if then == TITLE {
-        separate(b' ');
-    }
+    let argument = |at: usize| unsafe { *(*libc::_NSGetArgv()).add(at) };
+    let title = |joined: bool| unsafe {
+        if then == TITLE {
+            argument(1).sub(1).write(if joined { b' ' } else { 0 } as libc::c_char);
+        } else if then == SHIFTED {
+            argument(4).add(2).write(if joined { 0 } else { b'n' } as libc::c_char);
+            argument(4).add("--nocapture".len()).write(if joined { b' ' } else { 0 } as libc::c_char);
+        }
+    };
+    title(true);
     say();
     std::io::stdin().read_exact(&mut [0]).unwrap();
     let mut next = Command::new(std::env::current_exe().unwrap());
@@ -198,8 +218,8 @@ fn child() {
     match then.as_str() {
         MARKED => panic!("{}", next.env(COMMAND_VAR, std::env::var("NEXT").unwrap()).exec()),
         BARE => panic!("{}", next.exec()),
-        TITLE => {
-            separate(0);
+        TITLE | SHIFTED => {
+            title(false);
             say();
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -245,11 +265,25 @@ fn a_command_that_a_process_already_read_becomes_is_found() {
 
 #[test]
 fn a_command_whose_title_hid_its_mark_is_found() {
+    for title in [TITLE, SHIFTED] {
+        let mut case = Case::new(2, |case| {
+            case.tell(0);
+            assert!(case.carries(0).1);
+        });
+        case.spawn_titled(title);
+        let pid = case.children[0].id();
+        assert_eq!(case.after_down().0, [pid], "{title}");
+    }
+}
+
+#[test]
+fn nothing_read_before_a_long_listing_is_relied_on_after_it() {
     let mut case = Case::new(2, |case| {
         case.tell(0);
         assert!(case.carries(0).1);
+        std::thread::sleep(Duration::from_millis(5100));
     });
-    case.spawn_titled();
+    case.spawn_perl();
     let pid = case.children[0].id();
     assert_eq!(case.after_down().0, [pid]);
 }
