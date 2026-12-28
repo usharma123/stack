@@ -27,8 +27,8 @@ pub struct Receipt {
     args: Vec<String>,
     /// The checkout as it was compiled for the command.
     report: Arc<Report>,
-    /// The key of the prepared build its data came from.
-    data: Option<String>,
+    /// The key of a prepared build, and the services whose data came from it.
+    data: Option<Value>,
     /// The services verified for the command.
     services: IndexMap<String, Option<Serving>>,
     /// `None` outside Git.
@@ -45,7 +45,7 @@ impl Receipt {
             .map(|c| (c.service.clone(), Serving::of(&state, &c.service).filter(|s| Some(s.process.pid) == c.pid)))
             .collect();
         let data_dirs = ready().filter_map(|c| Some((&c.service, state.services.get(&c.service)?.data_dir.as_deref()?)));
-        let data = prepared::filled(ctx, &report, data_dirs);
+        let data = prepared::filled(ctx, &report, data_dirs).map(|(key, services)| json!({ "key": key, "services": services }));
         Self { task: task.into(), args: args.to_vec(), report, data, services, code }
     }
 

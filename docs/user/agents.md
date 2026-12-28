@@ -335,7 +335,8 @@ stayed the same while the command ran. When the run timed out, it is in
 {"outcome": "code_changed",
  "changed": {"services": [], "configuration": false, "code": ["src/app.py"]},
  "task": "test", "run": "pytest -q", "args": ["-k", "login"],
- "tree": null, "environment": "3f1c…", "data": "9ab0…"}
+ "tree": null, "environment": "3f1c…",
+ "data": {"key": "9ab0…", "services": ["postgres"]}}
 ```
 
 | `outcome` | Meaning | What to do |
@@ -355,11 +356,12 @@ they mean what they always have. When both changed, `outcome` is `environment_ch
   (`git rev-parse 'HEAD^{tree}'`). It is `null` when the code changed, outside Git, when Git did
   not answer, and in a repository with `core.filemode` or `core.symlinks` turned off.
 - **`environment`** is a key of the locked configuration, with its tools and services.
-- **`data`** is a key only for data that came from a [prepared build](data.md#prepared-databases),
-  and `null` for any other: start with `stack up --prepared` or `stack run --up --prepared` to get
-  one, with `init` for every PostgreSQL and Redis service. It becomes `null` when an init task runs
-  on the data afterwards, when another snapshot is restored and when the build is no longer stored.
-  Rows written by anything but init are not covered.
+- **`data`** has a `key` only for data that came from a [prepared build](data.md#prepared-databases),
+  and is `null` for any other: start with `stack up --prepared` or `stack run --up --prepared` to
+  get one. The key speaks only for the listed `services`, and only for what they were built from,
+  not for later writes. A service without `init` is not listed. `data` becomes `null` when an init
+  task runs afterwards, when another snapshot replaces the data of a listed service and when the
+  build is no longer stored.
 - **`changed.services`** covers the services that were verified when the command started,
   whether or not the task lists them. They are verified again when it ends, so one that failed
   and recovered in between without a restart is not seen. `changed.configuration` covers what

@@ -90,17 +90,20 @@ fn matches(meta: &Meta, project: &ProjectId, services: &[String], report: &Repor
         })
 }
 
-/// The key of the prepared build that filled the data of `services`, each given with its data
-/// directory. `None` in doubt: when an init marker of this checkout names anything else, when a
-/// service here has none, or when that build is no longer stored.
-pub(crate) fn filled<'a>(ctx: &Ctx, report: &Report, mut services: impl Iterator<Item = (&'a String, &'a Path)>) -> Option<String> {
+/// The key of the prepared build that filled data of `services`, each given with its data
+/// directory, and which of them it filled: those with an init marker. `None` in doubt: when a
+/// marker of this checkout names anything else, when a service that declares init has none for its
+/// data, or when that build is no longer stored.
+pub(crate) fn filled<'a>(ctx: &Ctx, report: &Report, services: impl Iterator<Item = (&'a String, &'a Path)>) -> Option<(String, Vec<&'a String>)> {
     let markers = init_tasks::read_markers(&ctx.state, &ctx.root).ok()?;
     let source = &markers.values().next()?.source;
-    let known = markers.values().all(|m| m.status == "done" && m.source == *source)
-        && report.init.keys().all(|service| markers.contains_key(service))
-        && services.all(|(service, dir)| init_tasks::applicable(markers.get(service), dir.to_str()).is_some());
+    let marked = services.filter(|(service, _)| markers.contains_key(*service));
+    let filled: Vec<_> = marked.map(|(service, dir)| init_tasks::applicable(markers.get(service), dir.to_str()).map(|_| service)).collect::<Option<_>>()?;
+    let known = !filled.is_empty() && markers.values().all(|m| m.status == "done" && m.source == *source)
+        && report.init.keys().all(|service| markers.contains_key(service));
     let name = source.strip_prefix("snapshot:").filter(|_| known)?;
-    lookup(&store(&ctx.state, &project_id_offline(&ctx.root)), name).ok()??.1.prepared_key
+    let key = lookup(&store(&ctx.state, &project_id_offline(&ctx.root)), name).ok()??.1.prepared_key?;
+    Some((key, filled))
 }
 
 pub(crate) enum Decision {
