@@ -48,15 +48,16 @@ const UNSETTLED: Stamp = (-1, 0, 0);
 pub(crate) struct Code(Option<Vec<Files>>, Option<i64>);
 
 impl Code {
-    /// Read the repository holding `root`, but leave the command most of the time it has. `None`
-    /// outside Git.
-    pub(crate) fn read(root: &Path) -> Option<Self> {
-        let dirs = gitdir::locate(root)?;
-        let time = process::remaining().map_or(super::PATIENCE, |left| super::PATIENCE.min(left / 4));
-        let _limit = limit(time);
+    /// Read the repository holding `root`, but leave the command most of the time it has: this and
+    /// the reads that already `spent` time on it take at most a quarter together. `None` outside Git.
+    pub(crate) fn read(root: &Path, spent: &mut Duration) -> Option<Self> {
+        let (dirs, start) = (gitdir::locate(root)?, Instant::now());
+        let time = process::remaining().map_or(super::PATIENCE, |left| super::PATIENCE.min((left + *spent) / 4));
+        let _limit = limit(time.saturating_sub(*spent));
         let mut files = Files::with_submodules(dirs);
         let began = moments_ago();
         let read = files.as_mut().and_then(|files| files[0].read());
+        *spent += start.elapsed();
         Some(Self(files, read.map(|()| began)))
     }
 
@@ -81,7 +82,7 @@ impl Code {
     }
 }
 
-/// How long Git may take, until the scope is dropped.
+/// How long reading the code may take, until the scope is dropped.
 fn limit(time: Duration) -> process::DeadlineScope {
     process::deadline_scope(Some(Instant::now() + time))
 }
@@ -172,8 +173,10 @@ impl Files {
         self.dirs.git_dir.join("stack-receipt")
     }
 
-    /// The stamps of files in the checkout, and of those that files outside it lead to.
-    fn stamps<'a>(&self, names: impl IntoIterator<Item = &'a Name>) -> Vec<Stamp> {
+    /// The stamps of files in the checkout, and of those that files outside it lead to; `None`
+    /// once the time is up.
+    fn stamps<'a>(&self, names: impl IntoIterator<Item = &'a Name>) -> Option<Vec<Stamp>> {
+        let bound = process::inherit();
         let names: Vec<&Name> = names.into_iter().collect();
         let one = |name: &&Name| {
             let full = self.dirs.toplevel.join(path(name));
@@ -181,8 +184,13 @@ impl Files {
         };
         std::thread::scope(|scope| {
             let batches = names.chunks(BATCH.max(names.len().div_ceil(8)));
-            let batches: Vec<_> = batches.map(|batch| scope.spawn(move || batch.iter().map(one).collect::<Vec<_>>())).collect();
-            batches.into_iter().flat_map(|batch| batch.join().expect("reading metadata does not panic")).collect()
+            let read = |batch: &[&Name]| {
+                let _bound = bound.enter();
+                batch.iter().map(|name| (!process::expired()).then(|| one(name))).collect::<Option<Vec<_>>>()
+            };
+            let batches: Vec<_> = batches.map(|batch| scope.spawn(move || read(batch))).collect();
+            let read: Option<Vec<_>> = batches.into_iter().map(|batch| batch.join().expect("reading metadata does not panic")).collect();
+            Some(read?.concat())
         })
     }
 
@@ -209,12 +217,12 @@ impl Files {
     /// everything once its settings changed or a file and a directory took each other's place.
     fn now(&self) -> Option<Known> {
         let (began, around) = (moments_ago(), &self.known.around);
-        let moved: Vec<&Name> = around.iter().zip(self.stamps(around.keys())).filter(|((_, before), now)| *before != now).map(|((name, _), _)| name).collect();
+        let moved: Vec<&Name> = around.iter().zip(self.stamps(around.keys())?).filter(|((_, before), now)| *before != now).map(|((name, _), _)| name).collect();
         let index = self.rules().next()?;
         let (rules, directories): (Vec<&Name>, Vec<&Name>) = moved.into_iter().partition(|name| decides(name));
         let mut afresh = around.is_empty() || self.known.environment != environment() || rules.iter().any(|name| **name != index);
         let mut unknown: Vec<Name> = Vec::new();
-        for dir in if afresh { Vec::new() } else { directories } {
+        for dir in if afresh { Vec::new() } else { directories }.into_iter().take_while(|_| !process::expired()) {
             for entry in fs::read_dir(self.dirs.toplevel.join(path(dir))).into_iter().flatten().flatten() {
                 let name = path(dir).join(entry.file_name()).into_os_string().into_vec();
                 let (directory, file) = (around.contains_key(&name), self.known.files.contains_key(&name));
@@ -269,11 +277,11 @@ impl Files {
         let beside = |dir: &Name| [".gitignore", ".gitattributes"].map(|file| path(dir).join(file).into_os_string().into_vec());
         let rules: Vec<Name> = around.iter().filter(|name| !decides(name)).flat_map(beside).collect();
         around.extend(rules);
-        let stamps = self.stamps(&around).into_iter().map(|stamp| if stamp.0 >= began { UNSETTLED } else { stamp });
+        let stamps = self.stamps(&around)?.into_iter().map(|stamp| if stamp.0 >= began { UNSETTLED } else { stamp });
         next.around = around.iter().cloned().zip(stamps).collect();
         let link = |mode: u32| mode & 0o170000 == 0o120000;
         let links: Vec<Name> = next.around.iter().filter(|(_, stamp)| link(stamp.2)).map(|(name, _)| [name, &b"/"[..]].concat()).collect();
-        let stamps = self.stamps(next.files.keys());
+        let stamps = self.stamps(next.files.keys())?;
         for ((name, file), stamp) in next.files.iter_mut().zip(stamps) {
             let read = read.get(name).filter(|read| read.0 == stamp && !read.1.is_empty() && (file.0 != UNSETTLED || file.1.is_empty()));
             match read {
@@ -399,6 +407,8 @@ impl Files {
         for (name, (stamp, object)) in self.known.files.iter_mut().filter(|(_, file)| file.1.is_empty()) {
             if regular(stamp.2) {
                 *object = format!("{} {}", if stamp.2 & 0o100 == 0 { "100644" } else { "100755" }, hashed.next()?);
+            } else if process::expired() {
+                return None;
             } else if let Ok(target) = fs::read_link(self.dirs.toplevel.join(path(name))) {
                 *object = format!("120000 {}", hex(&object_id("blob", target.as_os_str().as_bytes(), long)));
             }
@@ -476,6 +486,9 @@ fn path(name: &[u8]) -> &Path {
 /// Add the untracked directory `dir` and those below it to `found`, and say whether they hold a
 /// file. Another repository is left out, and so is a directory that ignores everything in it.
 fn descend(top: &Path, dir: &Path, found: &mut BTreeSet<Name>) -> bool {
+    if process::expired() {
+        return false;
+    }
     let full = top.join(dir);
     found.extend([".gitignore", ".gitattributes"].map(|file| dir.join(file).into_os_string().into_vec()));
     let rules = contents(&full.join(".gitignore")).unwrap_or_default();
@@ -522,6 +535,19 @@ fn tree_id(files: &[(&[u8], &str)], long: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_checkout_is_not_scanned_once_the_time_is_up() {
+        let work = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| assert!(crate::git::command().arg("-C").arg(work.path()).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        fs::write(work.path().join("app.py"), "x = 1\n").unwrap();
+        git(&["add", "."]);
+        std::thread::sleep(TICK * 5);
+        let files = Files::with_submodules(gitdir::locate(work.path()).unwrap()).unwrap().remove(0);
+        let _limit = limit(Duration::ZERO);
+        assert!(files.now().is_none(), "nothing changed, but nobody waits for that answer");
+    }
 
     #[test]
     fn what_is_known_reads_back_whole_or_not_at_all() {

@@ -164,12 +164,12 @@ impl Prepare {
         let mut prepared = Vec::new();
         let mut started = false;
         let receipt = matches!(target, Target::Task { captured: true, init: None, .. });
-        let bound = crate::process::inherit();
+        let (bound, mut spent) = (crate::process::inherit(), std::time::Duration::ZERO);
         loop {
             let planned = std::thread::scope(|scope| {
                 let code = receipt.then(|| scope.spawn(|| {
                     let _bound = bound.enter();
-                    crate::receipt::Code::read(&ctx.root)
+                    crate::receipt::Code::read(&ctx.root, &mut spent)
                 }));
                 super::plan_locked(ctx, target, self, code)
             });
