@@ -656,9 +656,10 @@ fn read_value(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// A command that ends once `file` exists, or the fixture's directory `dir` is gone.
+/// A command that ends once `file` exists, the fixture's directory `dir` is gone, or 20 seconds
+/// passed.
 fn until_exists(file: &str, dir: &Path) -> String {
-    format!("until test -e '{file}' || ! test -d '{}'; do sleep 0.01; done", dir.display())
+    format!("n=0; until test -e '{file}' || ! test -d '{}' || test $n -ge 2000; do n=$((n+1)); sleep 0.01; done", dir.display())
 }
 
 /// Wait until `session_file` records an execution.
