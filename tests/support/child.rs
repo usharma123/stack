@@ -7,6 +7,16 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// Say that `what` was not tested here and why, on GitHub also in the job's summary, which shows it
+/// for a test that passed.
+pub fn skipped(what: &str, why: &str) {
+    eprintln!("SKIPPED {what}: {why}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
+        writeln!(file, "- SKIPPED {what}: {why}").unwrap();
+    }
+}
+
 /// A port nothing listens on, from below the ranges Stack and the system hand ports out from, so
 /// that neither gives it to another process before the caller's server takes it.
 pub fn free_port() -> u16 {

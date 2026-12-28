@@ -8825,7 +8825,7 @@ fn clearing_a_tools_only_record_says_what_was_checked_and_never_signals_an_unsee
     if stack::procinfo::carrying(stack::checkout::TOKEN_VAR, &token).iter().any(|p| p.pid == carrier.id()) {
         let _ = carrier.kill();
         let _ = carrier.wait();
-        eprintln!("skipping: this machine shows /bin/sleep's environment");
+        child::skipped("down and an unseen token carrier", "this machine shows /bin/sleep's environment");
         return;
     }
     let index = index_record(&fixture);

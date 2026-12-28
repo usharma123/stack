@@ -30,7 +30,15 @@ const TITLE: &str = "title";
 const SHIFTED: &str = "shifted";
 
 /// Whether macOS hides the environment of its own programs, which it does not with System
-/// Integrity Protection off, as on GitHub's runners: a test of what is hidden needs it to.
+/// Integrity Protection off, as on GitHub's runners. If not, `what` needs it to and is reported as
+/// skipped.
+fn hides(what: &str) -> bool {
+    if !*HIDES {
+        child::skipped(what, "this machine shows the environment of macOS's own programs");
+    }
+    *HIDES
+}
+
 static HIDES: LazyLock<bool> = LazyLock::new(|| {
     let mut shell = Command::new("/bin/sh").args(["-c", "printf '!'; read line"]).env("SHOWN", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     shell.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
@@ -39,6 +47,9 @@ static HIDES: LazyLock<bool> = LazyLock::new(|| {
     shell.wait().unwrap();
     !shown
 });
+
+#[path = "support/child.rs"]
+mod child;
 
 thread_local! { static CASE: RefCell<Option<Case>> = const { RefCell::new(None) }; }
 
@@ -261,7 +272,8 @@ fn a_command_started_after_the_first_listing_is_found() {
 
 #[test]
 fn a_command_that_a_process_already_read_becomes_is_found() {
-    for (after, shell) in [(1, false), (1, true), (2, false), (2, true)].into_iter().filter(|(_, shell)| !shell || *HIDES) {
+    let shells = hides("a shell that becomes a command");
+    for (after, shell) in [(1, false), (1, true), (2, false), (2, true)].into_iter().filter(|(_, shell)| !shell || shells) {
         let mut case = Case::new(after, hand_over);
         case.spawn(&[COMMAND_VAR], "");
         if shell {
@@ -289,7 +301,7 @@ fn a_command_whose_title_hid_its_mark_is_found() {
 
 #[test]
 fn nothing_read_before_a_long_listing_is_relied_on_after_it() {
-    if !*HIDES {
+    if !hides("what was read before a long listing") {
         return;
     }
     let mut case = Case::new(2, |case| {
@@ -326,7 +338,8 @@ fn a_command_missing_from_the_first_listing_is_found() {
 
 #[test]
 fn a_command_that_drops_or_hides_its_mark_is_never_signalled() {
-    for then in [BARE, HIDDEN].into_iter().filter(|then| *then != HIDDEN || *HIDES) {
+    let hidden = hides("a command that hides its mark");
+    for then in [BARE, HIDDEN].into_iter().filter(|then| *then != HIDDEN || hidden) {
         for after in 1..=3 {
             let mut case = Case::new(after, |case| {
                 case.tell(0);
