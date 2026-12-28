@@ -306,7 +306,7 @@ fn readiness_holds_a_service_starting_until_its_port_or_command_answers() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let mut by_port = sup.service(&format!(r#"sleep 0.5; exec "$PY" -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
+    let mut by_port = sup.service(&format!(r#"sleep 0.5; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
     by_port["ready"] = json!({ "kind": "port", "port": port });
     let mut by_command = sup.service("exec sleep 600");
     by_command["ready"] = json!({ "kind": "command", "command": "test -f ready" });

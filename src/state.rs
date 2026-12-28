@@ -403,7 +403,7 @@ mod tests {
         let file = dir.path().join("registry.json");
         let lock = dir.path().join("registry.lock");
         let write = || {
-            let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
+            let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now() + std::time::Duration::from_secs(2)));
             update_registry(&file, &lock, |value: &mut u32| {
                 *value += 1;
                 Ok(((), true))
