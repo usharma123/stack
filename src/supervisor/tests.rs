@@ -2500,8 +2500,9 @@ fn no_supervisor_takes_over_while_what_a_dead_one_left_is_stopped_and_recorded()
     let result = at_seam("state_staged", 1, move || *takeover.borrow_mut() = Some(crate::state::FileLock::try_acquire(&path).unwrap().is_some()), || {
         wait_gone_with(dir.path(), None, Some(&expected))
     });
-    assert!(!stop(web), "the service left behind still runs");
+    let left = stop(web);
     result.unwrap();
+    assert!(!left, "the service left behind still runs");
     assert_eq!(*taken.borrow(), Some(false), "the lock was free while the record was replaced");
 }
 
