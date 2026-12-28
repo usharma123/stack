@@ -52,15 +52,13 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-musl }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
-          - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
           - { runner: macos-15, platform: darwin-arm64, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env: &native-env
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
-    steps:
+    steps: &checks-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
@@ -149,6 +147,21 @@ jobs:
         run: |
           rustup target add --toolchain 1.93.1 x86_64-apple-darwin
           cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+  checks-remaining:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    name: Checks (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+          - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env: *native-env
+    steps: *checks-steps
   build-linux-x64:
     permissions:
       contents: read
@@ -197,6 +210,7 @@ jobs:
         with:
           lookup-only: true
   build-linux-arm64:
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
     name: Build (${{ matrix.platform }})
@@ -209,6 +223,7 @@ jobs:
     env: *native-env
     steps: *build-steps
   build-darwin-x64:
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
     name: Build (${{ matrix.platform }})
@@ -632,7 +647,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
+    needs: [lint, dependencies, checks, checks-remaining, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -642,7 +657,15 @@ jobs:
         timeout-minutes: 1
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
-          if ! jq -e -s 'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))' <<<"$NEEDS" >/dev/null; then exit 1; fi
+          left_out=''
+          if [ "$EVENT" = pull_request ]; then
+            left_out='checks-remaining build-linux-arm64 build-darwin-x64 services-linux-arm64 package install-linux install-darwin-x64 install-darwin-arm64'
+          fi
+          if ! jq -e -s --arg left_out "$left_out" '
+            ($left_out | split(" ")) as $out | length == 1 and (.[0] | type == "object" and length > 0 and
+              all(to_entries[]; .value.result == (if IN(.key; $out[]) then "skipped" else "success" end)))
+          ' <<<"$NEEDS" >/dev/null; then exit 1; fi
           echo verdict=passed >> "$GITHUB_OUTPUT"

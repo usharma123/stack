@@ -15,7 +15,12 @@ including `npm install --ignore-scripts`.
 ## Checks
 
 `ci.yml` runs on pull requests, main pushes, and manual dispatch. `validate.yml`
-builds the artifact that releases promote and does the following:
+builds the artifact that releases promote. A main push and a dispatch run all of it. A pull
+request runs Checks, Build and Services on Linux x64 and macOS arm64 only. It leaves Linux
+arm64, Intel Macs, the npm package and its installation to the main push that follows, or to
+`gh workflow run ci.yml --ref <branch>`, which checks a branch on all four platforms before it is
+merged. Use that for a change to the workflows, the packaging or code for one platform. No
+release can come from a pull request's run. `validate.yml` does the following:
 
 - Lints every workflow and the Dependabot configuration with pinned actionlint 1.7.12
   (shellcheck on every `run:` script) and zizmor 1.32.0, and the scripts CI runs with
@@ -24,13 +29,13 @@ builds the artifact that releases promote and does the following:
   RustSec database at a pinned commit, offline (`scripts/ci/dependency-policy.sh pinned`),
   so a pull request's result depends on its own content. `audit.yml` checks the newest
   advisories and yanked crates weekly, on main and on demand.
-- Runs the Node suite and locked Rust tests on all four platforms. Checks use Nextest
+- Runs the Node suite and locked Rust tests on each platform of the run. Checks use Nextest
   0.9.152 with the `ci` profile in `.config/nextest.toml`. All selected tests run even after
   a failure, with no automatic retries. Intel Macs finish installing Rust before running
   the timing-sensitive Node tests. The other three runners overlap those steps.
 - Runs Clippy (`-D warnings`) for both Linux hosts, both musl release targets and both
-  macOS targets. Apple Silicon checks both macOS targets. Intel Macs still build and
-  execute the Intel binary and tests.
+  macOS targets. Apple Silicon checks both macOS targets, so a pull request still compiles the
+  Intel code. A pull request does not lint the two Linux arm64 targets.
 - Builds with Rust 1.93.1 and executes each native binary to verify its version.
 - Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
   dispatches, so on every commit that can be released. A pull request checks a model only when
@@ -94,8 +99,9 @@ run. Each main push, dispatch on `main` (or a case variant of it) and tag dispat
 concurrency group of its own, so no other CI run cancels or replaces it; releases cannot cancel
 an active publication. Release runs queue instead of replacing pending
 releases. Set the `CI passed` job as a required branch protection check. It requires every job
-in `validate.yml` to succeed, through that workflow's verdict job: a job skipped by a condition
-counts as a failure, though GitHub would count it towards a successful workflow. A cancelled
+in `validate.yml` to succeed, through that workflow's verdict job, except that a pull request must
+have skipped exactly the jobs the verdict names. Any other skipped job counts as a failure,
+though GitHub would count it towards a successful workflow. A cancelled
 (superseded) run records `CI passed` as cancelled, never as a pass.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.
 
