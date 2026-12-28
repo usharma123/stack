@@ -37,7 +37,7 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 PY
 cat >stack.toml <<EOF
 [tools]
-python = "3.13"
+python = "3.13.16"
 
 [services.talk]
 run = "exec python3 -u $W/appQ/emit.py"
@@ -139,7 +139,7 @@ echo 'A checkout directory named like a subcommand is never taken for one'
 mkdir -p "$W/logs"
 cd "$W/logs" || exit 1
 git init -q
-printf '[tools]\npython = "3.13"\n' >stack.toml
+printf '[tools]\npython = "3.13.16"\n' >stack.toml
 within "$setup" stack compile >/dev/null
 cd "$W" || exit 1
 out=$(within "$calls" stack -C logs exec printf '%s|' --project ./x)

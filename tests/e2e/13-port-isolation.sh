@@ -13,7 +13,7 @@ mkport() {
   cp "$E2E_HTTP" .
   cat >stack.toml <<EOF
 [tools]
-python = "3.13"
+python = "3.13.16"
 
 [services.web]
 run = "exec python3 loopback_http.py \$PORT"
