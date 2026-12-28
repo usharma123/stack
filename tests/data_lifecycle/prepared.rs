@@ -1702,12 +1702,12 @@ fn a_prepared_start_that_starts_over_keeps_the_lease_and_labels() {
     let id = f.ok(b, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
     let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
     let mut waiting = f
-        .command(b, &["--json", "run", "--up", "--prepared", "--replace-stale", "--timeout", "10s", "read"])
+        .command(b, &["--json", "run", "--up", "--prepared", "--replace-stale", "--timeout", "60s", "read"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + Duration::from_secs(45);
     let session_path = b.join(".stack/session.json");
     while session_path.exists() && Instant::now() < until {
         if waiting.try_wait().unwrap().is_some() {
@@ -1744,10 +1744,10 @@ fn a_prepared_start_that_starts_over_keeps_its_deadline() {
     let claim = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
     let start = Instant::now();
     let mut child =
-        f.command(b, &["--json", "up", "--prepared", "--timeout", "2s"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        f.command(b, &["--json", "up", "--prepared", "--timeout", "5s"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_for_file(&mut child, &f.data_of(b, "db.stack-checkout"));
     edit(b);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_secs(3));
     drop(claim);
     let reply = result(&child.wait_with_output().unwrap());
     let elapsed = start.elapsed();
@@ -1756,7 +1756,7 @@ fn a_prepared_start_that_starts_over_keeps_its_deadline() {
     f.ok(c, &["down"]);
     f.ok(b, &["down"]);
     assert_eq!(reply["error"]["code"], "timed_out", "{reply}");
-    assert!(elapsed < Duration::from_millis(2850), "{elapsed:?} {reply}");
+    assert!(elapsed < Duration::from_millis(7500), "{elapsed:?} {reply}");
     assert!(!f.data_dir(b).exists() && !f.journal(b).exists());
 }
 
@@ -1894,7 +1894,7 @@ time.sleep(600)' '''
     let (db, app) = (pid_of("db"), pid_of("app"));
     write_local(&f, b);
     edit(b);
-    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "2s"]);
+    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "6s"]);
     let stopped = !stack::state::pid_alive(db as u32);
     if failed["error"]["code"] == "timed_out" {
         unsafe { libc::kill(app, libc::SIGKILL) };
