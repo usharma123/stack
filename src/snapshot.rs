@@ -1478,8 +1478,8 @@ fn restored(journal: &Journal, how: &[&str]) -> Vec<Value> {
 /// done for the init list it completed; failed after the tasks it completed, so `up` resumes
 /// from the failed one; none at all (init runs from the start) when it had not begun or
 /// completed nothing.
-fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Option<Marker> {
-    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), status: status.into(), digest, completed: Vec::new(), failed_task: None, source: format!("snapshot:{name}"), at: now() };
+fn restored_marker(source: &str, snap: &SnapService, data_dir: DirIdentity) -> Option<Marker> {
+    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), status: status.into(), digest, completed: Vec::new(), failed_task: None, source: source.into(), at: now() };
     if let Some(digest) = snap.init_digest.clone() {
         return Some(base("done", digest));
     }
@@ -1487,17 +1487,13 @@ fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Opt
     Some(Marker { completed: resume.completed.clone(), failed_task: resume.failed_task.clone(), ..base("failed", resume.digest.clone()) })
 }
 
-/// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above).
-/// A plain copy adds a warning to `warnings`. The snapshot's `meta.json` is dated to this use.
-fn restore_services(ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>) -> Result<Vec<Value>> {
-    restore_checked(ctx, name, snapshot, image, plan, warnings, false, || Ok(()))
-}
-
-/// [`restore_services`], calling `before_swap` once every copy is made. `walked`: this command
-/// already found the whole snapshot on one mount.
+/// Restore each planned service from the snapshot `name` at `snapshot`, all or none (see above),
+/// calling `before_swap` once every copy is made. `key` is that of a prepared build. `walked`: this
+/// command already found the whole snapshot on one mount. A plain copy adds a warning to
+/// `warnings`. The snapshot's `meta.json` is dated to this use.
 #[allow(clippy::too_many_arguments)]
 fn restore_checked(
-    ctx: &Ctx, name: &str, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>, walked: bool,
+    ctx: &Ctx, name: &str, key: Option<&str>, snapshot: &Path, image: Option<&packed::Image>, plan: &[(String, SnapService, DataDir)], warnings: &mut Vec<String>, walked: bool,
     before_swap: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<Value>> {
     let Some((_, _, first)) = plan.first() else { return Ok(Vec::new()) };
@@ -1540,12 +1536,13 @@ fn restore_checked(
         before_swap().map(|()| copies)
     });
     let copies = copied.map_err(|e| roll_back(&journal, &path, e, "the copy"))?;
+    let source = key.map_or_else(|| format!("snapshot:{name}"), |key| format!("prepared:{key}"));
     journal.markers = plan
         .iter()
         .zip(&journal.swaps)
         .map(|((service, snap, data), swap)| {
             let dir = DirIdentity { location: data.location.clone(), identity: swap.new, created: crate::session::dir_created(&swap.fresh) };
-            (service.clone(), restored_marker(name, snap, dir))
+            (service.clone(), restored_marker(&source, snap, dir))
         })
         .collect();
     let mut how = Vec::new();
@@ -1818,7 +1815,7 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
         let interrupted = recover_restore(&ctx.state, &ctx.root, confirmed)?;
         let plan: Vec<(String, SnapService, DataDir)> =
             now.meta.services.iter().map(|(service, snap)| Ok((service.clone(), snap.clone(), restore_target(ctx, statuses, service)?))).collect::<Result<_>>()?;
-        let restored = restore_services(ctx, name, &now.dir, image.as_ref(), &plan, &mut warnings)?;
+        let restored = restore_checked(ctx, name, now.meta.prepared_key.as_deref(), &now.dir, image.as_ref(), &plan, &mut warnings, false, || Ok(()))?;
         let mut out = json!({ "restored": restored });
         if let Some(interrupted) = interrupted {
             out["interrupted_restore"] = interrupted;
@@ -1939,7 +1936,7 @@ fn restore_verified(
         plan.push((service.clone(), snap.clone(), data));
     }
     let mut warnings = Vec::new();
-    let restored = restore_checked(ctx, name, &generation.dir, image, &plan, &mut warnings, meta.manifest_digest.is_some(), before_swap)?;
+    let restored = restore_checked(ctx, name, meta.prepared_key.as_deref(), &generation.dir, image, &plan, &mut warnings, meta.manifest_digest.is_some(), before_swap)?;
     Ok((json!({ "snapshot": name, "restored": restored, "skipped": skipped }), warnings))
 }
 

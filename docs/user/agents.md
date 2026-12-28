@@ -360,8 +360,7 @@ they mean what they always have. When both changed, `outcome` is `environment_ch
   and is `null` for any other: start with `stack up --prepared` or `stack run --up --prepared` to
   get one. The key speaks only for the listed `services`, and only for what they were built from,
   not for later writes. A service without `init` is not listed. `data` becomes `null` when an init
-  task runs afterwards, when another snapshot replaces the data of a listed service and when the
-  build is no longer stored.
+  task runs afterwards and when another snapshot replaces the data of a listed service.
 - **`changed.services`** covers the services that were verified when the command started,
   whether or not the task lists them. They are verified again when it ends, so one that failed
   and recovered in between without a restart is not seen. `changed.configuration` covers what

@@ -277,7 +277,8 @@ pub struct Marker {
     pub completed: Vec<CompletedTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_task: Option<String>,
-    /// `up`, or `snapshot:<name>` for data restored from a snapshot.
+    /// `up`, `snapshot:<name>` for data restored from a snapshot, or `prepared:<key>` for data
+    /// that a prepared build made or that was restored from one.
     pub source: String,
     pub at: u64,
 }
