@@ -412,7 +412,8 @@ pub enum Liveness {
 
 /// Whether `pid` names a running process in this process's PID namespace, asked of the kernel
 /// itself (`kill(pid, 0)`). Only `ESRCH`, or a zombie the kernel's own status shows, is
-/// [`Liveness::Gone`]; any other failure is [`Liveness::Unknown`]. Unlike
+/// [`Liveness::Gone`]; any other failure is [`Liveness::Unknown`]. The status is read first, so a
+/// zombie reaped meanwhile is never taken for a running process again. Unlike
 /// [`crate::state::pid_alive`], which answers whether this process may signal it, a process of
 /// another user counts as running.
 pub fn liveness(pid: u32) -> Liveness {
@@ -423,6 +424,9 @@ fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Liveness::Gone;
     };
+    if zombie(pid) == Some(true) {
+        return Liveness::Gone;
+    }
     if unsafe { libc::kill(raw, 0) } != 0 {
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
@@ -431,11 +435,7 @@ fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness
             _ => return Liveness::Unknown(format!("whether process {pid} runs cannot be told ({e})")),
         }
     }
-    if zombie(pid) == Some(true) {
-        Liveness::Gone
-    } else {
-        Liveness::Running
-    }
+    Liveness::Running
 }
 
 /// Whether PIDs on this platform are per namespace (Linux), so that one recorded by a process in
