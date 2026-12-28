@@ -118,8 +118,8 @@ const OURS: &str = "STACK_";
 /// environment the process was started with.
 type Generation = (u32, u64, i32);
 
-/// The generations whose environment was read and sets no variable of Stack's ([`OURS`]), all
-/// noted since `since`.
+/// The generations whose environment was read and sets no variable of Stack's ([`OURS`]), or that
+/// the platform hides, all noted since `since`.
 struct Unmarked {
     since: std::time::Instant,
     known: std::collections::HashSet<Generation>,
@@ -140,8 +140,8 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 /// any of them, each environment read once.
 ///
 /// Processes are listed anew each time. One is passed over unread only while it is the same
-/// [`Generation`] as when a search read that it sets no variable of Stack's; one that sets any,
-/// that could not be read, or whose generation the platform does not tell is read every time.
+/// [`Generation`] as when a search read that it sets no variable of Stack's or that the platform
+/// hides them (which only an `exec` changes); one that sets any, that could not be read, or whose generation the platform does not tell is read every time.
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
     static UNMARKED: std::sync::LazyLock<std::sync::Mutex<Unmarked>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Unmarked { since: std::time::Instant::now(), known: Default::default() }));
     let mut unmarked = UNMARKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -160,7 +160,7 @@ pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
                 return None;
             }
             let before = process(pid)?;
-            let vars = imp::environ(pid).filter(|vars| !vars.is_empty())?;
+            let vars = imp::environ(pid)?;
             if !vars.split(|b| *b == 0).any(|v| v.starts_with(OURS.as_bytes())) {
                 unmarked.known.extend(generation.filter(|_| imp::generation(pid) == generation));
             }
@@ -574,8 +574,8 @@ mod imp {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// `pid`'s environment, NUL-separated: empty when macOS hides it, `None` when it cannot be
-    /// read or its layout is unknown.
+    /// `pid`'s environment, NUL-separated: empty only when macOS hides it, as it then does until
+    /// the next `exec`; `None` when it cannot be read, holds no entry or its layout is unknown.
     pub fn environ(pid: u32) -> Option<Vec<u8>> {
         procargs(pid, |buf| parse_procargs(buf).map(<[u8]>::to_vec))
     }
@@ -632,8 +632,8 @@ mod imp {
             at += rest.get(at..)?.iter().position(|b| *b == 0)? + 1;
         }
         let vars = rest.get(at..)?;
-        let end = if vars.first() == Some(&0) { 0 } else { vars.windows(2).position(|w| w == [0, 0]).unwrap_or(vars.len()) };
-        Some(&vars[..end])
+        let end = vars.windows(2).position(|w| w == [0, 0]).unwrap_or(vars.len());
+        (vars.first() != Some(&0)).then_some(&vars[..end])
     }
 }
 
