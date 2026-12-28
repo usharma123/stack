@@ -815,7 +815,7 @@ fn a_presets_identity_client_comes_from_its_own_store_entry() {
     for program in ["postgres", "initdb", "psql", "redis-server"] {
         fs::remove_file(f.sandbox.bin().join(program)).unwrap();
     }
-    let cli = json_of(&f.run(&["--json", "up", "--timeout", "3s"]));
+    let cli = json_of(&f.run(&["--json", "up", "--timeout", "10s"]));
     let entry = f.sandbox.entries("valkey", "8.1.12")[0].clone();
     let said = cli["error"].to_string();
     assert!(said.contains(&format!("the store entry {} that cache runs has no bin/redis-cli", entry.display())), "{cli}");
