@@ -40,7 +40,8 @@ release can come from a pull request's run. `validate.yml` does the following:
 - Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
   dispatches, so on every commit that can be released. A pull request checks a model only when
   its skill, the scripts in `verification/`, `validate.yml` or a `.gitattributes` differ from the
-  base commit.
+  base commit. The lint job finds which (`verification/changed.sh`), and no other model starts a
+  job.
   Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
@@ -100,7 +101,7 @@ concurrency group of its own, so no other CI run cancels or replaces it; release
 an active publication. Release runs queue instead of replacing pending
 releases. Set the `CI passed` job as a required branch protection check. It requires every job
 in `validate.yml` to succeed, through that workflow's verdict job, except that a pull request must
-have skipped exactly the jobs the verdict names. Any other skipped job counts as a failure,
+have skipped exactly the jobs the verdict names, and the models if none changed. Any other skipped job counts as a failure,
 though GitHub would count it towards a successful workflow. A cancelled
 (superseded) run records `CI passed` as cancelled, never as a pass.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.

@@ -13,11 +13,20 @@ jobs:
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      models: ${{ steps.models.outputs.models }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
+      - id: models
+        run: |
+          models=$(verification/changed.sh)
+          echo "models=$models" | tee -a "$GITHUB_OUTPUT"
+        timeout-minutes: 1
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
       - run: scripts/ci/lint.sh
         timeout-minutes: 8
       - run: verification/no-mise/self-test.sh
@@ -252,13 +261,15 @@ jobs:
     env: *native-env
     steps: *build-steps
   formal:
+    needs: lint
+    if: needs.lint.outputs.models != '[]'
     permissions:
       contents: read
     name: Formal verification (${{ matrix.skill }})
     strategy:
       fail-fast: false
       matrix:
-        skill: [pgtemplate, session, snapshot, endpoints, bundles, ports-mcp, store]
+        skill: ${{ fromJSON(needs.lint.outputs.models) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -276,10 +287,8 @@ jobs:
           test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
-      - run: verification/check-changed.sh "$SKILL"
+      - run: verification/check.sh "$SKILL"
         timeout-minutes: 40
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
@@ -641,11 +650,13 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
+          MODELS: ${{ needs.lint.outputs.models }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           left_out=''
           if [ "$EVENT" = pull_request ]; then
             left_out='checks-remaining build-linux-arm64 build-darwin-x64 services-linux-arm64 package install-linux install-darwin-x64 install-darwin-arm64'
+            if [ "$MODELS" = '[]' ]; then left_out="$left_out formal"; fi
           fi
           if ! jq -e -s --arg left_out "$left_out" '
             ($left_out | split(" ")) as $out | length == 1 and (.[0] | type == "object" and length > 0 and

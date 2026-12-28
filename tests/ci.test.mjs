@@ -240,6 +240,7 @@ function evaluate(expression, context) {
       return text(args[Number(i)]);
     }),
     startsWith: (a, b) => text(a).toLowerCase().startsWith(text(b).toLowerCase()),
+    fromJSON: value => JSON.parse(text(value)),
     always: () => true,
     cancelled: () => Boolean(context.$status?.cancelled),
     failure: () => Boolean(context.$status?.failed),
@@ -322,6 +323,11 @@ function references(value) {
 
 const needsOf = job => job.needs === undefined ? [] : Array.isArray(job.needs) ? job.needs : [job.needs];
 
+const skills = readdirSync('.cursor/skills')
+  .filter(name => name.startsWith('verify-stack-') && existsSync(`.cursor/skills/${name}/check.sh`))
+  .map(name => name.slice('verify-stack-'.length)).sort();
+const lintFound = models => ({ outputs: { models: JSON.stringify(models) } });
+
 function legs(name, job) {
   if (job.strategy === undefined) return [{}];
   const strategy = job.strategy;
@@ -330,7 +336,7 @@ function legs(name, job) {
   const matrix = strategy.matrix;
   assert.ok(matrix && typeof matrix === 'object' && !Array.isArray(matrix), `${name}: matrix must be a mapping`);
   const scalar = v => ['string', 'number', 'boolean'].includes(typeof v);
-  const axes = Object.entries(matrix).filter(([key]) => key !== 'include');
+  const axes = Object.entries(matrix).filter(([key]) => key !== 'include').map(([key, values]) => [key, interpolate(values, { needs: { lint: lintFound(skills) } })]);
   for (const [key, values] of axes) {
     assert.notEqual(key, 'exclude', `${name}: unsupported matrix exclude`);
     assert.ok(Array.isArray(values) && values.length > 0 && values.every(scalar), `${name}: matrix axis ${key} must be a non-empty list of scalars`);
@@ -367,12 +373,12 @@ function ran(name, job, leg, event = 'pull_request') {
 
 const statuses = ['always', 'cancelled', 'failure', 'success'];
 
-/** The result of each job of validate.yml but the verdict, in a run for `event`, when the jobs in `broken` fail. */
-function simulate(event, broken = []) {
+/** The result of each job of validate.yml but the verdict, in a run for `event`, when the jobs in `broken` fail and lint finds the models of `changed` to check. */
+function simulate(event, broken = [], changed = skills) {
   const done = {};
   const result = name => done[name] ??= (() => {
     const job = validate.jobs[name];
-    const needs = Object.fromEntries(needsOf(job).map(need => [need, { result: result(need) }]));
+    const needs = Object.fromEntries(needsOf(job).map(need => [need, { result: result(need), ...need === 'lint' && lintFound(changed) }]));
     const failed = Object.values(needs).some(need => need.result !== 'success');
     const waits = job.if === undefined || !references(job.if).functions.some(f => statuses.includes(f));
     if (waits && failed || !condition(job.if, { github: { event_name: event }, needs, $status: { failed, cancelled: false } })) return 'skipped';
@@ -877,6 +883,7 @@ test('a pull request checks one Linux and one macOS platform, and every other ru
   }
   const jobs = simulate('pull_request');
   const ran = Object.keys(jobs).filter(name => jobs[name] === 'success');
+  assert.deepEqual(Object.keys(jobs).filter(name => simulate('pull_request', [], [])[name] !== jobs[name]), ['formal'], 'only the models wait for a change');
   assert.deepEqual(ran.toSorted(), ['build-darwin-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal', 'lint', 'services-darwin-arm64', 'services-linux-x64']);
   assert.deepEqual(legs('checks', validate.jobs.checks).map(leg => leg.platform), ['linux-x64', 'darwin-arm64']);
 });
@@ -894,12 +901,13 @@ test('"CI passed" requires every validation job of the run to succeed', () => {
   assert.equal(verdict.steps.length, 1);
   const [step] = verdict.steps;
   assert.ok(!('if' in step) && !('shell' in step), 'the verdict step always runs, in the default shell');
-  assert.deepEqual(step.env, { NEEDS: '${{ toJSON(needs) }}', EVENT: '${{ github.event_name }}' });
+  assert.deepEqual(step.env, { NEEDS: '${{ toJSON(needs) }}', EVENT: '${{ github.event_name }}', MODELS: '${{ needs.lint.outputs.models }}' });
   assert.deepEqual(verdict.outputs, { verdict: `\${{ steps.${step.id}.outputs.verdict }}` });
   assert.equal(validate.on.workflow_call.outputs.verdict.value, '${{ jobs.verdict.outputs.verdict }}');
 
   const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
   assert.deepEqual(conditional, {
+    formal: "needs.lint.outputs.models != '[]'",
     'checks-remaining': "github.event_name != 'pull_request'",
     'build-linux-arm64': "github.event_name != 'pull_request'",
     'build-darwin-x64': "github.event_name != 'pull_request'",
@@ -972,6 +980,10 @@ test('the verdict step passes only when every job of the run succeeded and only 
         [`${event}: ${job} skipped`, results({ ...simulate(event), [job]: 'skipped' }), false, event],
       ]),
     ]),
+    ['pull_request: no model changed', results(simulate('pull_request', [], [])), true, 'pull_request', '[]'],
+    ['pull_request: no model changed, checks failed', results(simulate('pull_request', ['checks'], [])), false, 'pull_request', '[]'],
+    ['pull_request: a model changed but was not checked', results(simulate('pull_request', [], [])), false, 'pull_request', '["store"]'],
+    ['push: no model checked', results(simulate('push', [], [])), false, 'push', '[]'],
     ['a push with the jobs of a pull request', results(simulate('pull_request')), false],
     ['no event with the jobs of a pull request', results(simulate('pull_request')), false, ''],
     ['a pull request with the jobs of a push', results(simulate('push')), false, 'pull_request'],
@@ -986,11 +998,11 @@ test('the verdict step passes only when every job of the run succeeded and only 
     ['a failed object, then a successful one', `${results({ lint: 'failure' })}\n${results({ lint: 'success' })}`, false],
   ];
   for (const flags of [['-e'], []]) {
-    for (const [why, needs, passes, event = 'push'] of cases) {
+    for (const [why, needs, passes, event = 'push', models = JSON.stringify(skills)] of cases) {
       const dir = mkdtempSync(path.join(tmpdir(), 'stack-verdict-'));
       try {
         const output = path.join(dir, 'output');
-        const r = spawnSync('bash', [...flags, '-c', step.run], { cwd: dir, timeout: 10000, killSignal: 'SIGKILL', env: { PATH: process.env.PATH, NEEDS: needs, EVENT: event, GITHUB_OUTPUT: output }, encoding: 'utf8' });
+        const r = spawnSync('bash', [...flags, '-c', step.run], { cwd: dir, timeout: 10000, killSignal: 'SIGKILL', env: { PATH: process.env.PATH, NEEDS: needs, EVENT: event, MODELS: models, GITHUB_OUTPUT: output }, encoding: 'utf8' });
         assert.equal(r.error, undefined, `${why}: ${r.error}`);
         const written = existsSync(output) ? readFileSync(output, 'utf8') : '';
         const shell = flags.length ? 'bash -e' : 'bash';
@@ -1083,24 +1095,29 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
 
 test('the formal verification jobs run every skill the verifier knows, and only a pull request may leave out an unchanged model', () => {
   const known = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
-  const skillRoot = '.cursor/skills';
-  const onDisk = readdirSync(skillRoot)
-    .filter(name => name.startsWith('verify-stack-') && existsSync(`${skillRoot}/${name}/check.sh`))
-    .map(name => name.slice('verify-stack-'.length));
-  assert.deepEqual(known.sort(), onDisk.sort());
-  const { formal } = validate.jobs;
-  const checked = legs('formal', formal).flatMap(leg => ran('formal', formal, leg).filter(step => /^verification\//.test(step.run ?? ''))
-    .map(step => interpolate({ ...formal.env, ...step.env }.SKILL, { matrix: leg })));
-  assert.deepEqual(checked.sort(), onDisk);
+  assert.deepEqual(known.sort(), skills);
+  const { formal, lint } = validate.jobs;
+  assert.equal(formal.strategy.matrix.skill, '${{ fromJSON(needs.lint.outputs.models) }}');
+  const checks = ran('formal', formal, { skill: 'store' }).filter(step => /verification\//.test(step.run ?? ''));
+  assert.deepEqual(checks.map(step => step.run), ['verification/check.sh "$SKILL"']);
+  assert.equal(interpolate(formal.env.SKILL, { matrix: { skill: 'store' } }), 'store');
   assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
-  const [check, ...more] = formal.steps.filter(step => /verification\//.test(step.run ?? ''));
-  assert.equal(more.length, 0);
-  assert.equal(check.run, 'verification/check-changed.sh "$SKILL"');
-  const base = event => interpolate(check.env.BASE, { github: { event } }) ?? '';
+  const find = lint.steps.find(step => step.id === 'models');
+  assert.equal(lint.outputs.models, '${{ steps.models.outputs.models }}');
+  const base = event => interpolate(find.env.BASE, { github: { event } }) ?? '';
   assert.equal(base({ pull_request: { base: { sha: 'a' } } }), 'a');
   for (const event of [{ before: 'b' }, {}]) assert.equal(base(event), '', 'a push to main or a dispatch, which can be released, checks every model');
-  for (const skill of onDisk) {
-    const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-models-'));
+  try {
+    const output = path.join(dir, 'output');
+    const found = spawnSync('bash', ['-ec', find.run], { env: { PATH: process.env.PATH, BASE: '', GITHUB_OUTPUT: output }, encoding: 'utf8', timeout: 30000 });
+    assert.equal(found.status, 0, found.stderr);
+    assert.equal(readFileSync(output, 'utf8'), `models=${JSON.stringify(skills)}\n`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  for (const skill of skills) {
+    const list = readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
     assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
   }
 });
