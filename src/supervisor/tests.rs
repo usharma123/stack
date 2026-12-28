@@ -776,12 +776,16 @@ depends_on = ['api']
     }
 }
 
+/// The one look an expired deadline leaves can find the lock held by a process another test is just
+/// starting, which holds a copy of every open file until it runs its program.
 #[test]
 fn expiry_does_not_prevent_publishing_a_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
     let _deadline = crate::process::deadline_scope(Some(Instant::now()));
-    shutdown(dir.path()).unwrap();
+    if let Err(error) = shutdown(dir.path()) {
+        assert_eq!((error.code, &error.details[..]), ("stop_unconfirmed", &[serde_json::json!({ "supervisor": null })][..]));
+    }
     let spec = read_spec(dir.path()).unwrap().unwrap();
     assert!(spec.shutdown && !spec.services["web"].want);
     assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 2);
