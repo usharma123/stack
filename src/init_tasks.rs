@@ -445,13 +445,13 @@ impl Digests {
     }
 }
 
-/// The digests of the init each service's data in `data_dir` was built with; `None` unless every
-/// service that declares init has finished it there.
-pub(crate) fn built_with<'a>(state: &Path, root: &Path, stack: &Composed, data_dir: impl Fn(&str) -> Option<&'a Path>) -> Option<Digests> {
+/// The digests of the init that the data of `services` was built with, each given with its data
+/// directory; `None` unless every one of them that declares init has finished it there.
+pub(crate) fn built_with<'a>(state: &Path, root: &Path, stack: &Composed, services: impl Iterator<Item = (&'a String, Option<&'a Path>)>) -> Option<Digests> {
     let markers = read_markers(state, root).ok()?;
     let mut lists = IndexMap::new();
-    for service in stack.services.keys().filter(|service| declared(stack, service).is_some()) {
-        let marker = applicable(markers.get(service), data_dir(service).and_then(Path::to_str)).filter(|m| m.status == "done")?;
+    for (service, data_dir) in services.filter(|(service, _)| declared(stack, service).is_some()) {
+        let marker = applicable(markers.get(service), data_dir.and_then(Path::to_str)).filter(|m| m.status == "done")?;
         lists.insert(service.clone(), marker.digest.clone());
     }
     (!lists.is_empty()).then(|| Digests { lists, ..Digests::default() })

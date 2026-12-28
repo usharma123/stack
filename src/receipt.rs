@@ -37,12 +37,12 @@ impl Receipt {
     /// Describe `task`, planned from `report` with the services in `checks`.
     pub(crate) fn of(ctx: &Ctx, report: Report, checks: &[Check], task: &str, args: &[String]) -> Self {
         let state = supervisor::state_lossy(&supervisor::dir(&ctx.state, &ctx.root));
-        let services = checks
-            .iter()
-            .filter(|c| c.ready)
+        let ready = || checks.iter().filter(|c| c.ready);
+        let services = ready()
             .map(|c| (c.service.clone(), Serving::of(&state, &c.service).filter(|s| Some(s.process.pid) == c.pid)))
             .collect();
-        let built = init_tasks::built_with(&ctx.state, &ctx.root, &report.stack, |service| state.services.get(service)?.data_dir.as_deref());
+        let data_dirs = ready().map(|c| (&c.service, state.services.get(&c.service).and_then(|i| i.data_dir.as_deref())));
+        let built = init_tasks::built_with(&ctx.state, &ctx.root, &report.stack, data_dirs);
         let data = built.map(|digests| prepared::key(&report, &digests));
         Self { task: task.into(), args: args.to_vec(), report, data, services, code: None }
     }
