@@ -7649,9 +7649,16 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     assert!(new_data.join("rows").exists());
 }
 
-/// The ledger of three services is past the file-size limit of the first `mv`: it is kept whole.
+/// The first `mv` may write no file past a size: the ledger of three services at 1024 bytes, not
+/// even a marker at 10.
 #[test]
-fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
+fn mv_that_cannot_write_a_file_is_undone_and_carries_the_data_when_run_again() {
+    for limit in [1024, 10] {
+        moves_data_after_a_failed_write(limit);
+    }
+}
+
+fn moves_data_after_a_failed_write(limited_to: libc::rlim_t) {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path().canonicalize().unwrap();
@@ -7672,12 +7679,12 @@ fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
     let mv = || fixture.command_at(&dir, &["mv", "app", "moved", "--json"]);
     let mut limited = mv();
     unsafe {
-        limited.pre_exec(|| {
+        limited.pre_exec(move || {
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            limit.rlim_cur = 1024;
+            limit.rlim_cur = limited_to;
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }

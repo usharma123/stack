@@ -1080,6 +1080,9 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             let _ = copy.map_or_else(|| fs::remove_file(&mirror), |copy| fs::write(&mirror, copy));
         }
     })?;
+    for (entry, _) in &done {
+        let _ = fs::remove_file(session::data_marker(&entry.dir));
+    }
     session::remove_if_exists(&old_index)?;
     let _ = crate::init_tasks::replace_markers(state, &old, Default::default());
     if ports_replaced + tokens_replaced > 0 {
@@ -1281,13 +1284,14 @@ fn check_move_target(to: &Path) -> std::result::Result<(), String> {
     }
 }
 
-/// Move one held data directory to its place and mark it as the checkout's under its new token.
+/// Move one held data directory to its place and mark it as the checkout's under its new token. Its
+/// old marker stays until the move is recorded (see [`undo_moves`]).
 fn move_data(m: DataMove, token: &str) -> Result<(datadirs::Entry, PathBuf)> {
     let DataMove { entry, held, to } = m;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
     }
-    held.move_to(&to, session::MARKER_SUFFIX)
+    held.move_to(&to)
         .map_err(|e| unmovable(&entry.service, format!("moving {} to {}: {e}", entry.dir.display(), to.display())))?;
     if let Err(e) = write_json(&session::data_marker(&to), &json!({ "checkout": token })) {
         undo_moves(&[(entry, to)]);
@@ -1296,12 +1300,12 @@ fn move_data(m: DataMove, token: &str) -> Result<(datadirs::Entry, PathBuf)> {
     Ok((entry, to))
 }
 
-/// Put moved data directories back, with the markers they had.
+/// Put moved data directories back beside the markers they had. Nothing is written, so a full disk
+/// does not prevent it.
 fn undo_moves(done: &[(datadirs::Entry, PathBuf)]) {
     for (entry, to) in done.iter().rev() {
-        let _ = fs::remove_file(session::data_marker(to));
         if fs::rename(to, &entry.dir).is_ok() {
-            let _ = write_json(&session::data_marker(&entry.dir), &json!({ "checkout": entry.checkout }));
+            let _ = fs::remove_file(session::data_marker(to));
         }
     }
 }

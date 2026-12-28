@@ -482,11 +482,11 @@ mod imp {
 
     impl Held {
         /// Rename the held directory to `to`, an absolute path where nothing is (or an empty
-        /// directory), and remove the `suffix` file beside its old name, provided the name in
-        /// the held parent still is this directory; it is then confirmed to be the directory
-        /// now at `to`, and renamed back otherwise. Its contents are never copied: a `to` on
-        /// another file system fails, and nothing moves.
-        pub fn move_to(self, to: &Path, suffix: &str) -> io::Result<()> {
+        /// directory), provided the name in the held parent still is this directory; it is then
+        /// confirmed to be the directory now at `to`, and renamed back otherwise. What is beside
+        /// its old name stays. Its contents are never copied: a `to` on another file system
+        /// fails, and nothing moves.
+        pub fn move_to(self, to: &Path) -> io::Result<()> {
             let now = stat_at(&self.parent, &self.name)?;
             if id(&now) != self.identity {
                 return Err(io::Error::other("the directory was replaced since it was checked; what replaced it is left alone"));
@@ -497,7 +497,7 @@ mod imp {
                 let _ = renameat(CWD, &target, &self.parent, &self.name);
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
             }
-            unlink_if_there(&self.parent, &self.sidecar(suffix)?, AtFlags::empty())
+            Ok(())
         }
     }
 
@@ -1108,10 +1108,10 @@ pub(crate) mod tests {
         let (parent, entry) = recorded(root.path());
         let to = root.path().join("elsewhere/data");
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        held(hold(&entry)).move_to(&to, ".stack-checkout").unwrap();
+        held(hold(&entry)).move_to(&to).unwrap();
         assert_eq!(std::fs::read(to.join("rows")).unwrap(), b"123");
         assert_eq!(locate(&to).1, entry.identity, "the same directory, not a copy");
-        assert!(!parent.join("data").exists() && !parent.join("data.stack-checkout").exists());
+        assert!(!parent.join("data").exists() && parent.join("data.stack-checkout").exists());
         assert!(parent.join("unsaved.txt").exists());
 
         let root = tempfile::tempdir().unwrap();
@@ -1120,7 +1120,7 @@ pub(crate) mod tests {
         std::fs::rename(parent.join("data"), root.path().join("checked")).unwrap();
         copy(&root.path().join("checked"), &parent.join("data"));
         let to = root.path().join("target");
-        assert!(found.move_to(&to, ".stack-checkout").unwrap_err().to_string().contains("replaced"));
+        assert!(found.move_to(&to).unwrap_err().to_string().contains("replaced"));
         assert!(!to.exists() && parent.join("data/rows").exists() && parent.join("data.stack-checkout").exists());
     }
 
