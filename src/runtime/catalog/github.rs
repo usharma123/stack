@@ -56,6 +56,14 @@ pub(crate) fn tags(advertisement: &str) -> Vec<String> {
     out
 }
 
+/// The tag of the release that `repo` calls its latest.
+pub(super) fn latest_tag(repo: &str, s: &mut Session) -> Result<String, Error> {
+    let url = latest_url(repo);
+    let location = s.location(&url)?;
+    let tag = location.strip_prefix(&format!("https://github.com/{repo}/releases/tag/"));
+    tag.map(String::from).ok_or_else(|| Error::upstream(&url, "does not redirect to a release tag"))
+}
+
 /// The exact version `spec` means for a GitHub-released tool.
 pub(crate) fn version(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<String, Error> {
     let (repo, prefix) = repo(recipe);
@@ -63,12 +71,8 @@ pub(crate) fn version(recipe: Recipe, spec: &Spec, s: &mut Session) -> Result<St
         return Ok(v.to_string());
     }
     if matches!(spec, Spec::Latest) {
-        let url = latest_url(repo);
-        let location = s.location(&url)?;
-        let tag = location
-            .strip_prefix(&format!("https://github.com/{repo}/releases/tag/"))
-            .ok_or_else(|| Error::upstream(&url, "does not redirect to a release tag"))?;
-        let v = tag.strip_prefix(prefix).filter(|v| Spec::parse(v).is_ok()).ok_or_else(|| Error::upstream(&url, format!("latest release tag {tag:?} is not {prefix}<version>")))?;
+        let tag = latest_tag(repo, s)?;
+        let v = tag.strip_prefix(prefix).filter(|v| Spec::parse(v).is_ok()).ok_or_else(|| Error::upstream(&latest_url(repo), format!("latest release tag {tag:?} is not {prefix}<version>")))?;
         if numeric(v).is_some() {
             return Ok(v.to_string());
         }

@@ -2,12 +2,12 @@
 //! Go, Rust (channel manifests, no rustup) and CockroachDB.
 
 use super::version::Spec;
-use super::{python_releases, Arch, Digest, Download, Os, Plan, Planned, Platform, Release, ReleaseData};
+use super::{github, python_releases, Arch, Digest, Download, Os, Plan, Planned, Platform, Release, ReleaseData};
 use crate::runtime::lock::{Format, Role};
 use crate::runtime::resolve::{Error, Session};
 
+const PBS_REPO: &str = "astral-sh/python-build-standalone";
 const PBS: &str = "https://github.com/astral-sh/python-build-standalone/releases/download";
-pub(crate) const PBS_LATEST: &str = "https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json";
 
 fn pbs_sums(tag: &str) -> String {
     format!("{PBS}/{tag}/SHA256SUMS")
@@ -20,13 +20,10 @@ pub(super) fn python_release(spec: &Spec, s: &mut Session) -> Result<Release, Er
             return Ok(release(v, tag));
         }
     }
-    let latest = s.json(PBS_LATEST)?;
-    let tag = latest
-        .get("tag")
-        .and_then(|t| t.as_str())
-        .filter(|t| t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| Error::upstream(PBS_LATEST, "has no 8-digit release tag"))?
-        .to_string();
+    let tag = github::latest_tag(PBS_REPO, s)?;
+    if tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::upstream(&github::latest_url(PBS_REPO), format!("latest release tag {tag:?} is not 8 digits")));
+    }
     let sums_url = pbs_sums(&tag);
     let sums = s.text(&sums_url)?;
     let marker = format!("+{tag}-");
