@@ -280,8 +280,10 @@ jobs:
           test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
-      - run: verification/check.sh "$SKILL"
+      - run: verification/check-changed.sh "$SKILL"
         timeout-minutes: 40
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
@@ -291,7 +293,7 @@ jobs:
             target/verification/${{ matrix.skill }}.*/
             !target/verification/**/*.states
             !target/verification/**/*.states/**
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14
   services-linux-x64:
     permissions:

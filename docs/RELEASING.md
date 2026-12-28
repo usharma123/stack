@@ -32,7 +32,11 @@ builds the artifact that releases promote and does the following:
   macOS targets. Apple Silicon checks both macOS targets. Intel Macs still build and
   execute the Intel binary and tests.
 - Builds with Rust 1.93.1 and executes each native binary to verify its version.
-- Model-checks each TLA+ verify skill in its own job. Each job checks the TLC 1.7.4 jar's
+- Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
+  dispatches, so on every commit that can be released. A pull request checks a model only when
+  its skill, the scripts in `verification/`, `validate.yml` or a `.gitattributes` differ from the
+  base commit.
+  Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
   The Rust tests each skill links run in Checks with all others. On Linux, Checks requires

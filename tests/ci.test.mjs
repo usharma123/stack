@@ -1033,7 +1033,7 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
   }
 });
 
-test('the formal verification jobs run every skill the verifier knows', () => {
+test('the formal verification jobs run every skill the verifier knows, and only a pull request may leave out an unchanged model', () => {
   const known = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
   const skillRoot = '.cursor/skills';
   const onDisk = readdirSync(skillRoot)
@@ -1045,7 +1045,12 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .map(step => interpolate({ ...formal.env, ...step.env }.SKILL, { matrix: leg })));
   assert.deepEqual(checked.sort(), onDisk);
   assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
-  assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);
+  const [check, ...more] = formal.steps.filter(step => /verification\//.test(step.run ?? ''));
+  assert.equal(more.length, 0);
+  assert.equal(check.run, 'verification/check-changed.sh "$SKILL"');
+  const base = event => interpolate(check.env.BASE, { github: { event } }) ?? '';
+  assert.equal(base({ pull_request: { base: { sha: 'a' } } }), 'a');
+  for (const event of [{ before: 'b' }, {}]) assert.equal(base(event), '', 'a push to main or a dispatch, which can be released, checks every model');
   for (const skill of onDisk) {
     const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
     assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
