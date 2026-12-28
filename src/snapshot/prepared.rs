@@ -92,10 +92,11 @@ fn matches(meta: &Meta, project: &ProjectId, services: &[String], report: &Repor
 
 /// The key of the prepared build that filled data of `services`, each given with its data
 /// directory, and which of them it filled: those with an init marker. `None` in doubt: when the
-/// marker of this checkout names anything else, or when a service that declares init has none for
+/// marker of a declared service names anything else, or when one that declares init has none for
 /// its data.
 pub(crate) fn filled<'a>(ctx: &Ctx, report: &Report, services: impl Iterator<Item = (&'a String, &'a Path)>) -> Option<(String, Vec<&'a String>)> {
-    let markers = init_tasks::read_markers(&ctx.state, &ctx.root).ok()?;
+    let mut markers = init_tasks::read_markers(&ctx.state, &ctx.root).ok()?;
+    markers.retain(|service, _| report.stack.services.contains_key(service));
     let source = &markers.values().next()?.source;
     let marked = services.filter(|(service, _)| markers.contains_key(*service));
     let filled: Vec<_> = marked.map(|(service, dir)| init_tasks::applicable(markers.get(service), dir.to_str()).map(|_| service)).collect::<Option<_>>()?;
