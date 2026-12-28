@@ -324,16 +324,21 @@ pub fn write_json_unsynced<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_json_with(path, value, false)
 }
 
+/// A new file holding `bytes` under a name of its own beside `path`, which it can replace by a
+/// rename. Removed when dropped.
+pub(crate) fn beside(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_error(path.display(), e))?;
+    file.write_all(bytes).map_err(|e| io_error(path.display(), e))?;
+    Ok(file)
+}
+
 fn write_json_with<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
     }
     let text = serde_json::to_string_pretty(value).expect("state serializes");
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|e| io_error(path.display(), e))?;
-    tmp.write_all(text.as_bytes())
-        .map_err(|e| io_error(path.display(), e))?;
+    let tmp = beside(path, text.as_bytes())?;
     if sync {
         sync_file(tmp.as_file()).map_err(|e| io_error(path.display(), e))?;
     }

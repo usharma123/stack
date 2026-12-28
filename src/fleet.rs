@@ -1032,7 +1032,10 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
     let markers_before = crate::init_tasks::read_markers(state, &new)?;
-    let copy = fs::read(&mirror).ok();
+    let backup = match fs::read(&mirror) {
+        Ok(bytes) if session.is_some() => Some(crate::state::beside(&mirror, &bytes)?),
+        _ => None,
+    };
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
     let recorded = (|| {
         for m in moves {
@@ -1071,9 +1074,10 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         undo_moves(&done);
         let _ = crate::init_tasks::replace_markers(state, &new, markers_before);
         let _ = session::remove_if_exists(&new_index);
-        if fs::read(&mirror).ok() != copy {
-            let _ = copy.map_or_else(|| fs::remove_file(&mirror), |copy| fs::write(&mirror, copy));
-        }
+        let _ = match backup {
+            Some(backup) => backup.persist(&mirror).is_ok(),
+            None => session.is_some() && fs::remove_file(&mirror).is_ok(),
+        };
     })?;
     let _ = crate::init_tasks::replace_markers(state, &old, Default::default());
     for (entry, _) in &done {
@@ -1470,6 +1474,8 @@ mod tests {
             fs::write(&log, "").unwrap();
             let copy = new.join(".stack/session.json");
             write_json(&copy, &Session { id: "another".into(), project: old.clone(), ..Session::default() }).unwrap();
+            let theirs = copy.with_extension("moving");
+            fs::write(&theirs, "theirs").unwrap();
             let before = fs::read_to_string(state.join("ports.json")).unwrap();
             let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
             assert_eq!(session::session_record(&copy).unwrap().unwrap().id, "another", "{cause}: the copy in the checkout was replaced");
@@ -1480,6 +1486,7 @@ mod tests {
                 fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).unwrap();
                 assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1, "retried");
             }
+            assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs", "{cause}: a file of someone else");
         }
     }
 
