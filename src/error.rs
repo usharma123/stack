@@ -501,7 +501,7 @@ codes! {
     "start_failed", true, [STATUS], "The supervisor could not start a service.",
         "Read the output in details and `stack logs <service>`, fix the cause, then run `stack up` again.";
     "state_invalid", false, [], "A Stack state file is unreadable or corrupt.",
-        "For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed. For other state files, delete the file the message names, then retry.";
+        "For a session record, run `stack down` in that checkout: it stops what the checkout's supervisor recorded and removes the record once that is confirmed, or says what is left to do by hand. For other state files, delete the file the message names, then retry.";
     "stop_unconfirmed", true, [], "Stack could not confirm that services or readiness probes stopped, or a command Stack started for the checkout is still running.",
         "Retry `stack down` (or `stack restart`). For a `probe_group` detail, retry when the process table is readable. For kind \"command\", wait for the command to finish or end it yourself. Stack never stops those commands.";
     "store_failed", true, [], "Stack could not download, unpack or publish a tool in its store.",

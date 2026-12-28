@@ -5725,7 +5725,7 @@ fn gc_hint(entries: &[GcEntry]) -> String {
     }
     format!(
         "services of a deleted or replaced checkout are never stopped by name. For each service below, run \
-         the inspect command; run the stop command, where offered, only if inspect shows the recorded pid. \
+         the inspect command, and stop the process yourself only if inspect shows the recorded pid. \
          Then retry `stack gc`. Records are kept until cleanup is confirmed\n{}",
         steps.join("\n")
     )
@@ -5896,7 +5896,8 @@ fn unreadable_record(path: &Path, why: &str) -> StackError {
     StackError::new("state_invalid", format!("the session record {} cannot be read ({why})", path.display()))
         .hint(
             "this checkout's services may still run: run `stack down` in it, which stops what its supervisor recorded \
-             (each process only while its pid, start time and boot match) and removes the record once that is confirmed; \
+             (each process only while its pid, start time and boot match) and removes the record once that is confirmed, \
+             or says what is left to do by hand; \
              until then nothing is started, stopped or reclaimed for it",
         )
         .with_detail(json!({ "record": path, "unreadable": true }))
