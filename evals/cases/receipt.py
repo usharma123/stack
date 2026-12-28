@@ -657,6 +657,20 @@ def _(box):
     receipt(run(box, path, during=lambda: box.git(path / "vendored", "commit", "-q", "--allow-empty", "-m", "last")), "code_changed", code=["vendored"])
 
 
+@case("receipt.submodule_becomes_a_directory")
+def _(box):
+    """The files of a former submodule count once it is an ordinary directory."""
+    library = box.project("lib", files={"lib.py": "x\n"})
+    path = project(box, HELD)
+    box.git(path, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "vendored")
+    box.commit(path)
+    receipt(run(box, path), "passed")
+    box.git(path, "rm", "-q", "--cached", "vendored")
+    (path / "vendored/.git").unlink()
+    receipt(run(box, path, during=write(path / "vendored/lib.py", "y\n")), "code_changed", code=["vendored/lib.py"])
+    check(receipt(run(box, path), "passed")["tree"] == worktree_id(box, path), "the tree")
+
+
 @case("receipt.git_settings")
 def _(box):
     """Ignore files, attributes and names that Git reads in its own way are read the same way."""
