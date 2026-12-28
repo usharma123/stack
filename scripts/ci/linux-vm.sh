@@ -7,8 +7,8 @@
 #
 # Only what git tracks in the commit is sent, as a difference from the commit the VM already holds,
 # with this script as last committed. The VM keeps its build. A stopped VM is resumed, and is stopped
-# again at the end unless STACK_VM_KEEP=1. One run at a time: a second one waits, on this machine and
-# on the VM. The VM also stops itself after an hour. A new VM needs no preparation: the first run
+# again at the end unless STACK_VM_KEEP=1. One run at a time on a VM: a second one waits, on this
+# machine and on the VM. Name another VM to run at the same time. The VM also stops itself after an hour. A new VM needs no preparation: the first run
 # installs what is missing and builds everything.
 #
 #   STACK_VM        name of the VM (stack-suite)
@@ -100,7 +100,7 @@ main() {
     return
   fi
   commit=$(git rev-parse --verify "${1:-HEAD}^{commit}")
-  exec 9>"$HOME/.ascii/stack-vm.lock"
+  exec 9>"$HOME/.ascii/stack-vm-${STACK_VM:-stack-suite}.lock"
   lockf 9
   send "$commit"
 }
