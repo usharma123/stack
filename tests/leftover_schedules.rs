@@ -24,6 +24,9 @@ const BARE: &str = "bare";
 /// Replace itself by a shell, whose environment macOS hides.
 const HIDDEN: &str = "hidden";
 
+/// Show its arguments as separate again, joined since it started.
+const TITLE: &str = "title";
+
 thread_local! { static CASE: RefCell<Option<Case>> = const { RefCell::new(None) }; }
 
 /// One checkout with its processes, and the change made after a given listing.
@@ -69,6 +72,16 @@ impl Case {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf '!'; read line; exec \"$@\"", "sh"]).arg(std::env::current_exe().unwrap());
         cmd.args(["--exact", "child", "--ignored", "--nocapture"]).env_clear().env("THEN", "").env(COMMAND_VAR, &self.mark);
+        self.children.push(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        self.ready(self.children.len() - 1);
+        assert_eq!(self.carries(self.children.len() - 1), (false, false));
+    }
+
+    /// Start a command whose title joins its arguments, so that its mark is read as one of them,
+    /// until it is told otherwise.
+    fn spawn_titled(&mut self) {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "child", "--ignored", "--nocapture"]).env_clear().env("THEN", TITLE).env(COMMAND_VAR, &self.mark);
         self.children.push(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
         self.ready(self.children.len() - 1);
         assert_eq!(self.carries(self.children.len() - 1), (false, false));
@@ -173,14 +186,23 @@ fn child() {
         print!("!");
         std::io::stdout().flush().unwrap();
     };
-    say();
     let then = std::env::var("THEN").unwrap();
+    let separate = |with: u8| unsafe { (*(*libc::_NSGetArgv()).add(1)).sub(1).write(with as libc::c_char) };
+    if then == TITLE {
+        separate(b' ');
+    }
+    say();
     std::io::stdin().read_exact(&mut [0]).unwrap();
     let mut next = Command::new(std::env::current_exe().unwrap());
     next.args(["--exact", "child", "--ignored", "--nocapture"]).env_clear().env("THEN", "");
     match then.as_str() {
         MARKED => panic!("{}", next.env(COMMAND_VAR, std::env::var("NEXT").unwrap()).exec()),
         BARE => panic!("{}", next.exec()),
+        TITLE => {
+            separate(0);
+            say();
+            std::thread::sleep(Duration::from_secs(60));
+        }
         HIDDEN => panic!("{}", Command::new("/bin/sh").args(["-c", "printf '!'; read line"]).exec()),
         _ => std::thread::sleep(Duration::from_secs(60)),
     }
@@ -219,6 +241,17 @@ fn a_command_that_a_process_already_read_becomes_is_found() {
         let (found, case) = case.after_down();
         assert_eq!(found, [case.children[1].id()], "after listing {after}, a shell: {shell}");
     }
+}
+
+#[test]
+fn a_command_whose_title_hid_its_mark_is_found() {
+    let mut case = Case::new(2, |case| {
+        case.tell(0);
+        assert!(case.carries(0).1);
+    });
+    case.spawn_titled();
+    let pid = case.children[0].id();
+    assert_eq!(case.after_down().0, [pid]);
 }
 
 #[test]

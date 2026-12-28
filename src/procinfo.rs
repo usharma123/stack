@@ -118,7 +118,7 @@ const OURS: &str = "STACK_";
 /// environment the process was started with.
 type Generation = (u32, u64, i32);
 
-/// The generations whose environment was read and sets no variable of Stack's ([`OURS`]), or that
+/// The generations that were read and name no variable of Stack's ([`OURS`]), or whose environment
 /// the platform hides, all noted since `since`.
 struct Unmarked {
     since: std::time::Instant,
@@ -140,8 +140,10 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 /// any of them, each environment read once.
 ///
 /// Processes are listed anew each time. One is passed over unread only while it is the same
-/// [`Generation`] as when a search read that it sets no variable of Stack's or that the platform
-/// hides them (which only an `exec` changes); one that sets any, that could not be read, or whose generation the platform does not tell is read every time.
+/// [`Generation`] as when a search read that nothing it shows, its arguments included, names a
+/// variable of Stack's, or that the platform hides them (which only an `exec` changes). One that
+/// names any, that could not be read, or whose generation the platform does not tell is read
+/// every time.
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
     static UNMARKED: std::sync::LazyLock<std::sync::Mutex<Unmarked>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Unmarked { since: std::time::Instant::now(), known: Default::default() }));
     let mut unmarked = UNMARKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -160,8 +162,8 @@ pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
                 return None;
             }
             let before = process(pid)?;
-            let vars = imp::environ(pid)?;
-            if !vars.split(|b| *b == 0).any(|v| v.starts_with(OURS.as_bytes())) {
+            let (vars, named) = imp::environ_naming(pid, OURS.as_bytes())?;
+            if !named {
                 unmarked.known.extend(generation.filter(|_| imp::generation(pid) == generation));
             }
             let carries = vars.split(|b| *b == 0).any(|v| wanted.iter().any(|w| v == w.as_bytes()));
@@ -580,6 +582,18 @@ mod imp {
         procargs(pid, |buf| parse_procargs(buf).map(<[u8]>::to_vec))
     }
 
+    /// [`environ`], and whether `name` starts one of its entries or is anywhere in what macOS
+    /// shows around it: a process can rewrite its arguments so that they take in an entry.
+    pub fn environ_naming(pid: u32, name: &[u8]) -> Option<(Vec<u8>, bool)> {
+        procargs(pid, |buf| {
+            let vars = parse_procargs(buf)?;
+            let start = vars.as_ptr() as usize - buf.as_ptr() as usize;
+            let around = [&buf[..start], &buf[start + vars.len()..]];
+            let named = vars.split(|b| *b == 0).any(|v| v.starts_with(name)) || around.iter().any(|part| part.windows(name.len()).any(|w| w == name));
+            Some((vars.to_vec(), named))
+        })
+    }
+
     pub fn argv0(pid: u32) -> Option<Vec<u8>> {
         procargs(pid, parse_argv0)
     }
@@ -713,6 +727,11 @@ mod imp {
     pub fn environ(pid: u32) -> Option<Vec<u8>> {
         let vars = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
         Some(if vars.iter().all(|b| *b == 0) { Vec::new() } else { vars })
+    }
+
+    /// [`environ`], as if it named `name`: no generation is told, so none is to be remembered.
+    pub fn environ_naming(pid: u32, _name: &[u8]) -> Option<(Vec<u8>, bool)> {
+        environ(pid).map(|vars| (vars, true))
     }
 
     /// The kernel's command name (at most 15 bytes).
