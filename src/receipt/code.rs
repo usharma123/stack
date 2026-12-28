@@ -53,11 +53,9 @@ impl Code {
     pub(crate) fn read(root: &Path) -> Option<Self> {
         let dirs = gitdir::locate(root)?;
         let time = process::remaining().map_or(super::PATIENCE, |left| super::PATIENCE.min(left / 4));
-        let mut files = {
-            let _limit = limit(time);
-            Files::with_submodules(dirs)
-        };
-        let (_limit, began) = (limit(time / 2), moments_ago());
+        let _limit = limit(time);
+        let mut files = Files::with_submodules(dirs);
+        let began = moments_ago();
         let read = files.as_mut().and_then(|files| files[0].read());
         Some(Self(files, read.map(|()| began)))
     }
