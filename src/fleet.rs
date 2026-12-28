@@ -1032,6 +1032,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
     let markers_before = crate::init_tasks::read_markers(state, &new)?;
+    let copy = fs::read(&mirror).ok();
     let mut done: Vec<(datadirs::Entry, PathBuf)> = Vec::new();
     let recorded = (|| {
         for m in moves {
@@ -1075,10 +1076,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         undo_moves(&done);
         let _ = crate::init_tasks::replace_markers(state, &new, markers_before);
         let _ = session::remove_if_exists(&new_index);
-        let _ = session.as_ref().filter(|_| mirror.exists()).map(|session| write_json(&mirror, session));
+        if fs::read(&mirror).ok() != copy {
+            let _ = copy.map_or_else(|| fs::remove_file(&mirror), |copy| fs::write(&mirror, copy));
+        }
     })?;
     session::remove_if_exists(&old_index)?;
-    crate::init_tasks::replace_markers(state, &old, Default::default())?;
+    let _ = crate::init_tasks::replace_markers(state, &old, Default::default());
     if ports_replaced + tokens_replaced > 0 {
         notes.push(format!(
             "replaced {ports_replaced} port reservation(s) and {tokens_replaced} identity token(s) a compile at {} had assigned",
@@ -1465,9 +1468,11 @@ mod tests {
             let log = crate::supervisor::dir(&state, &old).join("logs/web.log");
             fs::create_dir_all(log.parent().unwrap()).unwrap();
             fs::write(&log, "").unwrap();
+            let copy = new.join(".stack/session.json");
+            write_json(&copy, &Session { id: "another".into(), project: old.clone(), ..Session::default() }).unwrap();
             let before = fs::read_to_string(state.join("ports.json")).unwrap();
             let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
-            assert!(fs::read_dir(&new).unwrap().next().is_none(), "{cause}: something was put in the checkout");
+            assert_eq!(session::session_record(&copy).unwrap().unwrap().id, "another", "{cause}: the copy in the checkout was replaced");
             assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "mv_data_unmovable" }, "{refused:?}");
             assert_eq!(fs::read_to_string(state.join("ports.json")).unwrap(), before, "{cause}");
             assert!(log.exists(), "{cause}: the supervisor's logs were removed");
@@ -1545,6 +1550,28 @@ mod tests {
         mv(&state, dir.path(), &old, &new).unwrap();
         assert_eq!(markers(&state, &new), [("web".to_string(), None)]);
         assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err().code, "mv_nothing_recorded");
+    }
+
+    #[test]
+    fn a_completed_move_succeeds_when_the_old_init_markers_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        initialised(&state, &old, "web", None);
+        let init = state.join("init");
+        for file in fs::read_dir(&init).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "json") {
+                fs::write(path, r#"{"services":{}}"#).unwrap();
+            }
+        }
+        fs::set_permissions(&init, fs::Permissions::from_mode(0o555)).unwrap();
+        let moved = mv(&state, dir.path(), &old, &new).map(|r| r.ports);
+        fs::set_permissions(&init, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(moved.unwrap(), 1);
     }
 
     #[test]
