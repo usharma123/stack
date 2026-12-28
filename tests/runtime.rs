@@ -8454,7 +8454,9 @@ fn at_the_deadline_only_the_service_still_starting_is_reported() {
 }
 
 /// `gc` shuts down a supervisor still running for a deleted checkout whose session record is gone,
-/// and stops its services, before removing its directory.
+/// and stops its services, before removing its directory. That it has ended shows in the lock it
+/// holds for life: Linux frees it, with every file of an ending process, some milliseconds before the
+/// pid no longer names a live process.
 #[test]
 fn gc_stops_a_live_supervisor_a_deleted_checkout_left_without_a_session() {
     let fixture = Fixture::with_bundle(WEB);
@@ -8463,11 +8465,16 @@ fn gc_stops_a_live_supervisor_a_deleted_checkout_left_without_a_session() {
     let service = service_pid(&fixture);
     let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
     let dir = fixture.supervisor_dir();
+    let lock = fs::File::open(dir.join("lock")).unwrap();
+    let ended = || unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    assert!(!ended(), "the supervisor {supervisor} does not hold its lock");
     fixture.remove_session_records();
     fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
     let gc = json_result(&fixture.command_at(fixture.dir.path(), &["gc", "--json"]).output().unwrap());
     assert_eq!(gc["ok"], true, "{gc}");
-    assert!(!pid_alive(service) && !pid_alive(supervisor));
+    assert!(ended(), "gc returned while the supervisor {supervisor} still ran");
+    assert!(!pid_alive(service), "gc returned while the service {service} still ran");
+    wait_until("the pid of the ended supervisor is gone", || !pid_alive(supervisor), String::new);
     assert!(!dir.exists());
 }
 
