@@ -197,6 +197,18 @@ def _(box):
     check(receipt(run(box, path, "good"), "passed")["data"], "finished init has no data key")
 
 
+@case("receipt.data_key_covers_what_runs")
+def _(box):
+    """`--up` starts only the services a task needs: their data has a key, though another service never ran its init."""
+    toml = (PG + 'init = ["load"]\n' + REDIS + 'init = ["fill"]\n' + task("load", "true", '["postgres"]') + task("fill", "true", '["redis"]')
+            + task("good", "true", '["postgres"]') + task("both", "true", '["postgres", "redis"]'))
+    path = project(box, toml)
+    one, both = (said(box.stack("run", "--json", "--up", name, cwd=path, timeout=90))["data"] for name in ("good", "both"))
+    check([c["service"] for c in one["checks"] if c["ready"]] == ["postgres"], f"{one['checks']}")
+    keys = [receipt(data, "passed")["data"] for data in (one, both)]
+    check(all(keys) and keys[0] != keys[1], f"the data keys: {keys}")
+
+
 @case("receipt.database_killed")
 def _(box):
     """A database killed mid-run makes the failure environmental, and so it does a run that passes anyway."""
