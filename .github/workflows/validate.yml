@@ -16,7 +16,8 @@ jobs:
     outputs:
       models: ${{ steps.models.outputs.models }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
@@ -42,10 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
       - run: scripts/ci/dependency-policy.sh pinned
@@ -68,11 +66,9 @@ jobs:
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
     steps: &checks-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - *checkout
+      - &setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'
@@ -187,15 +183,8 @@ jobs:
     timeout-minutes: 25
     env: *native-env
     steps: &build-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"
@@ -281,10 +270,7 @@ jobs:
       VERIFY_SKIP_RUST: '1'
       VERIFY_TLC_JOBS: '4'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Require Java 17
         timeout-minutes: 5
         run: |
@@ -316,10 +302,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 110
     steps: &services-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
@@ -564,15 +547,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
@@ -608,15 +584,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps: &install-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
