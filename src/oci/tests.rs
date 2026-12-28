@@ -911,7 +911,7 @@ fn archive_is_deterministic_and_round_trips() {
 const STALL: Duration = Duration::from_secs(60);
 
 /// How far past its deadline a wait cut short may return on a loaded machine.
-const SCHEDULING_SLACK: Duration = Duration::from_secs(20);
+const SCHEDULING_SLACK: Duration = Duration::from_secs(5);
 
 /// Lookups that stall like an unresponsive resolver until `open` is called, or until they are
 /// dropped.

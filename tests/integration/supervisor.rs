@@ -477,7 +477,7 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
     sup.until("every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
     let asked = Instant::now();
     sup.shutdown();
-    assert!(asked.elapsed() < Duration::from_secs(12), "the shutdown took {:?}", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(8), "the shutdown took {:?}", asked.elapsed());
 }
 
 /// Services that exit on their own together, their helpers keeping the output open, share one
@@ -496,7 +496,7 @@ sys.exit(1)'"#;
     let started = Instant::now();
     fs::write(sup.dir.path().join("exit-now"), "").unwrap();
     sup.until("every exit is recorded", |s| (0..12).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
-    assert!(started.elapsed() < Duration::from_secs(9), "the exits took {:?} to be recorded", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(6), "the exits took {:?} to be recorded", started.elapsed());
     sup.shutdown();
 }
 

@@ -109,7 +109,7 @@ fn cancelling_a_call_kills_its_running_command_with_the_group() {
     let start = Instant::now();
     cancel.cancel();
     let (succeeded, child, later_timed_out) = worker.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(20), "the command outlived its cancellation");
+    assert!(start.elapsed() < Duration::from_secs(10), "the command outlived its cancellation");
     assert!(!succeeded);
     assert!(ends_soon(child), "cancelling left {child} running");
     assert!(later_timed_out, "an already cancelled capture runs nothing for long");
@@ -121,7 +121,7 @@ fn output_under_a_deadline_kills_the_whole_group_and_keeps_what_was_written() {
     let start = Instant::now();
     let _deadline = deadline_scope(Some(start + Duration::from_secs(2)));
     let out = output(Command::new("sh").args(["-c", "sleep 20 & echo $!; echo partial >&2; wait"])).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     assert_eq!(out.status.signal(), Some(libc::SIGKILL));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "partial\n");
     let descendant: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
@@ -176,7 +176,7 @@ fn another_thread_can_end_output_with_its_group_and_nothing_starts_after() {
     let start = Instant::now();
     cancel.cancel();
     let (succeeded, child, later) = worker.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
     assert!(!succeeded);
     assert!(ends_soon(child as u32), "the group's sleep survived");
     assert_eq!(later, io::ErrorKind::Interrupted);
@@ -891,7 +891,7 @@ fn capture_is_cut_short_by_the_deadline() {
     let start = Instant::now();
     let _deadline = deadline_scope(Some(start + Duration::from_millis(200)));
     let out = capture(Command::new("sleep").arg("20"), Duration::from_secs(60), 1024).unwrap();
-    assert!(out.timed_out && start.elapsed() < Duration::from_secs(15));
+    assert!(out.timed_out && start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -1014,7 +1014,7 @@ fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_
         let start = Instant::now();
         let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(4));
         let release = ReleaseOnDrop(dir.path().join("release"));
-        assert!(timed_out && start.elapsed() < Duration::from_secs(30), "deadline_run={deadline_run}");
+        assert!(timed_out && start.elapsed() < Duration::from_secs(15), "deadline_run={deadline_run}");
         assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
         let detached = alive(left as i32);
         release.finish(left);
@@ -3954,7 +3954,7 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
         |_| clean(vec![member(301), member(302)]),
         |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
     );
-    assert!(start.elapsed() < Duration::from_secs(30), "unbound cleanup spun out the budget: {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(10), "unbound cleanup spun out the budget: {:?}", start.elapsed());
     assert_eq!(
         outcome,
         Cleanup::Unverifiable {
@@ -4574,7 +4574,7 @@ fn timeout_terminates_descendants_without_waiting_for_their_pipes() {
     )
     .unwrap();
     assert!(out.timed_out);
-    assert!(start.elapsed() < Duration::from_secs(15));
+    assert!(start.elapsed() < Duration::from_secs(10));
     let pid = out.stdout.trim().parse::<u32>().unwrap();
     assert!(ends_soon(pid), "descendant {pid} survived timeout");
 }
@@ -4590,7 +4590,7 @@ fn successful_parent_cannot_leave_output_capture_waiting_on_background_children(
     .unwrap();
     assert_eq!(out.exit_code, Some(0));
     assert_eq!(out.stdout.trim(), "done");
-    assert!(start.elapsed() < Duration::from_secs(15));
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -4641,7 +4641,7 @@ fn timeout_still_applies_after_a_command_closes_its_pipes() {
     )
     .unwrap();
     assert!(
-        out.timed_out && start.elapsed() < Duration::from_secs(15),
+        out.timed_out && start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
