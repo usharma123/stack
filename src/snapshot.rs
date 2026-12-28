@@ -419,6 +419,9 @@ pub struct SnapService {
     /// (init runs from the start), never as `done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_resume: Option<Resume>,
+    /// What the checkout recorded of an init of this data, also one it no longer declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_marker: Option<Marker>,
     /// The data's version marker when saved ([`crate::supervisor::read_version_marker`]):
     /// `redis:valkey-8` for Valkey's data, which tells it from Redis's of the same major. None
     /// in snapshots saved before Stack recorded it.
@@ -1477,9 +1480,13 @@ fn restored(journal: &Journal, how: &[&str]) -> Vec<Value> {
 /// What a snapshot's init state makes the init marker of restored data (see [`crate::init_tasks`]):
 /// done for the init list it completed; failed after the tasks it completed, so `up` resumes
 /// from the failed one; none at all (init runs from the start) when it had not begun or
-/// completed nothing.
+/// completed nothing. That init had begun, or is no longer declared, stays recorded.
 fn restored_marker(name: &str, snap: &SnapService, data_dir: DirIdentity) -> Option<Marker> {
-    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), status: status.into(), digest, completed: Vec::new(), failed_task: None, source: format!("snapshot:{name}"), at: now() };
+    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), status: status.into(), digest, completed: Vec::new(), failed_task: None, ran_with: None, source: format!("snapshot:{name}"), at: now() };
+    if let Some(saved) = snap.init_marker.clone() {
+        let failed_task = saved.failed_task.filter(|_| !saved.completed.is_empty());
+        return Some(Marker { completed: saved.completed, failed_task, ran_with: saved.ran_with, ..base(&saved.status, saved.digest) });
+    }
     if let Some(digest) = snap.init_digest.clone() {
         return Some(base("done", digest));
     }
@@ -1733,6 +1740,7 @@ fn save_as(
                     init,
                     init_digest,
                     init_resume,
+                    init_marker: init_tasks::applicable(marker, Some(&dir_str)).map(|m| Marker { data_dir: None, ..m.clone() }),
                     marker: saved_marker(service, &tmp.join("data").join(service))?,
                 });
                 copied.push(json!({ "service": service, "from": dir, "copy": copy.how, "files": tally.files, "bytes": tally.bytes }));

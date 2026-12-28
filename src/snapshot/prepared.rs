@@ -118,8 +118,9 @@ pub(crate) fn still_matches(ctx: &Ctx, report: &Report, digests: &Digests) -> Re
 
 /// Both the last check before swapping and the last check before publication
 /// must use the original environment policy and the current checkout.
-pub(super) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
+pub(crate) fn current_key(ctx: &Ctx, clean_env: bool) -> Result<String> {
     let mut report = ctx.compile_locked(false)?;
+    check(&report)?;
     report.clean_env |= clean_env;
     let inputs = Digests::read(&ctx.root, &report.stack, report.stack.services.keys())?;
     Ok(key(&report, &inputs))
@@ -453,7 +454,7 @@ mod tests {
         let base = store(work.path(), &project);
         let start = SystemTime::now();
         let build = |name: &str, bytes: u64, used: u64, key: Option<&str>| {
-            let data = SnapService { preset: "redis".into(), version: "8".into(), major: "8".into(), files: 1, bytes, init: InitState::Done, init_digest: None, init_resume: None, marker: None };
+            let data = SnapService { preset: "redis".into(), version: "8".into(), major: "8".into(), files: 1, bytes, init: InitState::Done, init_digest: None, init_resume: None, init_marker: None, marker: None };
             let meta = Meta {
                 name: name.into(), format: 1, project: project.id.clone(), created_at: 1, source: "/src".into(),
                 services: [("db".to_string(), data)].into_iter().collect(), manifest_digest: None, prepared_key: key.map(Into::into),

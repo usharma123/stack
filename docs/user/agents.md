@@ -355,9 +355,12 @@ they mean what they always have. When both changed, `outcome` is `environment_ch
   (`git rev-parse 'HEAD^{tree}'`). It is `null` when the code changed, outside Git, when Git did
   not answer, and in a repository with `core.filemode` or `core.symlinks` turned off.
 - **`environment`** is a key of the locked configuration, with its tools and services.
-  **`data`** also covers what the init tasks loaded into the services that were verified when the
-  command started; it is `null` unless every one of those tasks has finished. Rows written since
-  then are not covered.
+  **`data`** also covers the configuration, tasks and `inputs` that init ran with on the services
+  that were verified when the command started, also in data restored from a snapshot. Rows
+  written by anything else are not covered. It is `null` when Stack cannot tell what filled the
+  data: init has not finished, was resumed or was run again with `--reinit`, or the project does
+  not meet the [conditions for prepared data](data.md#prepared-databases), such as `inputs` for
+  every init task. New data has a key again.
 - **`changed.services`** covers the services that were verified when the command started,
   whether or not the task lists them. They are verified again when it ends, so one that failed
   and recovered in between without a restart is not seen. `changed.configuration` covers what
