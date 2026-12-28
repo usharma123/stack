@@ -1099,10 +1099,10 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         ));
     }
     if ports_moved == 0 && session.as_ref().is_some_and(|s| !s.services.is_empty()) {
-        notes.push(format!(
-            "no port reservation was left for {} (a compile elsewhere released it once the path was gone); the next `stack up` assigns ports",
-            old.display()
-        ));
+        if let Ok(all) = ports::all(state) {
+            let held = all.iter().filter(|r| r.project == new).count();
+            notes.push(format!("no port reservation was left to move from {}; {} holds {held} now", old.display(), new.display()));
+        }
     }
     let (old_completed, new_completed) = (session::completions_dir(state, &old), session::completions_dir(state, &new));
     if old_completed.exists() && !new_completed.exists() {
@@ -1569,6 +1569,7 @@ mod tests {
             let saved = session::session_record(&session::index_path(&state, &new)).unwrap().unwrap();
             assert_eq!(moved.data.len(), 1, "{blocked}");
             assert!(!log.exists(), "{blocked}: the logs of the old path stayed");
+            assert_eq!(moved.notes, [format!("no port reservation was left to move from {}; {} holds 1 now", old.display(), new.display())], "{blocked}");
             assert_eq!(markers(&state, &new), [("web".to_string(), Some(moved.data[0].to.clone()))], "{blocked}");
             assert_eq!((saved.project.as_path(), saved.services["web"].data_dir.as_deref().map(Path::new)), (new.as_path(), Some(moved.data[0].to.as_path())), "{blocked}");
             assert!(moved.data[0].to.is_dir() && !session::index_path(&state, &old).exists(), "{blocked}");
