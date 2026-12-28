@@ -744,23 +744,10 @@ differences:
 - The old runner's own variables are not set; use `$STACK_PROJECT` for the checkout root. The
   old runner's `[task] $ <command>` lines are no longer printed on stderr; Stack still writes its
   own warnings and diagnostics there.
-- Task bodies are not templates. A body containing `{{`, `{%` or `{#` anywhere fails
-  `stack compile` with `manifest_invalid`, so that a body the old runner would have rewritten
-  as a template never runs with a different meaning. That includes shell text such as
-  `${#name}`: telling the two apart is not reliable. This check is temporary: it stays through
-  0.2 and is removed in Stack 0.3.0.
-
-  Use shell expansion instead: `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}`
-  becomes `"$STACK_PROJECT"`. For a value's length, count its characters with `wc -m`, which
-  counts in the active locale (`café` is 4 under a UTF-8 locale; under the `C` locale it counts
-  bytes). Here, of `$name`; this works in any POSIX `sh`, bash and dash included:
-
-  ```sh
-  echo $(( $(printf '%s' "$name" | wc -m) ))
-  ```
-
-  To write a literal `{{`, `{%` or `{#` (a `docker --format` template, say), split it across
-  quotes: `'{''{.Id}}'`. A bundle's `{{bundle_dir}}` is still expanded, before this check.
+- Task bodies are not templates. `{{`, `{%` and `{#` reach the shell as written, so a body the
+  old runner rewrote now runs with the template text in it. Use shell expansion instead:
+  `{{ env.HOME }}` becomes `"$HOME"` and `{{ config_root }}` becomes `"$STACK_PROJECT"`. Only
+  `{{bundle_dir}}` in a bundle's task is expanded.
 - A pinned tool that is missing when a task starts is installed first, and the body does not
   start when that fails: `stack run` exits 70 with Stack's error (`store_failed`, say), and
   `stack_run` returns `isError: true`.

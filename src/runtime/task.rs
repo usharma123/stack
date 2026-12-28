@@ -29,9 +29,8 @@
 //! Nothing the old runner added to the task's environment (its task name, project root and the
 //! like) is set, and its own `[task] $ …` lines are not printed.
 //!
-//! Task bodies are not templates: until 0.3.0, [`check_body`] refuses every `{{`, `{%` and `{#` at
-//! compile time (shell text such as `${#name}` included). `{{bundle_dir}}` in a bundle's task is
-//! expanded by Stack when the bundle is loaded, before that check.
+//! Task bodies are not templates: `{{`, `{%` and `{#` are text like any other. Only
+//! `{{bundle_dir}}` in a bundle's task is expanded, by Stack when the bundle is loaded.
 //!
 //! Known leak: a shebang script's directory is reclaimed only when it is complete and its lock free
 //! (see [`Script`]). A Stack killed while writing one leaves a hidden `.stack-task-…` directory,
@@ -53,9 +52,6 @@ const PURPOSE: &str = "tasks";
 
 /// The script file's name inside its private directory.
 const SCRIPT: &str = "script";
-
-/// The syntax a body may not contain: Tera templates, which Stack does not evaluate.
-const TEMPLATE_SYNTAX: [&str; 3] = ["{{", "{%", "{#"];
 
 /// What a task runs: [`SHELL`], found on the task's `PATH` when the plan is made, or the body's
 /// own script, by its absolute path.
@@ -119,30 +115,6 @@ pub fn quote(arg: &str) -> Cow<'_, str> {
         return Cow::Borrowed(arg);
     }
     Cow::Owned(format!("'{}'", arg.replace('\'', r"'\''")))
-}
-
-/// What the refusal suggests for a value's length, `${#VAR}` being refused with the rest: its
-/// characters counted by `wc -m` in the active locale (so `café` is 4 under a UTF-8 locale, as
-/// Tera's `length` counted it), the arithmetic dropping the padding some `wc` prints. Any POSIX
-/// `sh` (bash, dash) runs it as written.
-pub const LENGTH_ALTERNATIVE: &str = r#"$(( $(printf '%s' "$VAR" | wc -m) ))"#;
-
-/// What the refusal suggests for a literal `{{`, `{%` or `{#`: the pair split across two
-/// single-quoted words, which the shell joins.
-pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
-
-/// Refuse template syntax in task `name`'s `body` (defined by `origin`): Stack runs a body as
-/// written, and templates are no longer evaluated.
-///
-/// Every `{{`, `{%` and `{#` is refused, wherever it is, shell syntax such as `${#VAR}` included.
-pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
-    let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
-    Err(StackError::new(
-        "manifest_invalid",
-        format!("tasks.{name} ({origin}) contains template syntax `{syntax}`; task bodies are no longer templates, and until Stack 0.3.0 a body containing `{{{{`, `{{%` or `{{#` is refused, so that one Stack 0.1.x would have rewritten never runs with a different meaning"),
-    )
-    .hint(format!("use shell `$VAR` expansion in task scripts (\"$STACK_PROJECT\" for the checkout root); for the length of $VAR's value in characters (in the active locale), {LENGTH_ALTERNATIVE}; for a literal pair such as `{{{{`, split it across quotes: {LITERAL_ALTERNATIVE}. A bundle's `{{{{bundle_dir}}}}` is still expanded"))
-    .with_detail(serde_json::json!({ "task": name, "origin": origin, "syntax": syntax })))
 }
 
 /// A shebang body written to `<cache>/tasks/stack-task-<random>/script`, beside the entry's

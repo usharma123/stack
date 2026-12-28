@@ -400,8 +400,8 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
 
 /// `[env]` as the native runtime uses it: literal text. `{{project_root}}` becomes `root`
 /// (`{{bundle_dir}}` was expanded when each bundle was loaded), and any other `{{`, `{%` or
-/// `{#` is refused, as in task bodies: nothing evaluates templates any more, and a value that
-/// was one must not reach a command with a different meaning. `$` is passed through as is.
+/// `{#` is refused: nothing evaluates templates any more, and a value that was one must not reach
+/// a command with a different meaning. `$` is passed through as is.
 pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
     let root = root.to_string_lossy();
     for (name, e) in out.env.iter_mut() {
@@ -411,7 +411,7 @@ pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
                 "manifest_invalid",
                 format!("env.{name} ({}) contains template syntax `{syntax}`; [env] values are literal text, and only {BUNDLE_DIR_VAR} and {PROJECT_ROOT_VAR} are expanded", e.origin),
             )
-            .hint(format!("write the value out in full; for a literal pair such as `{{{{`, there is no escape: move the value into a task, which may split it across shell quotes ({})", crate::runtime::task::LITERAL_ALTERNATIVE))
+            .hint("write the value out in full; for a literal pair such as `{{`, there is no escape: move the value into a task, which is shell text and keeps it as written")
             .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
         }
         if e.value.contains(PROJECT_ROOT_VAR) {
@@ -422,12 +422,9 @@ pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Each task names services that exist, and its body holds no template syntax (see
-/// [`crate::runtime::task::check_body`]): checked on the composed stack, so a bundle's
-/// `{{bundle_dir}}`, expanded when the bundle was loaded, is not refused.
+/// Each task names services that exist.
 fn validate_tasks(out: &Composed) -> Result<()> {
     for (name, task) in &out.tasks {
-        crate::runtime::task::check_body(name, &task.origin, &task.value.run)?;
         for service in task.value.services.iter().flatten() {
             if !out.services.contains_key(service) {
                 let known: Vec<&str> = out.services.keys().map(String::as_str).collect();

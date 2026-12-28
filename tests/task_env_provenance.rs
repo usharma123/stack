@@ -2,7 +2,7 @@
 //! read from the project's own configuration, so the value any command gets is the one the task
 //! gets. `[env]` is literal text (only `{{project_root}}` and `{{bundle_dir}}` are expanded) and
 //! Stack 0.1's provider's templates are refused. An explicit value keeps its precedence over the
-//! one a tool sets (`GOROOT`). Task bodies are not templates: one with template syntax is refused.
+//! one a tool sets (`GOROOT`). Task bodies are not templates: they are shell text.
 
 use serde_json::Value;
 use std::fs;
@@ -125,38 +125,24 @@ fn a_task_sees_the_env_values_planning_read_from_the_project_configuration() {
     driver.assert_no_task_through_a_provider();
 }
 
-/// A body written for Stack 0.1's provider's templates is refused when the project compiles, with what to
-/// write instead; a bundle's `{{bundle_dir}}`, which Stack expands, is not. No provider is
-/// asked: the body is checked when the stack is composed.
+/// `{{`, `{%` and `{#` in a task body are shell text like any other, even `{{bundle_dir}}` in the
+/// project's own task; only a bundle's `{{bundle_dir}}` is expanded.
 #[test]
-fn template_syntax_in_a_task_body_is_a_compile_error_with_a_migration_message() {
+fn template_syntax_in_a_task_body_is_shell_text() {
     let driver = Driver::new();
     let work = driver.work.clone();
     for sub in ["app", "bundle", "home", "state", "cache"] {
         fs::create_dir_all(work.join(sub)).unwrap();
     }
-    for (origin, bundle, project) in [
-        ("project", "", "[tasks.probe]\nrun = \"echo '{{ env.SOURCE_ASSET }}'\"\n"),
-        ("project", "", "[tasks.probe]\nrun = \"{% if true %}echo hi{% endif %}\"\n"),
-        ("project", "", "[tasks.probe]\nrun = \"echo {# a comment #}\"\n"),
-        ("project", "", "[tasks.probe]\nrun = \"ls {{bundle_dir}}\"\n"),
-        ("override", "", "[tasks.probe]\nrun = 'x'\n[override.tasks.probe]\nrun = \"echo {{ config_root }}\"\n"),
-        ("bundle:probe", "[tasks.probe]\nrun = \"echo {{ env.HOME }}\"\n", ""),
-    ] {
-        fs::write(work.join("bundle/bundle.toml"), format!("[bundle]\nname = 'probe'\n{bundle}")).unwrap();
-        fs::write(work.join("app/stack.toml"), format!("[[use]]\nbundle = 'path:../bundle'\n{project}")).unwrap();
-        let (code, refused) = driver.stack(&["compile"]);
-        assert_ne!(code, 0, "{refused}");
-        assert_eq!(refused["error"]["code"], "manifest_invalid", "{refused}");
-        let message = refused["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&format!("tasks.probe ({origin}) contains template syntax")), "{message}");
-        assert!(message.contains("task bodies are no longer templates"), "{message}");
-        assert!(refused["error"]["hint"].as_str().unwrap().contains("shell `$VAR` expansion"), "{refused}");
-    }
-    fs::write(work.join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[tasks.probe]\nrun = 'ls {{bundle_dir}}'\n").unwrap();
-    fs::write(work.join("app/stack.toml"), "[[use]]\nbundle = 'path:../bundle'\n").unwrap();
+    fs::write(work.join("bundle/bundle.toml"), "[bundle]\nname = 'probe'\n[tasks.where]\nrun = 'echo {{bundle_dir}}'\n").unwrap();
+    let body = "x=abcd; echo ${#x} '{{ env.HOME }} {% raw %} {# note #} {{bundle_dir}}'";
+    fs::write(work.join("app/stack.toml"), format!("[[use]]\nbundle = 'path:../bundle'\n[tasks.probe]\nrun = \"{body}\"\n")).unwrap();
     let (_, compiled) = driver.stack(&["compile"]);
     assert_eq!(compiled["ok"], true, "{compiled}");
+    let (_, ran) = driver.stack(&["run", "probe"]);
+    assert_eq!(lines(&ran), ["4 {{ env.HOME }} {% raw %} {# note #} {{bundle_dir}}"], "{ran}");
+    let (_, ran) = driver.stack(&["run", "where"]);
+    assert_eq!(lines(&ran), [work.join("bundle").canonicalize().unwrap().display().to_string()], "{ran}");
     driver.assert_no_task_through_a_provider();
 }
 
