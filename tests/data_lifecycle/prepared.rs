@@ -529,7 +529,7 @@ fn an_application_that_depends_on_the_database_cannot_seed_the_snapshot() {
 [services.app]
 depends_on = ["db"]
 setup = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo APP_ROW >> "$D/applied"'
-run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)''''
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)''''
 "#;
     let (f, dirs) = worktrees(&project, 2);
     for (dir, expected) in dirs.iter().zip(["built", "hit"]) {
@@ -873,7 +873,7 @@ run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo LOCAL_ROW >> "
 fn an_edit_during_readiness_is_used_for_the_completed_prefix_when_seed_fails() {
     let project = PROJECT.replace("init = [\"migrate\"]", "init = [\"migrate\", \"seed\"]") + r#"
 [services.barrier]
-run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)''''
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)''''
 ready_cmd = "touch waiting-ready; test -f ready"
 
 [tasks.seed]
@@ -1010,7 +1010,7 @@ ready_cmd = 'test -r "{{bundle_dir}}/bundle.toml"'
 run = '''
 test -r "{{bundle_dir}}/bundle.toml" || exit 4
 echo "$STACK_IDENTITY_APP" > app-instance
-exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)'
+exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)'
 '''
 [services.app.identity]
 command = 'test -r "{{bundle_dir}}/bundle.toml" && cat app-instance'
@@ -1590,17 +1590,8 @@ fn a_waiter_whose_inputs_went_back_ignores_a_damaged_snapshot_it_no_longer_needs
     f.ok(b, &["up"]);
     write_local(&f, b);
     edit(b);
-    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
     fs::write(f.snapshot_dir(name).join("manifest.json"), b"not an index").unwrap();
-    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
-    let mut waiting = f.command(b, &["--json"]).args(REPLACE).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(waiting.try_wait().unwrap().is_none());
+    let (lock, waiting) = spawn_waiting_for_the_store(&f, b, REPLACE);
     fs::write(b.join("migrations/001.sql"), "schema v1\n").unwrap();
     drop(lock);
     let v = result(&waiting.wait_with_output().unwrap());
@@ -1777,16 +1768,7 @@ fn an_edit_is_noticed_when_every_target_is_already_there() {
     let built = f.ok(a, &["up", "--prepared"]);
     assert_eq!(prepared(&built)["outcome"], "built");
     f.ok(b, &["install"]);
-    let id = f.ok(a, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
-    let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
-    let mut waiting = spawn_up(&f, b);
-    let until = Instant::now() + Duration::from_secs(5);
-    while stack::state::project_try_lock(&f.sandbox.state(), b).unwrap().is_some() {
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    std::thread::sleep(Duration::from_millis(450));
-    assert!(waiting.try_wait().unwrap().is_none());
+    let (lock, waiting) = spawn_waiting_for_the_store(&f, b, &["up", "--prepared", "--timeout", "60s"]);
     fs::create_dir_all(f.data_dir(b)).unwrap();
     f.rewrite_stack(b, &project.replace("echo old", "echo new"));
     drop(lock);
@@ -1897,7 +1879,7 @@ fn a_replacement_that_times_out_while_stopping_cannot_be_restarted_as_current() 
 run = '''exec python3 -c 'import pathlib,signal,time,socket,os
 if pathlib.Path("slow").exists(): signal.signal(signal.SIGTERM,signal.SIG_IGN)
 s=socket.socket()
-s.bind(("127.0.0.1",int(os.environ["PORT"])))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",int(os.environ["PORT"])))
 s.listen()
 time.sleep(600)' '''
 "#;
