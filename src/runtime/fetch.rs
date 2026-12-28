@@ -161,8 +161,9 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
 
 /// The response to `request` at `url` and the URL that gave it, after up to `max` checked
 /// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
-/// no connection in time is made once more. Each redirect response is dropped unread. `no_location`
-/// is the error for a redirect that names no target.
+/// no connection in time, or a server that cannot answer for now (502, 503 or 504), is made once
+/// more. Each redirect response is dropped unread. `no_location` is the error for a redirect that
+/// names no target.
 pub(super) fn follow(
     request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     url: &str,
@@ -179,6 +180,10 @@ pub(super) fn follow(
         };
         let resp = match send()? {
             Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send()?,
+            Ok(resp) if matches!(resp.status().as_u16(), 502..=504) => {
+                std::thread::sleep(crate::process::bounded(Duration::from_millis(500)));
+                send()?
+            }
             result => result,
         }
         .map_err(download_err)?;
