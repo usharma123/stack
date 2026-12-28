@@ -1002,6 +1002,7 @@ fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() 
             assert!(detail["unrecorded"] == true && detail["unproven"] == true, "{down}");
             assert!(detail["reason"].as_str().unwrap().contains("can no longer be shown to belong to this checkout"), "{down}");
             assert!(down["error"]["message"].as_str().unwrap().contains("could not be shown to belong to it"), "{down}");
+            assert!(!down["error"].to_string().contains("not signalled"), "it left the group on Stack's own signal: {down}");
             assert!(down["error"]["hint"].as_str().unwrap().contains("check what it is before stopping it"), "{down}");
             assert!(alive(worker), "the worker that left the group was signalled");
             assert_ne!(stack::procinfo::process(worker).unwrap().group, leftover, "it left the group");

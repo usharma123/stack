@@ -237,11 +237,11 @@ fn leads(top: &Process, group: u32) -> bool {
 }
 
 /// What one look at a group found: the members accepted (empty when the look was discarded),
-/// and whether one of them could not be signalled in a bound way.
+/// and those of them that could not be signalled in a bound way.
 #[derive(Default)]
 struct GroupLook {
     members: Vec<Process>,
-    unbound: bool,
+    unbound: Vec<Process>,
 }
 
 /// Send `sig` to the group `stray` names, with the members found by `observe` (the processes in a
@@ -264,19 +264,21 @@ fn signal_group(stray: &Stray, sig: i32, observe: &dyn Fn(u32) -> Vec<Process>) 
     #[cfg(target_os = "linux")]
     {
         let mut bound = Vec::new();
-        let mut unbound = false;
+        let mut unbound = Vec::new();
         for member in &members {
             match Bound::open(member) {
-                Ok(Some(fd)) => bound.push(fd),
+                Ok(Some(fd)) => bound.push((member, fd)),
                 Ok(None) => {}
-                Err(_) => unbound = true,
+                Err(_) => unbound.push(member.clone()),
             }
         }
         if !leads(top, group) {
             return GroupLook::default();
         }
-        for fd in &bound {
-            unbound |= matches!(fd.send(sig), SessionSignal::Unbound(_));
+        for (member, fd) in bound {
+            if let SessionSignal::Unbound(_) = fd.send(sig) {
+                unbound.push(member.clone());
+            }
         }
         GroupLook { members, unbound }
     }
@@ -286,7 +288,7 @@ fn signal_group(stray: &Stray, sig: i32, observe: &dyn Fn(u32) -> Vec<Process>) 
             return GroupLook::default();
         }
         unsafe { libc::kill(-(group as libc::pid_t), sig) };
-        GroupLook { members, unbound: false }
+        GroupLook { members, unbound: Vec::new() }
     }
 }
 
@@ -364,8 +366,8 @@ const RESCAN_EVERY: Duration = Duration::from_millis(250);
 /// on `SIGINT`): only once their leader exited, with the service's stop signal, and at the
 /// `SIGKILL`. `rescan`, when given, finds more of them (a process may start another while it
 /// stops), which are stopped alike, and is asked once more before anything is reported gone.
-/// Returns what is still alive or still listening, and what could not be signalled in a bound
-/// way.
+/// Returns what is still listening, and each process still alive once, by the strongest of what
+/// makes it the checkout's, with whether it could not be signalled in a bound way.
 pub fn stop(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn() -> Vec<Found>>, grace: Duration) -> Vec<Value> {
     stop_observing(strays, others, rescan, grace, &crate::procinfo::in_group)
 }
@@ -388,10 +390,10 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
     let send = |processes: &[(Process, i32, Known)], remembered: &mut Vec<Vec<Process>>, unbound: &mut Vec<Process>, kill: bool| {
         for (i, stray) in strays.iter().enumerate() {
             let look = signal_group(stray, if kill { libc::SIGKILL } else { stray.signal }, observe);
+            for m in &look.unbound {
+                mark_unbound(unbound, m);
+            }
             for m in look.members {
-                if look.unbound {
-                    mark_unbound(unbound, &m);
-                }
                 if !remembered[i].iter().any(|q| q.same(&m)) {
                     remembered[i].push(m);
                 }
@@ -476,15 +478,22 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
         std::thread::sleep(Duration::from_millis(if killing { 50 } else { 20 }));
     }
     let mut left: Vec<Value> = strays.iter().filter(|s| s.port.is_some_and(accepting)).map(Stray::json).collect();
-    let still = processes.iter().map(|(p, _, known)| (p, *known)).chain(remembered.iter().flatten().map(|p| (p, Known::InGroup))).filter(|(p, _)| !p.ended());
-    left.extend(still.map(|(p, known)| {
+    let mut still: Vec<(&Process, Known)> = Vec::new();
+    for (p, known) in processes.iter().map(|(p, _, known)| (p, *known)).chain(remembered.iter().flatten().map(|p| (p, Known::InGroup))).filter(|(p, _)| !p.ended()) {
+        match still.iter_mut().find(|(q, _)| q.same(p)) {
+            Some(entry) if entry.1 < known => *entry = (p, known),
+            Some(_) => {}
+            None => still.push((p, known)),
+        }
+    }
+    left.extend(still.into_iter().map(|(p, known)| {
         let mut v = json!({ "pid": p.pid, "unrecorded": true });
         if unbound.iter().any(|q| q.same(p)) {
-            v["reason"] = json!("this kernel cannot signal it through a pidfd, so it was not signalled");
+            v["reason"] = json!("this system refused a signal to it through a pidfd");
         }
         let unproven = match known {
             Known::Unproven => Some("found by a process group number that may since name another group; it could not be shown to belong to this checkout, so it was not signalled: check what it is before stopping it"),
-            Known::InGroup if p.current().is_some_and(|now| now.group != p.group) => Some("it left the process group it was found in, so it can no longer be shown to belong to this checkout and was not signalled: check what it is before stopping it"),
+            Known::InGroup if p.current().is_some_and(|now| now.group != p.group) => Some("it left the process group it was found in, so it can no longer be shown to belong to this checkout: check what it is before stopping it"),
             _ => None,
         };
         if let Some(why) = unproven {
@@ -501,7 +510,7 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
 pub fn unconfirmed(left: Vec<Value>) -> crate::error::StackError {
     let unproven = left.iter().filter(|d| d["unproven"] == true).count();
     let message = if unproven == left.len() {
-        "a process found with this checkout's services could not be shown to belong to it, so it was not signalled"
+        "a process found with this checkout's services is still running and could not be shown to belong to it"
     } else {
         "a service process the supervisor no longer tracks did not stop"
     };
@@ -582,6 +591,7 @@ mod tests {
             assert_eq!(survived, spared, "moved {moved}, {known:?}: {left:?}");
             assert_eq!(!left.is_empty(), survived, "{left:?}");
             assert!(left.iter().all(|d| d["unproven"] == true && d["reason"].as_str().unwrap().contains("check what it is before stopping it")), "{left:?}");
+            assert!(known == Known::Unproven || !json!(left).to_string().contains("signal"), "no signal was sent to a process that had moved before: {left:?}");
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -642,6 +652,28 @@ mod tests {
         assert_eq!((left[0]["pid"].as_u64(), left[0]["unproven"].as_bool()), (Some(u64::from(bystander.id())), Some(true)), "{left:?}");
         let _ = bystander.kill();
         let _ = bystander.wait();
+    }
+
+    /// A process both listed by a group number that shows nothing and known by its token is
+    /// signalled, and named once, by its token, when the caller's time ends before it does.
+    #[test]
+    fn a_process_known_in_two_ways_is_named_once_by_the_stronger() {
+        let mut own = sleeper(true);
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        unsafe { command.pre_exec(|| { libc::signal(libc::SIGTERM, libc::SIG_IGN); Ok(()) }) };
+        let mut child = command.spawn().unwrap();
+        let seen = crate::procinfo::process(child.id()).unwrap();
+        let stray = Stray { group: None, unproven: vec![seen.clone()], ..stray_for(&own) };
+        let left = {
+            let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(100)));
+            stop(std::slice::from_ref(&stray), std::slice::from_ref(&seen), None, Duration::from_secs(5))
+        };
+        for child in [&mut own, &mut child] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(left, [json!({ "pid": seen.pid, "unrecorded": true })]);
     }
 
     /// The same look with the leader alive throughout is accepted: what it found is stopped (here a
@@ -735,6 +767,71 @@ mod tests {
         ));
     }
 
+    /// Makes the system call `nr` fail with `errno` in this thread from now on; with `first`, only
+    /// when its first argument is that.
+    #[cfg(target_os = "linux")]
+    fn deny(nr: u32, first: Option<u32>, errno: u32) -> std::io::Result<()> {
+        let step = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter { code: code as u16, jt, jf, k };
+        let load = |offset: u32| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, offset);
+        let equal = |k: u32, otherwise: u8| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, otherwise, k);
+        let give = |k: u32| step(libc::BPF_RET | libc::BPF_K, 0, 0, k);
+        let mut filter = vec![load(0), equal(nr, if first.is_some() { 3 } else { 1 })];
+        if let Some(first) = first {
+            filter.extend([load(16), equal(first, 1)]);
+        }
+        filter.extend([give(libc::SECCOMP_RET_ERRNO | errno), give(libc::SECCOMP_RET_ALLOW)]);
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+        let installed = unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program as *const libc::sock_fprog) == 0
+        };
+        if installed { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    /// Of two members that outlive a group's stop signal, one takes the signal and the other's is
+    /// refused: only the second is reported as one that could not be signalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_signal_is_reported_only_for_the_member_that_refused_it() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stopping::tests::refused_member_child", "--ignored", "--nocapture"])
+            .env("STACK_TEST_REFUSED_MEMBER", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The members' pidfds take the two lowest free descriptors, in the order they are observed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_refused_signal_is_reported_only_for_the_member_that_refused_it"]
+    fn refused_member_child() {
+        use std::os::fd::AsRawFd;
+        if std::env::var_os("STACK_TEST_REFUSED_MEMBER").is_none() {
+            return;
+        }
+        let mut leader = sleeper(true);
+        let member = || {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("30").process_group(leader.id() as i32);
+            unsafe { command.pre_exec(|| { libc::signal(libc::SIGTERM, libc::SIG_IGN); Ok(()) }) };
+            command.spawn().unwrap()
+        };
+        let mut members = [member(), member()];
+        let seen = members.each_ref().map(|m| crate::procinfo::process(m.id()).unwrap());
+        let stray = stray_for(&leader);
+        let free = std::fs::File::open("/dev/null").unwrap().as_raw_fd() as u32;
+        let denied = deny(libc::SYS_pidfd_send_signal as u32, Some(free + 1), libc::EPERM as u32);
+        let left = denied.map(|()| stop_observing(std::slice::from_ref(&stray), &[], None, Duration::from_millis(200), &|_| seen.to_vec()));
+        for child in members.iter_mut().chain([&mut leader]) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let left = left.unwrap();
+        let reason = |p: &Process| left.iter().find(|d| d["pid"] == p.pid).unwrap_or_else(|| panic!("{} in {left:?}", p.pid))["reason"].clone();
+        assert_eq!(reason(&seen[0]), Value::Null, "{left:?}");
+        assert!(reason(&seen[1]).as_str().unwrap().contains("pidfd"), "{left:?}");
+    }
+
     /// Real Linux seccomp fallback regression: independently denying `pidfd_open` (`EPERM` and
     /// `ENOSYS`) and `pidfd_send_signal` (`EPERM`) returns `SessionSignal::Unbound`, sends no
     /// numeric fallback signal, and leaves the secondary-group worker alive.
@@ -774,40 +871,10 @@ mod tests {
         let session = crate::procinfo::session(worker.id()).unwrap();
         assert_ne!(seen.group, session, "worker must be in a secondary group of our session");
 
-        #[repr(C)]
-        struct SockFilter {
-            code: u16,
-            jt: u8,
-            jf: u8,
-            k: u32,
-        }
-        #[repr(C)]
-        struct SockFprog {
-            len: u16,
-            filter: *const SockFilter,
-        }
-        const BPF_LD_W_ABS: u16 = 0x20;
-        const BPF_JMP_JEQ_K: u16 = 0x15;
-        const BPF_RET_K: u16 = 0x06;
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-        let filter = [
-            SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-            SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: syscall_nr },
-            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | (errno & 0xffff) },
-            SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
-        ];
-        let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
-        let rc_nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-        let rc_seccomp = if rc_nnp == 0 {
-            unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const SockFprog) }
-        } else {
-            -1
-        };
-        if rc_nnp != 0 || rc_seccomp != 0 {
+        if let Err(e) = deny(syscall_nr, None, errno) {
             let _ = worker.kill();
             let _ = worker.wait();
-            panic!("failed to install seccomp filter for {case}: {}", std::io::Error::last_os_error());
+            panic!("failed to install seccomp filter for {case}: {e}");
         }
 
         let outcome = kill_in_session(&seen, session);
