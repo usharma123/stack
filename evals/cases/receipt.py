@@ -227,12 +227,12 @@ def _(box):
         return receipt(run(box, path, "good"), "passed")["data"]
 
     first = key(built, "--prepared", outcome="built")
-    check(re.fullmatch(r"[0-9a-f]{64}", first or ""), f"the key: {first}")
+    check(first and re.fullmatch(r"[0-9a-f]{64}", first["key"]) and first["services"] == ["redis"], f"the key: {first}")
     check(key(copied, "--prepared", outcome="hit") == key(built, "--prepared", outcome="existing") == first, "one build, two keys")
     (copied / "app.py").write_text("x = 2\n")
     check(key(copied) == first, "an edit alone changed what filled the data")
     second = key(copied, "--prepared", "--replace-stale", outcome="built")
-    check(second and second != first and key(built) == first, f"other data: {second}")
+    check(second and second["key"] != first["key"] and key(built) == first, f"other data: {second}")
     box.git(copied, "checkout", "-q", "app.py")
     check(key(copied, "--prepared", "--replace-stale", outcome="hit") == first, "the first data again has another key")
 
@@ -258,6 +258,24 @@ def _(box):
     box.stack("down", "--purge", "--json", cwd=copied).ok()
     up(box, copied)
     check(key(copied) is None, "a key after a purge and a plain start")
+
+
+@case("receipt.data_key_names_its_services")
+def _(box):
+    """The key speaks for the services that init filled: a plain cache beside them is not listed, whatever happens to it, and a removed build has no key."""
+    path = project(box, PG + 'init = ["load"]\n' + REDIS + task("load", "true", '["postgres"]', KNOWN) + task("good", "true"))
+    other = box.worktree(path, "other")
+    built, _ = (up(box, checkout, "--prepared") for checkout in (path, other))
+    first, second = (receipt(run(box, checkout, "good"), "passed")["data"] for checkout in (path, other))
+    check(first and first["services"] == ["postgres"] and first == second, f"{first} {second}")
+    box.stack("snapshot", "save", "cache", "--service", "redis", "--json", cwd=other).ok()
+    box.stack("down", "--json", cwd=other).ok()
+    box.stack("snapshot", "restore", "cache", "--json", cwd=other).ok()
+    up(box, other)
+    check(receipt(run(box, other, "good"), "passed")["data"] == first, "restoring the cache changed the database's key")
+    build = next(step["detail"]["snapshot"] for step in built["steps"] if step["step"] == "prepared")
+    box.stack("snapshot", "rm", build, "--json", cwd=path).ok()
+    check(receipt(run(box, path, "good"), "passed")["data"] is None, "a key for a build that is gone")
 
 
 @case("receipt.database_killed")
