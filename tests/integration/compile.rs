@@ -1121,7 +1121,7 @@ fn options_outside_the_allowlist_are_invalid_tool_naming_the_layer() {
         assert!(e.hint.is_some() && !e.retryable() && e.details.len() <= 1, "{tools}: {e:?}");
         assert!(!root.join("stack.lock").exists(), "{tools}");
     }
-    let uses = sb.path_bundle("bad", "[bundle]\nname = \"bad\"\n[tools]\nrust = { version = \"1.93\", mr_boxington = \"yes\" }\n");
+    let uses = sb.path_bundle("bad", "[bundle]\nname = \"bad\"\n[tools]\nrust = { version = \"1.93\", mr_boxington = 0 }\n");
     let e = sb.compile(&sb.project(&uses), Mode::UseLock).unwrap_err();
     assert!(e.code == "invalid_tool" && e.message.starts_with("tools.rust (bundle:bad) sets option `mr_boxington`"), "{e:?}");
 
