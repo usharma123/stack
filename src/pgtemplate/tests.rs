@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::testutil::rerun_alone;
 use std::cell::Cell;
 
 thread_local! {
@@ -1035,26 +1036,9 @@ impl Published {
     }
 }
 
-/// A concurrent test's fork can keep the build or retirement lock open until exec. Run the whole
-/// sequence alone.
-fn rerun_retirement_alone() -> bool {
-    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
-    if std::env::var_os(ISOLATED).is_some() {
-        return false;
-    }
-    let thread = std::thread::current();
-    let name = thread.name().expect("libtest names its test threads");
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
-    let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
-    assert!(!run.timed_out && run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"),
-        "{name} failed in isolation\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    true
-}
-
 #[test]
 fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
-    if rerun_retirement_alone() {
+    if rerun_alone() {
         return;
     }
     let _settled = Settled::new();
@@ -1069,7 +1053,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(4), "the injected wait, not the default");
+    assert!(started.elapsed() < RETIRE_WAIT, "the injected wait, not the default");
     assert!(p.dir.join(RECORD).exists(), "still there, as the log says");
     assert!(!p.tmp.path().join("staging/b").exists(), "and not used");
     let notes = p.make("c").unwrap();
@@ -1085,7 +1069,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
 
 #[test]
 fn retire_reports_what_became_of_the_template() {
-    if rerun_retirement_alone() {
+    if rerun_alone() {
         return;
     }
     let _settled = Settled::new();
@@ -1720,7 +1704,7 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
         Ok(Warmed::Skipped { reason }) => assert!(reason.starts_with("another start or install holds") && reason.ends_with("it is building the template"), "{reason}"),
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(1), "no wait for the lock");
+    assert!(started.elapsed() < BUILD_WAIT / 2, "no wait for the lock");
     assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
 }
 

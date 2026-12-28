@@ -1,5 +1,22 @@
 //! Loopback HTTP fixtures for the runtime's tests (and `setup`'s): no test reaches the network.
 
+/// Run the calling test again in a process of its own, where no other test's fork holds a copy of
+/// its open lock files. False in that process, which is to go on with the test.
+pub(crate) fn rerun_alone() -> bool {
+    const ALONE: &str = "STACK_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names its test threads");
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args([name, "--exact", "--test-threads=1"]).env(ALONE, "1");
+    let run = crate::process::capture(&mut command, std::time::Duration::from_secs(60), 1 << 20).unwrap();
+    assert!(!run.timed_out && run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"),
+        "{name} failed in a process of its own\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
+    true
+}
+
 pub(crate) struct OneShotFixture {
     pub(crate) addr: std::net::SocketAddr,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,

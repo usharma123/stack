@@ -533,6 +533,9 @@ fn a_setup_with_no_time_left_never_spawns() {
 /// and answers the last request is returned; without a supervisor, the lock comes with it.
 #[test]
 fn what_runs_is_decided_on_a_record_that_was_read_never_on_a_failed_read() {
+    if crate::runtime::testutil::rerun_alone() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.json");
     let write = |applied: u64| fs::write(&path, json!({ "supervisor": supervisor::Proc::observe(std::process::id()), "applied": applied, "services": {} }).to_string()).unwrap();
