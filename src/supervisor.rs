@@ -32,8 +32,9 @@
 //!
 //! Each service runs in a session and process group of its own, with its output on a pipe the
 //! supervisor drains. Stopping signals the whole group (`SIGINT`, Postgres's fast shutdown, for
-//! Postgres; `SIGTERM` otherwise), then `SIGKILL`s the group after [`STOP_GRACE`]. Listing what
-//! runs is a read of `state.json` and a pid start-time check: no process is started for it.
+//! Postgres; `SIGTERM` otherwise), then `SIGKILL`s the group after [`STOP_GRACE`], Postgres after
+//! its immediate shutdown, `SIGQUIT`, a second before. Listing what runs is a read of `state.json`
+//! and a pid start-time check: no process is started for it.
 //!
 //! When the supervisor itself is killed, its services keep running (on Linux the main process of
 //! each gets its stop signal from the kernel, `PR_SET_PDEATHSIG`); the next command finds them
@@ -65,6 +66,18 @@ pub const HTTP_PROBE: &str = "__http-probe";
 
 /// How long a service may take to stop after its stop signal before its group is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// What a group that still runs is sent after the signal `sent`, and how long after its stop
+/// signal. Postgres can lose a fast shutdown while it recovers from a crash; it answers an
+/// immediate one, and unlike a killed one gives its shared memory back.
+fn next_signal(sent: i32) -> Option<(i32, Duration)> {
+    match sent {
+        libc::SIGKILL => None,
+        libc::SIGINT => Some((libc::SIGQUIT, STOP_GRACE - Duration::from_secs(1))),
+        _ => Some((libc::SIGKILL, STOP_GRACE)),
+    }
+}
+
 /// How long a command waits for the supervisor to apply a change.
 pub(crate) const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a command waits for stopped services to be gone: past [`STOP_GRACE`], the kill.
@@ -1911,8 +1924,8 @@ struct Live {
     env: IndexMap<String, String>,
     cwd: PathBuf,
     spawned: Instant,
-    /// When the stop signal was sent, and whether the group was killed since.
-    stopping: Option<(Instant, bool)>,
+    /// When the stop signal was sent, and the last signal sent since.
+    stopping: Option<(Instant, i32)>,
     /// A readiness command running now, by pid and when it must end.
     probe: Option<(u32, Instant)>,
     /// When readiness is next checked, and how long after that the one after.
@@ -2103,18 +2116,20 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
             match l.stopping {
                 None if !wanted => {
                     signal_group(l.process.pid, l.instance.stop_signal);
-                    l.stopping = Some((now, false));
+                    l.stopping = Some((Instant::now(), l.instance.stop_signal));
                     l.instance.status = "stopping".into();
                     if let Some((pid, _)) = l.probe.take() {
                         signal_group(pid, libc::SIGKILL);
                         orphan_probes.push(pid);
                     }
                 }
-                Some((since, false)) if since.elapsed() >= STOP_GRACE => {
-                    signal_group(l.process.pid, libc::SIGKILL);
-                    l.stopping = Some((since, true));
+                Some((since, sent)) => {
+                    if let Some((signal, _)) = next_signal(sent).filter(|(_, after)| since.elapsed() >= *after) {
+                        signal_group(l.process.pid, signal);
+                        l.stopping = Some((since, signal));
+                    }
                 }
-                _ => {}
+                None => {}
             }
         }
         if !shutting {
@@ -2286,8 +2301,8 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     None => at(l.next_check),
                 });
             }
-            if let Some((since, false)) = l.stopping {
-                due = due.min(at(since + STOP_GRACE)).min(Duration::from_millis(50));
+            if let Some((since, Some((_, after)))) = l.stopping.map(|(since, sent)| (since, next_signal(sent))) {
+                due = due.min(at(since + after)).min(Duration::from_millis(50));
             }
         }
         for t in retry_at.values() {

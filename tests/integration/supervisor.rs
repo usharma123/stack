@@ -252,9 +252,12 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     let mut pg = sup.service(r#"trap 'echo int >"$OUT/int"; exit 0' INT; trap '' TERM; sleep 600 & echo $! >"$OUT/child"; while :; do sleep 0.05; done"#);
     pg["stop_signal"] = json!(libc::SIGINT);
     let stubborn = sup.service(r#"trap '' TERM INT; echo ready >"$OUT/stubborn.ready"; while :; do sleep 0.05; done"#);
-    sup.spec(json!({ "pg": pg, "stubborn": stubborn }), false);
+    let mut recovering = sup.service(r#"trap 'exit 1' QUIT; trap '' TERM INT; echo ready >"$OUT/recovering.ready"; while :; do sleep 0.05; done"#);
+    recovering["stop_signal"] = json!(libc::SIGINT);
+    sup.spec(json!({ "pg": pg, "stubborn": stubborn, "recovering": recovering }), false);
     sup.start();
-    sup.until(10, "both run", |s| s["services"]["pg"]["status"] == "running" && s["services"]["stubborn"]["status"] == "running");
+    sup.until(10, "all run", |s| ["pg", "stubborn", "recovering"].iter().all(|name| s["services"][name]["status"] == "running"));
+    sup.until_file(10, "recovering.ready", "recovering never armed its signal traps");
     let child = sup.file_pid("child");
     sup.until_file(10, "stubborn.ready", "stubborn never armed its signal traps");
     let (pg_pid, stubborn_pid) = (sup.pid("pg").unwrap(), sup.pid("stubborn").unwrap());
@@ -268,6 +271,7 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(20), "killed after the grace period: {took:?}");
     assert_eq!(state["services"]["pg"]["status"], "stopped", "{state}");
     assert_eq!(state["services"]["stubborn"]["exit"], format!("signal {}", libc::SIGKILL), "{state}");
+    assert_eq!(state["services"]["recovering"]["exit"], "exit code 1", "Postgres is asked to stop at once before it is killed: {state}");
 }
 
 #[test]

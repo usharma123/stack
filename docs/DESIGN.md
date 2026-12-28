@@ -590,21 +590,21 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
     true with `initdb`.
 - **Stopping.** A stop is a spec change: the supervisor sends each unwanted service's group its
   stop signal (`SIGINT` for Postgres, `SIGTERM` otherwise), `SIGKILL`s the group after 10
-  seconds, and kills what a leader left in its group before reaping it. A readiness command
-  runs in its own process group. When the command ends, times out or loses its service, the
-  supervisor kills that group before reaping its leader. It then watches the group without
-  sending it further signals. Shutdown waits for live members, including a child still exiting
-  after the kill. Zombies do not hold it up. While waiting, the supervisor records the
-  remaining group numbers in `state.json` under `unconfirmed_probe_groups`. If the process
-  table stays unreadable for a second, the supervisor exits with an error. The waiting
-  command checks those groups again and reports `stop_unconfirmed` if it cannot show
-  them gone. A group number alone is never authority to signal a process. `down`
-  writes `shutdown` and waits until every recorded process is gone and the supervisor exited;
-  then it reconciles recorded PIDs and ports as before, including ports from an older generation.
-  Query and stop failures preserve ownership records. Success requires those processes dead and
-  ports closed. A reserved port is Stack's to wait for only when a running or starting service,
-  or a live recorded process, is behind it. A foreign listener on a reserved port is reported in
-  `conflicts`, not stopped and not a failure.
+  seconds (Postgres gets `SIGQUIT`, its immediate shutdown, a second before), and kills what a
+  leader left in its group before reaping it. A readiness command runs in its own process group.
+  When the command ends, times out or loses its service, the supervisor kills that group before
+  reaping its leader. It then watches the group without sending it further signals. Shutdown
+  waits for live members, including a child still exiting after the kill. Zombies do not hold it
+  up. While waiting, the supervisor records the remaining group numbers in `state.json` under
+  `unconfirmed_probe_groups`. If the process table stays unreadable for a second, the supervisor
+  exits with an error. The waiting command checks those groups again and reports
+  `stop_unconfirmed` if it cannot show them gone. A group number alone is never authority to
+  signal a process. `down` writes `shutdown` and waits until every recorded process is gone and
+  the supervisor exited; then it reconciles recorded PIDs and ports as before, including ports
+  from an older generation. Query and stop failures preserve ownership records. Success requires
+  those processes dead and ports closed. A reserved port is Stack's to wait for only when a
+  running or starting service, or a live recorded process, is behind it. A foreign listener on a
+  reserved port is reported in `conflicts`, not stopped and not a failure.
 - **Records.** Every process in `state.json` is recorded by pid, process start time and boot
   (Linux `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid`; not `kern.boottime`,
   which macOS rewrites when the clock is stepped); a record without a boot, or
