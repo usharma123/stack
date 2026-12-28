@@ -3639,12 +3639,17 @@ pub(crate) fn dir_created(path: &Path) -> Option<std::time::SystemTime> {
 /// directory. Under another device, though, only a birth time recorded and matching shows that.
 /// (Whether the old checkout is gone is [`checkout_state`]'s to say.)
 fn project_replaced(session: &Session, path: &Path) -> bool {
-    if let (Some((dev, recorded)), Some((now_dev, current))) = (session.project_dir_id, dir_id(path)) {
-        if recorded != current || (dev != now_dev && session.project_dir_created.is_none()) {
+    dir_replaced(session.project_dir_id, session.project_dir_created, path)
+}
+
+/// [`project_replaced`] for a directory recorded by device and inode, and by birth time.
+pub(crate) fn dir_replaced(id: Option<(u64, u64)>, created: Option<std::time::SystemTime>, path: &Path) -> bool {
+    if let (Some((dev, recorded)), Some((now_dev, current))) = (id, dir_id(path)) {
+        if recorded != current || (dev != now_dev && created.is_none()) {
             return true;
         }
     }
-    session.project_dir_created.is_some_and(|recorded| Some(recorded) != dir_created(path))
+    created.is_some_and(|recorded| Some(recorded) != dir_created(path))
 }
 
 fn new_session_id(ctx: &Ctx) -> String {

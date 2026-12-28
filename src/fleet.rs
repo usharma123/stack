@@ -1038,7 +1038,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         .collect();
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
-    let markers_before = crate::init_tasks::read_markers(state, &new)?;
+    let markers_before = crate::init_tasks::recorded_markers(state, &new)?;
     let backup = match fs::read(&mirror) {
         Ok(bytes) if session.is_some() => Some(crate::state::beside(&mirror, &bytes)?),
         _ => None,
@@ -1433,7 +1433,7 @@ mod tests {
     /// Record a finished init of `service` for the checkout at `root`, against `data` when it has any.
     fn initialised(state: &Path, root: &Path, service: &str, data: Option<&Path>) {
         let data_dir = data.map(|d| crate::init_tasks::DirIdentity::of(d).unwrap());
-        let marker = crate::init_tasks::Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
+        let marker = crate::init_tasks::Marker { data_dir, checkout: None, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 };
         crate::init_tasks::set_marker(state, root, service, Some(marker)).unwrap();
     }
 
@@ -1456,6 +1456,34 @@ mod tests {
         let moved = mv(&state, dir.path(), &old, &new).unwrap();
         assert_eq!(markers(&state, &new), [("web".to_string(), Some(moved.data[0].to.clone()))]);
         assert!(markers(&state, &old).is_empty());
+    }
+
+    #[test]
+    fn the_init_markers_an_earlier_checkout_left_at_either_path_are_not_those_of_a_moved_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let data = recorded_data(&state, &old, &new);
+        let replace = |path: &Path| {
+            fs::rename(path, dir.path().join(format!("earlier-{}", path.file_name().unwrap().display()))).unwrap();
+            fs::create_dir(path).unwrap();
+        };
+        initialised(&state, &new, "plain", None);
+        initialised(&state, &new, "db", Some(&data));
+        replace(&new);
+        let kept = [("db".to_string(), Some(data.clone()))];
+        assert_eq!(markers(&state, &new), kept, "only the marker with data of its own still counts");
+        fs::remove_dir(&new).unwrap();
+        fs::create_dir(&old).unwrap();
+        initialised(&state, &old, "web", None);
+        replace(&old);
+        fs::rename(&old, &new).unwrap();
+        let before = crate::init_tasks::recorded_markers(&state, &new).unwrap().len();
+        fs::create_dir(state.join("identities.lock")).unwrap();
+        mv(&state, dir.path(), &old, &new).map(|r| r.to).unwrap_err();
+        fs::remove_dir(state.join("identities.lock")).unwrap();
+        assert_eq!((before, crate::init_tasks::recorded_markers(&state, &new).unwrap().len()), (2, 2), "undone with all that was there");
+        mv(&state, dir.path(), &old, &new).unwrap();
+        assert_eq!(markers(&state, &new), kept);
     }
 
     #[test]

@@ -16,7 +16,8 @@
 //!   whose definitions have not changed.
 //!
 //! A service without a data directory (a plain command) is keyed by checkout and service only:
-//! its init runs once per checkout, until `--reinit`.
+//! its init runs once per checkout, until `--reinit`. A directory recreated at a checkout's path is
+//! another checkout.
 //!
 //! Data restored from a snapshot (see [`crate::snapshot`]) replays exactly what its source would
 //! have: the snapshot records the marker's state when it was saved, and the restore writes a
@@ -269,6 +270,10 @@ pub struct Marker {
     /// The data directory it describes; `None` for a service without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<DirIdentity>,
+    /// Without one, the checkout directory it was recorded in, where that has a birth time. Older
+    /// records name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<DirIdentity>,
     /// `done` or `failed`.
     pub status: String,
     /// Digest of the init list and task definitions this data satisfies (when `done`).
@@ -281,6 +286,17 @@ pub struct Marker {
     /// that a prepared build made or that was restored from one.
     pub source: String,
     pub at: u64,
+}
+
+impl Marker {
+    /// Whether it was recorded in another checkout directory than `dir`. One whose birth time is now
+    /// earlier is the same: restoring its timestamps does that, recreating it never.
+    fn of_another(&self, dir: &Path) -> bool {
+        self.checkout.as_ref().is_some_and(|at| {
+            let created = at.created.zip(session::dir_created(dir)).map(|(was, now)| was.min(now));
+            session::dir_replaced(Some(at.identity.into()), created, dir)
+        })
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -304,7 +320,15 @@ pub fn run_lock(state: &Path, root: &Path) -> Result<FileLock> {
     FileLock::acquire(&state.join("init").join(format!("{}.lock", project_key(root))))
 }
 
+/// The markers of the checkout at `root`, without those an earlier one at its path left.
 pub fn read_markers(state: &Path, root: &Path) -> Result<IndexMap<String, Marker>> {
+    let mut services = recorded_markers(state, root)?;
+    services.retain(|_, marker| !marker.of_another(root));
+    Ok(services)
+}
+
+/// All markers recorded for the path `root`.
+pub fn recorded_markers(state: &Path, root: &Path) -> Result<IndexMap<String, Marker>> {
     Ok(read_json::<Markers>(&markers_file(state, root))?.services)
 }
 
@@ -338,7 +362,8 @@ pub fn set_markers(state: &Path, root: &Path, markers: &IndexMap<String, Option<
     for (service, marker) in markers {
         match marker {
             Some(m) => {
-                all.services.insert(service.clone(), m.clone());
+                let checkout = DirIdentity::of(root).filter(|at| m.data_dir.is_none() && at.created.is_some());
+                all.services.insert(service.clone(), Marker { checkout, ..m.clone() });
             }
             None => {
                 all.services.shift_remove(service);
@@ -366,14 +391,15 @@ pub fn replace_markers(state: &Path, root: &Path, services: IndexMap<String, Mar
     write_json(&path, &Markers { services })
 }
 
-/// A checkout moved from `old` to `new` (`stack mv`): its markers, when it has any, replace those
-/// an earlier checkout left at `new`, and a marker whose data directory was moved (`moved` lists
-/// where each was and where it is now) names the new place. A rename keeps the directory's identity,
-/// so its init still counts as done. A marker at `new` that describes data there stays when `old` has
-/// none for the service, or one whose data is not found. The markers of `old` stay until the caller
-/// removes them.
+/// A checkout moved from `old` to `new` (`stack mv`): its markers, when it has any (an earlier
+/// checkout may have left some at `old`), replace those at `new`, and a marker whose data directory
+/// was moved (`moved` lists where each was and where it is now) names the new place. A rename keeps
+/// the directory's identity, so its init still counts as done. A marker at `new` that describes data
+/// there stays when `old` has none for the service, or one whose data is not found. The markers of
+/// `old` stay until the caller removes them.
 pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)]) -> Result<()> {
-    let mut services = read_markers(state, old)?;
+    let mut services = recorded_markers(state, old)?;
+    services.retain(|_, marker| !marker.of_another(new));
     if services.is_empty() {
         return Ok(());
     }
@@ -582,7 +608,7 @@ pub(crate) fn run(
                 Ok(result) => {
                     completed.push(CompletedTask { task: task.clone(), digest: digests.tasks[task].clone() });
                     outcome.ran.push(task.clone());
-                    let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
+                    let marker = Marker { data_dir: identity.clone(), checkout: None, status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: None, source: "up".into(), at: now() };
                     if completed.len() < list.len() {
                         set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
                     }
@@ -592,7 +618,7 @@ pub(crate) fn run(
                 }
                 Err(failure) => {
                     let (e, result) = *failure;
-                    let marker = Marker { data_dir: identity.clone(), status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: Some(task.clone()), source: "up".into(), at: now() };
+                    let marker = Marker { data_dir: identity.clone(), checkout: None, status: "failed".into(), digest: digest.clone(), completed: completed.clone(), failed_task: Some(task.clone()), source: "up".into(), at: now() };
                     let recorded = set_marker(marker_state, &ctx.root, service, Some(marker));
                     outcome.status = InitState::Failed;
                     report.init.insert(service.clone(), outcome);
@@ -608,7 +634,7 @@ pub(crate) fn run(
                 }
             }
         }
-        let marker = Marker { data_dir: identity, status: "done".into(), digest: digest.clone(), completed, failed_task: None, source: "up".into(), at: now() };
+        let marker = Marker { data_dir: identity, checkout: None, status: "done".into(), digest: digest.clone(), completed, failed_task: None, source: "up".into(), at: now() };
         set_marker(marker_state, &ctx.root, service, Some(marker)).map_err(|e| progress(report, "init", e, None))?;
         outcome.status = InitState::Done;
         report.init.insert(service.clone(), outcome);
@@ -700,7 +726,7 @@ mod tests {
     use super::*;
 
     fn marker(data_dir: Option<DirIdentity>) -> Marker {
-        Marker { data_dir, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 0 }
+        Marker { data_dir, checkout: None, status: "done".into(), digest: "d".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 0 }
     }
 
     #[test]
@@ -769,5 +795,20 @@ mod tests {
         let checkout = marker(None);
         assert!(applicable(Some(&checkout), None).is_some());
         assert!(applicable(Some(&checkout), Some(p)).is_none());
+    }
+
+    #[test]
+    fn a_marker_without_data_is_dropped_only_for_a_directory_shown_to_be_another() {
+        let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        set_marker(state.path(), root.path(), "web", Some(marker(None))).unwrap();
+        let recorded = read_markers(state.path(), root.path()).unwrap()["web"].clone();
+        let Some(at) = recorded.checkout.clone() else { return };
+        let ([dev, ino], born) = (at.identity, at.created.unwrap());
+        let another = |identity, created| Marker { checkout: Some(DirIdentity { identity, created, ..at.clone() }), ..recorded.clone() }.of_another(root.path());
+        assert!(!another([dev + 1, ino], Some(born)), "renumbered");
+        assert!(!another([dev, ino], Some(born + Duration::from_secs(9))), "its timestamps were restored");
+        assert!(!marker(None).of_another(root.path()), "an older record");
+        assert!(another([dev, ino + 1], Some(born)), "another inode");
+        assert!(another([dev, ino], Some(born - Duration::from_secs(9))), "recreated with the same inode");
     }
 }
