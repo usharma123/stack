@@ -160,6 +160,16 @@ fn a_checkout_out_of_reach_is_left_alone_and_a_deleted_one_is_reclaimed() {
     }
 
     record(&here);
+    if unsafe { libc::geteuid() } != 0 {
+        let mode = |mode| fs::set_permissions(state.join("sessions"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o600);
+        let entries = reclaim_deleted(&state, true).unwrap();
+        crate::identity::assign(&state, &other, &["web".to_string()]).unwrap();
+        ports::assign(&state, &other, &[ports::Request { service: "web".into(), fixed: None }], false, |_| false).unwrap();
+        mode(0o700);
+        assert!(entries.is_empty(), "reclaimed though its session record cannot be looked up: {entries:?}");
+        assert_eq!((ports::lookup(&state, &root).unwrap().len(), crate::identity::lookup(&state, &root).unwrap().len()), (1, 1));
+    }
     let pass = gc_pass::gc_with(&state, false).unwrap();
     assert!(pass.skipped.is_empty(), "{:?}", pass.skipped);
     assert_eq!(pass.reclaimed.iter().map(|e| (e.project.as_path(), e.reason.as_str(), e.stopped)).collect::<Vec<_>>(), [(root.as_path(), "project directory deleted", true)]);

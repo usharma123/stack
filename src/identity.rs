@@ -33,14 +33,13 @@ fn paths(state: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// The token of each named service, creating missing ones. Tokens of services no longer named
-/// and of projects shown to be deleted (see [`crate::checkout::presence`]: one merely out of
-/// reach keeps its tokens) are dropped.
+/// and of projects whose tokens may go (see [`crate::checkout::releasable`]) are dropped.
 pub fn assign(state: &Path, project: &Path, services: &[String]) -> Result<IndexMap<String, String>> {
     let (file, lock) = paths(state);
     crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
         let before = reg.tokens.len();
         let mut present = crate::checkout::Present::default();
-        reg.tokens.retain(|t| (t.project != project || services.contains(&t.service)) && present.keep(&t.project, &t.project_at));
+        reg.tokens.retain(|t| (t.project != project || services.contains(&t.service)) && present.keep(state, &t.project, &t.project_at));
         let mut changed = reg.tokens.len() != before;
         if services.is_empty() {
             return Ok((IndexMap::new(), changed));

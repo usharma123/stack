@@ -569,7 +569,7 @@ impl Live {
     fn head(&self, url: &str, max: u32) -> Result<(ureq::http::Response<ureq::Body>, url::Url), FetchError> {
         let deadline = std::time::Instant::now() + self.timeout;
         let agent = self.agent();
-        crate::runtime::fetch::follow(|url| agent.head(url), url, Some(deadline), max, "redirect has no location").map_err(FetchError::Failed)
+        crate::runtime::fetch::follow(|url| agent.head(url), url, Some(deadline), max, "redirect has no location", crate::runtime::fetch::routed).map_err(FetchError::Failed)
     }
 }
 

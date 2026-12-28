@@ -584,6 +584,101 @@ fn cancelling_ends_the_wait_for_a_busy_server() {
     assert_eq!(server.served(), 4);
 }
 
+/// The error of a lookup that failed with `code`, as the system's resolver gives it.
+fn failed_lookup(code: libc::c_int) -> ureq::Error {
+    std::io::Error::other(format!("failed to lookup address information: {}", lookup_failure(code))).into()
+}
+
+/// Makes the error of one lookup; `None` for a lookup that finds the server.
+type Failure = Option<fn() -> ureq::Error>;
+const AGAIN: Failure = Some(|| failed_lookup(libc::EAI_AGAIN));
+const NO_NAME: Failure = Some(|| failed_lookup(libc::EAI_NONAME));
+const NO_TIME: Failure = Some(|| ureq::Error::Timeout(ureq::Timeout::Global));
+
+/// Answers its lookups with `answers`, one after the other, and finds the server at `port` in any
+/// later one.
+#[derive(Debug)]
+struct Lookups {
+    port: u16,
+    answers: &'static [Failure],
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ureq::unversioned::resolver::Resolver for Lookups {
+    fn resolve(
+        &self,
+        _: &ureq::http::Uri,
+        _: &ureq::config::Config,
+        _: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if let Some(Some(failure)) = self.answers.get(self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+            return Err(failure());
+        }
+        let mut found = self.empty();
+        found.push(([127, 0, 0, 1], self.port).into());
+        Ok(found)
+    }
+}
+
+/// The status, or the error, of a GET by `deadline` whose lookups are those of [`Lookups`], from a
+/// server that is busy at first, on a machine that has a route or not, and how many lookups were
+/// made.
+fn get_with_lookups(answers: &'static [Failure], routed: bool, deadline: Option<Instant>) -> (Result<u16, String>, usize) {
+    let server = RedirectFixture::spawn(move |n, mut stream, _| {
+        let busy = b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let _ = stream.write_all(&if n == 0 { busy } else { ok(b"payload") });
+    });
+    let asked = std::sync::Arc::default();
+    let lookups = Lookups { port: server.addr.port(), answers, asked: std::sync::Arc::clone(&asked) };
+    let agent = ureq::Agent::with_parts(plain_http(), crate::oci::bounded_connector(), lookups);
+    let result = follow(|url| agent.get(url), "http://tools.example/tool", deadline, 0, "no location", || routed);
+    (result.map(|(resp, _)| resp.status().as_u16()), asked.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// A lookup that failed for now is made again, on a machine that has a route; the error of the last
+/// request is the one given, unless the server has answered: then its answer is.
+#[test]
+fn a_temporary_lookup_failure_is_tried_again_until_the_server_answered() {
+    type Case = (&'static [Failure], bool, Result<u16, Failure>, usize);
+    let cases: [Case; 7] = [
+        (&[AGAIN], true, Ok(200), 3),
+        (&[AGAIN], false, Err(AGAIN), 1),
+        (&[None, AGAIN], true, Ok(503), 2),
+        (&[AGAIN, None, AGAIN], true, Ok(503), 3),
+        (&[NO_NAME], true, Err(NO_NAME), 1),
+        (&[AGAIN, NO_NAME], true, Err(NO_NAME), 2),
+        (&[AGAIN, NO_TIME], true, Err(NO_TIME), 2),
+    ];
+    let wrong: Vec<_> = cases
+        .into_iter()
+        .enumerate()
+        .map(|(n, (answers, routed, expected, asked))| (n, get_with_lookups(answers, routed, None), (expected.map_err(|e| e.unwrap()().to_string()), asked)))
+        .filter(|(_, got, expected)| got != expected)
+        .collect();
+    assert!(wrong.is_empty(), "(case, got, expected): {wrong:#?}");
+}
+
+/// The pause before the next request counts: none starts ten seconds after the first.
+#[test]
+fn a_failed_lookup_is_tried_again_only_within_ten_seconds_of_the_first_request() {
+    let failed = failed_lookup(libc::EAI_AGAIN);
+    for (passed, pause, again) in [(0, 500, true), (5_000, 500, true), (9_000, 500, true), (9_700, 500, false), (7_000, 4_000, false), (10_000, 0, false)] {
+        let began = Instant::now().checked_sub(Duration::from_millis(passed)).unwrap();
+        for routed in [false, true] {
+            assert_eq!(unresolved(&failed, began, Duration::from_millis(pause), || routed), again && routed, "{passed} ms after the first request, a pause of {pause} ms, routed {routed}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_lookup_is_not_tried_again_without_the_time_for_it() {
+    let began = Instant::now();
+    let short = Duration::from_millis(400);
+    let (result, asked) = get_with_lookups(&[AGAIN, AGAIN], true, Some(began + short));
+    assert!(result.as_ref().is_err_and(|e| e.ends_with(&lookup_failure(libc::EAI_AGAIN))), "{result:?}");
+    assert!(asked == 1 && began.elapsed() < short, "{asked} lookups in {:?}", began.elapsed());
+}
+
 /// Finds no connection in time, counting the attempts and firing `cancel` during each.
 #[derive(Debug)]
 struct NoConnection {

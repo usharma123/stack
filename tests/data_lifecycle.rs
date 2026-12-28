@@ -1349,5 +1349,30 @@ fn changed_inputs_invalidate_a_completed_prefix_after_init_fails() {
 #[path = "data_lifecycle/prepared.rs"]
 mod prepared;
 
+/// Another checkout is moved to the path of one whose database stays, and `mv` there fails.
+#[test]
+fn a_database_is_not_initialised_again_after_another_checkout_was_at_its_path() {
+    let f = Fixture::with_presets(STACK);
+    let (repo, other, saved, lock) = (f.repo(), f.root.join("other"), f.root.join("saved"), f.root.join("state/identities.lock"));
+    f.compile(&repo);
+    f.ok(&repo, &["up"]);
+    f.ok(&repo, &["down"]);
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("stack.toml"), "[services.web]\nrun = 'true'\n").unwrap();
+    f.compile(&other);
+    fs::rename(&repo, &saved).unwrap();
+    fs::rename(&other, &repo).unwrap();
+    let _ = fs::remove_file(&lock);
+    fs::create_dir(&lock).unwrap();
+    let failed = f.json(&repo, &["mv", other.to_str().unwrap(), repo.to_str().unwrap()]);
+    fs::remove_dir(&lock).unwrap();
+    assert_eq!(failed["error"]["code"], "io", "{failed}");
+    fs::rename(&repo, &other).unwrap();
+    fs::rename(&saved, &repo).unwrap();
+    f.ok(&repo, &["up"]);
+    f.ok(&repo, &["down"]);
+    assert_eq!(f.applied(&repo), "migrate\nseed\n");
+}
+
 #[path = "data_lifecycle/selective.rs"]
 mod selective;

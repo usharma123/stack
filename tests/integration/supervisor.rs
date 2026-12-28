@@ -278,6 +278,28 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     assert_eq!(state["services"]["recovering"]["exit"], "exit code 1", "Postgres is asked to stop at once before it is killed: {state}");
 }
 
+/// A supervisor held up past the end of the grace period still leaves Postgres the time between the
+/// signals to answer.
+#[test]
+fn a_supervisor_that_was_held_up_does_not_kill_right_after_the_signal_before() {
+    let sup = Supervisor::new();
+    let mut recovering = sup.service(r#"trap 'sleep 0.2; exit 1' QUIT; trap '' TERM INT; echo ready >"$OUT/ready"; while :; do sleep 0.05; done"#);
+    recovering["stop_signal"] = json!(libc::SIGINT);
+    sup.spec(json!({ "recovering": recovering }), false);
+    sup.start();
+    sup.until("recovering runs", |s| s["services"]["recovering"]["status"] == "running");
+    sup.until_file("ready", "recovering never armed its signal traps");
+    let supervisor = sup.supervisor_pid() as i32;
+    sup.spec(json!({}), true);
+    sup.until("recovering stops", |s| s["services"]["recovering"]["status"] == "stopping");
+    thread::sleep(Duration::from_secs(8));
+    unsafe { libc::kill(supervisor, libc::SIGSTOP) };
+    thread::sleep(Duration::from_millis(2500));
+    unsafe { libc::kill(supervisor, libc::SIGCONT) };
+    let state = sup.until_shutdown();
+    assert_eq!(state["services"]["recovering"]["exit"], "exit code 1", "{state}");
+}
+
 #[test]
 fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
     let sup = Supervisor::new();

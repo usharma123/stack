@@ -1479,7 +1479,7 @@ fn restored(journal: &Journal, how: &[&str]) -> Vec<Value> {
 /// from the failed one; none at all (init runs from the start) when it had not begun or
 /// completed nothing.
 fn restored_marker(source: &str, snap: &SnapService, data_dir: DirIdentity) -> Option<Marker> {
-    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), status: status.into(), digest, completed: Vec::new(), failed_task: None, source: source.into(), at: now() };
+    let base = |status: &str, digest: String| Marker { data_dir: Some(data_dir.clone()), checkout: None, status: status.into(), digest, completed: Vec::new(), failed_task: None, source: source.into(), at: now() };
     if let Some(digest) = snap.init_digest.clone() {
         return Some(base("done", digest));
     }

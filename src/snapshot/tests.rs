@@ -274,7 +274,7 @@ fn a_restore_replaces_every_service_and_records_them_at_once() {
 fn a_swap_failing_midway_puts_back_every_service_it_replaced() {
     both_ways(|_| {
         let r = Restore::new(&["db", "cache", "queue"], true);
-        init_tasks::set_marker(&r.ctx.state, &r.ctx.root, "db", Some(Marker { data_dir: None, status: "done".into(), digest: "mine".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 })).unwrap();
+        init_tasks::set_marker(&r.ctx.state, &r.ctx.root, "db", Some(Marker { data_dir: None, checkout: None, status: "done".into(), digest: "mine".into(), completed: Vec::new(), failed_task: None, source: "up".into(), at: 1 })).unwrap();
         let before = r.identities();
         inject(Some(2), None, None, false);
         let e = r.run().unwrap_err();

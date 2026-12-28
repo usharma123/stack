@@ -72,6 +72,12 @@ pub(crate) fn index_path(state: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.json", project_key(root)))
 }
 
+/// Whether `state` is shown to keep no session record of `project`: one that cannot be looked up
+/// may be there.
+pub(crate) fn unrecorded(state: &Path, project: &Path) -> bool {
+    matches!(index_path(state, project).try_exists(), Ok(false))
+}
+
 /// The session index files under `state`, in a stable order (none when there is no `sessions`
 /// directory), and why some could not be listed.
 pub(crate) fn session_indexes(state: &Path) -> (Vec<PathBuf>, Option<String>) {
@@ -1571,6 +1577,10 @@ fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Ste
         let (mut seen, mut unsupervised) = (Vec::<Stray>::new(), None);
         let (mut statuses, mine, conflicts) = loop {
             let statuses = listing_in(ctx, &report, &state);
+            let exits = Instant::now() + supervisor::EXIT_WAIT;
+            if let Some((name, p)) = state.services.iter().filter_map(|(n, i)| Some((n, i.process.as_ref()?))).find(|(_, p)| !p.wait_exit(exits)) {
+                return Err(StackError::new("stop_unconfirmed", format!("the last process of service '{name}' (pid {}) is still exiting", p.pid)).hint("retry `stack up`"));
+            }
             names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
             let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
             for c in port_conflicts(&report, &statuses, &names) {
@@ -1990,7 +2000,7 @@ fn claim_each(
 
 /// The checkout token a data directory's marker names. An unreadable marker says no more than
 /// a missing one.
-fn data_owner(dir: &Path) -> Option<String> {
+pub(crate) fn data_owner(dir: &Path) -> Option<String> {
     fs::read(data_marker(dir)).ok().and_then(|bytes| marker_owner(&bytes))
 }
 
@@ -3629,12 +3639,17 @@ pub(crate) fn dir_created(path: &Path) -> Option<std::time::SystemTime> {
 /// directory. Under another device, though, only a birth time recorded and matching shows that.
 /// (Whether the old checkout is gone is [`checkout_state`]'s to say.)
 fn project_replaced(session: &Session, path: &Path) -> bool {
-    if let (Some((dev, recorded)), Some((now_dev, current))) = (session.project_dir_id, dir_id(path)) {
-        if recorded != current || (dev != now_dev && session.project_dir_created.is_none()) {
+    dir_replaced(session.project_dir_id, session.project_dir_created, path)
+}
+
+/// [`project_replaced`] for a directory recorded by device and inode, and by birth time.
+pub(crate) fn dir_replaced(id: Option<(u64, u64)>, created: Option<std::time::SystemTime>, path: &Path) -> bool {
+    if let (Some((dev, recorded)), Some((now_dev, current))) = (id, dir_id(path)) {
+        if recorded != current || (dev != now_dev && created.is_none()) {
             return true;
         }
     }
-    session.project_dir_created.is_some_and(|recorded| Some(recorded) != dir_created(path))
+    created.is_some_and(|recorded| Some(recorded) != dir_created(path))
 }
 
 fn new_session_id(ctx: &Ctx) -> String {
@@ -5190,12 +5205,12 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
 /// checkout's token runs. A checkout whose session record is kept (`gc_incomplete`), and a
 /// path that holds a directory again, keep everything.
 fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
-    let recorded = |project: &Path| index_path(state, project).exists();
+    let recorded = |project: &Path| !unrecorded(state, project);
     let mut found: IndexMap<PathBuf, Vec<GcService>> = IndexMap::new();
     let mut note = |project: &Path, service: &str, outcome: String| {
         found.entry(project.to_path_buf()).or_default().push(GcService { service: service.into(), outcome: Some(outcome), error: None, recovery: None });
     };
-    for reservation in crate::ports::release_gone(state, recorded)? {
+    for reservation in crate::ports::release_gone(state)? {
         note(&reservation.project, &reservation.service, format!("port {} released", reservation.port));
     }
     let _ = crate::datadirs::refresh_checkouts(state);
@@ -6295,7 +6310,7 @@ fn recorded_digest(report: &Report, services: &IndexMap<String, ServiceRecord>) 
 
 /// A launch and every verification use the lock snapshot that selected their binaries,
 /// even if an editor replaces stack.lock between planning and recording the session.
-fn config_digest(report: &Report) -> &str {
+pub(crate) fn config_digest(report: &Report) -> &str {
     report.config_digest.get_or_init(|| digest_of(report, false, true))
 }
 

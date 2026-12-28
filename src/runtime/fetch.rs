@@ -9,6 +9,7 @@
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::UdpSocket;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -148,8 +149,30 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
-/// How long a server that cannot answer for now is left alone before each time it is asked again.
+/// How long a server that cannot answer, or be looked up, for now is left alone before each time it
+/// is asked again.
 const RETRY_PAUSES: [Duration; 4] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+
+/// What the system's resolver says when a lookup fails with `code` (an `EAI_` constant).
+fn lookup_failure(code: libc::c_int) -> String {
+    unsafe { std::ffi::CStr::from_ptr(libc::gai_strerror(code)) }.to_string_lossy().into_owned()
+}
+
+/// Whether this machine has a route to other networks. Nothing is sent: connecting a UDP socket
+/// only looks the route up.
+pub(super) fn routed() -> bool {
+    let reaches = |from: &str, to: &str| UdpSocket::bind(from).and_then(|socket| socket.connect(to)).is_ok();
+    reaches("0.0.0.0:0", "192.0.2.1:9") || reaches("[::]:0", "[2001:db8::1]:9")
+}
+
+/// Within what time of the first request a failed lookup is tried again.
+const LOOKUP_RETRY: Duration = Duration::from_secs(10);
+
+/// Whether `e` is a host lookup that failed for now, on a machine that is not simply offline, and a
+/// `pause` from now ends less than [`LOOKUP_RETRY`] after the first request at `began`.
+fn unresolved(e: &ureq::Error, began: Instant, pause: Duration, routed: impl Fn() -> bool) -> bool {
+    matches!(e, ureq::Error::Io(e) if e.to_string().ends_with(&lookup_failure(libc::EAI_AGAIN))) && began.elapsed() + pause < LOOKUP_RETRY && routed()
+}
 
 /// Each GET or HEAD has one deadline across all its redirects. Check the caller's deadline at each
 /// hop.
@@ -165,15 +188,17 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
 /// The response to `request` at `url` and the URL that gave it, after up to `max` checked
 /// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
 /// no connection in time is made once more, and one to a server that cannot answer for now (502,
-/// 503 or 504) after each of [`RETRY_PAUSES`] that leaves time for it; its last answer stands if
-/// none follows. Each redirect response is dropped unread. `no_location` is the error for a
-/// redirect that names no target.
+/// 503 or 504, or its lookup is [`unresolved`]) after each of [`RETRY_PAUSES`] that leaves time for
+/// it; its last answer stands if none follows, and without one the last error does. Each redirect
+/// response is dropped unread. `no_location` is the error for a redirect that names no target, and
+/// `routed` tells whether this machine has a route to other networks.
 pub(super) fn follow(
     request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     url: &str,
     deadline: Option<Instant>,
     max: u32,
     no_location: &str,
+    routed: impl Fn() -> bool,
 ) -> Result<(ureq::http::Response<ureq::Body>, url::Url), String> {
     let mut target = url::Url::parse(url).map_err(|_| BAD_REDIRECT)?;
     let mut redirects = 0;
@@ -186,19 +211,25 @@ pub(super) fn follow(
             Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send(),
             result => Ok(result),
         };
-        let mut resp = connected()?.map_err(download_err)?;
+        let began = Instant::now();
+        let mut answer = connected()?;
         for pause in RETRY_PAUSES {
             let time = hop_timeout(deadline).is_ok_and(|left| left.is_none_or(|left| left > pause));
-            if !time || !matches!(resp.status().as_u16(), 502..=504) {
+            let busy = answer.as_ref().map_or_else(|e| unresolved(e, began, pause, &routed), |resp| matches!(resp.status().as_u16(), 502..=504));
+            if !time || !busy {
                 break;
             }
             let asked = Instant::now();
             while asked.elapsed() < pause && !crate::process::cancelled() {
                 std::thread::sleep(Duration::from_millis(50).min(pause.saturating_sub(asked.elapsed())));
             }
-            let Ok(Ok(next)) = connected() else { break };
-            resp = next;
+            let next = connected();
+            if answer.is_ok() && !matches!(next, Ok(Ok(_))) {
+                break;
+            }
+            answer = next?;
         }
+        let resp = answer.map_err(download_err)?;
         let status = resp.status();
         if !status.is_redirection() || status == 304 || redirects == max {
             return Ok((resp, target));
@@ -229,7 +260,7 @@ pub fn stream_via(
     let deadline = config.timeouts().global.map(|t| Instant::now() + t);
     let max_redirects = MAX_REDIRECTS.min(config.max_redirects());
     let agent = ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default());
-    let (resp, _) = follow(|url| agent.get(url), url, deadline, max_redirects, "download redirect has no location").map_err(Error::Download)?;
+    let (resp, _) = follow(|url| agent.get(url), url, deadline, max_redirects, "download redirect has no location", routed).map_err(Error::Download)?;
     if resp.status().is_redirection() && resp.status() != 304 {
         return Err(Error::Download(ureq::Error::TooManyRedirects.to_string()));
     }

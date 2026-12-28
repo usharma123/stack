@@ -536,6 +536,70 @@ fn no_pass_reclaims_an_expired_session_while_a_command_runs_in_it() {
     }
 }
 
+/// A checkout whose directory is renamed while a command runs in it, and back after another
+/// checkout's `up`: its session is kept, and so is the port its service still listens on.
+#[test]
+fn a_checkout_away_while_another_starts_finds_its_running_services_port_again() {
+    let reaper = Reaper::default();
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", crate::parallel_safety::LISTEN));
+    let (app, away, other) = (fixture.path("app"), fixture.path("away"), fixture.add_project("other"));
+    fixture.ok(&["up"]);
+    let port = || fixture.json(&["inspect"]).1["data"]["ports"]["web"].clone();
+    let before = port();
+    let pidfile = fixture.path("holder.pid");
+    let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
+    let holder = reaper.pid(pid_in(&pidfile));
+
+    fs::rename(&app, &away).unwrap();
+    fixture.ok_at(&other, &["up"]);
+    fs::rename(&away, &app).unwrap();
+    let (code, status) = fixture.json(&["status"]);
+    assert_eq!((code, &status["data"]["healthy"]), (Some(0), &json!(true)), "{status}");
+    assert_eq!(port(), before);
+
+    end(holder);
+    reaper.wait(exec);
+    fixture.ok(&["down"]);
+    fixture.ok_at(&other, &["down"]);
+}
+
+/// `web`, asked to stop, kills its supervisor once that has acknowledged the stop, and leaves a worker
+/// in a session of its own. `restart web` starts `web` alone; `other` and the worker are gone, and
+/// `status` says so. `up` starts `other` again.
+#[test]
+fn a_restart_whose_supervisor_dies_clears_up_everything_it_ran_and_up_starts_it_again() {
+    const DIES: &str = r#"import glob,json,signal
+def die(*_):
+    read=lambda name: json.load(open(glob.glob("../state/supervisors/*/"+name)[0]))
+    while read("state.json")["applied"] < read("spec.json")["revision"]: time.sleep(0.01)
+    os.kill(os.getppid(), 9); os._exit(0)
+signal.signal(signal.SIGTERM, die)"#;
+    let listen = crate::parallel_safety::LISTEN;
+    let worker = format!("HOLD_MODE=session HOLD_SECS=60 HOLD_PIDFILE=worker.pid '{}' --exact {HOLDER} --ignored --test-threads 1", std::env::current_exe().unwrap().display());
+    let web = listen.replace("s.listen()", &format!("\n{DIES}\ns.listen()"));
+    let reaper = Reaper::default();
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''if mkdir once; then {worker}; fi; {web}'''\n[services.other]\nrun='''{listen}'''\n"));
+    fixture.ok(&["up"]);
+    let worker = reaper.pid(pid_in(&fixture.path("app/worker.pid")));
+    let check = |result: &Value, name: &str| result["data"]["checks"].as_array().unwrap().iter().find(|c| c["service"] == name).cloned().unwrap_or_default();
+    let (_, before) = fixture.json(&["status"]);
+    let [web, other] = ["web", "other"].map(|name| reaper.pid(check(&before, name)["pid"].as_u64().unwrap() as u32));
+
+    let (code, restart) = fixture.json(&["restart", "web"]);
+    let left = [web, other, worker].map(alive);
+    assert_eq!((code, left), (Some(0), [false; 3]), "which of web, other and the worker still runs: {restart}");
+    assert_eq!((check(&restart, "web")["ready"].clone(), check(&restart, "other")), (json!(true), Value::Null), "{restart}");
+    let (_, status) = fixture.json(&["status"]);
+    let found = check(&status, "other");
+    assert_eq!((&found["ready"], &found["pid"], &status["data"]["healthy"]), (&json!(false), &Value::Null, &json!(false)), "{status}");
+
+    let (code, up) = fixture.json(&["up"]);
+    assert_eq!((code, &check(&up, "other")["ready"]), (Some(0), &json!(true)), "{up}");
+    let (_, status) = fixture.json(&["status"]);
+    assert_eq!(status["data"]["healthy"], true, "{status}");
+    fixture.ok(&["down"]);
+}
+
 /// What a command started and left running when it exited (a child in a process group or a
 /// session of its own) carries the checkout's command mark: `down` finds it by that.
 #[test]
@@ -1002,6 +1066,7 @@ fn a_late_worker_of_a_mixed_group_is_stopped_only_while_it_stays_in_the_group() 
             assert!(detail["unrecorded"] == true && detail["unproven"] == true, "{down}");
             assert!(detail["reason"].as_str().unwrap().contains("can no longer be shown to belong to this checkout"), "{down}");
             assert!(down["error"]["message"].as_str().unwrap().contains("could not be shown to belong to it"), "{down}");
+            assert!(!down["error"].to_string().contains("not signalled"), "it left the group on Stack's own signal: {down}");
             assert!(down["error"]["hint"].as_str().unwrap().contains("check what it is before stopping it"), "{down}");
             assert!(alive(worker), "the worker that left the group was signalled");
             assert_ne!(stack::procinfo::process(worker).unwrap().group, leftover, "it left the group");

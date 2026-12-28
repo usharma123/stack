@@ -98,7 +98,8 @@ appears in `up`'s steps as `{"step": "init", "detail": {"service", "task", "exit
 - `stack up --no-init` runs no init task. `--reinit <service>` (repeatable) runs that service's
   list again from the first task. They cannot be combined.
 - **Services without a data directory** (a `run` command) are keyed by checkout and service:
-  their init runs once per checkout, until `--reinit`.
+  their init runs once per checkout, until `--reinit`. A worktree recreated at the same path is
+  another checkout, so its init runs.
 
 `stack status` reports each service's `init`:
 

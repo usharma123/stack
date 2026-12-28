@@ -7649,9 +7649,16 @@ fn mv_carries_a_moved_checkouts_ports_tokens_and_data_to_its_new_path() {
     assert!(new_data.join("rows").exists());
 }
 
-/// The ledger of three services is past the file-size limit of the first `mv`: it is kept whole.
+/// The first `mv` may write no file past a size: at 1024 bytes the session, but not the ledger of
+/// three services, nor a copy of the session the checkout had if that is longer; at 10 nothing.
 #[test]
-fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
+fn mv_that_cannot_write_a_file_is_undone_and_carries_the_data_when_run_again() {
+    for (limit, padding) in [(1024, 0), (1024, 2000), (10, 0)] {
+        moves_data_after_a_failed_write(limit, padding);
+    }
+}
+
+fn moves_data_after_a_failed_write(limited_to: libc::rlim_t, padding: usize) {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::with_bundle(WEB);
     let dir = fixture.dir.path().canonicalize().unwrap();
@@ -7669,15 +7676,19 @@ fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
     let ledger = state.join("data.json");
     fs::write(&ledger, json!({ "entries": entries }).to_string()).unwrap();
     let before = fs::read_to_string(&ledger).unwrap();
+    let session = json!({ "id": "sess12345678", "project": app, "lock_digest": "", "started_at": 1, "services": {} }).to_string();
+    let copy = moved.join(".stack/session.json");
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, format!("{}{session}", " ".repeat(padding))).unwrap();
     let mv = || fixture.command_at(&dir, &["mv", "app", "moved", "--json"]);
     let mut limited = mv();
     unsafe {
-        limited.pre_exec(|| {
+        limited.pre_exec(move || {
             let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            limit.rlim_cur = 1024;
+            limit.rlim_cur = limited_to;
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -7688,6 +7699,7 @@ fn mv_keeps_the_data_record_whole_when_it_cannot_be_written() {
     let r = json_result(&limited.current_dir(&dir).output().unwrap());
     assert_eq!(r["error"]["code"], "io", "{r}");
     assert_eq!(fs::read_to_string(&ledger).unwrap(), before);
+    assert!(fs::read_to_string(&copy).unwrap().ends_with(&session), "the checkout's copy of its session is whole");
     assert!(services.iter().all(|s| state.join("data/old").join(s).is_dir()), "put back");
     let r = json_result(&mv().current_dir(&dir).output().unwrap());
     assert_eq!(r["data"]["data"].as_array().map(Vec::len), Some(3), "{r}");
