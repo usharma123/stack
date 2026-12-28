@@ -4,7 +4,6 @@
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Say that `what` was not tested here and why, on GitHub also in the job's summary, which shows it
@@ -15,15 +14,6 @@ pub fn skipped(what: &str, why: &str) {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
         writeln!(file, "- SKIPPED {what}: {why}").unwrap();
     }
-}
-
-/// A port nothing listens on, from below the ranges Stack and the system hand ports out from, so
-/// that neither gives it to another process before the caller's server takes it.
-pub fn free_port() -> u16 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    std::iter::repeat_with(|| 10_000 + ((std::process::id() * 16 + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16)
-        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .unwrap()
 }
 
 /// Check once after observing the deadline, even if the test itself was descheduled.

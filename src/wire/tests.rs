@@ -1,5 +1,5 @@
 use super::*;
-use crate::pgtemplate::tests::child::free_port;
+use crate::pgtemplate::tests::ports::free_port;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};

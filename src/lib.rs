@@ -1,5 +1,9 @@
 //! stack: compose reusable development bundles and run them on Stack's own runtime.
 
+/// The name the shared test support files use for this crate.
+#[cfg(test)]
+extern crate self as stack;
+
 pub mod checkout;
 pub mod commands;
 pub mod compose;

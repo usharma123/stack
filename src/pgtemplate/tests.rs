@@ -191,14 +191,16 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[path = "../../tests/support/child.rs"]
-pub(crate) mod child;
+mod child;
+#[path = "../../tests/support/ports.rs"]
+pub(crate) mod ports;
 #[path = "../../tests/support/postmaster.rs"]
 mod postmaster;
 use postmaster::{psql, Server};
 
 impl Server {
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
-        let port = child::free_port();
+        let port = ports::free_port();
         let mut command = std::process::Command::new(bin.join("postgres"));
         command.args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""]);
         let log = data.with_extension("postmaster.log");
