@@ -15,7 +15,7 @@ use std::path::Path;
 /// startup without authentication and `select current_setting('data_directory')` (or `show
 /// server_encoding`), or Redis `CONFIG GET dir`. Anything else gets an error, or the connection
 /// is closed.
-const LISTENER: &str = r#"import os, signal, socket, struct, sys, threading
+const LISTENER: &str = r#"import os, signal, socket, struct, subprocess, sys, threading
 kind, port, data = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 record = os.path.join(os.environ["REVIEW_FIXTURE"], "%s-%d" % (kind, port))
 def stop(*_):
@@ -65,7 +65,12 @@ def serve(c):
     except Exception: pass
     finally: c.close()
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("127.0.0.1", port)); s.listen()
+try: s.bind(("127.0.0.1", port))
+except OSError:
+    ask = ["lsof", "-nP", "-iTCP:%d" % port] if sys.platform == "darwin" else ["ss", "-tanp", "sport = :%d" % port]
+    subprocess.run(ask, stdout=2, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    raise
+s.listen()
 open(record, "w").write(data)
 while True:
     c, _ = s.accept()
