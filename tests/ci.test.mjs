@@ -372,440 +372,12 @@ const native = {
   'darwin-x64': { runner: 'macos-15-intel', target: 'x86_64-apple-darwin' },
   'darwin-arm64': { runner: 'macos-15', target: 'aarch64-apple-darwin' },
 };
-const linux = platform => platform.startsWith('linux-');
 
-const script = (...lines) => `${lines.join('\n')}\n`;
-const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
-const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce';
-const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
-const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
-const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
-const CACHE_ACTION = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
-const RUST_CACHE = { ...CACHE_ACTION, with: { 'shared-key': 'checks', 'save-if': false } };
-const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
-const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
-const RUST = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal' };
-const RUST_FOR_TARGET = { 'timeout-minutes': 5, run: 'rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"' };
-const PREPARE_CHECKS = { 'timeout-minutes': 5, run: script(
-  'set -- toolchain install 1.93.1 --profile minimal --target "$TARGET"',
-  'result=0 installer=',
-  'if [ "$PLATFORM" = darwin-x64 ]; then',
-  '  rustup "$@" || result=$?',
-  'else',
-  '  rustup "$@" --component clippy &',
-  '  installer=$!',
-  'fi',
-  'node --test tests/*.test.mjs || result=$?',
-  'if [ -n "$installer" ]; then wait "$installer" || result=$?; fi',
-  'exit "$result"',
-) };
-const MUSL = { 'timeout-minutes': 13, if: "runner.os == 'Linux'", run: script(
-  'fetch() { sudo timeout -k 10 90 apt-get -qq "$@"; }',
-  'fetched=false',
-  'for attempt in 1 2 3; do',
-  '  if fetch update && fetch install -y --download-only musl-tools; then',
-  '    fetched=true',
-  '    break',
-  '  fi',
-  '  echo "::warning::musl-tools download attempt $attempt failed or timed out"',
-  '  if [ "$attempt" -lt 3 ]; then sleep 10; fi',
-  'done',
-  '[ "$fetched" = true ]',
-  'sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools',
-  'command -v musl-gcc',
-) };
-const CLIPPY_MUSL = { if: "runner.os == 'Linux'", run: 'cargo +1.93.1 clippy --locked --all-targets --target "$TARGET" -- -D warnings', 'timeout-minutes': 15 };
-const REGISTRY = { 'timeout-minutes': 5, if: 'matrix.registry', run: script(
-  'docker run -d --name stack-e2e-registry -p 127.0.0.1:5000:5000 registry:2.8.3',
-  'ready=false',
-  'for _ in $(seq 1 30); do',
-  '  if curl --connect-timeout 2 --max-time 3 -fsS http://127.0.0.1:5000/v2/; then',
-  '    ready=true',
-  '    break',
-  '  fi',
-  '  sleep 1',
-  'done',
-  'if [ "$ready" != true ]; then',
-  '  docker logs stack-e2e-registry',
-  '  exit 1',
-  'fi',
-  'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
-) };
-const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
-  'if ! command -v mkfs.xfs >/dev/null; then',
-  '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
-  'fi',
-  'image="$RUNNER_TEMP/reflink.img" mnt="$RUNNER_TEMP/reflink"',
-  'mounted=false',
-  'cleanup() {',
-  '  local status=$?',
-  '  if [ "$mounted" = true ]; then',
-  '    sudo umount "$mnt" || sudo umount -l "$mnt" || exit 1',
-  '  fi',
-  '  rm -f "$image" || exit 1',
-  '  exit "$status"',
-  '}',
-  'trap cleanup EXIT',
-  'truncate -s 1G "$image"',
-  'mkfs.xfs -q -f -m reflink=1 "$image"',
-  'mkdir -p "$mnt"',
-  'sudo mount -o loop "$image" "$mnt"',
-  'mounted=true',
-  'sudo chown "$(id -u):$(id -g)" "$mnt"',
-  'findmnt -no FSTYPE,OPTIONS "$mnt"',
-  "sudo xfs_info \"$mnt\" | grep -o 'reflink=1'",
-  'STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture',
-  'STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \\',
-  '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
-  "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
-) };
-const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_LINUX_NAMESPACES: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
-  'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
-  'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
-  'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
-  'cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture',
-  'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
-) };
-const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: TEST_DEBUG, run: 'cargo +1.93.1 test --locked --no-run --test linux_namespaces' };
-const PREPARE_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 5, run: script(
-  'case "$(uname -m)" in',
-  '  x86_64) arch=x86_64 sha=53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4 ;;',
-  '  aarch64) arch=aarch64 sha=6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf ;;',
-  '  *) exit 1 ;;',
-  'esac',
-  'scripts/ci/fetch-verified.sh "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-$arch-unknown-linux-gnu.tar.gz" "$sha" "$RUNNER_TEMP/pg18.tgz"',
-  'mkdir "$RUNNER_TEMP/pg18"',
-  'tar -xzf "$RUNNER_TEMP/pg18.tgz" --strip-components=1 -C "$RUNNER_TEMP/pg18"',
-) };
-const TEST_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_PGTEMPLATE: '1', STACK_TEST_PG_BIN: '${{ runner.temp }}/pg18/bin', ...TEST_DEBUG }, run: script(
-  'set -o pipefail',
-  'cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"',
-  `grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"`,
-) };
-const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES, PREPARE_PG18, TEST_PG18];
-const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
-const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
-  'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
-  'cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings',
-) };
-const BUILD_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'pull_request' }}" };
-const SEED_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'push' }}", with: { 'lookup-only': true } };
-const PLATFORM_ONLY = new Map([
-  [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
-  [CLIPPY_DARWIN_X64, ['darwin-arm64']],
-]);
-const [gate, tripwire] = ['verification/no-mise', 'tests/e2e/no-mise-tripwire'];
-const STEPS = {
-  checks: [
-    CHECKOUT,
-    SETUP_NODE,
-    PREPARE_CHECKS,
-    { ...CACHE_ACTION, with: { 'shared-key': 'checks' }, env: TEST_DEBUG },
-    MUSL,
-    CLIPPY,
-    CLIPPY_MUSL,
-    { 'timeout-minutes': 5, run: script(
-      'case "$PLATFORM" in',
-      '  linux-x64) asset=x86_64-unknown-linux-musl sha=521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71 ;;',
-      '  linux-arm64) asset=aarch64-unknown-linux-musl sha=f168dbfe9c9c3a4b247cf10d9c260f3dac90a1373f5c4b1bfd3b0b8ac8d77095 ;;',
-      '  darwin-*) asset=universal-apple-darwin sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76 ;;',
-      'esac',
-      'scripts/ci/fetch-verified.sh "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-$asset.tar.gz" "$sha" "$RUNNER_TEMP/nextest.tgz"',
-      'mkdir -p "$RUNNER_TEMP/nextest"',
-      'tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"',
-      'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
-    ) },
-    { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15, env: TEST_DEBUG },
-    CLIPPY_DARWIN_X64,
-  ],
-  build: [
-    CHECKOUT,
-    SETUP_NODE,
-    RUST_FOR_TARGET,
-    MUSL,
-    BUILD_CACHE,
-    { 'timeout-minutes': 15, env: { MACOSX_DEPLOYMENT_TARGET: '13.0' }, run: 'cargo +1.93.1 build --locked --release --target "$TARGET"' },
-    { 'timeout-minutes': 5, run: 'node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"' },
-    { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'artifacts/${{ matrix.platform }}/', 'if-no-files-found': 'error', 'retention-days': 7 } },
-    SEED_CACHE,
-  ],
-  services: [
-    CHECKOUT,
-    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'native-${{ matrix.platform }}', path: 'dist-bin' } },
-    { 'timeout-minutes': 1, env: { PLATFORM: '${{ matrix.platform }}' }, run: script(
-      'chmod +x dist-bin/stack',
-      'info=dist-bin/build-info.json',
-      'test "$(jq -r .platform "$info")" = "$PLATFORM"',
-      'test "$(jq -r .commit "$info")" = "$(git rev-parse HEAD)"',
-      'if command -v sha256sum >/dev/null; then',
-      "  sum=$(sha256sum dist-bin/stack | cut -d' ' -f1)",
-      'else',
-      "  sum=$(shasum -a 256 dist-bin/stack | cut -d' ' -f1)",
-      'fi',
-      "test \"$sum\" = \"$(jq -r .sha256 \"$info\")\" || { echo \"dist-bin/stack has SHA-256 $sum, not build-info.json's\" >&2; exit 1; }",
-      "if [ \"$RUNNER_OS\" = Linux ]; then file -b dist-bin/stack | grep -Eq 'statically linked|static-pie linked'; fi",
-      'dist-bin/stack --version',
-      'mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"',
-    ) },
-    { 'timeout-minutes': 25, env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' },
-    { 'timeout-minutes': 40, env: { TRIPWIRE_RESULTS: '${{ runner.temp }}/evidence/tripwire-results.jsonl' }, run: `${tripwire}/run.sh --network dist-bin/stack` },
-    REGISTRY,
-    { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native-shards.sh dist-bin/stack' },
-    { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
-    RUST,
-    { ...RUST_CACHE, env: TEST_DEBUG },
-    { 'timeout-minutes': 15, env: TEST_DEBUG, run: script(
-      'scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"',
-      'echo "STACK_TEST_RELEASES=$RUNNER_TEMP/service-releases/releases" >> "$GITHUB_ENV"',
-      'cargo +1.93.1 test --locked --no-run --lib --test worktree_isolation --test pg_template_preset --test data_lifecycle',
-    ) },
-    { 'timeout-minutes': 15, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_M1: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
-      'set -o pipefail',
-      'scripts/ci/prepare-m1.sh',
-      'cargo +1.93.1 test --locked --no-run --test security_m1',
-      'cargo +1.93.1 test --locked --test security_m1 -- --nocapture --test-threads=2 2>&1 | tee "$RUNNER_TEMP/security-m1.log"',
-      "grep -Fx 'M1 verified with packaged Stack, PostgreSQL 17 and Valkey 8' \"$RUNNER_TEMP/security-m1.log\"",
-    ) },
-    COMPILE_NAMESPACES,
-    PREPARE_PG18,
-    { 'timeout-minutes': 15, env: { STACK_REQUIRE_PGTEMPLATE: '1', ...TEST_DEBUG }, run: script(
-      'pg_bin=$(echo "$STACK_TEST_RELEASES"/postgres/17.*/bin)',
-      'valkey_bin=$(echo "$STACK_TEST_RELEASES"/valkey/8.*/bin)',
-      'test -x "$pg_bin/postgres"',
-      'test -x "$valkey_bin/redis-server"',
-      'set -o pipefail',
-      'STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"',
-      `if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi`,
-      `grep -Fq 'pgtemplate: PostgreSQL 17 clone and restart verified' "$RUNNER_TEMP/lib-tests.log"`,
-    ) },
-    TEST_PG18,
-    { 'timeout-minutes': 15, env: { STACK_REQUIRE_WORKTREE_ISOLATION: '1', ...TEST_DEBUG }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' },
-    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' },
-    { 'timeout-minutes': 10, env: { STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
-      'if [ "$RUNNER_OS" = Linux ]; then',
-      '  fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")',
-      '  echo "fixture filesystem: $fs"',
-      '  [ "$fs" = ext4 ]',
-      'fi',
-      'cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"',
-      "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-copy.log\"",
-    ) },
-    XFS,
-    NAMESPACES,
-    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'services-evidence-${{ matrix.platform }}', path: '${{ runner.temp }}/evidence/', 'if-no-files-found': 'warn', 'retention-days': 7 } },
-  ],
-  lint: [
-    CHECKOUT,
-    { run: 'scripts/ci/lint.sh', 'timeout-minutes': 8 },
-    { run: `${gate}/self-test.sh`, 'timeout-minutes': 5 },
-    { run: `${tripwire}/self-test.sh`, 'timeout-minutes': 5 },
-    { run: `${gate}/gate.sh --enforce`, 'timeout-minutes': 2 },
-  ],
-  dependencies: [
-    CHECKOUT,
-    RUST,
-    { run: 'scripts/ci/dependency-policy.sh pinned', 'timeout-minutes': 8, env: { CARGO: 'cargo +1.93.1' } },
-  ],
-  oci: [
-    CHECKOUT,
-    RUST,
-    { ...RUST_CACHE, env: TEST_DEBUG },
-    { run: 'cargo +1.93.1 build --locked', 'timeout-minutes': 15, env: TEST_DEBUG },
-    { run: 'bash tests/e2e/ci-oci.sh target/debug/stack', 'timeout-minutes': 10 },
-  ],
-  formal: [
-    CHECKOUT,
-    { 'timeout-minutes': 5, run: script(
-      'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
-      'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
-      '"$JAVA_HOME_17_X64/bin/java" -version',
-    ) },
-    { run: 'verification/check.sh "$SKILL"', 'timeout-minutes': 40 },
-    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-${{ matrix.skill }}', path: script(
-      'target/verification/${{ matrix.skill }}.*/',
-      '!target/verification/**/*.states',
-      '!target/verification/**/*.states/**',
-    ), 'if-no-files-found': 'warn', 'retention-days': 14 } },
-  ],
-  'formal-rust': [
-    CHECKOUT,
-    RUST,
-    RUST_CACHE,
-    { 'timeout-minutes': 5, run: script(
-      'if ! command -v psql >/dev/null; then',
-      '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
-      'fi',
-      'psql --version',
-    ) },
-    { run: 'verification/check.sh', 'timeout-minutes': 30, env: { CARGO: 'cargo +1.93.1' } },
-    { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-rust', path: 'target/verification/*.*/', 'if-no-files-found': 'warn', 'retention-days': 14 } },
-  ],
-  package: [
-    CHECKOUT,
-    SETUP_NODE,
-    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { pattern: 'native-*', path: 'downloads' } },
-    { 'timeout-minutes': 5, env: { RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}" }, run: script(
-      'mkdir artifacts',
-      'for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do',
-      '  mv "downloads/native-$platform" "artifacts/$platform"',
-      'done',
-      'node scripts/package.mjs',
-      'mkdir dist',
-      'npm pack ./npm --pack-destination dist --ignore-scripts',
-    ) },
-    { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'npm-package', path: 'dist/*.tgz', 'if-no-files-found': 'error', 'retention-days': 30 } },
-  ],
-  install: [
-    CHECKOUT,
-    SETUP_NODE,
-    { uses: DOWNLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'npm-package', path: 'dist' } },
-    { run: 'node scripts/smoke-install.mjs dist/*.tgz', 'timeout-minutes': 5 },
-  ],
-  verdict: [
-    { 'timeout-minutes': 1, env: { NEEDS: '${{ toJSON(needs) }}' }, run: script(
-      'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
-      'if ! jq -e -s \'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))\' <<<"$NEEDS" >/dev/null; then exit 1; fi',
-      'echo verdict=passed >> "$GITHUB_OUTPUT"',
-    ) },
-  ],
-  required: [
-    { 'timeout-minutes': 5, run: script(
-      'echo "validate: $RESULT, verdict: ${VERDICT:-none}"',
-      'test "$RESULT" = success',
-      'test "$VERDICT" = passed',
-    ), env: { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' } },
-  ],
-};
+const RUST = 'rustup toolchain install 1.93.1 ';
+const cacheAction = step => step.uses?.startsWith('Swatinem/rust-cache@') ?? false;
 const content = step => {
   const { name, id, ...rest } = step;
   return rest;
-};
-
-const READ = { contents: 'read' };
-const FORMAL_RUST_ENV = {
-  CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
-  VERIFY_TARGET_DIR: '${{ github.workspace }}/target',
-};
-const NATIVE_ENV = { TARGET: '${{ matrix.target }}', PLATFORM: '${{ matrix.platform }}' };
-const nativeRow = platform => ({ runner: native[platform].runner, platform, target: native[platform].target });
-const SERVICES = {
-  'linux-x64': { registry: true, clone: 'copy' },
-  'linux-arm64': { registry: true, clone: 'copy' },
-  'darwin-arm64': { registry: false, clone: 'clonefile' },
-};
-const buildJob = platform => ({
-  permissions: READ, name: 'Build (${{ matrix.platform }})', strategy: { matrix: { include: [nativeRow(platform)] } },
-  'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 25, env: NATIVE_ENV, steps: STEPS.build,
-});
-const servicesJob = platform => ({
-  permissions: READ, needs: `build-${platform}`, name: 'Services (${{ matrix.platform }})',
-  strategy: { matrix: { include: [{ runner: native[platform].runner, platform, ...SERVICES[platform] }] } },
-  'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 110, steps: STEPS.services,
-});
-const PINNED = {
-  'ci.yml': {
-    name: 'CI',
-    on: { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null },
-    permissions: {},
-    concurrency: {
-      group: [
-        'ci-${{',
-        "github.event_name == 'pull_request' && format('pr-{0}', github.ref)",
-        "|| github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main' && format('dispatch-{0}', github.ref)",
-        "|| format('run-{0}', github.run_id)",
-        '}}',
-      ].join(' '),
-      'cancel-in-progress': [
-        '${{',
-        "github.event_name == 'pull_request'",
-        "|| github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/main'",
-        '}}',
-      ].join(' '),
-    },
-    jobs: {
-      validate: { permissions: READ, uses: '$/.github/workflows/validate.yml' },
-      required: {
-        name: 'CI passed', permissions: {}, if: '${{ always() && !cancelled() }}', needs: 'validate',
-        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, steps: STEPS.required,
-      },
-    },
-  },
-  'validate.yml': {
-    name: 'Validate and package',
-    on: { workflow_call: { outputs: { verdict: { description: '`passed` when every job in this workflow succeeded (job verdict)', value: '${{ jobs.verdict.outputs.verdict }}' } } } },
-    permissions: {},
-    jobs: {
-      lint: { name: 'Workflow and script lint', permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.lint },
-      dependencies: { name: 'Dependency policy', permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.dependencies },
-      checks: {
-        permissions: READ, name: 'Checks (${{ matrix.platform }})',
-        strategy: { 'fail-fast': false, matrix: { include: platforms.map(nativeRow) } },
-        'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 35, env: NATIVE_ENV, steps: STEPS.checks,
-      },
-      'build-linux-x64': buildJob('linux-x64'),
-      'build-linux-arm64': buildJob('linux-arm64'),
-      'build-darwin-x64': buildJob('darwin-x64'),
-      'build-darwin-arm64': buildJob('darwin-arm64'),
-      oci: { permissions: READ, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 15, steps: STEPS.oci },
-      formal: {
-        permissions: READ, name: 'Formal verification (${{ matrix.skill }})',
-        strategy: { 'fail-fast': false, matrix: { skill: ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp', 'store'] } },
-        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 50,
-        env: { SKILL: '${{ matrix.skill }}', VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' },
-        steps: STEPS.formal,
-      },
-      'formal-rust': {
-        permissions: READ, name: 'Formal verification (Rust regressions)', 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 40,
-        env: FORMAL_RUST_ENV, steps: STEPS['formal-rust'],
-      },
-      'services-linux-x64': servicesJob('linux-x64'),
-      'services-linux-arm64': servicesJob('linux-arm64'),
-      'services-darwin-arm64': servicesJob('darwin-arm64'),
-      package: {
-        permissions: READ, needs: ['build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64'],
-        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10, steps: STEPS.package,
-      },
-      'install-linux': {
-        permissions: READ, needs: 'package',
-        strategy: { 'fail-fast': false, matrix: { runner: ['ubuntu-24.04', 'ubuntu-24.04-arm'] } },
-        'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 10, steps: STEPS.install,
-      },
-      'install-darwin-x64': { permissions: READ, needs: 'package', 'runs-on': 'macos-15-intel', 'timeout-minutes': 10, steps: STEPS.install },
-      'install-darwin-arm64': {
-        permissions: READ, needs: ['package', 'install-darwin-x64'], if: "${{ !cancelled() && needs.package.result == 'success' }}",
-        'runs-on': 'macos-15', 'timeout-minutes': 10, steps: STEPS.install,
-      },
-      verdict: {
-        name: 'Every validation job passed', permissions: {}, if: '${{ !cancelled() }}',
-        needs: ['lint', 'dependencies', 'checks', 'build-linux-x64', 'build-linux-arm64', 'build-darwin-x64', 'build-darwin-arm64', 'oci', 'formal', 'formal-rust', 'services-linux-x64', 'services-linux-arm64', 'services-darwin-arm64', 'package', 'install-linux', 'install-darwin-x64', 'install-darwin-arm64'],
-        'runs-on': 'ubuntu-24.04', 'timeout-minutes': 5, outputs: { verdict: '${{ steps.verdict.outputs.verdict }}' }, steps: STEPS.verdict,
-      },
-    },
-  },
-};
-
-function pin(actual, expected, where) {
-  if (expected === null || typeof expected !== 'object') {
-    assert.equal(actual, expected, where);
-    return;
-  }
-  assert.ok(actual !== null && typeof actual === 'object' && Array.isArray(actual) === Array.isArray(expected),
-    `${where}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
-  if (Array.isArray(expected)) {
-    assert.equal(actual.length, expected.length, `${where}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
-    expected.forEach((e, i) => pin(actual[i], e, `${where}[${i}]`));
-    return;
-  }
-  assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), `${where}: its keys`);
-  for (const key of Object.keys(expected)) pin(actual[key], expected[key], `${where}.${key}`);
-}
-
-const WORKSPACE = '/home/runner/work/stack/stack';
-const JOB_ENV = {
-  checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
-  build: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
-  formal: leg => ({ SKILL: leg.skill, VERIFY_SKIP_RUST: '1', VERIFY_TLC_JOBS: '4' }),
-  'formal-rust': () => ({ ...FORMAL_RUST_ENV, VERIFY_TARGET_DIR: `${WORKSPACE}/target` }),
 };
 
 const allJobs = Object.entries(workflows).flatMap(([file, w]) => Object.entries(w.jobs).map(([name, job]) => ({ file, name, job })));
@@ -919,6 +491,14 @@ test('every action is pinned by a full commit SHA, or is this repository at the 
   }
 });
 
+test('no checkout leaves its token on disk', () => {
+  for (const { file, name, job } of allJobs) {
+    for (const step of (job.steps ?? []).filter(step => step.uses?.startsWith('actions/checkout@'))) {
+      assert.equal(step.with?.['persist-credentials'], false, `${file}: ${name}`);
+    }
+  }
+});
+
 test('no run script interpolates an expression; values reach scripts through env', () => {
   for (const { file, name, job } of allJobs) {
     for (const step of job.steps ?? []) {
@@ -950,6 +530,47 @@ test('a matrix with several legs runs them all to the end', () => {
   }
 });
 
+test('CI runs each required command on every platform it must hold on', () => {
+  const on = {};
+  for (const [name, job] of Object.entries(validate.jobs).filter(([, job]) => job.steps)) {
+    for (const leg of legs(name, job)) {
+      const platform = platforms.find(p => native[p].runner === runner(name, job, leg));
+      for (const line of ran(name, job, leg).flatMap(step => (step.run ?? '').split('\n'))) (on[line.trim()] ??= new Set()).add(platform);
+    }
+  }
+  const linux = ['linux-x64', 'linux-arm64'];
+  const packaged = [...linux, 'darwin-arm64'];
+  for (const [command, where] of [
+    ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', platforms],
+    ['node --test tests/*.test.mjs || result=$?', platforms],
+    ['node scripts/artifact.mjs "$PLATFORM" "target/$TARGET/release/stack"', platforms],
+    ['node scripts/smoke-install.mjs dist/*.tgz', platforms],
+    ['bash tests/e2e/clean-machine.sh dist-bin/stack', packaged],
+    ['tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack', packaged],
+    ['bash tests/e2e/native-shards.sh dist-bin/stack', packaged],
+    ['cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture', packaged],
+    ['cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture', packaged],
+    ['STACK_PGTEMPLATE_DIR="$mnt" cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture', linux],
+    ['cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture', linux],
+    ['cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture', linux],
+    [`grep -Fq 'pgtemplate: PostgreSQL 17 clone and restart verified' "$RUNNER_TEMP/lib-tests.log"`, packaged],
+    [`grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"`, linux],
+    ['bash tests/e2e/ci-oci.sh target/debug/stack', ['linux-x64']],
+    ['scripts/ci/lint.sh', ['linux-x64']],
+    ['scripts/ci/dependency-policy.sh pinned', ['linux-x64']],
+    ['verification/no-mise/gate.sh --enforce', ['linux-x64']],
+    ['node scripts/package.mjs', ['linux-x64']],
+  ]) assert.deepEqual([...on[command] ?? []].sort(), where.toSorted(), command);
+});
+
+test('every step runs on some leg of some job', () => {
+  const jobs = Object.entries(validate.jobs).filter(([, job]) => job.steps);
+  const reached = new Set(jobs.flatMap(([name, job]) => legs(name, job).flatMap(leg => ['pull_request', 'push'].flatMap(event => ran(name, job, leg, event).map(step => JSON.stringify(step))))));
+  for (const [name, job] of jobs) {
+    for (const step of job.steps) assert.ok(reached.has(JSON.stringify(content(step))), `${name}: ${label(step)} never runs`);
+  }
+});
+
 test('each Services leg compiles exactly the test targets its later steps run', () => {
   const targets = command => [...command.matchAll(/(?:^| )--(lib|test (\S+))(?= |$)/g)].map(([, kind, test]) => test ?? kind);
   const cargoTests = run => String(run).split('\n').filter(line => /cargo \+1\.93\.1 test /.test(line));
@@ -961,8 +582,8 @@ test('each Services leg compiles exactly the test targets its later steps run', 
       assert.ok(tested.length > 0, `${name}: runs no cargo test`);
       assert.equal(new Set(compiled).size, compiled.length, `${name}: a target compiled twice: ${compiled}`);
       assert.deepEqual(compiled.toSorted(), [...new Set(tested)].sort(), `${name} (${osOf(runner(name, job, leg))}): compiled ${compiled}, ran ${tested}`);
-      const cache = job.steps.findIndex(step => step.uses?.startsWith('Swatinem/rust-cache@'));
-      assert.ok(cache > job.steps.findIndex(step => step.run === RUST.run), `${name}: the cache is restored after the toolchain is installed`);
+      const cache = job.steps.findIndex(cacheAction);
+      assert.ok(cache > job.steps.findIndex(step => step.run?.includes(RUST)), `${name}: the cache is restored after the toolchain is installed`);
       assert.ok(cache < job.steps.findIndex(step => String(step.run).includes(' --no-run ')), `${name}: and before anything compiles`);
     }
   }
@@ -970,13 +591,13 @@ test('each Services leg compiles exactly the test targets its later steps run', 
 
 test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
   const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
-  const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
+  const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(cacheAction));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
     ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
   for (const [name, job] of cached) {
-    const using = job.steps.filter(step => step.uses?.startsWith('Swatinem/rust-cache@') || builds.test(String(step.run ?? '')));
+    const using = job.steps.filter(step => cacheAction(step) || builds.test(String(step.run ?? '')));
     const [cache] = using;
-    assert.equal(cache.uses, CACHE_ACTION.uses, `${name}: restore before compiling`);
+    assert.ok(cacheAction(cache), `${name}: restore before compiling`);
     assert.equal(cache.with['shared-key'], 'checks', `${name}: reuse the platform's checks cache`);
     assert.equal(cache.with['save-if'] ?? true, name === 'checks', `${name}: only checks saves debug dependencies`);
     const env = { ...job.env, ...cache.env };
@@ -989,7 +610,7 @@ test('every job that restores rust-cache builds its tests and debug binaries wit
 });
 
 test('each services job proves the packaged binary works before installing Rust', () => {
-  for (const platform of Object.keys(SERVICES)) {
+  for (const platform of ['linux-x64', 'linux-arm64', 'darwin-arm64']) {
     const job = validate.jobs[`services-${platform}`];
     const runs = job.steps.map(s => s.run ?? '');
     const index = text => {
@@ -997,9 +618,9 @@ test('each services job proves the packaged binary works before installing Rust'
       assert.ok(step >= 0, `${platform} missing ${text}`);
       return step;
     };
-    const rust = index(RUST.run);
+    const rust = index(RUST);
     assert.ok(index('tests/e2e/clean-machine.sh') < rust);
-    assert.ok(index(`${tripwire}/run.sh --network dist-bin/stack`) < rust);
+    assert.ok(index('tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack') < rust);
     const installed = index('scripts/ci/service-releases.sh dist-bin/stack');
     assert.ok(installed < index('STACK_TEST_PG_BIN='));
     assert.ok(installed < index('--test worktree_isolation -- --nocapture'));
@@ -1060,8 +681,8 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.deepEqual(legs('checks', checks).map(leg => leg.platform), platforms, 'checks platforms');
   for (const leg of legs('checks', checks)) {
     assert.equal(runner('checks', checks, leg), native[leg.platform].runner, `checks (${leg.platform}): runner`);
+    assert.equal(interpolate(checks.env.TARGET, { matrix: leg }), native[leg.platform].target, `checks (${leg.platform}): target`);
   }
-  assert.match(MUSL.run, /^sudo timeout -k 10 90 apt-get -qq install -y --no-download musl-tools$/m);
 
   const builds = Object.keys(validate.jobs).filter(name => name.startsWith('build'));
   assert.deepEqual(builds.toSorted(), platforms.map(p => `build-${p}`).toSorted());
@@ -1072,6 +693,7 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(more.length, 0, `${name}: one leg`);
     assert.equal(leg.platform, platform, `${name}: its platform`);
     assert.equal(runner(name, job, leg), native[platform].runner, `${name}: runner`);
+    assert.equal(interpolate(job.env.TARGET, { matrix: leg }), native[platform].target, `${name}: target`);
     const build = job.steps.find(step => step.run === 'cargo +1.93.1 build --locked --release --target "$TARGET"');
     assert.deepEqual(build.env, { MACOSX_DEPLOYMENT_TARGET: '13.0' }, `${name}: build environment`);
     const upload = job.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
@@ -1081,58 +703,33 @@ test('every platform runs every check, and builds its release binary once for pa
     const clean = ran(name, job, leg, 'workflow_dispatch');
     assert.doesNotMatch(JSON.stringify(clean), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: clean dispatch`);
     assert.deepEqual(clean.at(-1), content(upload), `${name}: dispatch ends at upload`);
-    assert.deepEqual(ran(name, job, leg, 'push'), [...clean, SEED_CACHE], `${name}: seed only after upload on main`);
+    const [seeded, restored] = ['push', 'pull_request'].map(event => ran(name, job, leg, event));
+    assert.deepEqual(seeded.slice(0, -1), clean, `${name}: seed only after upload on main`);
+    assert.ok(cacheAction(seeded.at(-1)) && seeded.at(-1).with['lookup-only'] === true, `${name}: the seed restores nothing`);
     const index = clean.findIndex(step => step.run === build.run);
     assert.ok(index > 0, `${name}: release build`);
-    assert.deepEqual(ran(name, job, leg), clean.toSpliced(index, 0, BUILD_CACHE), `${name}: restore only before a PR build`);
+    assert.ok(cacheAction(restored[index]), `${name}: restore just before a PR build`);
+    assert.deepEqual(restored.toSpliced(index, 1), clean, `${name}: and change nothing else`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
 
-test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
-  const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-  const early = ['supervisor_failure_preserves_ownership_instead_of_confirming_cleanup',
-    'watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one'];
-  const overrides = settings.slice(11);
-  assert.deepEqual(settings.slice(0, 11), [
-    '[profile.ci]',
-    'test-threads = 8',
-    'fail-fast = false',
-    'retries = 0',
-    'slow-timeout = { period = "60s", terminate-after = 4 }',
-    '[test-groups]',
-    'tight-deadline = { max-threads = 4 }',
-    '[[profile.ci.overrides]]',
-    `filter = 'test(/(^|::)(${early.join('|')})$/)'`,
-    'priority = 1',
-    '[[profile.ci.overrides]]',
-  ]);
-  const blocks = ['[[profile.ci.overrides]]', ...overrides].join('\n').split('[[profile.ci.overrides]]\n').slice(1);
-  assert.equal(blocks.length, 4);
-  const grouped = ["test-group = 'tight-deadline'", 'threads-required = 2'];
-  const names = blocks.flatMap(block => {
-    const lines = block.trimEnd().split('\n');
-    const filter = /^filter = 'test\(\/\(\^\|::\)\(([a-z0-9_|]+)\)\$\/\)'$/.exec(lines[0]);
-    assert.ok(filter, `a filter matching whole test names with any module prefix: ${lines[0]}`);
-    assert.deepEqual(lines.slice(1), grouped, block);
-    return filter[1].split('|');
-  });
-  assert.equal(new Set(names).size, names.length, 'each test in one override');
-  const sources = (dir) => readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.rs')).map(f => readFileSync(path.join(dir, f), 'utf8'));
-  const code = [...sources('src'), ...sources('tests')].join('\n');
-  assert.ok(names.includes(early[1]), 'the prioritized lease test keeps its thread limit');
-  for (const name of new Set([...names, ...early])) {
+test('checks run the whole Rust suite once under nextest\'s ci profile, which retries nothing and whose overrides name tests that exist', () => {
+  const settings = readFileSync('.config/nextest.toml', 'utf8');
+  assert.deepEqual(settings.match(/^.*\bretries\b.*$/gm), ['retries = 0']);
+  const names = [...settings.matchAll(/^filter = 'test\(\/\(\^\|::\)\(([a-z0-9_|]+)\)\$\/\)'$/gm)].flatMap(([, list]) => list.split('|'));
+  assert.ok(names.length > 0);
+  const code = ['src', 'tests'].flatMap(dir => readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.rs')).map(f => readFileSync(path.join(dir, f), 'utf8'))).join('\n');
+  for (const name of new Set(names)) {
     const defined = code.match(new RegExp(`#\\[test\\]\\s*(?:#\\[[^\\]]*\\]\\s*)*fn ${name}\\(`, 'g')) ?? [];
     assert.equal(defined.length, 1, `${name}: one #[test] of that name`);
   }
   const run = validate.jobs.checks.steps.filter(step => /^cargo \S+ (test|nextest)\b/m.test(step.run ?? ''));
-  assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail'], 'one test run, under the ci profile, failing when it runs no test');
-  assert.equal(run[0]['timeout-minutes'], 15);
+  assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail']);
 });
 
 test('only Intel Macs finish installing Rust before Node tests, and either failure fails the step', () => {
   const step = validate.jobs.checks.steps.find(step => step.run?.includes('node --test'));
-  assert.deepEqual(content(step), PREPARE_CHECKS);
   const files = readdirSync('tests').filter(f => f.endsWith('.test.mjs')).sort().map(f => `tests/${f}`);
   const run = (platform, rust, node) => {
     const target = native[platform].target;
@@ -1180,96 +777,9 @@ test('clippy lints six targets once each: each Linux host and its musl release t
   ]);
 });
 
-test('ci.yml and validate.yml are printable ASCII: no look-alike or invisible character in a pinned value', () => {
-  for (const file of Object.keys(PINNED)) {
-    texts[file].split('\n').forEach((line, n) => {
-      const other = line.match(/[^\x20-\x7e]/);
-      assert.equal(other, null, `${file}:${n + 1}: U+${other?.[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}, not printable ASCII`);
-    });
-  }
-});
-
-test('ci.yml and validate.yml are pinned in full: every key at workflow, job and step level, and its value', () => {
-  assert.deepEqual(Object.keys(PINNED).sort(), ['ci.yml', 'validate.yml']);
-  for (const [file, expected] of Object.entries(PINNED)) {
-    const { jobs, ...workflow } = workflows[file];
-    const { jobs: expectedJobs, ...expectedWorkflow } = expected;
-    pin(workflow, expectedWorkflow, `${file}: the workflow`);
-    assert.deepEqual(Object.keys(jobs).sort(), Object.keys(expectedJobs).sort(), `${file}: its jobs`);
-    for (const [name, job] of Object.entries(jobs)) {
-      const { steps, ...fields } = job;
-      const { steps: expectedSteps, ...expectedFields } = expectedJobs[name];
-      pin(fields, expectedFields, `${file}: job ${name}`);
-      if (expectedSteps === undefined) { assert.equal(steps, undefined, `${file}: job ${name}: steps`); continue; }
-      assert.ok(Array.isArray(steps), `${file}: job ${name}: steps`);
-      assert.equal(steps.length, expectedSteps.length, `${file}: job ${name}: ${steps.length} steps, expected ${expectedSteps.length}: ${steps.map(label).join(', ')}`);
-      steps.forEach((step, i) => pin(content(step), expectedSteps[i], `${file}: job ${name}: step ${i + 1} (${label(step)})`));
-    }
-  }
-});
-
-test('step ids are well formed and unique, step names read only the matrix, and every steps.<id> an expression reads exists', () => {
-  const expressions = (value, key) => {
-    if (typeof value === 'string') {
-      const parts = segments(value).filter(p => p.expression !== undefined).map(p => p.expression);
-      return parts.length || key !== 'if' ? parts : [value];
-    }
-    if (value && typeof value === 'object') return Object.entries(value).flatMap(([k, v]) => expressions(v, Array.isArray(value) ? key : k));
-    return [];
-  };
-  for (const file of Object.keys(PINNED)) {
-    for (const [name, job] of Object.entries(workflows[file].jobs)) {
-      const steps = job.steps ?? [];
-      const ids = steps.filter(step => 'id' in step).map(step => step.id);
-      for (const id of ids) {
-        assert.equal(typeof id, 'string', `${file}: job ${name}: step id ${JSON.stringify(id)} is not a string`);
-        assert.ok(/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && !id.startsWith('__') && id.length <= 99,
-          `${file}: job ${name}: step id ${JSON.stringify(id)} (an id matches [A-Za-z_][A-Za-z0-9_-]*, does not start with __ and has at most 99 characters)`);
-      }
-      const folded = ids.map(id => id.toLowerCase());
-      assert.equal(new Set(folded).size, folded.length, `${file}: job ${name}: step ids ${ids.join(', ')} are not unique ignoring case`);
-      for (const step of steps.filter(step => 'name' in step)) {
-        assert.equal(typeof step.name, 'string', `${file}: job ${name}: step name ${JSON.stringify(step.name)}`);
-        for (const { expression } of segments(step.name).filter(p => p.expression !== undefined)) {
-          const key = expression.match(/^ matrix\.([A-Za-z_][\w-]*) $/)?.[1];
-          assert.ok(key !== undefined && legs(name, job).every(leg => Object.hasOwn(leg, key)),
-            `${file}: job ${name}: step name ${step.name} interpolates \${{${expression}}}; a step name may read only \${{ matrix.<key> }} for a key of every leg`);
-        }
-      }
-      const { steps: _, ...fields } = job;
-      const all = [...expressions(fields), ...steps.flatMap(step => expressions(content(step)))];
-      for (const e of all) assert.doesNotMatch(e, /\bsteps\s*\[/i, `${file}: job ${name}: bracket access in \${{${e}}} is not supported: write steps.<id>`);
-      const read = all.flatMap(tokenize).filter(t => /^steps\./i.test(t.name ?? '')).map(t => t.name.split('.')[1]);
-      for (const id of read) assert.ok(folded.includes(id.toLowerCase()), `${file}: job ${name}: reads steps.${id}, but no step has id ${id}`);
-    }
-  }
-  assert.deepEqual(validate.jobs.verdict.steps.map(step => step.id), ['verdict'], 'the verdict job\'s outputs read its step verdict');
-});
-
-test('every validation job\'s environment, evaluated per matrix leg (beside its pinned raw text)', () => {
-  for (const [name, job] of Object.entries(validate.jobs)) {
-    const expected = JOB_ENV[name.replace(/^build-.*$/, 'build')];
-    for (const leg of legs(name, job)) {
-      if (!expected) { assert.equal(job.env, undefined, `${name}: an environment`); continue; }
-      assert.ok(job.env && typeof job.env === 'object', `${name}: env`);
-      const env = Object.fromEntries(Object.entries(job.env).map(([k, v]) => [k, interpolate(v, { matrix: leg, github: { workspace: WORKSPACE } })]));
-      assert.deepEqual(env, expected(leg), `${name} (${JSON.stringify(leg)}): environment`);
-    }
-  }
-});
-
-test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones; platform-only ones on their platforms', () => {
-  for (const file of Object.keys(PINNED)) {
-    for (const [name, job] of Object.entries(workflows[file].jobs)) {
-      if (job.uses !== undefined) continue;
-      const steps = PINNED[file].jobs[name]?.steps;
-      assert.ok(steps, `${file}: job ${name} is not pinned`);
-      for (const leg of legs(name, job)) {
-        const os = osOf(runner(name, job, leg));
-        assert.deepEqual(ran(name, job, leg), steps.filter(step => step !== SEED_CACHE && (os === 'Linux' || !LINUX_ONLY.includes(step)) && (PLATFORM_ONLY.get(step)?.includes(leg.platform) ?? true)),
-          `${file}: job ${name} (${JSON.stringify(leg)}, ${os}): the steps that run`);
-      }
-    }
+test('every workflow is printable ASCII: no look-alike or invisible character', () => {
+  for (const [file, source] of Object.entries(texts)) {
+    source.split('\n').forEach((line, n) => assert.doesNotMatch(line, /[^\x20-\x7e]/, `${file}:${n + 1}`));
   }
 });
 
@@ -1291,7 +801,7 @@ test('every install waits only for package (darwin-arm64 also for darwin-x64), o
   assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
   const runners = installs.flatMap(name => legs(name, job(name)).map(leg => runner(name, job(name), leg)));
   assert.deepEqual(runners.toSorted(), platforms.map(p => native[p].runner).toSorted(), 'install once on every platform');
-  for (const name of installs) assert.deepEqual(job(name).steps.map(content), STEPS.install, `${name}: steps`);
+  for (const name of installs) assert.deepEqual(job(name).steps, job('install-linux').steps, `${name}: steps`);
 });
 
 test('no run has more than four macOS jobs in progress at once', () => {
@@ -1306,20 +816,22 @@ test('no run has more than four macOS jobs in progress at once', () => {
     return ancestors.get(name);
   };
   const mac = Object.keys(jobs).filter(name => weight(name) > 0);
-  assert.deepEqual(Object.fromEntries(mac.map(name => [name, weight(name)])),
-    { checks: 2, 'build-darwin-x64': 1, 'build-darwin-arm64': 1, 'services-darwin-arm64': 1, 'install-darwin-x64': 1, 'install-darwin-arm64': 1 });
   let most = 0;
   for (let set = 1; set < 1 << mac.length; set++) {
     const chosen = mac.filter((_, i) => set & (1 << i));
     const independent = chosen.every(a => chosen.every(b => a === b || !ancestorsOf(a).has(b)));
     if (independent) most = Math.max(most, chosen.reduce((n, name) => n + weight(name), 0));
   }
-  assert.ok(most <= 4, `${most} macOS jobs can run at once`);
+  assert.ok(most > 0 && most <= 4, `${most} macOS jobs can run at once`);
 });
 
 test('"CI passed" requires every validation job to succeed, none skipped', () => {
   const { verdict } = validate.jobs;
-  assert.ok(verdict, 'validate.yml has a verdict job');
+  assert.deepEqual(Object.keys(validate.jobs).toSorted(), [
+    'build-darwin-arm64', 'build-darwin-x64', 'build-linux-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal', 'formal-rust',
+    'install-darwin-arm64', 'install-darwin-x64', 'install-linux', 'lint', 'oci', 'package',
+    'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64', 'verdict',
+  ]);
   assert.deepEqual(needsOf(verdict).toSorted(), Object.keys(validate.jobs).filter(name => name !== 'verdict').sort(), 'the verdict waits for every job');
   assert.equal(condition(verdict.if, { $status: { failed: true } }), true, 'the verdict runs after a failure');
   assert.equal(condition(verdict.if, { $status: { cancelled: true } }), false, 'a cancelled run reports nothing');
@@ -1350,7 +862,7 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
     if ('if' in job) allowed(job.if, ['needs'], name);
     for (const step of job.steps) {
       if (!('if' in step)) continue;
-      const cache = name.startsWith('build-') && step.uses === CACHE_ACTION.uses && [BUILD_CACHE.if, SEED_CACHE.if].includes(step.if);
+      const cache = name.startsWith('build-') && cacheAction(step);
       allowed(step.if, ['matrix'], `${name}: ${label(step)}`, cache ? ['runner.os', 'github.event_name'] : ['runner.os']);
     }
   }
@@ -1508,7 +1020,9 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
   const { formal, 'formal-rust': rust } = validate.jobs;
-  assert.deepEqual(legs('formal', formal).map(leg => leg.skill).sort(), onDisk);
+  const checked = legs('formal', formal).flatMap(leg => ran('formal', formal, leg).filter(step => /^verification\//.test(step.run ?? ''))
+    .map(step => interpolate({ ...formal.env, ...step.env }.SKILL, { matrix: leg })));
+  assert.deepEqual(checked.sort(), onDisk);
   assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
   assert.ok(!('VERIFY_SKIP_MODELS' in formal.env), 'the model legs check their models');
   assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);

@@ -65,7 +65,7 @@ The PostgreSQL 18.7 fixture comes from [theseus-rs/postgresql-binaries 18.7.0](h
 It stays under the runner's temporary directory, outside Stack's store and off `PATH`.
 To refresh it, verify the x86_64 and aarch64 Linux GNU archives against the publisher's
 `.sha256` files and release asset digests. Update the URL and both hashes in
-`validate.yml` and the matching pins in `tests/ci.test.mjs`, then run both Linux jobs.
+`validate.yml`, then run both Linux jobs.
 To require the tests locally, set `STACK_REQUIRE_PGTEMPLATE=1` and `STACK_TEST_PG_BIN`
 to a PostgreSQL 17 or 18 `bin` directory and run `cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture`.
 

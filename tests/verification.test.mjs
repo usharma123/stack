@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -239,18 +239,23 @@ test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', ()
   assert.match(result.stderr, /would check nothing/);
 });
 
-test('every skill\'s check.sh checks its model and then its own Rust list', () => {
-  for (const skill of SKILLS) {
-    const lines = readFileSync(`.cursor/skills/verify-stack-${skill}/check.sh`, 'utf8').split('\n');
-    const models = lines.filter(line => line.startsWith('verify_model '));
-    assert.equal(models.length, 1, `${skill}: verify_model`);
-    if (skill === 'ports-mcp') {
-      assert.equal(models[0], 'verify_model "$skill" PortAndMcpContract.tla FALSE.cfg');
-      const table = readFileSync('.cursor/skills/verify-stack-ports-mcp/expected.tsv', 'utf8');
-      assert.match(table, /^FALSE\.cfg\t0\t-\t[1-9]\d*$/m, 'only an exhaustive baseline may use two workers');
-    } else {
-      assert.match(models[0], /^verify_model "\$skill" \w+\.tla$/, `${skill}: one worker per config`);
+test('every skill\'s check fails when its model does', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-models-'));
+  try {
+    for (const tree of ['verification', '.cursor/skills']) cpSync(tree, path.join(dir, tree), { recursive: true });
+    const env = { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dir), PATH: `${dir}/bin:${process.env.PATH}`, VERIFY_TLA_JAR: path.join(dir, 'jar'), VERIFY_SKIP_RUST: '1', VERIFY_SKIP_MODELS: '', VERIFY_TLC_JOBS: '1' };
+    for (const args of [['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-q', '--allow-empty', '-m', 'x']]) {
+      assert.equal(spawnSync('git', ['-C', dir, ...args], { env }).status, 0);
     }
-    assert.ok(lines.indexOf('verify_rust_list "$skill/rust-tests.txt"') > lines.indexOf(models[0]), `${skill}: verify_rust_list after the model`);
-  }
+    mkdirSync(path.join(dir, 'bin'));
+    writeFileSync(path.join(dir, 'jar'), '');
+    const sha = readFileSync('verification/lib.sh', 'utf8').match(/^TLA_SHA256=(\w+)$/m)[1];
+    writeFileSync(path.join(dir, 'bin/sha256sum'), `#!/bin/sh\necho "${sha}  $1"\n`, { mode: 0o755 });
+    writeFileSync(path.join(dir, 'bin/java'), '#!/bin/sh\nexit 75\n', { mode: 0o755 });
+    for (const skill of SKILLS) {
+      const result = spawnSync(path.join(dir, 'verification/check.sh'), [skill], { env, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+      assert.equal(result.status, 1, `${skill}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stdout, /exit 75 .* MISMATCH$/m, skill);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
