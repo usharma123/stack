@@ -377,8 +377,9 @@ A receipt is a record of what Stack saw, not proof. Whoever can run the command 
 imitate its result, and Stack does not watch everything a command can depend on: a secret, a
 remote service or a file outside the repository can change unnoticed.
 
-Making a receipt never fails a run. It can delay the start by up to 5 seconds, and by no more
-than a quarter of the time left before `--timeout`. It can delay the result by up to 5 seconds
+Making a receipt never fails a run. It can delay the start by up to 5 seconds, and by about a
+quarter of the time left before `--timeout` at most. With hundreds of thousands of files, going
+through their list can add a few tenths of a second to that. It can delay the result by up to 5 seconds
 for the code and the configuration, or for as long as the services take to verify if that is
 longer: a slow identity probe gets the time it declares, also after `--timeout`.
 
