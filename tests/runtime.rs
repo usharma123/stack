@@ -8422,7 +8422,7 @@ fn two_checkouts_run_a_preset_with_further_ports_at_once() {
     fs::copy(fixture.dir.path().join("app/stack.lock"), other.join("stack.lock")).unwrap();
 
     fixture.ok(&["compile"]);
-    assert!(fixture.command_at(&other, &["compile"]).output().unwrap().status.success());
+    fixture.ports.compile(&fixture.dir.path().join("state"), || json_result(&fixture.command_at(&other, &["compile", "--json"]).output().unwrap())["data"].take());
     let monitor = |dir: &Path| -> String {
         let compiled = json_result(&fixture.command_at(dir, &["compile", "--json"]).output().unwrap());
         format!("NATS_MONITOR_PORT = {}", nats_ports(&compiled).1)
@@ -8932,7 +8932,7 @@ fn a_new_identity_token_reaches_every_running_service() {
     let path = fixture.dir.path().join("app/stack.toml");
     let manifest = format!("{}[services.db]\nrun='''echo \"$STACK_IDENTITY_DB\" > token; {LISTEN}'''\n[services.web]\nrun='''echo \"$STACK_IDENTITY_DB\" > webtoken; {LISTEN}'''\n[tasks.request]\nrun='cmp token webtoken'\nservices=['web']\n", sandbox::lock_table());
     fs::write(&path, &manifest).unwrap();
-    fixture.ok(&["compile"]);
+    fixture.compile();
     fixture.ok(&["up"]);
     fs::write(&path, format!("{manifest}[services.db.identity]\ncommand='cat token'\ntimeout='2s'\n")).unwrap();
     fixture.ok(&["compile"]);
@@ -8955,7 +8955,7 @@ fi"#, 1);
     let path = fixture.dir.path().join("app/stack.toml");
     fs::write(&path, manifest("")).unwrap();
     lock_tools(&fixture, std::slice::from_ref(&tool));
-    fixture.ok(&["compile"]);
+    fixture.compile();
     fixture.ok(&["up"]);
     fs::write(&path, manifest("true; ")).unwrap();
     fixture.ok(&["compile"]);
@@ -8983,7 +8983,7 @@ run='cat events'
 services=['worker']
 "#, sandbox::lock_table());
     fs::write(app.join("stack.toml"), manifest).unwrap();
-    fixture.ok(&["compile"]);
+    fixture.compile();
     fixture.ok(&["up"]);
     fs::write(app.join("blocked"), "").unwrap();
     let supervisor = fixture.supervisor_state()["supervisor"]["pid"].as_u64().unwrap() as u32;
@@ -9017,7 +9017,7 @@ run='true'
 services=['db']
 "#, sandbox::lock_table());
     fs::write(&path, &manifest).unwrap();
-    fixture.ok(&["compile"]);
+    fixture.compile();
     fixture.ok(&["up"]);
     fs::write(&path, manifest.replace("depends_on=['db']", "").replace("echo v1", "echo v2")).unwrap();
     fixture.ok(&["compile"]);
@@ -9037,7 +9037,7 @@ fn what_an_older_stack_left_restarting_stays_unverified_until_it_is_checked() {
     let fixture = Fixture::new();
     let service = |name: &str| format!("[services.{name}]\nrun='''{LISTEN}'''\n[tasks.{name}]\nrun='true'\nservices=['{name}']\n");
     fs::write(fixture.dir.path().join("app/stack.toml"), sandbox::lock_table() + &service("db") + &service("other")).unwrap();
-    fixture.ok(&["compile"]);
+    fixture.compile();
     fixture.ok(&["up"]);
     let mut record = fixture.session();
     record["launching"] = json!(true);

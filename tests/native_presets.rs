@@ -280,9 +280,7 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
     let cli: Vec<Value> = ["compile", "install", "up"].iter().map(|c| f.ok(&["--json", c])).collect();
 
     let other = f.sandbox.work().join("repo-mcp");
-    fs::create_dir_all(&other).unwrap();
-    fs::write(other.join("stack.toml"), format!("{}{BOTH}", native::lock_table())).unwrap();
-    f.sandbox.write_lock(&other);
+    f.checkout(&other, BOTH);
     f.sandbox.set_data(f.sandbox.work().join("data-mcp"));
     let mcp = f.sandbox.mcp(&other, &[("stack_compile", json!({})), ("stack_install", json!({})), ("stack_up", json!({}))]);
     for (i, command) in ["compile", "install", "up"].iter().enumerate() {
