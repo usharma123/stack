@@ -203,6 +203,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ github.event_name == 'pull_request' }}
         timeout-minutes: 5
+      - name: Compile Stack itself in parallel, for a binary no release uses
+        if: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: 1
+        run: printf '[profile.release.package.stack]\ncodegen-units = 16\nstrip = true\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - run: cargo +1.93.1 build --locked --release --target "$TARGET"
         timeout-minutes: 15
         env:

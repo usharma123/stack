@@ -745,7 +745,8 @@ test('every platform runs every check, and builds its release binary once for pa
     const index = clean.findIndex(step => step.run === build.run);
     assert.ok(index > 0, `${name}: release build`);
     assert.ok(cacheAction(restored[index]), `${name}: restore just before a PR build`);
-    assert.deepEqual(restored.toSpliced(index, 1), clean, `${name}: and change nothing else`);
+    assert.match(restored[index + 1].run, /^printf '\[profile\.release\.package\.stack\]\\ncodegen-units = 16\\nstrip = true\\n' >> /, `${name}: only a PR build compiles Stack in parallel`);
+    assert.deepEqual(restored.toSpliced(index, 2), clean, `${name}: and change nothing else`);
   }
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
@@ -928,8 +929,8 @@ test('"CI passed" requires every validation job of the run to succeed', () => {
     if ('if' in job) allowed(job.if, ['needs'], name, ['github.event_name']);
     for (const step of job.steps) {
       if (!('if' in step)) continue;
-      const cache = name.startsWith('build-') && cacheAction(step);
-      allowed(step.if, ['matrix'], `${name}: ${label(step)}`, cache ? ['runner.os', 'github.event_name'] : ['runner.os']);
+      const byEvent = name.startsWith('build-') && (cacheAction(step) || step.run?.includes('codegen-units'));
+      allowed(step.if, ['matrix'], `${name}: ${label(step)}`, byEvent ? ['runner.os', 'github.event_name'] : ['runner.os']);
     }
   }
 

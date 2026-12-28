@@ -36,13 +36,15 @@ release can come from a pull request's run. `validate.yml` does the following:
 - Runs Clippy (`-D warnings`) for both Linux hosts, both musl release targets and both
   macOS targets. Apple Silicon checks both macOS targets, so a pull request still compiles the
   Intel code. A pull request does not lint the two Linux arm64 targets.
-- Builds with Rust 1.93.1 and executes each native binary to verify its version.
+- Builds with Rust 1.93.1 and executes each native binary to verify its version. A pull request
+  compiles the `stack` crate with 16 codegen units, not the 1 that `Cargo.toml` sets, so its
+  Services test the same code in a slightly different build. A main push
+  tests the binaries a release ships.
 - Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
   dispatches, so on every commit that can be released. A pull request checks a model only when
   its skill, the scripts in `verification/`, `validate.yml` or a `.gitattributes` differ from the
   base commit. The lint job finds which (`verification/changed.sh`), and no other model starts a
-  job.
-  Each job checks the TLC 1.7.4 jar's
+  job. Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
   The Rust tests each skill links run in Checks with all others. On Linux, Checks requires
