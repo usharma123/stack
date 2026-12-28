@@ -5991,7 +5991,7 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     let start = Instant::now();
     let out = fixture.command(&["up", "--timeout", "2s", "--json"]).output().unwrap();
     let took = start.elapsed();
-    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?}");
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?} {out:?}");
     assert_eq!(out.status.code(), Some(124));
     let result = json_result(&out);
     let error = &result["error"];
