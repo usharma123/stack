@@ -13,7 +13,7 @@ use crate::supervisor::{self, Proc};
 use crate::{process, procinfo};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::sync::mpsc::channel;
+use std::sync::{mpsc::channel, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) use code::Code;
@@ -26,7 +26,7 @@ pub struct Receipt {
     task: String,
     args: Vec<String>,
     /// The checkout as it was compiled for the command.
-    report: Report,
+    report: Arc<Report>,
     /// The key of the prepared build its data came from.
     data: Option<String>,
     /// The services verified for the command.
@@ -36,8 +36,9 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    /// Describe `task`, planned from `report` with the services in `checks`.
-    pub(crate) fn of(ctx: &Ctx, report: Report, checks: &[Check], task: &str, args: &[String], code: Option<Code>) -> Self {
+    /// Describe `task`, planned from `report` with the services in `checks`. Call before the
+    /// command is recorded: a signal while this reads leaves nothing behind.
+    pub(crate) fn of(ctx: &Ctx, report: Arc<Report>, checks: &[Check], task: &str, args: &[String], code: Option<Code>) -> Self {
         let state = supervisor::state_lossy(&supervisor::dir(&ctx.state, &ctx.root));
         let ready = || checks.iter().filter(|c| c.ready);
         let services = ready()
