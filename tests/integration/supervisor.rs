@@ -505,7 +505,7 @@ fn logged(sup: &Supervisor, service: &str, text: &str) -> bool {
 #[test]
 fn a_line_printed_on_stop_is_logged_before_a_shutdown_ends() {
     let sup = Supervisor::new();
-    let a = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGTERM, lambda *_: (print("said-goodbye", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#;
+    let a = r#"exec "$PY" -c 'import signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGTERM]); print("said-goodbye", flush=True); sys.exit(1)' "$OUT/a-ready""#;
     sup.spec(json!({ "a": sup.service(a) }), false);
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
     sup.until_file(10, "a-ready", "a handles SIGTERM");
@@ -518,7 +518,7 @@ fn a_line_printed_on_stop_is_logged_before_a_shutdown_ends() {
 #[test]
 fn an_exit_during_another_services_stop_is_recorded_after_its_output() {
     let sup = Supervisor::new();
-    let a = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGUSR1, lambda *_: (print("why-a-exited", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#;
+    let a = r#"exec "$PY" -c 'import signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGUSR1]); print("why-a-exited", flush=True); sys.exit(1)' "$OUT/a-ready""#;
     let b = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
     sup.spec(json!({ "a": sup.service(a), "b": sup.service(b) }), false);
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
@@ -543,8 +543,8 @@ fn an_exit_during_another_services_stop_is_recorded_after_its_output() {
 #[test]
 fn one_held_pipe_does_not_cost_another_exit_its_output() {
     let sup = Supervisor::new();
-    let a = format!(r#"{HELPER} 0 & exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGUSR1, lambda *_: sys.exit(1)); open(sys.argv[1], "w"); signal.pause()' "$OUT/a-ready""#);
-    let b = r#"exec "$PY" -c 'import signal, subprocess, sys; child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); signal.signal(signal.SIGUSR1, lambda *_: (print("why-b-exited", end="", flush=True), sys.exit(1))); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
+    let a = format!(r#"{HELPER} 0 & exec "$PY" -c 'import signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGUSR1]); sys.exit(1)' "$OUT/a-ready""#);
+    let b = r#"exec "$PY" -c 'import signal, subprocess, sys; child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGUSR1]); print("why-b-exited", end="", flush=True); sys.exit(1)' "$OUT/b-ready""#;
     sup.spec(json!({ "a": sup.service(&a), "b": sup.service(b) }), false);
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
     sup.until_file(10, "a-ready", "a handles SIGUSR1");

@@ -23,6 +23,15 @@ impl Process {
         process(self.pid).filter(|now| now.same(self))
     }
 
+    /// Whether the process `self` observed has given up its files, locks and ports: not yet while
+    /// it is described, nor for a moment after on macOS (see [`imp::exiting`]).
+    pub fn ended(&self) -> bool {
+        match process(self.pid) {
+            Some(now) => !now.same(self),
+            None => !imp::exiting(self.pid),
+        }
+    }
+
     /// When it started, in Unix milliseconds: exact on macOS; on Linux derived from the boot
     /// time, which the kernel reports in whole seconds, so up to a second early.
     pub fn started_unix_ms(&self) -> Option<u64> {
@@ -412,7 +421,8 @@ pub enum Liveness {
 
 /// Whether `pid` names a running process in this process's PID namespace, asked of the kernel
 /// itself (`kill(pid, 0)`). Only `ESRCH`, or a zombie the kernel's own status shows, is
-/// [`Liveness::Gone`]; any other failure is [`Liveness::Unknown`]. Unlike
+/// [`Liveness::Gone`]; any other failure is [`Liveness::Unknown`]. The status is read first, so a
+/// zombie reaped meanwhile is never taken for a running process again. Unlike
 /// [`crate::state::pid_alive`], which answers whether this process may signal it, a process of
 /// another user counts as running.
 pub fn liveness(pid: u32) -> Liveness {
@@ -423,6 +433,9 @@ fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness
     let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
         return Liveness::Gone;
     };
+    if zombie(pid) == Some(true) {
+        return Liveness::Gone;
+    }
     if unsafe { libc::kill(raw, 0) } != 0 {
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
@@ -431,11 +444,7 @@ fn liveness_with(pid: u32, zombie: impl FnOnce(u32) -> Option<bool>) -> Liveness
             _ => return Liveness::Unknown(format!("whether process {pid} runs cannot be told ({e})")),
         }
     }
-    if zombie(pid) == Some(true) {
-        Liveness::Gone
-    } else {
-        Liveness::Running
-    }
+    Liveness::Running
 }
 
 /// Whether PIDs on this platform are per namespace (Linux), so that one recorded by a process in
@@ -551,6 +560,13 @@ mod imp {
             group: info.pbi_pgid,
             started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         })
+    }
+
+    /// Whether `pid`, which [`process`] does not describe, still gives up its files, locks and
+    /// ports: it is not a zombie yet, and this process may signal it. A process of another user
+    /// is not described either; it never counts.
+    pub fn exiting(pid: u32) -> bool {
+        zombie(pid) != Some(true) && crate::state::pid_alive(pid)
     }
 
     /// `pid`'s generation, from `PROC_PIDUNIQIDENTIFIERINFO`: a UUID, then its number at 16 and
@@ -713,6 +729,11 @@ mod imp {
         super::procfs::parse_linux_stat_is_dead_zombie(&stat)
     }
 
+    /// Never: a process is described until it is a zombie, which holds nothing.
+    pub fn exiting(_pid: u32) -> bool {
+        false
+    }
+
     /// Never told: a start time stays the same through `exec`, and nothing else in `/proc` is
     /// sure to change.
     pub fn generation(_pid: u32) -> Option<super::Generation> {
@@ -766,6 +787,45 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         assert_eq!(std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(), first);
+    }
+
+    /// Each child is killed, and reaped by another thread or, once it counts as ended, here.
+    #[test]
+    fn a_process_ends_once_it_can_be_reaped_and_never_runs_again() {
+        for round in 0..200 {
+            let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let seen = process(child.id()).unwrap();
+            assert!(!seen.ended() && liveness(seen.pid) == Liveness::Running);
+            child.kill().unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            if round % 2 == 0 {
+                let mut ended = seen.ended();
+                while !ended && std::time::Instant::now() < until {
+                    ended = seen.ended();
+                }
+                let reaped = child.try_wait().unwrap().is_some();
+                child.wait().unwrap();
+                assert!(ended && reaped, "round {round}: ended {ended}, can be reaped {reaped}");
+                continue;
+            }
+            let reaper = std::thread::spawn(move || child.wait().unwrap());
+            let (mut ended, mut gone, mut again) = (false, false, false);
+            while (!reaper.is_finished() || !ended) && std::time::Instant::now() < until {
+                let now = (seen.ended(), liveness(seen.pid) == Liveness::Gone);
+                again |= ended && !now.0 || gone && !now.1;
+                (ended, gone) = now;
+            }
+            reaper.join().unwrap();
+            assert!(ended && !again, "round {round}: ended {ended}, again {again}");
+        }
+    }
+
+    /// PID 1 is another user's, unless the tests run as root.
+    #[test]
+    fn a_pid_another_user_has_now_means_the_process_observed_ended() {
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(Process { pid: 1, parent: 0, group: 0, started: u64::MAX }.ended());
+        }
     }
 
     #[test]

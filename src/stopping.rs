@@ -449,8 +449,8 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
     };
     let gone = |processes: &[(Process, i32, Known)], remembered: &[Vec<Process>]| {
         strays.iter().all(|s| s.port.is_none_or(|p| !accepting(p)))
-            && processes.iter().all(|(p, _, _)| p.current().is_none())
-            && remembered.iter().flatten().all(|p| p.current().is_none())
+            && processes.iter().all(|(p, _, _)| p.ended())
+            && remembered.iter().flatten().all(Process::ended)
     };
     send(&processes, &mut remembered, &mut unbound, false);
     let deadline = Instant::now() + crate::process::bounded(grace);
@@ -476,7 +476,7 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
         std::thread::sleep(Duration::from_millis(if killing { 50 } else { 20 }));
     }
     let mut left: Vec<Value> = strays.iter().filter(|s| s.port.is_some_and(accepting)).map(Stray::json).collect();
-    let still = processes.iter().map(|(p, _, known)| (p, *known)).chain(remembered.iter().flatten().map(|p| (p, Known::InGroup))).filter(|(p, _)| p.current().is_some());
+    let still = processes.iter().map(|(p, _, known)| (p, *known)).chain(remembered.iter().flatten().map(|p| (p, Known::InGroup))).filter(|(p, _)| !p.ended());
     left.extend(still.map(|(p, known)| {
         let mut v = json!({ "pid": p.pid, "unrecorded": true });
         if unbound.iter().any(|q| q.same(p)) {
@@ -484,7 +484,7 @@ fn stop_observing(strays: &[Stray], others: &[Process], rescan: Option<&dyn Fn()
         }
         let unproven = match known {
             Known::Unproven => Some("found by a process group number that may since name another group; it could not be shown to belong to this checkout, so it was not signalled: check what it is before stopping it"),
-            Known::InGroup if !known.allows(p) => Some("it left the process group it was found in, so it can no longer be shown to belong to this checkout and was not signalled: check what it is before stopping it"),
+            Known::InGroup if p.current().is_some_and(|now| now.group != p.group) => Some("it left the process group it was found in, so it can no longer be shown to belong to this checkout and was not signalled: check what it is before stopping it"),
             _ => None,
         };
         if let Some(why) = unproven {
