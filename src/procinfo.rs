@@ -721,8 +721,8 @@ mod imp {
         } else {
             format!("/proc/{pid}/stat")
         };
-        let stat = std::fs::read_to_string(path).ok()?;
-        super::procfs::parse_linux_stat_process(pid, &stat)
+        let stat = std::fs::read(path).ok()?;
+        super::procfs::parse_linux_stat_process(pid, &String::from_utf8_lossy(&stat))
     }
 
     /// Whether `pid` is a fully dead zombie thread group (state `Z`/`X` with a single thread
@@ -732,8 +732,8 @@ mod imp {
         if verify_proc_namespace().is_err() {
             return None;
         }
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        super::procfs::parse_linux_stat_is_dead_zombie(&stat)
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        super::procfs::parse_linux_stat_is_dead_zombie(&String::from_utf8_lossy(&stat))
     }
 
     /// Never: a process is described until it is a zombie, which holds nothing.
@@ -1084,6 +1084,24 @@ mod tests {
         let mut none = 0i32.to_ne_bytes().to_vec();
         none.extend_from_slice(b"/bin/x\0\0A=1\0\0");
         assert_eq!(imp::parse_argv0(&none), None);
+    }
+
+    /// Linux cuts a command name to 15 bytes, here in the middle of its last character.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_name_is_cut_in_a_character_is_described() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("stack-worker-0é");
+        std::os::unix::fs::symlink("/bin/sleep", &named).unwrap();
+        let mut child = std::process::Command::new(&named).arg("30").arg0("sleep").spawn().unwrap();
+        let pid = child.id();
+        let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap();
+        let seen = (process(pid).is_some(), imp::zombie(pid), crate::state::pid_alive(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(String::from_utf8(comm).is_err(), "its name was not cut in a character");
+        assert_eq!(seen, (true, Some(false), true));
     }
 
     #[test]

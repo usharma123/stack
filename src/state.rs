@@ -362,8 +362,8 @@ fn sync_file(file: &File) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn pid_alive(pid: u32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => !stat
+    match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !String::from_utf8_lossy(&stat)
             .rsplit_once(')')
             .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
         Err(_) => false,
