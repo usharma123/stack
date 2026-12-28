@@ -51,7 +51,7 @@ impl Receipt {
     /// The receipt of a command that ended with `result`. Call before other commands may restart
     /// the services.
     pub(crate) fn finish(self, ctx: &Ctx, redactor: &process::Redactor, result: &Value) -> Value {
-        let _grace = process::grace_scope(PATIENCE);
+        let _grace = process::deadline_scope(process::deadline().map(|at| at.max(Instant::now() + PATIENCE)));
         let Self { task, args, report, data, services, code } = self;
         let (watched, bound) = (code.is_some(), process::inherit());
         let before = inputs(&report, &task);
