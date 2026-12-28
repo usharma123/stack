@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# MCP admission end to end: calls on two checkouts take turns per checkout and run alongside
-# across them, a batch is answered once, a call cancelled while waiting never runs, and every
-# other call accepted before input ended is answered; a signal drops what waits and answers
-# what runs. Every wait is bounded: a server that never finishes is stopped and fails the
-# scenario with what it answered and which commands ran, and every command a call started
-# records its PID so none outlives the scenario. STACK_E2E_MCP_SECONDS (default 60) bounds each
-# server, STACK_E2E_WAIT_SECONDS (default 15) each wait for a command or the signal's effect, and
-# STACK_E2E_SETUP_SECONDS (default 600) each compile and install.
 limit=${STACK_E2E_MCP_SECONDS:-60} waits=${STACK_E2E_WAIT_SECONDS:-15} setup=${STACK_E2E_SETUP_SECONDS:-600}
 for app in appM appN; do
   mkdir -p "$W/$app"
@@ -32,13 +23,11 @@ diagnose() {
   done
   return 0
 }
-# call ID APP SCRIPT: a stack_exec request running SCRIPT in APP, which first records its PID.
 call() {
   jq -nc --argjson id "$1" --arg dir "$W/$2" --arg script "$(record_pid "$started"); $3" \
     '{jsonrpc: "2.0", id: $id, method: "tools/call", params: {name: "stack_exec", arguments: {dir: $dir, command: ["sh", "-c", $script]}}}'
 }
 note() { printf 'echo %s >>%s' "$1" "$order"; }
-# nap SECONDS: a sleep that records its PID too, so it is stopped even if its shell is not.
 nap() { printf 'sleep %s & %s; wait $!' "$1" "$(record_pid "$started" '$!')"; }
 
 echo 'Calls accepted before input ends are each answered once, in per-checkout order'

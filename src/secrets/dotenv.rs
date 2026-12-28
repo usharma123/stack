@@ -77,8 +77,6 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>, StackError> {
         return Err(invalid(line_of(bytes, at), "the input contains a NUL byte", None));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| invalid(line_of(bytes, e.valid_up_to()), "the input is not valid UTF-8", None))?;
-    // Lines without their terminator; a carriage return is accepted only before a line feed.
-    // The last piece has no line feed after it, so a carriage return ending it is bare.
     let mut lines: Vec<&str> = Vec::new();
     for (i, raw) in text.split_inclusive('\n').enumerate() {
         let line = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
@@ -125,7 +123,6 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, String)>, StackError> {
                 }
                 value
             }
-            // Untrimmed, so a `#` after the `=` and whitespace starts a comment.
             _ => unquoted(raw),
         };
         if let Some(why) = value_problem(&value) {

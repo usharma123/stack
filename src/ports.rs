@@ -1,13 +1,10 @@
 //! Checkouts sharing a state directory share a port registry. A reservation holds no
 //! socket, so `up` must still check for listeners, including Stack in another state directory.
 //!
-//! Ports come from a stack-owned range rather than service defaults: a project can never
-//! silently reach some other Postgres that happens to be listening on 5432.
+//! Ports come from a stack-owned range rather than service defaults.
 //!
-//! The range lies below every platform's default ephemeral range (Linux 32768-60999, macOS
-//! and Windows 49152-65535). The system hands ports there to outgoing connections, and while
-//! such a connection, or what it leaves in TIME_WAIT, holds a stopped service's port, nothing
-//! can listen on it: the service fails to start though no program listens there.
+//! The range lies below every platform's default ephemeral range (Linux 32768-60999, macOS and
+//! Windows 49152-65535).
 
 use crate::error::{Result, StackError};
 use crate::hash::sha256_hex;
@@ -70,8 +67,6 @@ pub struct Reservation {
     pub project_at: crate::checkout::Recorded,
 }
 
-// Every inspect reads all reservations. Decode the flat fields directly so
-// serde doesn't build a temporary map of mount evidence for every service.
 #[derive(Deserialize)]
 struct StoredReservation {
     #[serde(default)]
@@ -204,32 +199,19 @@ fn paths(state: &Path) -> (PathBuf, PathBuf) {
 /// (a service Stack gave a port the project pins since is moved to another, in whatever order
 /// the services come). With `reassign` (`compile
 /// --reassign-ports`) every service that is not pinned gets a new port: the ports the project
-/// gives up stay excluded while new ones are chosen, as [`reassign`] keeps the old one.
-pub fn assign(state: &Path, project: &Path, requests: &[Request], reassign: bool) -> Result<IndexMap<String, u16>> {
-    assign_outside(state, project, requests, reassign, &ephemeral())
-}
-
-fn assign_outside(
-    state: &Path,
-    project: &Path,
-    requests: &[Request],
-    reassign: bool,
-    ephemeral: &RangeInclusive<u16>,
-) -> Result<IndexMap<String, u16>> {
-    assign_with_transport(state, project, requests, reassign, ephemeral, |_| false)
-}
-
-pub(crate) fn assign_project(
+/// gives up stay excluded while new ones are chosen, as [`reassign`] keeps the old one. `uds`
+/// says which services listen on a Unix socket, which their reservations record.
+pub fn assign(
     state: &Path,
     project: &Path,
     requests: &[Request],
     reassign: bool,
     uds: impl Fn(&str) -> bool,
 ) -> Result<IndexMap<String, u16>> {
-    assign_with_transport(state, project, requests, reassign, &ephemeral(), uds)
+    assign_outside(state, project, requests, reassign, &ephemeral(), uds)
 }
 
-fn assign_with_transport(
+fn assign_outside(
     state: &Path,
     project: &Path,
     requests: &[Request],
@@ -258,24 +240,15 @@ impl Registry {
         ephemeral: &RangeInclusive<u16>,
     ) -> Result<(IndexMap<String, u16>, bool)> {
         let before = self.reservations.len();
-        // Only checkouts shown to be gone: one merely out of reach (its volume not mounted, a
-        // lookup refused) keeps its ports for when it is back.
         let mut present = crate::checkout::Present::default();
         self.reservations.retain(|r| present.keep(&r.project, &r.project_at));
-        // A command run in this checkout adopts the path's records (see
-        // [`crate::checkout::Recorded`]), keeping what they knew of its mount where nothing can be
-        // learned now, even for reservations given up below.
         let previous_at = self.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
         let at = crate::checkout::Recorded::adopted(project, &previous_at);
-        // Never chosen for a service: the ports this checkout gives up when reassigning, and those
-        // any of its services pins (a pin later in `requests` is not reserved yet).
         let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
         let mut excluded = pins.clone();
         if reassign {
             excluded.extend(self.reservations.iter().filter(|r| r.project == project).map(|r| r.port));
         }
-        // One record per requested service. A new pin takes precedence over a port
-        // Stack once assigned to another service, regardless of declaration order.
         let mut kept = std::collections::HashSet::new();
         self.reservations.retain(|r| {
             if r.project != project {
@@ -339,9 +312,6 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
     let (file, lock) = paths(state);
     let _guard = FileLock::acquire(&lock)?;
     let mut reg: Registry = read_json(&file)?;
-    // Every port these services give up stays excluded until each has its new one: once one
-    // service has moved, its old port is no longer reserved, and the program that held it may
-    // have let it go (it binds again), but no other service of the move is given it.
     let surrendered: Vec<u16> = reg.reservations.iter().filter(|r| r.project == project && services.contains(&r.service)).map(|r| r.port).collect();
     let mut moved = Vec::new();
     for service in services {
@@ -353,7 +323,6 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
         reg.reservations.push(Reservation { uds, port: new, project: project.to_path_buf(), service: service.clone(), project_at });
         moved.push((service.clone(), old, new));
     }
-    // Nothing failed: every move is written at once (a failure above writes none of them).
     if !moved.is_empty() {
         write_json(&file, &reg)?;
     }
@@ -361,12 +330,11 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
 }
 
 /// Release the reservations of projects shown to be gone (see [`crate::checkout::presence`]),
-/// except those `keep` holds on to (a project whose session record is still kept: its services
-/// may still listen there). The reservations of checkouts still there are brought up to date as
-/// far as observation may (see [`crate::checkout::Refresh`]): one from another boot gets the
-/// mount's ids there; one naming no mount is completed by the next command run in its checkout.
-/// Returns what was released. `assign` prunes gone projects too, but only when some project
-/// compiles; GC calls this so a removed checkout's ports come back without that.
+/// except those `keep` holds on to (a project whose session record is still kept: its services may
+/// still listen there). The reservations of checkouts still there are brought up to date as far as
+/// observation may (see [`crate::checkout::Refresh`]): one from another boot gets the mount's ids
+/// there; one naming no mount is completed by the next command run in its checkout. Returns what
+/// was released.
 pub fn release_gone(state: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<Reservation>> {
     let (file, lock) = paths(state);
     if !file.exists() {
@@ -379,8 +347,6 @@ pub fn release_gone(state: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<Re
     let mut refresh = crate::checkout::Refresh::default();
     let mut refreshed = false;
     for r in &mut kept {
-        // Observation only: a reservation records no directory to show the one there is its
-        // checkout, so one naming no mount waits for a command run in it (see `assign`).
         refreshed |= refresh.observe(&r.project, &mut r.project_at, false);
     }
     reg.reservations = kept;
@@ -401,8 +367,8 @@ pub fn lookup(state: &Path, project: &Path) -> Result<IndexMap<String, u16>> {
         .collect())
 }
 
-/// Every reservation in this state directory. Read without taking the registry lock
-/// because writes replace the file atomically. For reports only, so nothing is pruned.
+/// Every reservation in this state directory. Read without taking the registry lock. For reports
+/// only, so nothing is pruned.
 pub fn all(state: &Path) -> Result<Vec<Reservation>> {
     Ok(read_json::<Registry>(&paths(state).0)?.reservations)
 }
@@ -445,8 +411,6 @@ pub fn rekey(state: &Path, old: &Path, new: &Path) -> Result<(usize, usize)> {
     Ok((moved, replaced))
 }
 
-// On macOS TcpListener enables SO_REUSEADDR, so its loopback bind can
-// succeed even while another process is listening on 0.0.0.0 at this port.
 #[cfg(target_os = "macos")]
 fn can_listen(port: u16) -> bool {
     use rustix::io::{fcntl_setfd, FdFlags};
@@ -467,7 +431,6 @@ fn can_listen(port: u16) -> bool {
 /// no one, not in `excluded`, and one nothing listens on now.
 fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInclusive<u16>, excluded: &[u16]) -> Result<u16> {
     let span = u32::from(RANGE_END - RANGE_START) + 1;
-    // Spread projects across the range so concurrent first runs rarely race for the same port.
     let seed = sha256_hex(format!("{}\0{service}", project.display()).as_bytes());
     let offset = u32::from_str_radix(&seed[..8], 16).unwrap_or(0) % span;
     for i in 0..span {
@@ -522,7 +485,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let (state, project) = (state.path(), project.path());
         let services = requests(&[("web", None), ("db", None)]);
-        let ports = assign(state, project, &services, false).unwrap();
+        let ports = assign(state, project, &services, false, |_| false).unwrap();
         let names = ["web".to_string()];
         let tokens = crate::identity::assign(state, project, &names).unwrap();
 
@@ -530,14 +493,14 @@ mod tests {
         let _identities = SharedLock::shared(&state.join("identities.lock")).unwrap();
         let _deadline = crate::process::deadline_scope(Some(Instant::now() + Duration::from_millis(500)));
         let reversed = requests(&[("db", None), ("web", None)]);
-        let reused = assign(state, project, &reversed, false).unwrap();
+        let reused = assign(state, project, &reversed, false, |_| false).unwrap();
         assert_eq!(reused, ports);
         assert_eq!(reused.keys().map(String::as_str).collect::<Vec<_>>(), ["db", "web"]);
         assert_eq!(crate::identity::assign(state, project, &names).unwrap(), tokens);
 
         let _expired = crate::process::deadline_scope(Some(Instant::now()));
-        assert_eq!(assign(state, project, &services, true).unwrap_err().code, "lock_busy");
-        assert_eq!(assign(state, project, &services[..1], false).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services, true, |_| false).unwrap_err().code, "lock_busy");
+        assert_eq!(assign(state, project, &services[..1], false, |_| false).unwrap_err().code, "lock_busy");
         assert_eq!(crate::identity::assign(state, project, &[]).unwrap_err().code, "lock_busy");
         assert_eq!(lookup(state, project).unwrap(), ports);
         assert_eq!(crate::identity::lookup(state, project).unwrap(), tokens);
@@ -546,7 +509,7 @@ mod tests {
     #[test]
     fn reassign_moves_only_the_named_services_and_never_back_to_the_old_port() {
         let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let ports = assign(state.path(), project.path(), &requests(&[("web", None), ("db", None)]), false).unwrap();
+        let ports = assign(state.path(), project.path(), &requests(&[("web", None), ("db", None)]), false, |_| false).unwrap();
         let moved = reassign(state.path(), project.path(), &["web".to_string(), "missing".to_string()]).unwrap();
         assert_eq!(moved.len(), 1);
         let (service, old, new) = &moved[0];
@@ -560,10 +523,9 @@ mod tests {
     fn compile_reassign_gives_every_assigned_service_a_new_port_and_keeps_pins() {
         let (state, project, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let wanted = requests(&[("web", None), ("db", None), ("pinned", Some(40759))]);
-        let before = assign(state.path(), project.path(), &wanted, false).unwrap();
-        let theirs = assign(state.path(), other.path(), &requests(&[("web", None)]), false).unwrap();
-        // Every port is free (nothing listens): `--reassign-ports` still moves each assigned one.
-        let after = assign(state.path(), project.path(), &wanted, true).unwrap();
+        let before = assign(state.path(), project.path(), &wanted, false, |_| false).unwrap();
+        let theirs = assign(state.path(), other.path(), &requests(&[("web", None)]), false, |_| false).unwrap();
+        let after = assign(state.path(), project.path(), &wanted, true, |_| false).unwrap();
         for service in ["web", "db"] {
             assert_ne!(after[service], before[service], "{service} kept its port: {before:?} -> {after:?}");
             assert!(!before.values().any(|p| *p == after[service]), "{service} took a port this checkout gave up: {after:?}");
@@ -577,12 +539,10 @@ mod tests {
     #[test]
     fn a_service_is_never_assigned_the_port_another_service_of_its_checkout_pins() {
         let (scratch, state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        // The port `web` of this checkout is assigned first wherever nothing else is reserved.
-        let first = assign(scratch.path(), project.path(), &requests(&[("web", None)]), false).unwrap()["web"];
-        // `db` pins exactly that port and comes after `web`: `web` must go elsewhere.
+        let first = assign(scratch.path(), project.path(), &requests(&[("web", None)]), false, |_| false).unwrap()["web"];
         let wanted = requests(&[("web", None), ("db", Some(first))]);
         for reassign in [false, true, false] {
-            let ports = assign(state.path(), project.path(), &wanted, reassign).unwrap_or_else(|e| panic!("reassign {reassign}: {}", e.message));
+            let ports = assign(state.path(), project.path(), &wanted, reassign, |_| false).unwrap_or_else(|e| panic!("reassign {reassign}: {}", e.message));
             assert_eq!(ports["db"], first, "reassign {reassign}");
             assert_ne!(ports["web"], first, "reassign {reassign}");
         }
@@ -603,28 +563,24 @@ mod tests {
                 requests(&all)
             };
             let ctx = format!("pinned first: {pinned_first}");
-            let before = assign(state, project, &requests(&[("web", None), ("db", None)]), false).unwrap();
-            let theirs = assign(state, other.path(), &requests(&[("api", None)]), false).unwrap()["api"];
+            let before = assign(state, project, &requests(&[("web", None), ("db", None)]), false, |_| false).unwrap();
+            let theirs = assign(state, other.path(), &requests(&[("api", None)]), false, |_| false).unwrap()["api"];
             let wanted = ordered(("db", before["web"]), &["web"]);
-            let after = assign(state, project, &wanted, false).unwrap_or_else(|e| panic!("{ctx}: {}: {}", e.code, e.message));
+            let after = assign(state, project, &wanted, false, |_| false).unwrap_or_else(|e| panic!("{ctx}: {}: {}", e.code, e.message));
             assert_eq!(after["db"], before["web"], "{ctx}");
             assert!(![before["web"], theirs].contains(&after["web"]), "{ctx}: {before:?} -> {after:?}");
             assert_eq!(lookup(state, project).unwrap(), after, "{ctx}");
             assert_eq!(lookup(state, other.path()).unwrap()["api"], theirs, "{ctx}");
-            // Stable from then on.
-            assert_eq!(assign(state, project, &wanted, false).unwrap(), after, "{ctx}");
-            // Pinning `db` to `web`'s port again while `cache` pins the other checkout's: refused,
-            // and `web` keeps its port.
+            assert_eq!(assign(state, project, &wanted, false, |_| false).unwrap(), after, "{ctx}");
             let registry = std::fs::read(paths(state).0).unwrap();
             let mut conflict = ordered(("db", after["web"]), &["web"]);
             conflict.push(Request { service: "cache".into(), fixed: Some(theirs) });
-            let e = assign(state, project, &conflict, false).unwrap_err();
+            let e = assign(state, project, &conflict, false, |_| false).unwrap_err();
             assert_eq!(e.code, "port_conflict", "{ctx}: {}", e.message);
             assert!(e.message.contains("'api'"), "{ctx}: {}", e.message);
             assert_eq!(std::fs::read(paths(state).0).unwrap(), registry, "{ctx}: a failed compile changed the registry");
-            // Two services of one checkout pinning one port still conflict.
             let twice = requests(&[("web", Some(after["db"])), ("db", Some(after["db"]))]);
-            assert_eq!(assign(state, project, &twice, false).unwrap_err().code, "port_conflict", "{ctx}");
+            assert_eq!(assign(state, project, &twice, false, |_| false).unwrap_err().code, "port_conflict", "{ctx}");
             assert_eq!(std::fs::read(paths(state).0).unwrap(), registry, "{ctx}");
         }
     }
@@ -634,8 +590,6 @@ mod tests {
     /// none moves.
     #[test]
     fn up_reassigning_several_services_never_gives_one_a_port_another_gave_up() {
-        // Outgoing connections may take all but the 20 lowest ports (above the eight the seeded
-        // test uses), and another checkout holds the lowest `blocked` of those.
         let ephemeral = RANGE_START + 20..=RANGE_END;
         let services = vec!["web".to_string(), "db".to_string()];
         for blocked in [17, 16] {
@@ -645,10 +599,9 @@ mod tests {
                 .map(|port| Reservation { uds: false, port, project: other.path().to_path_buf(), service: format!("s{port}"), project_at: Default::default() })
                 .collect();
             write_json(&paths(state).0, &Registry { reservations: held }).unwrap();
-            let before = assign_outside(state, project, &requests(&[("web", None), ("db", None)]), false, &ephemeral).unwrap();
+            let before = assign_outside(state, project, &requests(&[("web", None), ("db", None)]), false, &ephemeral, |_| false).unwrap();
             let registry = std::fs::read(paths(state).0).unwrap();
             match reassign_outside(state, project, &services, &ephemeral) {
-                // Three ports free of the other checkout: one left for two services.
                 Err(e) if blocked == 17 => {
                     assert_eq!(e.code, "ports_exhausted", "{}", e.message);
                     assert_eq!(std::fs::read(paths(state).0).unwrap(), registry, "a failed move changed the registry");
@@ -667,20 +620,18 @@ mod tests {
     #[test]
     fn ports_come_from_outside_the_ports_outgoing_connections_take() {
         let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        // Configured to cover all but the top of stack's range.
         let ephemeral = RANGE_START..=RANGE_END - 2;
-        let ports = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None)]), false, &ephemeral).unwrap();
+        let ports = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None)]), false, &ephemeral, |_| false).unwrap();
         let mut got: Vec<u16> = ports.values().copied().collect();
         got.sort_unstable();
         assert_eq!(got, [RANGE_END - 1, RANGE_END]);
-        let more = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None), ("c", None)]), false, &ephemeral);
+        let more = assign_outside(state.path(), project.path(), &requests(&[("a", None), ("b", None), ("c", None)]), false, &ephemeral, |_| false);
         assert_eq!(more.unwrap_err().code, "ports_exhausted");
     }
 
     #[test]
     fn a_reserved_port_outgoing_connections_may_take_is_replaced_and_a_pinned_one_kept() {
         let (state, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        // As reserved before the range moved: inside Linux's ephemeral range.
         let old = Registry {
             reservations: ["db", "pinned"]
                 .iter()
@@ -690,11 +641,10 @@ mod tests {
         };
         write_json(&paths(state.path()).0, &old).unwrap();
         let wanted = requests(&[("db", None), ("pinned", Some(40759))]);
-        let ports = assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999)).unwrap();
+        let ports = assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999), |_| false).unwrap();
         assert!((RANGE_START..=RANGE_END).contains(&ports["db"]), "{ports:?}");
         assert_eq!(ports["pinned"], 40759);
-        // Kept from then on.
-        assert_eq!(assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999)).unwrap(), ports);
+        assert_eq!(assign_outside(state.path(), project.path(), &wanted, false, &(32768..=60999), |_| false).unwrap(), ports);
         assert_eq!(lookup(state.path(), project.path()).unwrap(), ports);
     }
 
@@ -707,7 +657,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn lsof_is_found_in_its_standard_locations_when_path_lacks_it() {
         use std::os::unix::fs::PermissionsExt;
@@ -721,12 +670,9 @@ mod tests {
         }
         let fallback = [empty.path().to_str().unwrap(), standard.path().to_str().unwrap()];
         let cwd = std::path::Path::new("/");
-        // Not on PATH (or no PATH at all): the first standard location that has it.
         assert_eq!(find_lsof(Some(empty.path().as_os_str()), cwd, &fallback), Some(standard.path().join("lsof")));
         assert_eq!(find_lsof(None, cwd, &fallback), Some(standard.path().join("lsof")));
-        // On PATH: PATH wins.
         assert_eq!(find_lsof(Some(on_path.path().as_os_str()), cwd, &fallback), Some(on_path.path().join("lsof")));
-        // Nowhere: no holder lookup.
         assert_eq!(find_lsof(None, cwd, &[empty.path().to_str().unwrap()]), None);
     }
 
@@ -768,32 +714,25 @@ mod tests {
         }
     }
 
-    /// Every registry operation (compile with and without `--reassign-ports`, `up
-    /// --reassign-ports` of one service or two, `down --purge`, `gc`), interleaved across three
-    /// checkouts in a seeded order, with a foreign listener coming and going, a checkout going out
-    /// of reach and back, one deleted, and one whose pin is configured and removed again (its
-    /// services coming in either order). After every step the real registry keeps what the port
-    /// model (verify-stack-ports-mcp) promises: one reservation per port, and each checkout still
-    /// there (out of reach or not) keeps exactly the ports it was last given; each assignment
-    /// reuses a port (unless its own checkout now pins it), or (reassigning) never gives back any
-    /// port the checkout gave up, never takes a pinned port another checkout holds, never one a
-    /// foreign program listens on, and never one outgoing connections may take; a pin fails only
-    /// on another checkout's reservation; a failed assignment changes nothing; a deleted
-    /// checkout's ports are released by the next compile or `gc`. Only eight ports are free, so
-    /// collisions and exhaustion happen.
+    /// Every registry operation (compile with and without `--reassign-ports`, `up --reassign-ports`
+    /// of one service or two, `down --purge`, `gc`), interleaved across three checkouts in a seeded
+    /// order, with a foreign listener coming and going, a checkout going out of reach and back, one
+    /// deleted, and one whose pin is configured and removed again (its services coming in either
+    /// order). After every step the real registry keeps what the port model
+    /// (verify-stack-ports-mcp) promises: one reservation per port, and each checkout still there
+    /// (out of reach or not) keeps exactly the ports it was last given; each assignment reuses a
+    /// port (unless its own checkout now pins it), or (reassigning) never gives back any port the
+    /// checkout gave up, never takes a pinned port another checkout holds, never one a foreign
+    /// program listens on, and never one outgoing connections may take; a pin fails only on another
+    /// checkout's reservation; a failed assignment changes nothing; a deleted checkout's ports are
+    /// released by the next compile or `gc`. Only eight ports are free.
     #[test]
     fn a_seeded_sequence_of_registry_operations_keeps_every_reservation_promise() {
         use std::collections::{BTreeMap, BTreeSet};
-        // SAFETY: geteuid has no preconditions.
         let can_refuse = unsafe { libc::geteuid() } != 0;
-        // Outgoing connections may take all but the bottom eight ports (the top ones are left to
-        // `ports_come_from_outside_the_ports_outgoing_connections_take`, which runs alongside).
         let ephemeral = RANGE_START + 8..=RANGE_END;
         let window: Vec<u16> = (RANGE_START..RANGE_START + 8).collect();
-        // The first port `find_free` reaches in the window, so a service of any checkout may hold it
-        // when checkout 1 pins it.
         let pin = RANGE_START;
-        // Checkout 1 pins `db` once its pin is configured, its services in either order.
         let wanted = |c: usize, pin_on: bool, db_first: bool| match c {
             0 => requests(&[("web", None), ("db", None)]),
             1 => {
@@ -815,9 +754,6 @@ mod tests {
             }
             let registry = || all(&state).unwrap().into_iter().map(|r| (r.project, r.service, r.port)).collect::<BTreeSet<_>>();
             let mut given: Vec<IndexMap<String, u16>> = vec![IndexMap::new(); 3];
-            // What earlier commands left: in half the runs, checkout 0's `db` holds a port
-            // reserved before the range moved (where outgoing connections may now take one); in
-            // half, checkout 1's `web` holds the port its checkout now pins.
             let mut history = Vec::new();
             for (on, c, service, port) in [(seed % 2 == 1, 0, "db", RANGE_START + 100), (seed % 4 >= 2, 1, "web", pin)] {
                 if on {
@@ -830,7 +766,6 @@ mod tests {
             }
             let mut deleted = [false; 3];
             let mut foreign: Option<(u16, TcpListener)> = None;
-            // Dropped before `tmp`, so every directory is reachable again for its removal.
             let mut refused: Vec<Option<Refused>> = vec![None, None, None];
             let mut pin_on = seed % 4 != 1;
             let pinned = |c: usize, service: &str, pin_on: bool| pin_on && c == 1 && service == "db";
@@ -844,9 +779,8 @@ mod tests {
                 match op {
                     0..=3 if usable => {
                         let reassign = op == 3;
-                        // By the step, not the generator: its next draw follows the last too closely.
                         let db_first = step % 2 == 0;
-                        match assign_outside(&state, &roots[c], &wanted(c, pin_on, db_first), reassign, &ephemeral) {
+                        match assign_outside(&state, &roots[c], &wanted(c, pin_on, db_first), reassign, &ephemeral, |_| false) {
                             Ok(ports) => {
                                 for (service, port) in &ports {
                                     if pinned(c, service, pin_on) {
@@ -890,8 +824,6 @@ mod tests {
                             }
                         }
                     }
-                    // `up --reassign-ports` after a conflict: only services Stack assigned, one
-                    // or (checkout 0) both at once.
                     4 if usable => {
                         let services: Vec<String> = match (c, rng.below(3)) {
                             (0, 0) => vec!["db".into()],
@@ -948,7 +880,6 @@ mod tests {
                             }
                         };
                     }
-                    // Checkout 1's pin configured, or removed (its next compile adopts that).
                     10 => {
                         pin_on = !pin_on;
                         seen.insert(if pin_on { "pin configured" } else { "pin removed" });
@@ -1012,7 +943,7 @@ mod tests {
                         start.wait();
                         let mut last = IndexMap::new();
                         for round in 0..5 {
-                            last = assign(state, root, &requests(&[("web", None), ("db", None)]), round == 2).unwrap();
+                            last = assign(state, root, &requests(&[("web", None), ("db", None)]), round == 2, |_| false).unwrap();
                         }
                         last
                     })

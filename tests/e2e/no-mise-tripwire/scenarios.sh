@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# The tripwire's scenarios, one per row of scenarios.tsv. harness.sh runs each as
-#   bash scenarios.sh <id>
-# from $TRIPWIRE_PROJECT (an empty directory), with `stack` (the binary under test), the failing
-# `mise` and `pitchfork` sentinels and the system directories on PATH, and fresh HOME, TMPDIR and
-# STACK_{STATE,DATA,CACHE}_DIR: the store starts empty, so every release a scenario uses is
-# downloaded from where stack.lock pins it (the network). A scenario fails (exit 1) when Stack
-# does not do what the row says; harness.sh fails it (exit 3) when Stack ran mise or Pitchfork or
-# left one of their files behind. Every scenario that starts services stops them on exit,
-# however it ends. Runs under bash 3.2 (macOS) and needs git, jq, curl and perl from the system
-# directories.
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 [ $# -eq 1 ] || { echo "usage: scenarios.sh <id>" >&2; exit 2; }
@@ -26,7 +15,6 @@ git config --global init.defaultBranch main
 
 fail() { echo "FAIL ($id): $*" >&2; exit 1; }
 step() { echo "--- $id: $*"; }
-# ok NAME ARGS...: `stack --json ARGS...` must succeed with "ok": true; its output is $out/NAME.json.
 ok() {
   local name=$1 status=0
   shift
@@ -36,7 +24,6 @@ ok() {
     fail "stack $* exited $status"
   fi
 }
-# refused CODE NAME ARGS...: `stack --json ARGS...` must fail with the error code CODE.
 refused() {
   local code=$1 name=$2
   shift 2
@@ -47,16 +34,13 @@ refused() {
   jq -e --arg c "$code" '.ok == false and .error.code == $c' "$out/$name.json" >/dev/null \
     || { cat "$out/$name.json" "$out/$name.err" >&2; fail "stack $* did not fail with $code"; }
 }
-# expect FILTER NAME: the jq FILTER holds for $out/NAME.json.
 expect() { jq -e "$1" "$out/$2.json" >/dev/null || { cat "$out/$2.json" >&2; fail "$2: expected $1"; }; }
 field() { jq -r --arg s "$1" --arg f "$2" '.data.checks[] | select(.service == $s) | .[$f]' "$out/$3.json"; }
 accepting() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-# in_store PATH: PATH lies in Stack's store.
 in_store() { case "$1" in "$STACK_DATA_DIR"/store/*) return 0 ;; *) return 1 ;; esac; }
 
-# Checkouts with services up; `down` runs in each on exit, however the scenario ends.
 started=()
-# shellcheck disable=SC2329 # run by the EXIT trap
+# shellcheck disable=SC2329
 stop_all() {
   local status=$? dir
   for dir in ${started[@]+"${started[@]}"}; do
@@ -67,9 +51,6 @@ stop_all() {
 trap stop_all EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# up NAME [DIR]: `stack up` in DIR (default the project), recorded for the exit's `down`. Every
-# service must be ready, and verified as its own instance (Postgres and Redis) or, for presets
-# Stack cannot ask over the wire, by the preset's readiness check (`liveness`): $IDENTITY.
 IDENTITY=instance
 up() {
   local name=$1 dir=${2:-$PWD}
@@ -77,8 +58,6 @@ up() {
   (cd "$dir" && ok "$name" up --timeout 10m)
   expect "all(.data.checks[]; .ready and .identity == \"$IDENTITY\")" "$name"
 }
-# down NAME [DIR]: `stack down`, confirmed, with every process up NAME recorded gone and its
-# port closed.
 down() {
   local name=$1 dir=${2:-$PWD} pid port
   (cd "$dir" && ok "down-$name" down)
@@ -90,7 +69,6 @@ down() {
     if accepting "$port"; then fail "port $port still accepts after down"; fi
   done
 }
-# project MANIFEST: write stack.toml in a new repository here, compile it and commit both.
 project() {
   printf '%s\n' "$1" >stack.toml
   git init -q
@@ -122,7 +100,6 @@ scenario_compile_install() {
   git diff --exit-code --quiet || fail "compile --locked changed committed files"
   ok doctor-cold doctor
   expect '[.data[] | select(.name == "store" and .ok and (.detail | contains("not installed")))] | length == 5' doctor-cold
-  # The store holds at most its own lock and staging directories before install.
   [ -z "$(find "$STACK_DATA_DIR/store" -mindepth 1 -maxdepth 1 ! -name locks ! -name tmp 2>/dev/null)" ] \
     || fail "compile or doctor installed something: $(ls "$STACK_DATA_DIR/store")"
   ok install install
@@ -202,7 +179,6 @@ preset = "cockroachdb"'
   down up
 }
 
-# http NAME VARIABLE PATH: GET http://127.0.0.1:$VARIABLE<PATH> succeeds from inside `stack exec`.
 http_ok() {
   stack exec --require "$1" -- sh -c "curl -fsS --max-time 10 \"http://127.0.0.1:\$$2$3\"" >"$out/http.out" \
     || fail "GET :\$$2$3 failed: $(cat "$out/http.out")"
@@ -234,7 +210,6 @@ jq = "1.8.2"
 [tasks.probe]
 run = "command -v jq && jq -n \"40 + 2\""'
 
-# The jq the task found, then 42.
 check_probe() {
   local text=$1
   in_store "$(printf '%s\n' "$text" | sed -n 1p)" || fail "the task ran jq from $(printf '%s\n' "$text" | sed -n 1p), not the store"
@@ -255,8 +230,6 @@ scenario_exec_run_cli() {
   check_probe "$(jq -r .data.stdout "$out/run.json")"
 }
 
-# mcp NAME LINE...: each LINE (a JSON-RPC request) after the initialization, to `stack mcp`;
-# the responses are $out/NAME.json, one per line.
 mcp() {
   local name=$1
   shift
@@ -266,9 +239,6 @@ mcp() {
     printf '%s\n' "$@"
   } | stack mcp >"$out/$name.json" 2>"$out/$name.err" || { cat "$out/$name.err" >&2; fail "stack mcp exited non-zero"; }
 }
-# call ID TOOL JQ-ARGS...: a tools/call request for TOOL, its arguments the object `jq -n JQ-ARGS`
-# builds with $dir set to the project directory. (Built by jq, not quoted by hand: bash 3.2
-# keeps the backslashes of \" inside "$(...)".)
 call() {
   local id=$1 tool=$2 args
   shift 2
@@ -327,7 +297,6 @@ TOML
     reply "$n" mcp | jq -e '.ok == true and (.data.stdout | contains("fake-deploy-key-0001") | not)' >/dev/null \
       || { cat "$out/mcp.json" >&2; fail "MCP call $n failed or leaked the value"; }
   done
-  # The command did see the value: its length, which is not redacted, is the value's.
   [ "$(reply 1 mcp | jq -r '.data.stdout | split("\n")[0] | gsub(" "; "")')" = 20 ] || fail "the MCP command was not granted DEPLOY_KEY"
   if grep -rq fake-deploy-key-0001 .stack "$STACK_STATE_DIR" 2>/dev/null; then fail "a granted value was written to disk"; fi
 }
@@ -346,8 +315,6 @@ dir = ".agents/skills"'
   ok compile compile
   shipped=$(jq '[.data.skills[] | .skills // [] | .[]] | length' "$out/inspect.json")
   if [ "$shipped" -eq 0 ]; then
-    # No release in the catalog ships a skill tree yet (fnox's is to come from stack-binaries):
-    # discovery must say so without failing, and link nothing.
     [ -z "$(find .agents/skills -type l 2>/dev/null)" ] || fail "links were made with no skill shipped"
     refused skill_not_found skill skill fnox
   else
@@ -398,9 +365,6 @@ $REDIS"
   status=0
   stack --json status >"$out/status.json" 2>/dev/null || status=$?
   expect '.data.session == null and .data.healthy == false' status
-  # Nothing run from the store outlives down.
-  # pgrep -f matches its pattern as a regular expression; the store's path holds no metacharacter
-  # a mktemp name or these directory names could add but `.`, which matches itself too.
   if pgrep -f "$STACK_DATA_DIR/store/" >/dev/null; then fail "a process from the store survived down: $(pgrep -fl "$STACK_DATA_DIR/store/")"; fi
   started=()
 }
@@ -413,7 +377,6 @@ jq = "1.8.2"'
   perl -pi -e 's/sha256 = "[0-9a-f]{64}"/sha256 = "'"$(printf '0%.0s' $(seq 64))"'"/g' stack.lock
   ! cmp -s stack.lock "$out/stack.lock.good" || fail "the lock holds no sha256 to corrupt"
   refused artifact_mismatch install-bad install
-  # The store may keep the release's lock file, never an entry.
   [ -z "$(find "$STACK_DATA_DIR/store/jq" -mindepth 2 ! -name '.lock-*' 2>/dev/null)" ] \
     || fail "a refused download was installed: $(find "$STACK_DATA_DIR/store/jq")"
   refused artifact_mismatch exec-bad exec --install -- jq --version
@@ -425,7 +388,6 @@ jq = "1.8.2"'
   ok doctor-clean doctor
   [ -f "$entry/jq" ] && [ ! -L "$entry/jq" ] || fail "jq is not a regular file"
   chmod u+w "$entry/jq"
-  # ELF and Mach-O both start with a nonzero byte. Leave the size and mode intact.
   printf '\0' | dd of="$entry/jq" bs=1 count=1 conv=notrunc 2>/dev/null
   chmod u-w "$entry/jq"
   refused doctor_failed doctor-tampered doctor

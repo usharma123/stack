@@ -76,7 +76,7 @@ stack exec --require redis -- sh -c 'redis-cli -h 127.0.0.1 -p "${REDIS_URL##*:}
   `PGPORT`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`. With Unix sockets, `PGHOST` is
   the private directory and `PGPORT` selects the socket name. The `DATABASE_URL`
   given to commands uses a percent-encoded `host` query parameter in that mode.
-- Valkey uses its `default` user. `redis-cli` reads `REDISCLI_AUTH`. Use `-s` with
+- Valkey uses its `default` user, which the private `REDIS_URL` names. `redis-cli` reads `REDISCLI_AUTH`. Use `-s` with
   `REDIS_SOCKET` for Unix sockets. Support for a `unix://` URL with credentials
   varies by driver. Prefer the driver's socket path and password options.
 - A Unix service still reserves its number per checkout. `up`, `restart`, `down`,

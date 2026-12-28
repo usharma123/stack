@@ -149,7 +149,6 @@ fn ordering(root: &Path) -> fs::File {
 /// Makes a FIFO at `path`.
 fn mkfifo(path: &Path) {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: a valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
 }
 
@@ -201,8 +200,7 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
     assert_eq!(fs::read_link(entry.dir.join("bin/alias")).unwrap(), Path::new("tool"));
     let receipt: Receipt = serde_json::from_slice(&fs::read(entry.dir.join(RECEIPT)).unwrap()).unwrap();
     assert_eq!(receipt, entry.receipt);
-    assert_eq!((receipt.key.as_str(), &receipt.identity), (key.as_str(), &Identity::of(&req)));
-    // The manifest names every path but the receipt and itself, and the receipt names it.
+    assert_eq!((receipt.key.as_str(), &receipt.identity), (key.as_str(), &req.canonical()));
     let manifest_text = fs::read(entry.dir.join(MANIFEST)).unwrap();
     assert_eq!(receipt.manifest, ManifestRef { sha256: crate::hash::sha256_hex(&manifest_text), size: manifest_text.len() as u64, entries: 6 });
     let text = String::from_utf8(manifest_text).unwrap();
@@ -219,16 +217,13 @@ fn an_install_downloads_unpacks_seals_and_publishes_one_entry() {
         ]
     );
 
-    // Found again, checked, without another download.
     assert_eq!(store.lookup(&req).unwrap().as_ref(), Some(&entry));
     assert_eq!(store.verify(&req).unwrap().as_ref(), Some(&entry));
     assert_eq!(store.install(&req, Check::Lookup).unwrap(), entry);
     assert_eq!(store.install(&req, Check::Verify).unwrap(), entry);
     assert_eq!(fixture.served(), 1);
-    // Only the entry, its lock and the store's own directories are left.
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     assert!(listing(&root.path().join(TMP)).is_empty(), "downloads leave nothing");
-    // The entry's lock is beside it, named after it; `locks/` holds only the ordering lock.
     assert!(entry.dir.with_file_name(format!("{ENTRY_LOCK}macos-arm64-{}", &key[..16])).is_file());
     assert_eq!(listing(&root.path().join(LOCKS)), [STAGING_LOCK]);
     cleanup(root);
@@ -247,8 +242,6 @@ fn a_reader_never_sees_a_partial_entry() {
         let reader = store(&root_path);
         match point {
             Point::Sealed => {
-                // The whole entry, sealed below its top directory, receipt and manifest included,
-                // is in its stage beside the entry's name; nothing is at that name.
                 assert!(fs::symlink_metadata(&dir).is_err());
                 assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
                 let stages: Vec<PathBuf> = fs::read_dir(dir.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
@@ -262,14 +255,11 @@ fn a_reader_never_sees_a_partial_entry() {
                 }
             }
             Point::Renamed => {
-                // At the entry's name, its top directory not sealed yet: under the install's
-                // lock, not there for readers.
                 assert_ne!(mode(&dir), 0o555);
                 assert_eq!(reader.lookup(&req_in_hook).unwrap(), None);
                 assert_eq!(reader.verify(&req_in_hook).unwrap(), None);
             }
             Point::Published => {
-                // At the entry's name, before the lock is released: whole and verified.
                 assert_eq!(mode(&dir), 0o555);
                 assert!(reader.verify(&req_in_hook).unwrap().is_some());
             }
@@ -296,7 +286,6 @@ fn over_limit_wrong_size_and_wrong_digest_downloads_leave_nothing() {
     let last = wrong_digest.len() - 1;
     wrong_digest[last] ^= 0xff;
     for (label, response) in [
-        // More bytes than stack.lock records: refused once past the recorded size.
         ("over the limit", unannounced(&longer)),
         ("announced over the limit", ok(&longer)),
         ("short", unannounced(&body[..body.len() - 1])),
@@ -338,7 +327,6 @@ fn a_refused_archive_or_a_missing_bin_publishes_nothing() {
     assert!(err.message.contains("bin \"sbin\" is not in what its artifacts unpack"), "{}", err.message);
     req.bin = vec!["../bin".into()];
     assert!(store(root.path()).install(&req, Check::Lookup).unwrap_err().message.contains("not a relative path"));
-    // The store's unpack limits apply.
     req.bin = vec!["bin".into()];
     let err = store(root.path()).with_limits(Limits { entries: 2, bytes: 1 << 20 }).install(&req, Check::Lookup).unwrap_err();
     assert!(err.message.contains("more than 2 entries"), "{}", err.message);
@@ -354,9 +342,6 @@ fn eight_concurrent_installs_extract_once_and_share_the_entry() {
     let fixture = serve(ok(&body));
     let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
     let dir = store(root.path()).entry_dir(&req).unwrap();
-    // Every install passes its first look before any takes the lock, so all eight miss and seven
-    // must find the entry on their second look, under the lock. At the publication boundary the
-    // building install waits for the watcher to look: before the rename and after it.
     let missed = Arc::new(Barrier::new(8));
     let (to_watcher, observations) = mpsc::channel::<(Point, mpsc::Sender<()>)>();
     let to_watcher = Mutex::new(to_watcher);
@@ -465,9 +450,6 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
     let body = tool_archive("two");
     let fixture = serve(ok(&body));
     let url = format!("http://{}/demo.tar.gz", fixture.addr);
-    // The child takes the lock and waits; this process then misses without the lock, lets the
-    // child go and waits on the lock. When it gets it, the child has published, so its second
-    // look finds the entry.
     let other = child(root.path(), &url, &body, Some(sync.path()));
     wait_for(&sync.path().join("child-locked"), "the child to take the lock");
     let missed = Arc::new(AtomicBool::new(false));
@@ -488,7 +470,6 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
     let out = other.wait_with_output().unwrap();
     assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // The harness prints its own text on the same line.
     let theirs = stdout.split("ENTRY=").nth(1).and_then(|rest| rest.lines().next()).unwrap_or_else(|| panic!("{stdout}"));
     assert_eq!(Path::new(theirs), here.dir);
     assert!(missed.load(Ordering::SeqCst), "this process looked before the child published");
@@ -502,7 +483,6 @@ fn installs_in_two_processes_extract_once_and_share_the_entry() {
 fn the_staging_left_by_a_killed_install_is_swept_by_the_next() {
     let root = tempfile::tempdir().unwrap();
     let body = tool_archive("killed");
-    // Sends half the archive, then stalls until dropped: the child is killed mid-download.
     let half = body[..body.len() / 2].to_vec();
     let len = body.len();
     let stalled = RedirectFixture::spawn(move |_, mut stream, stop| {
@@ -526,7 +506,6 @@ fn the_staging_left_by_a_killed_install_is_swept_by_the_next() {
     assert_eq!(left.len(), 2, "the killed install's stage and its lock: {left:?}");
     assert!(left.iter().all(|n| scratch_name(n.strip_suffix(".lock").unwrap_or(n).as_bytes())), "{left:?}");
 
-    // A live install's stage, held by this test, is left alone.
     let parent = root.path().join("demo/1.0.0");
     let live = Scratch::new(ordering(root.path()), &parent, STAGE, true).unwrap();
     let fixture = serve(ok(&body));
@@ -546,14 +525,11 @@ fn staging_without_a_live_holder_is_swept() {
     fs::create_dir_all(root.path().join(LOCKS)).unwrap();
     fs::create_dir_all(parent.join(".stage-1-deadAAAA/sub")).unwrap();
     fs::write(parent.join(".stage-1-deadAAAA/sub/file"), "x").unwrap();
-    // As an install killed after sealing leaves it: read-only.
     seal(&parent.join(".stage-1-deadAAAA")).unwrap();
     chmod(&parent.join(".stage-1-deadAAAA"), 0o555);
     fs::write(parent.join(".stage-1-deadAAAA.lock"), "").unwrap();
-    // A directory whose lock file is gone, and a lock file whose directory is.
     fs::create_dir_all(parent.join(".stage-2-orphanBB")).unwrap();
     fs::write(parent.join(".trash-3-goneCCCC.lock"), "").unwrap();
-    // Not in the generated form, or with a lock that cannot be opened: left alone.
     for kept in [".stage-x", ".stage-4-short", ".stage-5-toolong12", ".hidden-6-abcdefgh", "macos-arm64-0123456789abcdef"] {
         fs::create_dir_all(parent.join(kept)).unwrap();
     }
@@ -613,8 +589,6 @@ fn unsealed(path: &Path, change: impl FnOnce()) {
 
 #[test]
 fn a_same_size_edit_passes_lookup_and_fails_verify() {
-    // Lookup's promise stops at "verified when published, still sealed": an owner who makes a
-    // file writable, edits it and seals it again is found only by verify.
     let (root, req, entry) = installed();
     let file = entry.dir.join("lib/data.txt");
     unsealed(&file, || fs::write(&file, b"DATA").unwrap());
@@ -630,7 +604,6 @@ fn a_same_size_edit_passes_lookup_and_fails_verify() {
 
 #[test]
 fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
-    // Each change is made, then the entry sealed again so lookup passes; verify must name it.
     type Tamper = fn(&Path);
     let cases: Vec<(&str, Tamper, &str)> = vec![
         ("a file added at the top", |dir| unsealed(dir, || fs::write(dir.join("extra"), b"x").unwrap()), "extra was added"),
@@ -671,13 +644,11 @@ fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
             },
             "its receipt counts 8 paths, its manifest and tree have 7",
         ),
-        // macOS lets a link's owner change the link's own mode; sealing fixes it, verify checks it.
         #[cfg(target_os = "macos")]
         (
             "a link's own mode changed",
             |dir| {
                 let path = std::ffi::CString::new(dir.join("bin/alias").as_os_str().as_bytes()).unwrap();
-                // SAFETY: a valid NUL-terminated path; the link itself is changed.
                 assert_eq!(unsafe { libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) }, 0);
             },
             "bin/alias was changed",
@@ -689,7 +660,6 @@ fn an_entry_changed_after_install_is_refused_and_nothing_is_returned() {
         assert!(store(root.path()).lookup(&req).unwrap().is_some(), "{label}: lookup does not walk the tree");
         let (tx, rx) = mpsc::channel();
         let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
-        // On a thread, so a verify that blocked (on the FIFO) fails the test instead of hanging it.
         std::thread::spawn(move || {
             let s = store(&root_path);
             let _ = tx.send([s.verify(&req_copy).map(|_| ()), s.install(&req_copy, Check::Verify).map(|_| ())]);
@@ -719,7 +689,6 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
         ("the top directory writable", Box::new(|dir, _| chmod(dir, 0o755)), "not sealed read-only (mode 755)"),
         ("the entry a link", Box::new(|dir, _| {
             let moved = dir.with_file_name("moved");
-            // Writable first: macOS before 26 renames no directory its owner cannot write.
             chmod(dir, 0o755);
             fs::rename(dir, &moved).unwrap();
             std::os::unix::fs::symlink(&moved, dir).unwrap();
@@ -733,7 +702,6 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
         ("the receipt a FIFO", Box::new(|dir, _| unsealed(dir, || {
             fs::remove_file(dir.join(RECEIPT)).unwrap();
             let path = std::ffi::CString::new(dir.join(RECEIPT).as_os_str().as_bytes()).unwrap();
-            // SAFETY: a valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o444) }, 0);
         })), "its receipt is not a regular file"),
         ("the receipt over the limit", Box::new(|dir, receipt| {
@@ -762,7 +730,6 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
         change(&entry.dir, &entry.receipt);
         let (tx, rx) = mpsc::channel();
         let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
-        // On a thread, so a lookup that blocked (on the FIFO) fails the test instead of hanging it.
         std::thread::spawn(move || {
             assert!(sealed_entry(&entry.dir, &req_copy.tool).is_none(), "{label}: accepted a broken seal");
             let _ = tx.send(store(&root_path).lookup(&req_copy).map(|_| ()));
@@ -776,8 +743,6 @@ fn lookup_refuses_an_unsealed_entry_a_special_receipt_or_another_identity() {
 
 #[test]
 fn a_receipt_that_would_be_over_the_limit_is_not_written() {
-    // The writer holds receipts to the limit the reader enforces: an identity too large to fit
-    // fails the install instead of publishing an entry no lookup would accept.
     let root = tempfile::tempdir().unwrap();
     let body = tool_archive("big");
     let fixture = serve(ok(&body));
@@ -833,7 +798,6 @@ fn every_output_shaping_field_is_in_the_key() {
         assert_ne!(super::key(&req), key, "{label}");
         store.entry_dir(&req).unwrap_or_else(|e| panic!("{label}: {e:?}"));
     }
-    // The same artifacts listed in another order are the same entry.
     let mut reordered = base.clone();
     reordered.artifacts.reverse();
     assert_eq!(store.entry_dir(&reordered).unwrap(), store.entry_dir(&base).unwrap());
@@ -843,7 +807,6 @@ fn every_output_shaping_field_is_in_the_key() {
 
 #[test]
 fn a_different_artifact_digest_installs_a_different_entry() {
-    // One URL, two bodies of the same size: only the recorded digest tells the rows apart.
     let root = tempfile::tempdir().unwrap();
     let (one, two) = (b"#!/bin/sh\necho AAAA\n".to_vec(), b"#!/bin/sh\necho BBBB\n".to_vec());
     let bodies = [one.clone(), two.clone()];
@@ -885,15 +848,12 @@ fn entries_are_listed_and_removed_for_gc() {
     assert_eq!(store.lookup(&req).unwrap(), None);
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
     assert!(store.entries().unwrap().is_empty());
-    // Removing what is already gone is fine.
     store.remove(&listed[0]).unwrap();
     cleanup(root);
 }
 
 #[test]
 fn removing_an_entry_never_follows_a_link_at_its_path() {
-    // Something put a link where the entry was: removal takes the link away and leaves what it
-    // points to, modes included, as it was.
     let (root, _req, entry) = installed();
     let store = store(root.path());
     let listed = store.entries().unwrap().remove(0);
@@ -975,8 +935,6 @@ fn store_corruption_reports_a_path_that_is_not_utf8() {
 
 #[test]
 fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
-    // The root is given as the store's directory, with a trailing `/` or `/.` that would make
-    // the system resolve a link there before Stack looked at it.
     for which in ["root/", "root/.", "tool", "version", "locks", "tmp"] {
         let (root, req, _entry) = installed();
         let given = match which.strip_prefix("root") {
@@ -994,7 +952,6 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
             _ => root.path().join(TMP),
         };
         replace_with_link(&replaced, outside.path());
-        // An orphan stage beyond the link: a sweep that followed it would remove it.
         if matches!(which, "tool" | "version") {
             let beyond = if which == "tool" { outside.path().join("demo/1.0.0") } else { outside.path().join("1.0.0") };
             fs::create_dir(beyond.join(".stage-1-orphanAA")).unwrap();
@@ -1003,7 +960,6 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
         let mut other = req.clone();
         other.platform = "linux-x64".into();
         let mut results = vec![("install", s.install(&other, Check::Lookup).map(|_| ()))];
-        // A removal uses no downloads directory.
         if which != "tmp" {
             results.push(("remove", s.remove(&listed)));
         }
@@ -1015,7 +971,6 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
         } else if matches!(which, "tool" | "version") {
             results.push(("lookup", s.lookup(&req).map(|_| ())));
             results.push(("verify", s.verify(&req).map(|_| ())));
-            // Listing and sweeping read only real directories: the link is skipped, not followed.
             assert!(s.entries().unwrap().is_empty(), "{which}: entries followed the link");
             assert_eq!(s.sweep_staging().unwrap(), 0, "{which}: the sweep followed the link");
         } else if which == "locks" {
@@ -1041,7 +996,6 @@ fn a_link_in_place_of_a_store_directory_is_refused_and_never_followed() {
 
 #[test]
 fn the_manifest_limit_holds_for_writer_and_reader_alike() {
-    // The size of this tree's manifest, from a first install.
     let (root, req, entry) = installed();
     let size = entry.receipt.manifest.size;
     let limited = |limit: u64| {
@@ -1049,18 +1003,14 @@ fn the_manifest_limit_holds_for_writer_and_reader_alike() {
         s.manifest_limit = limit;
         s
     };
-    // Reader: the receipt names a manifest within the limit, or not.
     assert!(limited(size).verify(&req).unwrap().is_some());
     let err = limited(size - 1).verify(&req).unwrap_err();
     assert!(err.message.contains(&format!("its receipt names a manifest of {size} bytes, more than the {}", size - 1)), "{}", err.message);
-    // Reader, the tree's side: a path added (and sealed again) makes the tree's manifest pass
-    // the limit before anything is compared.
     unsealed(&entry.dir, || fs::write(entry.dir.join("extra"), b"x").unwrap());
     let err = limited(size).verify(&req).unwrap_err();
     assert!(err.message.contains(&format!("its tree's manifest would be more than the {size} bytes")), "{}", err.message);
     cleanup(root);
 
-    // Writer: a limit one byte short of the manifest fails the install; the exact size passes.
     let (root2, _, _) = installed();
     let body = tool_archive("tamper");
     let raw = b"\x7fELF raw".to_vec();
@@ -1127,7 +1077,6 @@ fn the_longest_accepted_platform_installs_lists_and_removes() {
     let entry = s.install(&req, Check::Lookup).unwrap();
     let name = entry.dir.file_name().unwrap().to_str().unwrap().to_string();
     assert_eq!(name.len(), 128 + 17);
-    // Its lock, beside it, is within `NAME_MAX` too.
     let lock = entry.dir.with_file_name(entry_lock(&name));
     assert_eq!(lock.file_name().unwrap().len(), 151);
     assert!(lock.is_file());
@@ -1137,12 +1086,10 @@ fn the_longest_accepted_platform_installs_lists_and_removes() {
     s.remove(&listed[0]).unwrap();
     assert!(!entry.dir.exists());
     assert!(s.entries().unwrap().is_empty());
-    // The lock file is kept, and is no entry, stage or obstacle to the next install.
     assert!(lock.is_file());
     assert_eq!(s.sweep_staging().unwrap(), 0);
     assert_eq!(s.install(&req, Check::Verify).unwrap().dir, entry.dir);
     assert_eq!(s.entries().unwrap().len(), 1);
-    // One character more is refused before anything is made.
     req.platform.push('q');
     assert!(s.entry_dir(&req).is_err());
     cleanup(root);
@@ -1193,7 +1140,6 @@ fn a_lock_path_that_is_not_a_regular_file_is_refused_and_never_followed() {
             let listed = Listed { tool: "demo".into(), version: "1.0.0".into(), name, dir: dir.clone(), receipt: None };
             let (tx, rx) = mpsc::channel();
             let root_path = root.path().to_path_buf();
-            // On a thread, so an open that blocked (on the FIFO) fails the test instead of hanging it.
             std::thread::spawn(move || {
                 let s = store(&root_path);
                 let mut results = vec![("install", s.install(&req, Check::Lookup).map(|_| ())), ("remove", s.remove(&listed))];
@@ -1225,7 +1171,6 @@ fn an_install_and_a_removal_spelled_in_different_cases_share_the_entry_lock() {
         return;
     }
     fs::remove_file(root.path().join("probe")).unwrap();
-    // Someone made `Demo/`; an install asked for `demo` lands in it, and listing names it `Demo`.
     fs::create_dir(root.path().join("Demo")).unwrap();
     let body = tool_archive("case");
     let fixture = serve(ok(&body));
@@ -1235,7 +1180,6 @@ fn an_install_and_a_removal_spelled_in_different_cases_share_the_entry_lock() {
     let listed = s.entries().unwrap().remove(0);
     assert_eq!((listed.tool.as_str(), listed.name.as_str()), ("Demo", entry.dir.file_name().unwrap().to_str().unwrap()));
 
-    // The install's spelling (its plan's parent) and the removal's (the listing's) open one file.
     let lock_at = |parent: &Path| {
         let meta = open_lock(&parent.join(entry_lock(&listed.name))).unwrap().metadata().unwrap();
         (meta.dev(), meta.ino())
@@ -1245,7 +1189,6 @@ fn an_install_and_a_removal_spelled_in_different_cases_share_the_entry_lock() {
     assert_eq!(s.lookup(&req).unwrap(), None);
     assert!(s.entries().unwrap().is_empty());
 
-    // The kept lock file is in the way of nothing.
     assert_eq!(s.install(&req, Check::Verify).unwrap().dir, entry.dir);
     assert_eq!(fixture.served(), 2);
     cleanup(root);
@@ -1261,28 +1204,23 @@ fn a_directory_too_wide_for_the_manifest_limit_is_refused_while_it_is_listed() {
         fs::write(flat.join(format!("f{i:04}")), b"").unwrap();
         fs::write(nested.join(format!("wide/f{i:04}")), b"").unwrap();
     }
-    // At the top and below: each path is charged before it is queued, so the walk stops after
-    // about as many as the limit holds (a thousand bytes, at least ten a path), not 2000.
     for dir in [flat, nested] {
         QUEUED.with(|n| n.set(0));
         assert!(matches!(manifest(&dir, 1000), Err(ManifestError::TooLarge)), "{}", dir.display());
         let queued = QUEUED.with(std::cell::Cell::get);
         assert!(queued <= 100, "{}: {queued} paths queued", dir.display());
     }
-    // Within the limit, the charge adds up to the manifest's size exactly.
     let small = tempfile::tempdir().unwrap();
     fs::create_dir(small.path().join("sub")).unwrap();
     fs::write(small.path().join("sub/file"), b"x").unwrap();
     std::os::unix::fs::symlink("file", small.path().join("sub/link")).unwrap();
-    let size = manifest(small.path(), u64::MAX).unwrap().bytes;
-    assert_eq!(manifest(small.path(), size).unwrap().bytes, size);
+    let size = manifest(small.path(), u64::MAX).unwrap().text.len() as u64;
+    assert_eq!(manifest(small.path(), size).unwrap().text.len() as u64, size);
     assert!(matches!(manifest(small.path(), size - 1), Err(ManifestError::TooLarge)));
 }
 
 #[test]
 fn a_lock_file_with_another_name_is_refused() {
-    // An entry lock and `staging.lock` sharing a file would make an install that holds one
-    // wait on itself for the other.
     let dir = tempfile::tempdir().unwrap();
     let (one, two) = (dir.path().join(STAGING_LOCK), dir.path().join(entry_lock("macos-arm64-0123456789abcdef")));
     open_lock(&one).unwrap();
@@ -1302,7 +1240,6 @@ fn an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_ref
     let body = tool_archive("killed");
     let fixture = serve(ok(&body));
     let req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
-    // Unwinding drops the install's lock as a kill would, between the rename and the seal.
     let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
     let killed = std::thread::spawn(move || {
         let hook: Hook = Arc::new(|point| assert_ne!(point, Point::Renamed, "killed between the rename and the seal"));
@@ -1312,14 +1249,12 @@ fn an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_ref
     let s = store(root.path());
     let dir = s.entry_dir(&req).unwrap();
     assert!(dir.join(RECEIPT).is_file() && mode(&dir) != 0o555, "the unsealed entry is at its name");
-    // With no install holding its lock, every reader and the next install refuse it.
     let results = [("lookup", s.lookup(&req).map(|_| ())), ("verify", s.verify(&req).map(|_| ())), ("install", s.install(&req, Check::Lookup).map(|_| ()))];
     for (op, result) in results {
         let err = result.unwrap_err();
         assert_eq!(err.details[0]["reason"], "store_corrupted", "{op}: {err:?}");
         assert!(err.message.contains("it is not sealed read-only"), "{op}: {}", err.message);
     }
-    // Removing it, as the error's hint says, lets the next install publish a sealed one.
     s.remove(&s.entries().unwrap().remove(0)).unwrap();
     assert_eq!(s.install(&req, Check::Verify).unwrap().dir, dir);
     assert_eq!(mode(&dir), 0o555);
@@ -1329,15 +1264,12 @@ fn an_install_killed_between_its_rename_and_its_seal_leaves_an_entry_that_is_ref
 
 #[test]
 fn removing_a_sealed_entry_unseals_only_its_top_directory_under_the_lock() {
-    // The case macOS 15 refused when the sealed entry was renamed as it was.
     let (root, req, entry) = installed();
     assert_eq!(mode(&entry.dir), 0o555);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (root_path, req_copy, dir, seen_in_hook) = (root.path().to_path_buf(), req.clone(), entry.dir.clone(), seen.clone());
     let hook: Hook = Arc::new(move |point| {
         if point == Point::Removing {
-            // Writable for its owner, nothing below it changed, and not there for readers while
-            // the removal holds the lock.
             seen_in_hook.lock().unwrap().push((mode(&dir), mode(&dir.join("bin")), mode(&dir.join(RECEIPT))));
             assert_eq!(store(&root_path).lookup(&req_copy).unwrap(), None);
         }
@@ -1355,7 +1287,6 @@ fn removing_a_sealed_entry_unseals_only_its_top_directory_under_the_lock() {
 fn a_removal_whose_rename_fails_leaves_the_entry_sealed_and_usable() {
     let (root, req, entry) = installed();
     let parent = entry.dir.parent().unwrap().to_path_buf();
-    // A non-empty directory at the trash name the removal chose: the rename onto it fails.
     let hook: Hook = Arc::new(move |point| {
         if point == Point::Removing {
             let lock = fs::read_dir(&parent).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).find(|n| n.starts_with(TRASH) && n.ends_with(".lock")).unwrap();
@@ -1400,7 +1331,6 @@ fn a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(KILLED), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    // Killed with the top directory unsealed and its trash lock made, before the rename.
     assert_eq!(mode(&entry.dir), 0o755);
     let left = scratch(root.path());
     assert!(left.len() == 1 && left[0].starts_with(TRASH) && left[0].ends_with(".lock"), "{left:?}");
@@ -1409,7 +1339,6 @@ fn a_removal_killed_before_its_rename_leaves_an_entry_another_removal_takes() {
     assert!(err.message.contains("it is not sealed read-only") && err.hint.as_deref().is_some_and(|h| h.contains("remove the entry")), "{err:?}");
     s.remove(&s.entries().unwrap().remove(0)).unwrap();
     assert!(fs::symlink_metadata(&entry.dir).is_err());
-    // The dead removal's lock file stays until a sweep, which finds no one holding it.
     assert_eq!(scratch(root.path()), left);
     assert_eq!(s.sweep_staging().unwrap(), 1);
     assert!(scratch(root.path()).is_empty(), "{:?}", scratch(root.path()));
@@ -1433,9 +1362,6 @@ fn an_entry_its_owner_cannot_read_is_listed_and_removed() {
 
 #[test]
 fn store_keys_are_pinned() {
-    // Keys computed independently (SHA-256 of the compact JSON of the format and identity), and
-    // the same as when roles were strings: typing `Role` moved no key. A change here moves every
-    // entry: bump FORMAT with it.
     let main = Artifact {
         url: "https://example.invalid/demo.tar.gz".into(),
         sha256: "a".repeat(64),
@@ -1497,7 +1423,6 @@ fn every_bin_must_lead_to_a_directory() {
     let body = tool_archive("bins");
     let fixture = serve(ok(&body));
     let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
-    // A file, and a link to one: neither goes on PATH.
     for (bad, parent) in [("bin/tool", "bin"), ("bin/alias", "bin")] {
         req.bin = vec![bad.into()];
         let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
@@ -1506,7 +1431,6 @@ fn every_bin_must_lead_to_a_directory() {
         assert_eq!(err.hint.as_deref(), Some(format!("name the directory that holds it in bin, such as {parent:?}").as_str()));
         assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
     }
-    // A raw executable at the top is named by its directory, the entry itself.
     let raw = b"\x7fELF raw".to_vec();
     let raw_fixture = serve(ok(&raw));
     let mut jq = artifact(format!("http://{}/jq", raw_fixture.addr), &raw);
@@ -1586,13 +1510,11 @@ fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
     let component = |url: String, body: &[u8]| Artifact { role: Role::Component, strip: 0, ..artifact(url, body) };
     let a = component(format!("http://{}/rustc.tar.gz", f1.addr), &rustc);
     let b = component(format!("http://{}/cargo.tar.gz", f2.addr), &cargo);
-    // Merged into one tree: `bin` and `lib` are shared. Listed in either order, one entry.
     let entry = store(root.path()).install(&lock_row(vec![a.clone(), b.clone()]), Check::Verify).unwrap();
     assert!(entry.dir.join("bin/rustc").is_file() && entry.dir.join("bin/cargo").is_file());
     assert_eq!(store(root.path()).lookup(&lock_row(vec![b.clone(), a.clone()])).unwrap(), Some(entry));
     cleanup(root);
 
-    // The same file from two artifacts: refused, nothing published, in either order.
     let clash = archive_of(&[("bin/rustc", Some(b"other"), None)]);
     let f3 = serve(ok(&clash));
     let c = component(format!("http://{}/clash.tar.gz", f3.addr), &clash);
@@ -1605,7 +1527,6 @@ fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
         cleanup(root);
     }
 
-    // A hard link into another artifact's files: refused, in either order.
     let linker = archive_of(&[("bin/rustc-again", None, Some("bin/rustc"))]);
     let f4 = serve(ok(&linker));
     let d = component(format!("http://{}/linker.tar.gz", f4.addr), &linker);
@@ -1621,7 +1542,6 @@ fn artifacts_of_one_entry_share_directories_only_whatever_their_order() {
 #[test]
 fn deterministic_store_refusals_are_not_retryable() {
     let root = tempfile::tempdir().unwrap();
-    // A refused archive (a link out of the tree) and a bin that is a file.
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Symlink);
@@ -1639,7 +1559,6 @@ fn deterministic_store_refusals_are_not_retryable() {
         let value = serde_json::to_value(&err).unwrap();
         assert_eq!((value["code"].as_str(), value["retryable"].as_bool()), (Some("store_refused"), Some(false)), "{label}: {value}");
     }
-    // A transport failure stays retryable.
     let gone = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     let err = store(root.path()).install(&lock_row(vec![artifact(format!("http://{}/a.tar.gz", gone.addr), b"x")]), Check::Lookup).unwrap_err();
     let value = serde_json::to_value(&err).unwrap();
@@ -1661,9 +1580,8 @@ fn lease_file(entry: &Entry) -> PathBuf {
     entry.dir.with_file_name(entry_lease(&entry.dir.file_name().unwrap().to_string_lossy()))
 }
 
-/// A concurrent test can fork while we hold a lock. Its child keeps the open file
-/// description until exec, even with FD_CLOEXEC. Require the last copy to be gone
-/// before testing the collector's next decision. Never retry the collection itself.
+/// Wait until the last copy of the lock file's open file description is gone. Never retry the
+/// collection itself.
 fn wait_for_release(path: &Path) {
     let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1671,7 +1589,6 @@ fn wait_for_release(path: &Path) {
         assert!(Instant::now() < deadline, "still locked after release: {}", path.display());
         std::thread::sleep(Duration::from_millis(10));
     }
-    // A concurrent fork can also inherit this probe's temporary exclusive lock.
     FileExt::unlock(&file).unwrap();
 }
 
@@ -1737,21 +1654,17 @@ fn a_lease_holds_the_entry_and_touches_its_file_at_most_hourly() {
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry), "the sealed entry is untouched");
     drop(lease);
 
-    // Touched within the hour: left alone, so a command run again writes no metadata.
     let recent = SystemTime::now() - Duration::from_secs(30 * 60);
     set_mtime(&file, recent);
     drop(s.lease(&req, Check::Lookup).unwrap().unwrap());
     assert_eq!(mtime(&file), recent);
-    // Longer ago: touched now.
     set_mtime(&file, SystemTime::now() - Duration::from_secs(2 * 3600));
     let before = SystemTime::now() - Duration::from_secs(60);
     drop(s.lease(&req, Check::Lookup).unwrap().unwrap());
     assert!(mtime(&file) >= before, "touched");
-    // And by a clock days ahead: touched to that clock.
     drop(aged(root.path(), 20).lease(&req, Check::Lookup).unwrap().unwrap());
     assert!(mtime(&file) >= before + Duration::from_secs(19 * DAY));
 
-    // No entry: nothing is held and nothing made, in a version directory that exists or not.
     let mut other = req.clone();
     other.artifacts[0].sha256 = "0".repeat(64);
     let other_lease = entry.dir.with_file_name(entry_lease(store(root.path()).name(&other).unwrap().name.as_str()));
@@ -1770,16 +1683,12 @@ fn collect_removes_only_an_unreferenced_entry_unused_for_fourteen_days() {
     let name = store(root.path()).name(&req).unwrap();
     assert_eq!(name, EntryName { tool: "demo".into(), version: "1.0.0".into(), name: entry.dir.file_name().unwrap().to_string_lossy().into_owned() });
 
-    // Just installed, and thirteen days on: its directory changed too recently.
     assert_eq!(kept(&collect(&store(root.path()), &nothing, false)), [Keep::Recent]);
     assert_eq!(kept(&collect(&aged(root.path(), 13), &nothing, false)), [Keep::Recent]);
-    // Referenced by a checkout's lock, in any case (a case-insensitive filesystem lists `demo`
-    // for a lock's `DEMO`): kept however old.
     let referenced = std::collections::BTreeSet::from([name.clone()]);
     assert_eq!(kept(&collect(&aged(root.path(), 400), &referenced, false)), [Keep::Referenced]);
     let shouted = EntryName { tool: "DEMO".into(), version: name.version.clone(), name: name.name.to_ascii_uppercase() };
     assert_eq!(kept(&collect(&aged(root.path(), 400), &std::collections::BTreeSet::from([shouted]), false)), [Keep::Referenced]);
-    // Leased fifteen days on: its lease file is that recent, so it stays fourteen days more.
     drop(aged(root.path(), 15).lease(&req, Check::Lookup).unwrap().unwrap());
     assert_eq!(kept(&collect(&aged(root.path(), 28), &nothing, false)), [Keep::Recent]);
     assert!(entry.dir.is_dir());
@@ -1798,8 +1707,6 @@ fn collect_removes_only_an_unreferenced_entry_unused_for_fourteen_days() {
 fn an_entry_in_use_is_kept_and_its_lookup_is_under_the_lease() {
     let (root, req, entry) = installed();
     let nothing = std::collections::BTreeSet::new();
-    // A collection running between the lease's touch and its lookup, by a clock far enough
-    // ahead that the touch looks old: it cannot take the lease, and the lookup finds the entry.
     let (root_path, seen) = (root.path().to_path_buf(), Arc::new(Mutex::new(Vec::new())));
     let seen_in_hook = seen.clone();
     let hook: Hook = Arc::new(move |point| {
@@ -1811,13 +1718,11 @@ fn an_entry_in_use_is_kept_and_its_lookup_is_under_the_lease() {
     s.skew = Duration::from_secs(15 * DAY);
     let (leased, lease) = s.lease(&req, Check::Lookup).unwrap().unwrap();
     assert_eq!((leased, seen.lock().unwrap().clone()), (entry.clone(), vec![Keep::Leased]));
-    // Held, its touch long past: still kept, for as long as it is held.
     set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(DAY));
     assert_eq!(kept(&collect(&aged(root.path(), 15), &nothing, false)), [Keep::Leased]);
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
     drop(lease);
 
-    // An install or a removal holding its lock: kept.
     wait_for_release(&lease_file(&entry));
     let path = entry.dir.with_file_name(entry_lock(&entry.dir.file_name().unwrap().to_string_lossy()));
     let lock = open_lock(&path).unwrap();
@@ -1834,8 +1739,6 @@ fn an_entry_in_use_is_kept_and_its_lookup_is_under_the_lease() {
 
 #[test]
 fn a_lease_taken_and_dropped_after_the_first_look_keeps_the_entry() {
-    // The collection's first look finds the entry idle; before it takes the locks, a command
-    // leases it, touches the lease file and exits. The look under the locks sees the touch.
     let (root, req, entry) = installed();
     let (root_path, req_copy, leases) = (root.path().to_path_buf(), req.clone(), Arc::new(AtomicUsize::new(0)));
     let leases_in_hook = leases.clone();
@@ -1857,7 +1760,6 @@ fn a_lease_taken_and_dropped_after_the_first_look_keeps_the_entry() {
 fn a_pass_with_an_unavailable_checkout_removes_no_entry() {
     let (root, req, entry) = installed();
     let parent = entry.dir.parent().unwrap();
-    // A dead stage (no lock file): swept whatever else happens.
     unsealed(parent, || fs::create_dir(parent.join(".stage-1-abcdefgh")).unwrap());
     let nothing = std::collections::BTreeSet::new();
     let c = aged(root.path(), 400)
@@ -1882,7 +1784,6 @@ fn a_dry_run_lists_candidates_and_changes_nothing() {
     assert_eq!(c.removed[0].dir, entry.dir);
     assert_eq!(scratch(root.path()), [".stage-1-abcdefgh"], "nothing swept, no lease file made");
     assert_eq!(store(root.path()).verify(&req).unwrap().as_ref(), Some(&entry));
-    // A lease held does not change what a dry run lists: it takes no lock.
     let (_, lease) = store(root.path()).lease(&req, Check::Lookup).unwrap().unwrap();
     set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(DAY));
     assert_eq!(collect(&aged(root.path(), 15), &nothing, true).removed.len(), 1);
@@ -1918,8 +1819,6 @@ fn a_collection_killed_after_unsealing_leaves_an_entry_the_next_one_removes() {
     assert_eq!(mode(&entry.dir), 0o755, "killed with the top directory unsealed");
     let err = store(root.path()).lookup(&req).unwrap_err();
     assert!(err.message.contains("it is not sealed read-only"), "{err:?}");
-    // Its directory changed just now, but no look hands it out: the next pass removes it
-    // without waiting fourteen days.
     let c = collect(&store(root.path()), &std::collections::BTreeSet::new(), false);
     assert_eq!((c.swept, c.removed.len(), c.kept.len()), (1, 1, 0), "the dead removal's trash lock is swept too");
     assert!(fs::symlink_metadata(&entry.dir).is_err());
@@ -1938,14 +1837,11 @@ fn entries_aged(root: &Path, days: u64) -> Store {
 
 #[test]
 fn the_touch_throttle_does_not_shorten_the_idle_window() {
-    // Leased at T (touched), leased again at T + 59 minutes (not touched: within the hour), and
-    // collected at T + 14 days: the last use was 13 days 23 hours ago, and the entry stays.
     let (root, req, entry) = installed();
     let nothing = std::collections::BTreeSet::new();
     drop(store(root.path()).lease(&req, Check::Lookup).unwrap().unwrap());
     set_mtime(&lease_file(&entry), SystemTime::now() - UNUSED - Duration::from_secs(30 * 60));
     assert_eq!(kept(&collect(&entries_aged(root.path(), 30), &nothing, false)), [Keep::Recent]);
-    // Touched longer ago than both together: removed.
     set_mtime(&lease_file(&entry), SystemTime::now() - UNUSED - TOUCH_EVERY - Duration::from_secs(60));
     assert_eq!(collect(&entries_aged(root.path(), 30), &nothing, false).removed.len(), 1);
     assert!(fs::symlink_metadata(&entry.dir).is_err());
@@ -1954,8 +1850,6 @@ fn the_touch_throttle_does_not_shorten_the_idle_window() {
 
 #[test]
 fn a_lease_file_the_collection_makes_is_no_sign_of_use() {
-    // Thirty days old, never leased: the collection makes the lease file to lock it, and the look
-    // under the locks must not read that file's birth as a use.
     let (root, _req, entry) = installed();
     assert!(fs::symlink_metadata(lease_file(&entry)).is_err());
     let c = collect(&entries_aged(root.path(), 30), &std::collections::BTreeSet::new(), false);
@@ -1966,8 +1860,6 @@ fn a_lease_file_the_collection_makes_is_no_sign_of_use() {
 
 #[test]
 fn a_lease_taken_once_the_collection_made_the_lease_file_keeps_the_entry() {
-    // A command leases the entry, touching the lease file the collection just made, and exits
-    // before the collection locks it: the look under the locks sees the touch.
     let (root, req, entry) = installed();
     let (root_path, req_copy) = (root.path().to_path_buf(), req.clone());
     let hook: Hook = Arc::new(move |point| {
@@ -1995,16 +1887,13 @@ fn raced_by_a_collection(root: &Path, at: Point) -> Store {
 
 #[test]
 fn a_look_racing_a_collection_finds_nothing_rather_than_corruption() {
-    // The entry is collected after the look found it sealed and before it read the receipt.
     let (root, req, entry) = installed();
     assert_eq!(raced_by_a_collection(root.path(), Point::Looked).lookup(&req).unwrap(), None);
     assert!(fs::symlink_metadata(&entry.dir).is_err());
     cleanup(root);
-    // After the receipt, before the tree is compared with the manifest.
     let (root, req, _entry) = installed();
     assert_eq!(raced_by_a_collection(root.path(), Point::Verifying).verify(&req).unwrap(), None);
     cleanup(root);
-    // The directory there without its receipt is still corruption.
     let (root, req, entry) = installed();
     unsealed(&entry.dir, || fs::remove_file(entry.dir.join(RECEIPT)).unwrap());
     let err = store(root.path()).lookup(&req).unwrap_err();
@@ -2017,7 +1906,6 @@ fn an_entry_renamed_to_trash_is_removed_even_if_deleting_the_trash_fails() {
     let (root, _req, entry) = installed();
     let parent = entry.dir.parent().unwrap().to_path_buf();
     let parent_in_hook = parent.clone();
-    // The version directory made read-only once the entry is in trash: the trash cannot go.
     let hook: Hook = Arc::new(move |point| {
         if point == Point::Trashed {
             chmod(&parent_in_hook, 0o555);
@@ -2030,7 +1918,6 @@ fn an_entry_renamed_to_trash_is_removed_even_if_deleting_the_trash_fails() {
     assert_eq!((c.removed.len(), kept(&c)), (1, vec![]), "removed once renamed");
     assert!(fs::symlink_metadata(&entry.dir).is_err());
     assert!(scratch(root.path()).iter().any(|n| n.starts_with(TRASH)), "{:?}", scratch(root.path()));
-    // A later sweep takes the trash.
     assert_eq!(store(root.path()).sweep_staging().unwrap(), 1);
     assert!(scratch(root.path()).iter().all(|n| n.starts_with(ENTRY_LEASE)), "{:?}", scratch(root.path()));
     cleanup(root);
@@ -2039,7 +1926,6 @@ fn an_entry_renamed_to_trash_is_removed_even_if_deleting_the_trash_fails() {
 #[test]
 fn a_sweep_that_fails_in_one_directory_does_not_stop_the_pass() {
     let (root, _req, entry) = installed();
-    // Another tool's version directory holds a dead stage it cannot remove.
     let other = root.path().join("other/1.0");
     fs::create_dir_all(other.join(".stage-1-abcdefgh")).unwrap();
     fs::write(other.join(".stage-1-abcdefgh/file"), b"").unwrap();
@@ -2056,7 +1942,6 @@ fn a_sweep_that_fails_in_one_directory_does_not_stop_the_pass() {
 /// Whether `file` is closed when its process executes another program.
 fn close_on_exec(file: &fs::File) -> bool {
     use std::os::fd::AsRawFd;
-    // SAFETY: an open descriptor; `F_GETFD` reads its flags and changes nothing.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0);
     flags & libc::FD_CLOEXEC != 0
@@ -2064,8 +1949,6 @@ fn close_on_exec(file: &fs::File) -> bool {
 
 #[test]
 fn a_lease_by_target_keeps_the_entry_past_fourteen_days_and_is_not_inherited() {
-    // A supervisor told about an entry in a service's spec leases it for as long as the service
-    // runs: a collection two months on keeps it, and drops it only once the lease is let go.
     let (root, req, entry) = installed();
     let nothing = std::collections::BTreeSet::new();
     let s = store(root.path());
@@ -2087,7 +1970,6 @@ fn a_lease_by_target_keeps_the_entry_past_fourteen_days_and_is_not_inherited() {
     wait_for_release(&lease_file(&entry));
     let c = collect(&entries_aged(root.path(), 60), &nothing, false);
     assert_eq!(c.removed.len(), 1, "collected once the lease is let go: {:?}", kept(&c));
-    // Gone, or never there: no lease, and nothing made.
     assert!(s.lease_entry(&target).unwrap().is_none());
     assert!(fs::symlink_metadata(&entry.dir).is_err());
     let mut elsewhere = target.clone();
@@ -2099,8 +1981,6 @@ fn a_lease_by_target_keeps_the_entry_past_fourteen_days_and_is_not_inherited() {
 
 #[test]
 fn a_command_and_a_supervisor_hand_an_entry_over_without_a_gap() {
-    // The command that starts a service holds its own lease until the supervisor holds one too;
-    // at every point in between at least one is held, and a collection keeps the entry.
     let (root, req, entry) = installed();
     let nothing = std::collections::BTreeSet::new();
     let s = store(root.path());
@@ -2108,7 +1988,6 @@ fn a_command_and_a_supervisor_hand_an_entry_over_without_a_gap() {
     set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
     assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased]);
     let supervisor = s.lease_entry(&s.lease_target(&entry)).unwrap().unwrap();
-    // (Its touch is a use; set back, so only the locks keep the entry.)
     set_mtime(&lease_file(&entry), SystemTime::now() - Duration::from_secs(60 * DAY));
     assert_eq!(kept(&collect(&entries_aged(root.path(), 60), &nothing, false)), [Keep::Leased], "both hold it");
     drop(command);
@@ -2127,8 +2006,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
     let target = s.lease_target(&entry);
     let before = snapshot(root.path());
 
-    // Names that are not plain store components, or not this entry's name for its key: refused
-    // before anything is opened.
     let refusals: Vec<TargetChange> = vec![
         ("a parent tool", Box::new(|t| t.tool = "..".into())),
         ("a nested version", Box::new(|t| t.version = "1.0.0/../1.0.0".into())),
@@ -2148,7 +2025,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
         assert_eq!(err.code, "store_refused", "{label}: {err:?}");
     }
 
-    // The right name with another key: the receipt is for another entry.
     let mut other = target.clone();
     other.key = format!("{}{}", &target.key[..16], "0".repeat(48));
     assert_ne!(other.key, target.key);
@@ -2157,7 +2033,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
     assert!(err.message.contains("its receipt is for another entry"), "{}", err.message);
     assert_eq!(snapshot(root.path()), before, "refusals open and make nothing");
 
-    // An entry made writable: refused under the lease, as a lookup refuses it.
     unsealed(&entry.dir, || {
         let err = s.lease_entry(&target).unwrap_err();
         assert_eq!(err.code, "artifact_mismatch", "{err:?}");
@@ -2165,7 +2040,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
     });
     assert!(s.lease_entry(&target).unwrap().is_some(), "sealed again, it leases");
 
-    // A link in place of the version directory or of the entry: refused, never followed.
     let outside = tempfile::tempdir().unwrap();
     let version = root.path().join("demo/1.0.0");
     let moved = replace_with_link(&version, outside.path());
@@ -2173,8 +2047,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
     assert_eq!(err.details[0]["reason"].as_str(), Some("store_corrupted"), "{err:?}");
     fs::remove_file(&version).unwrap();
     fs::rename(&moved, &version).unwrap();
-    // (A link at another entry's name, to the real one: a sealed entry cannot be moved aside
-    // on macOS before 26.)
     let mut linked = target.clone();
     linked.key = "e".repeat(64);
     linked.name = format!("macos-arm64-{}", &linked.key[..16]);
@@ -2188,9 +2060,6 @@ fn a_lease_target_is_checked_as_a_request_is() {
 
 #[test]
 fn a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing() {
-    // An entry beside the installed one whose receipt names the same artifacts in another order,
-    // under the key of that order: the request it gives is the installed entry's, but the target
-    // names this one. Nothing is leased, and no lease file is made for either.
     let (root, _req, entry) = installed();
     let s = store(root.path());
     let mut identity = entry.receipt.identity.clone();
@@ -2215,9 +2084,6 @@ fn a_lease_target_whose_receipt_lists_artifacts_out_of_order_leases_nothing() {
 
 #[test]
 fn a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the_entry() {
-    // An aged, unreferenced entry no one ever leased: the collection makes its lease file. A
-    // command that leases the entry and lets go the moment that file appears must count as a use
-    // of it, so the look under the locks keeps the entry.
     let (root, req, entry) = installed();
     assert!(!lease_file(&entry).exists());
     let (root_path, req_copy, leases) = (root.path().to_path_buf(), req.clone(), Arc::new(AtomicUsize::new(0)));
@@ -2238,8 +2104,6 @@ fn a_lease_taken_and_dropped_while_the_collection_makes_the_lease_file_keeps_the
 
 #[test]
 fn a_lease_target_names_its_store_by_an_absolute_path() {
-    // Made by a command whose store root is relative (a relative STACK_DATA_DIR), the target
-    // must still name the same store for a supervisor running in `/`.
     let (root, req, entry) = installed();
     let cwd = std::env::current_dir().unwrap();
     let relative = pathdiff_relative(root.path(), &cwd);
@@ -2248,7 +2112,6 @@ fn a_lease_target_names_its_store_by_an_absolute_path() {
     assert!(target.store.is_absolute(), "{}", target.store.display());
     assert_eq!(target.store, cwd.join(&relative).components().collect::<PathBuf>());
     assert!(store(&target.store).lease_entry(&target).unwrap().is_some());
-    // A target naming a relative store is refused, whatever it resolves to here.
     let mut relative_target = target.clone();
     relative_target.store = relative.clone();
     let err = store(&relative).lease_entry(&relative_target).map(|l| l.is_some()).unwrap_err();
@@ -2275,20 +2138,21 @@ fn pathdiff_relative(path: &Path, base: &Path) -> PathBuf {
 fn a_skills_dir_is_in_the_key_only_when_given() {
     let main = artifact("https://example.invalid/demo.tar.gz".into(), b"demo");
     let base = lock_row(vec![main]);
-    // None leaves the identity, its key and a receipt's bytes as they were before the field.
-    let identity = serde_json::to_value(Identity::of(&base)).unwrap();
+    let identity = serde_json::to_value(base.canonical()).unwrap();
     assert!(identity.get("skills_dir").is_none(), "{identity}");
     let mut old = identity.clone();
     old.as_object_mut().unwrap().remove("skills_dir");
-    assert_eq!(serde_json::from_value::<Identity>(old).unwrap(), Identity::of(&base), "a receipt written before skills_dir reads the same");
+    assert_eq!(serde_json::from_value::<Identity>(old).unwrap(), base.canonical(), "a receipt written before skills_dir reads the same");
+    for (damaged, why) in [(json!(3), "invalid type: integer `3`, expected struct Identity"), (json!([]), "invalid length 0, expected struct Identity with 6 elements")] {
+        assert_eq!(serde_json::from_value::<Identity>(damaged).unwrap_err().to_string(), why, "the reason a damaged receipt is refused for");
+    }
     let mut with = base.clone();
     with.skills_dir = Some("skills".into());
     assert_ne!(key(&with), key(&base));
-    assert_eq!(serde_json::to_value(Identity::of(&with)).unwrap()["skills_dir"], "skills");
+    assert_eq!(serde_json::to_value(with.canonical()).unwrap()["skills_dir"], "skills");
     let mut other = base.clone();
     other.skills_dir = Some("share/skills".into());
     assert_ne!(key(&other), key(&with));
-    // Not a relative path to a directory below the entry: refused before anything is fetched.
     let store = Store::open(PathBuf::from("/store"));
     for bad in [".", "./.", "", "../skills", "/skills", "skills/../.."] {
         let mut req = base.clone();
@@ -2305,7 +2169,6 @@ fn a_skills_dir_must_be_a_directory_in_what_the_artifacts_unpack() {
     let body = tool_archive("skills");
     let fixture = serve(ok(&body));
     let mut req = lock_row(vec![artifact(format!("http://{}/demo.tar.gz", fixture.addr), &body)]);
-    // Missing, a file, and a link to a file.
     for bad in ["skills", "README", "bin/alias", "lib/data.txt/x"] {
         req.skills_dir = Some(bad.into());
         let err = store(root.path()).install(&req, Check::Lookup).unwrap_err();
@@ -2357,7 +2220,6 @@ fn a_skills_dir_that_resolves_to_the_entry_itself_is_refused() {
         assert!(err.message.contains(&format!("skills_dir {bad:?} is not a directory")), "{bad}: {}", err.message);
         assert!(scratch(root.path()).is_empty() && listing_unlocked(&root.path().join("demo/1.0.0")).is_empty(), "{bad}");
     }
-    // A directory below the top, reached through the self link, is fine.
     req.skills_dir = Some("skills/elsewhere".into());
     store(root.path()).install(&req, Check::Lookup).unwrap();
     cleanup(root);
@@ -2378,7 +2240,6 @@ fn a_download_origin_moves_the_download_and_nothing_else() {
     let origin = url::Url::parse(&format!("http://{}", fixture.addr)).unwrap();
     let entry = Store::open(root.path().to_path_buf()).with_download_origin(origin).install(&req, Check::Lookup).unwrap();
     assert_eq!(fixture.served(), 1);
-    // The receipt and key name the lock's URL, so a store without the origin finds the entry.
     assert_eq!(entry.receipt.identity.artifacts[0].url, "https://example.invalid/releases/demo.tar.gz");
     assert_eq!(entry.receipt.key, key(&req));
     assert_eq!(Store::open(root.path().to_path_buf()).lookup(&req).unwrap().unwrap().dir, entry.dir);
@@ -2405,9 +2266,8 @@ fn a_download_origin_follows_no_redirect() {
     cleanup(root);
 }
 
-/// A receipt and key written by Stack at `fe504421`, before `skills_dir` joined the identity:
-/// an entry without one must keep its key and read its old receipt byte for byte, or every
-/// existing store entry would be orphaned.
+/// A receipt and key written by Stack at `fe504421`, before `skills_dir` joined the identity: an
+/// entry without one must keep its key and read its old receipt byte for byte.
 #[test]
 fn an_entry_without_skills_dir_keeps_the_key_it_had_before_the_field() {
     const RECEIPT_AT_FE504421: &str = r#"{"format":"stack-store-1","key":"eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c","identity":{"tool":"demo","version":"1.0.0","platform":"macos-arm64","bin":["bin"],"artifacts":[{"url":"https://example.invalid/demo-1.0.0.tar.gz","sha256":"abababababababababababababababababababababababababababababababab","size":1234,"format":"tar.gz","role":"main","strip":1,"include":[]}]},"manifest":{"sha256":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","size":42,"entries":3}}"#;
@@ -2421,8 +2281,8 @@ fn an_entry_without_skills_dir_keeps_the_key_it_had_before_the_field() {
     };
     assert_eq!(key(&req), "eff59d61d2413c3266f80d3eedff7c82c507e7c0784d5ffdb738976c3e6b580c");
     let old: Receipt = serde_json::from_str(RECEIPT_AT_FE504421).unwrap();
-    assert_eq!(old.identity, Identity::of(&req));
+    assert_eq!(old.identity, req.canonical());
     assert_eq!(old.key, key(&req));
-    let rewritten = Receipt { format: FORMAT.into(), key: key(&req), identity: Identity::of(&req), manifest: old.manifest.clone() };
+    let rewritten = Receipt { format: FORMAT.into(), key: key(&req), identity: req.canonical(), manifest: old.manifest.clone() };
     assert_eq!(serde_json::to_string(&rewritten).unwrap(), RECEIPT_AT_FE504421);
 }

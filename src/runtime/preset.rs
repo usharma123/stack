@@ -133,8 +133,8 @@ impl Preset {
         }
     }
 
-    /// The connection variables a preset exports for its ports, as the 0.1.x presets did. A project's
-    /// own `[env]` value for one of them wins.
+    /// The connection variables a preset exports for its ports. A project's own `[env]` value for
+    /// one of them wins.
     pub(crate) fn exports(self, port: u16, secondary: &Secondary) -> Vec<(&'static str, String)> {
         let r = |name: &str| self.port(secondary, name);
         match self {

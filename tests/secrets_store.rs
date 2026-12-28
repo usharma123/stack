@@ -5,7 +5,6 @@
 //! Every value here is fake. Each test runs in its own temporary directory with the state,
 //! cache, home and XDG state directories set to it, and real Git repositories (linked worktrees
 //! need a real `.git`).
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;
@@ -47,8 +46,7 @@ run = 'printf %s "$API_KEY"'
 secrets = ["API_KEY"]
 "#;
 
-/// The variables every subprocess gets: nothing of the caller's environment but `PATH`, so no
-/// real value can reach a command, an output or a failure message.
+/// The variables every subprocess gets: nothing of the caller's environment but `PATH`.
 fn clean<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
     command.env_clear().env("PATH", std::env::var("PATH").unwrap()).env("HOME", home).env("LANG", "C")
 }
@@ -213,7 +211,6 @@ fn output_within(mut command: Command, input: Option<&[u8]>) -> Output {
         command.stdin(Stdio::piped());
     }
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // Drain both pipes as we go. A full (1,000-name) result need not fit the OS pipe.
     let drain = |mut pipe: Box<dyn Read + Send>| std::thread::spawn(move || {
         let mut bytes = Vec::new();
         pipe.read_to_end(&mut bytes).unwrap();
@@ -289,17 +286,14 @@ fn a_secret_imported_in_one_worktree_reaches_a_granted_task_in_another_and_nowhe
     assert_eq!((envelope["data"]["added"].as_u64(), envelope["data"]["updated"].as_u64(), envelope["data"]["unchanged"].as_u64()), (Some(2), Some(0), Some(0)));
     assert_clean(&all, &[SENTINEL, "fake-other-key"], "import");
 
-    // The other worktree lists the names and its granted task gets the value (terminal mode).
     assert_eq!(f.list(&other), ["API_KEY", "OTHER_KEY"]);
     f.ok(&other, &["compile"]);
     let out = f.ok(&other, &["run", "printkey"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), SENTINEL);
 
-    // --json and exec --secret are redacted; only the granted key reaches the command.
     let (envelope, all) = f.json(&other, &["run", "checkenv"], b"");
     assert_eq!(envelope["ok"], true, "{all}");
     assert_clean(&all, &[SENTINEL], "run --json");
-    // Only the granted key reaches the task: OTHER_KEY is stored but unset.
     assert_eq!(envelope["data"]["stdout"], "API_KEY=[redacted:API_KEY]\nOTHER_KEY=unset\n");
     assert_eq!(envelope["data"]["secrets"], json!(["API_KEY"]));
     let (envelope, all) = f.json(&other, &["exec", "--secret", "API_KEY", "--", "sh", "-c", CHECK_ENV], b"");
@@ -313,8 +307,6 @@ fn a_secret_imported_in_one_worktree_reaches_a_granted_task_in_another_and_nowhe
     assert_eq!(envelope["ok"], true, "{all}");
     assert_clean(&all, &[SENTINEL, "fake-other-key"], "env --json");
 
-    // Nothing outside the store holds the value: both worktrees with .git, the state directory
-    // except secrets/, the cache.
     let root = f.root();
     let store = f.store_dir();
     assert_not_on_disk(&[&main, &other, &f.state, &root.join("cache"), &root.join("home"), &root.join("xdg")], &[&store], SENTINEL);
@@ -416,13 +408,11 @@ fn doctor_still_verifies_the_fnox_install_when_the_store_answers_every_grant() {
 fn the_store_answers_before_fnox_which_is_asked_only_for_the_rest() {
     let (f, app) = fnox_project("");
     let script = r#"printf '%s|%s\n' "${DEPLOY_KEY-unset}" "${SENTRY_DSN-unset}""#;
-    // No store: fnox answers as before.
     let out = f.ok(&app, &["exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", script]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "leak-sentinel-deploy-0001|unset\n");
     assert_eq!(fnox_log(&f).len(), 2);
     assert!(!f.store_dir().exists(), "resolving created the store");
 
-    // A key in both comes from the store; fnox is asked only for the other.
     f.set(&app, "DEPLOY_KEY", STRIPE);
     let out = f.ok(&app, &["exec", "--secret", "DEPLOY_KEY", "--secret", "SENTRY_DSN", "--", "sh", "-c", script]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{STRIPE}|leak-sentinel-sentry-0002\n"));
@@ -430,14 +420,12 @@ fn the_store_answers_before_fnox_which_is_asked_only_for_the_rest() {
     assert_eq!(log.len(), 4, "{log:?}");
     assert!(log[2].contains("--describe") && log[3].contains("--keys SENTRY_DSN|"), "{log:?}");
 
-    // A grant the store fully satisfies never runs fnox.
     let (envelope, all) = f.json(&app, &["exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", script], b"");
     assert_eq!(envelope["ok"], true, "{all}");
     assert_eq!(envelope["data"]["stdout"], "[redacted:DEPLOY_KEY]|unset\n");
     assert_eq!(fnox_log(&f).len(), 4, "fnox ran for a grant the store satisfies");
     assert_clean(&all, &[STRIPE], "exec --json");
 
-    // HIDDEN is on fnox's remove list. It remains available when the store answers it.
     f.set(&app, "HIDDEN", SENTINEL);
     let script = r#"printf '%s|%s|%s\n' "$DEPLOY_KEY" "$SENTRY_DSN" "$HIDDEN"; echo "$HIDDEN" >&2"#;
     let (envelope, all) = f.json(&app, &["exec", "--secret", "DEPLOY_KEY", "--secret", "HIDDEN", "--secret", "SENTRY_DSN", "--", "sh", "-c", script], b"");
@@ -477,7 +465,6 @@ fn a_damaged_store_never_falls_back_to_fnox_or_runs_the_consumer() {
     f.ok(&app, &["run", "check"]);
     assert!(app.join("ran").exists());
     assert!(fnox_log(&f).is_empty());
-    // Intentional removal restores the fallback for the next launch.
     f.ok(&app, &["secrets", "rm", "DEPLOY_KEY"]);
     f.ok(&app, &["run", "check"]);
     assert_eq!(fnox_log(&f).len(), 2);
@@ -567,7 +554,6 @@ fn links_fifos_foreign_versions_and_corrupt_stores_are_refused_promptly_without_
         assert!(start.elapsed() < Duration::from_secs(20), "{context}: not refused promptly");
     };
 
-    // A symlinked store file.
     let elsewhere = f.root().join("elsewhere.json");
     fs::rename(&file, &elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
@@ -575,7 +561,6 @@ fn links_fifos_foreign_versions_and_corrupt_stores_are_refused_promptly_without_
     assert_eq!(fs::read(&elsewhere).unwrap(), saved, "the link's target was rewritten");
     fs::remove_file(&file).unwrap();
 
-    // A FIFO in place of the store file: never opened for a blocking read.
     let made = f.sandbox.command_of("mkfifo", &[]).arg(&file).status().unwrap();
     assert!(made.success());
     refused("fifo store file");
@@ -583,7 +568,6 @@ fn links_fifos_foreign_versions_and_corrupt_stores_are_refused_promptly_without_
     fs::write(&file, &saved).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Unknown version and corrupt JSON holding the sentinel.
     for body in [r#"{"schema_version":2,"secrets":{"API_KEY":"fake-sentinel-never-leak-9999"}}"#.to_string(), format!("{{\"schema_version\":1, {SENTINEL}")] {
         fs::write(&file, &body).unwrap();
         refused("foreign or corrupt store");
@@ -591,7 +575,6 @@ fn links_fifos_foreign_versions_and_corrupt_stores_are_refused_promptly_without_
     }
     fs::write(&file, &saved).unwrap();
 
-    // A symlinked store directory.
     let moved = f.root().join("moved-secrets");
     fs::rename(&dir, &moved).unwrap();
     std::os::unix::fs::symlink(&moved, &dir).unwrap();
@@ -666,7 +649,6 @@ fn import_parses_the_grammar_exactly_and_refuses_bad_files_whole() {
     assert_eq!(value_of(&f, &app, "SINGLE"), b"a $HOME\nb");
     assert_eq!(value_of(&f, &app, "DOUBLE"), b"t\tq\"n\n$X");
     assert_eq!(value_of(&f, &app, "EXPORT_FOO"), b"fake-export-0002");
-    // Re-importing reports every key unchanged.
     let (envelope, _) = f.json(&app, &["secrets", "import", file.to_str().unwrap()], b"");
     assert_eq!(envelope["data"]["unchanged"], 4);
 
@@ -697,7 +679,6 @@ fn import_parses_the_grammar_exactly_and_refuses_bad_files_whole() {
     let out = f.run_in(&app, &["--json", "secrets", "import", "-"], &invalid_utf8);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("secret_import_invalid"));
-    // Too many keys for the store.
     let many: String = (0..1001).map(|i| format!("MANY_{i}=fake-many-value-{i:04}\n")).collect();
     let (envelope, _) = f.import(&app, &many);
     assert_eq!(envelope["error"]["code"], "secret_import_invalid");
@@ -709,8 +690,6 @@ fn set_reads_only_stdin_and_rm_removes_once() {
     let f = Fixture::new();
     let app = f.repo("repo", ".", "");
     f.ok(&app, &["compile"]);
-    // A value argument is a usage error: values never go in argv, and the error repeats none of
-    // the arguments, as text or as JSON. A malformed `rm` name is not repeated either.
     let value_flag = format!("--value={SENTINEL}");
     let bad_name = format!("{SENTINEL}-as-a-name");
     let cases: [&[&str]; 5] = [
@@ -731,7 +710,6 @@ fn set_reads_only_stdin_and_rm_removes_once() {
     }
     assert!(!f.store_dir().exists());
 
-    // One trailing newline (or CRLF) is stripped, no more.
     let (envelope, all) = f.json(&app, &["secrets", "set", "API_KEY"], format!("{STRIPE}\n").as_bytes());
     assert_eq!(envelope["ok"], true, "{all}");
     assert_eq!(envelope["data"]["key"], "API_KEY");
@@ -799,7 +777,6 @@ fn a_failed_write_leaves_the_committed_file_intact_and_can_be_retried() {
     let f = Fixture::new();
     let app = f.repo("repo", ".", "");
     let mut fresh = f.command(&app, &["secrets", "set", "TOKEN"]);
-    // SAFETY: all changes are in the forked child only, using async-signal-safe functions.
     unsafe { fresh.pre_exec(|| { libc::umask(0); Ok(()) }); }
     assert!(output_within(fresh, Some(STRIPE.as_bytes())).status.success());
     let store = f.store_file();
@@ -808,8 +785,6 @@ fn a_failed_write_leaves_the_committed_file_intact_and_can_be_retried() {
     assert_eq!(mode(&f.store_dir()), 0o700);
     let before = fs::read(&store).unwrap();
     let mut interrupted = f.command(&app, &["secrets", "set", "TOKEN"]);
-    // Only the staging file can be partially written. Either SIGXFSZ or EFBIG can end
-    // the write, depending on how the platform delivers the signal.
     unsafe {
         interrupted.pre_exec(|| {
             let limit = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
@@ -923,7 +898,6 @@ fn assert_placement_refused(f: &Fixture, app: &Path, state: &Path, extra: &[(&st
     assert_eq!(envelope["error"]["code"], "secret_store_invalid", "{context}: {}", text(&out));
     assert_clean(&text(&out), &[SENTINEL], context);
     assert!(!state.join("secrets").exists(), "{context}: the store was created");
-    // A reader refuses the same place once a store directory exists there.
     fs::create_dir_all(state).unwrap();
     fs::create_dir(state.join("secrets")).unwrap();
     fs::set_permissions(state.join("secrets"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -942,25 +916,21 @@ fn placement_inside_any_worktree_or_git_directory_is_refused_without_running_git
     let app = f.repo("repo", ".", "");
     let sibling = f.worktree(&app, "wt2");
     let other = f.repo("other", ".", "");
-    // Git's own environment cannot redirect the check, and it needs no git at all.
     let git_dir = other.join(".git");
     let state = sibling.join("nested/state");
     assert_placement_refused(&f, &app, &state, &[("GIT_DIR", git_dir.to_str().unwrap()), ("GIT_WORK_TREE", other.to_str().unwrap())], "GIT_DIR elsewhere");
     assert_placement_refused(&f, &app, &state, &[("PATH", "/nonexistent-bin")], "no git on PATH");
 
-    // A linked worktree whose .git file is gone is still in the repository's inventory.
     let gone = f.worktree(&app, "wt3");
     fs::remove_file(gone.join(".git")).unwrap();
     assert_placement_refused(&f, &app, &gone.join("state"), &[], "linked worktree without .git");
 
-    // A nested repository: the enclosing worktree is refused too.
     let outer = root.join("outer");
     fs::create_dir_all(&outer).unwrap();
     git(&outer, &["init", "-q", "-b", "main"]);
     let inner = f.repo("outer/inner", ".", "");
     assert_placement_refused(&f, &inner, &outer.join("state"), &[], "enclosing repository of a nested one");
 
-    // A submodule: the superproject's worktree is refused.
     let source = f.repo("source", ".", "");
     let superproject = root.join("super");
     fs::create_dir_all(&superproject).unwrap();
@@ -969,7 +939,6 @@ fn placement_inside_any_worktree_or_git_directory_is_refused_without_running_git
     let sub = superproject.join("sub").canonicalize().unwrap();
     assert_placement_refused(&f, &sub, &superproject.join("state"), &[], "submodule's enclosing worktree");
 
-    // A bare repository holding a project directory.
     let bare = root.join("bare.git");
     fs::create_dir_all(&bare).unwrap();
     git(&bare, &["init", "-q", "--bare"]);
@@ -977,12 +946,10 @@ fn placement_inside_any_worktree_or_git_directory_is_refused_without_running_git
     fs::write(bare.join("proj/stack.toml"), "").unwrap();
     assert_placement_refused(&f, &bare.join("proj"), &bare.join("state"), &[], "bare repository");
 
-    // An inventory that cannot be read is a refusal, not an empty list.
     let gitdir = app.join(".git/worktrees/wt2/gitdir");
     fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o000)).unwrap();
     assert_placement_refused(&f, &app, &root.join("outside-state"), &[], "unreadable worktree inventory");
     fs::set_permissions(&gitdir, fs::Permissions::from_mode(0o644)).unwrap();
-    // Outside every worktree it works.
     f.set(&app, "API_KEY", STRIPE);
 }
 
@@ -1031,8 +998,6 @@ fn non_git_projects_cannot_be_their_own_store_even_via_filesystem_aliases() {
     let alias = f.root().join("state-link");
     std::os::unix::fs::symlink(&project, &alias).unwrap();
     assert_placement_refused(&f, &project, &alias.join("state"), &[], "via a symlink");
-    // On case-insensitive APFS, the existing project directory is also the exact
-    // destination of <state>/secrets. Its mode and the lack of a .git marker pass.
     if state.join("secrets").is_dir() {
         for args in [&["--json", "secrets", "set", "API_KEY"][..], &["--json", "secrets", "list"]] {
             let mut command = f.command(&project, args);
@@ -1044,7 +1009,6 @@ fn non_git_projects_cannot_be_their_own_store_even_via_filesystem_aliases() {
         }
         assert!(fs::read_dir(&project).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".json")));
     }
-    // A real store outside the project still works for a non-Git checkout.
     f.set(&project, "API_KEY", STRIPE);
     assert_eq!(f.list(&project), ["API_KEY"]);
 }
@@ -1083,11 +1047,8 @@ fn a_posix_acl_on_the_store_shows_in_the_mode_and_is_refused() {
     let f = Fixture::new();
     let app = f.repo("repo", ".", "");
     f.set(&app, "API_KEY", SENTINEL);
-    // Linux UAPI posix_acl_xattr.h: header version 2 followed by (tag, permissions,
-    // uid/gid) entries. Exercise the ACL even on minimal hosts without the setfacl CLI.
     use std::os::fd::AsRawFd;
     let attr = c"system.posix_acl_access";
-    // SAFETY: geteuid reads the effective user ID without changing any process state.
     let other = if unsafe { libc::geteuid() } == 65534 { 65533 } else { 65534 };
     for path in [f.store_dir(), f.store_file()] {
         let fd = fs::File::open(&path).unwrap();
@@ -1099,7 +1060,6 @@ fn a_posix_acl_on_the_store_shows_in_the_mode_and_is_refused() {
             acl.extend(perm.to_le_bytes());
             acl.extend(id.to_le_bytes());
         }
-        // SAFETY: fd and both buffers remain valid through each call.
         if unsafe { libc::fsetxattr(fd.as_raw_fd(), attr.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) } != 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EOPNOTSUPP) {
@@ -1110,7 +1070,6 @@ fn a_posix_acl_on_the_store_shows_in_the_mode_and_is_refused() {
         }
         assert_ne!(mode(&path) & 0o070, 0, "the ACL mask must show in the group bits");
         assert_store_refused(&f, &app, &format!("ACL on {}", path.display()));
-        // SAFETY: fd is still open and attr is a NUL-terminated name.
         assert_eq!(unsafe { libc::fremovexattr(fd.as_raw_fd(), attr.as_ptr()) }, 0);
         fs::set_permissions(&path, fs::Permissions::from_mode(if path.is_dir() { 0o700 } else { 0o600 })).unwrap();
     }
@@ -1128,14 +1087,12 @@ fn a_write_that_would_make_the_store_unreadable_is_refused_before_anything_is_wr
     assert_eq!(envelope["ok"], true, "{all}");
     let store = f.store_file();
     let before = fs::read(&store).unwrap();
-    // One more 64 KiB value would pass 1 MiB: refused, the file byte-identical, still readable.
     let (envelope, all) = f.json(&app, &["secrets", "set", "LAST_KEY"], big(99).as_bytes());
     assert_eq!(envelope["error"]["code"], "secret_import_invalid", "{all}");
     assert_eq!(fs::read(&store).unwrap(), before);
     assert_eq!(f.list(&app).len(), 15);
     assert!(fs::read_dir(f.store_dir()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".staging")));
 
-    // Exactly the limit is written and read back; one byte more is refused.
     f.set(&app, "ZZ", "x");
     let probe = fs::read(&store).unwrap().len();
     let n = 1 + (LIMIT - probe);
@@ -1149,7 +1106,6 @@ fn a_write_that_would_make_the_store_unreadable_is_refused_before_anything_is_wr
     assert_eq!(fs::read(&store).unwrap(), exact);
     assert_eq!(f.list(&app).len(), 16);
 
-    // JSON escaping grows a valid import past the limit: refused, and no store is created.
     let other = f.repo("repo-escape", ".", "");
     let body: String = (0..3).map(|i| format!("CONTROL_{i}={}\n", "\u{1}".repeat(65536))).collect();
     assert!(body.len() < LIMIT);
@@ -1175,7 +1131,6 @@ fn hard_links_and_inexact_modes_are_refused() {
     fs::hard_link(&lock, &link).unwrap();
     assert_store_refused(&f, &app, "lock file with two links");
     fs::remove_file(&link).unwrap();
-    // Owner-only but not exactly 0700/0600.
     for (path, odd, exact) in [(f.store_dir(), 0o500, 0o700), (file.clone(), 0o400, 0o600), (lock.clone(), 0o400, 0o600)] {
         fs::set_permissions(&path, fs::Permissions::from_mode(odd)).unwrap();
         let (envelope, all) = f.json(&app, &["secrets", "list"], b"");
@@ -1189,7 +1144,6 @@ fn hard_links_and_inexact_modes_are_refused() {
 fn hold_lock(path: &Path) -> fs::File {
     use std::os::fd::AsRawFd;
     let file = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
-    // SAFETY: the descriptor is open.
     assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
     file
 }
@@ -1208,7 +1162,6 @@ fn a_lock_file_replaced_while_held_never_lets_two_writers_in() {
     child.stdin.take().unwrap().write_all(b"fake-other-key-0002").unwrap();
     std::thread::sleep(Duration::from_millis(700));
     assert!(child.try_wait().unwrap().is_none(), "the writer must wait for the held lock");
-    // Another program replaces the lock file and locks the new one, then lets the old one go.
     let fresh = lock.with_extension("fresh");
     fs::write(&fresh, "").unwrap();
     fs::set_permissions(&fresh, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1232,13 +1185,10 @@ fn terminal_stdin_is_refused_without_a_prompt_or_an_edit() {
     f.set(&app, "API_KEY", STRIPE);
     let saved = fs::read(f.store_file()).unwrap();
     let (mut master, mut slave) = (0, 0);
-    // SAFETY: openpty initializes both descriptors. No terminal name or settings requested.
     let rc = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
     assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
-    // SAFETY: these descriptors are open and owned by this test.
     let (_master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     let flags = || {
-        // SAFETY: tcgetattr fills the termios structure for the open terminal.
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut t) }, 0);
         (t.c_lflag, t.c_iflag)
@@ -1269,8 +1219,6 @@ fn a_runtime_only_tool_variable_cannot_be_overwritten_from_the_store() {
     assert!(!app.join("ran").exists());
 }
 
-// Exercise the real supervisor with a service whose output crosses reads and newlines.
-// It reports names, redacted values and a PID, never writes the values to another file.
 const SERVICE: &str = r#"
 import os, socket, sys, time
 for key in ("API_KEY", "OTHER_KEY", "SENTRY_DSN", "TASK_KEY"):
@@ -1323,8 +1271,6 @@ secrets = ["TASK_KEY"]
             assert_not_on_disk(&[&f.root()], &[&stored], secret);
         }
     };
-    // Same-name exports cannot bypass the scope, reach a setup/probe, or be saved
-    // under the non-secret environment of the supervisor spec.
     let inherited = |args: &[&str]| {
         let mut command = f.command(&app, args);
         for k in ["API_KEY", "OTHER_KEY", "TASK_KEY"] {
@@ -1352,11 +1298,9 @@ secrets = ["TASK_KEY"]
     clean(&all);
 
     f.ok(&app, &["secrets", "rm", "API_KEY"]);
-    // Rechecking the dependent wave does not need a fresh grant for a kept service.
     f.ok(&app, &["up", "--timeout", "15s"]);
     assert_eq!(service_logs(&f, &app, "api"), api);
     assert_eq!(service_logs(&f, &app, "worker"), worker);
-    // Missing replacement credentials do not take down a healthy service.
     let (restart, all) = f.json(&app, &["restart", "api"], b"");
     assert_eq!(restart["error"]["code"], "secret_missing", "{all}");
     f.ok(&app, &["status"]);
@@ -1454,8 +1398,6 @@ fn a_kept_service_uses_no_new_socket_and_a_dead_supervisor_needs_a_fresh_grant()
     let starts = || fs::read_to_string(app.join("started")).unwrap();
     assert_eq!(starts(), "ran\n");
 
-    // Changing a declaration changes the service configuration. Preflight fails before
-    // stopping the previous generation and before publishing a new supervisor spec.
     fs::write(app.join("stack.toml"), manifest.replace("API_KEY", "MISSING")).unwrap();
     f.ok(&app, &["compile"]);
     let (v, all) = f.json(&app, &["up", "--timeout", "15s"], b"");
@@ -1468,11 +1410,8 @@ fn a_kept_service_uses_no_new_socket_and_a_dead_supervisor_needs_a_fresh_grant()
     f.ok(&app, &["up", "--timeout", "15s"]);
     assert_eq!(fs::read(dir.join("spec.json")).unwrap(), spec_bytes);
 
-    // Start the supervisor directly on the last durable spec, after the original CLI
-    // and supervisor are gone. It must refuse, never launch without the grant.
     let process = state.supervisor.unwrap();
     assert!(process.alive() && process.pid > 1);
-    // SAFETY: the recorded start time and boot match this isolated checkout's supervisor.
     assert_eq!(unsafe { libc::kill(process.pid as i32, libc::SIGKILL) }, 0);
     let until = Instant::now() + Duration::from_secs(20);
     while process.alive() {
@@ -1568,7 +1507,6 @@ with socket.create_connection(("127.0.0.1", int(os.environ["API_PORT"])), 2) as 
     f.set(&app, "API_KEY", SENTINEL);
     f.ok(&app, &["up", "--timeout", "20s"]);
     f.set(&app, "API_KEY", STRIPE);
-    // The service still has its launch-time value. The current store cannot redact it.
     fs::write(app.join("identity"), "").unwrap();
     let (v, all) = f.json(&app, &["status"], b"");
     assert!(all.contains("output withheld") && v["ok"] == true && v["passed"] == false, "{all}");

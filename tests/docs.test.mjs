@@ -6,17 +6,11 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-// Most of these tests wait on a stand-in's sleeps and the script's signal handling rather than
-// compute, and each runs in its own scratch directory and process group, so they are declared here
-// and run four at a time at the end of the file.
 const tests = [];
 const test = (...args) => tests.push(args);
-// A test that asserts a bound of 10 seconds or less on its own elapsed time runs after the
-// others, one at a time, so a busy runner cannot spend its bound for it.
 const alone = [];
 test.alone = (...args) => alone.push(args);
 
-// The first fenced block of `lang` under a `## heading` in a docs/user page.
 function block(page, heading, lang) {
   const text = readFileSync(path.join('docs/user', page), 'utf8');
   const section = text.split(`\n## ${heading}\n`)[1]?.split('\n## ')[0];
@@ -69,13 +63,6 @@ test('errors.md lists the codes the agent docs mention', () => {
   }
 });
 
-// Runs examples/isolated-stack.sh under a temporary HOME, with stand-ins for npm and stack. The
-// stand-in stack logs each call, fails a call that starts with an entry in `fail`, hangs on one
-// in `hang`, and finds no program `stack exec -- sh -c 'command -v ...'` looks for. A call in `resist` ignores
-// signals and succeeds after a second; so does npm when `npm` is 'resist', while 'hang' makes
-// it hang. Hanging and resisting stand-ins touch `<dir>/busy` first, and all of them stop on
-// their own within 20 seconds. `command` receives the temporary directory and returns argv;
-// `grace` replaces the script's; `interrupt` signals the running script.
 async function isolatedRun({ fail = [], hang = [], resist = [], npm = '', command = () => ['true'],
   prepare = () => {}, env = {}, grace, interrupt }, check) {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-docs-'));
@@ -109,7 +96,6 @@ esac
 exit 0
 `, { mode: 0o755 });
     prepare(dir);
-    // Its own process group, so a signal to the group reaches the script and not the test.
     const child = spawn('bash', [path.join(dir, 'isolated-stack.sh'), '0.1.18', path.join(dir, 'checkout'), ...command(dir)], {
       cwd: dir,
       detached: true,
@@ -119,7 +105,6 @@ exit 0
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     const exited = new Promise(resolve => child.on('close', status => resolve(status)));
-    // Node reaps the script only when it records its exit, so until then its PID and group are its own.
     const send = signal => {
       assert.ok(child.exitCode === null && child.signalCode === null, `the script exited before ${signal}`);
       return signal;
@@ -143,9 +128,6 @@ async function appears(file) {
   }
 }
 
-// Sends `signal` to the script alone, or to its whole process group as Ctrl-C does, once
-// `<dir>/<after>` exists, and again after `again` milliseconds if given. Resolves to the time
-// of the first signal.
 function signalAfter(after, signal, { group = false, again } = {}) {
   return async ({ dir, pid, send }) => {
     await appears(path.join(dir, after));
@@ -159,8 +141,6 @@ function signalAfter(after, signal, { group = false, again } = {}) {
   };
 }
 
-// Whether the process whose PID a stand-in wrote to `file` is gone. It was reparented when its
-// parent died, so allow a moment for it to be reaped.
 async function gone(file) {
   const pid = Number(readFileSync(file, 'utf8'));
   for (let waited = 0; waited < 3_000; waited += 50) {
@@ -177,9 +157,7 @@ function assertCleanedUp(calls) {
   assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), calls.join('\n'));
 }
 
-// A stand-in command: records its PID, runs until 20 seconds pass, then records that it finished.
 const TASK = ['bash', '-c', 'echo $$ >"$DOCS_STUB_DIR/task.pid"; touch "$DOCS_STUB_DIR/started"; sleep 20; touch "$DOCS_STUB_DIR/finished"'];
-// Like TASK, but it ignores interrupt, terminate and hangup.
 const STUBBORN = ['bash', '-c', 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/task.pid"; touch "$DOCS_STUB_DIR/started"; sleep 20; touch "$DOCS_STUB_DIR/finished"'];
 
 test('isolated-stack.sh keeps HOME, moves every store under its root and removes only that root', async () => {
@@ -232,7 +210,6 @@ test.alone('isolated-stack.sh cancels the command and cleans up on a signal to t
   for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
     await isolatedRun({ command: () => TASK, interrupt: signalAfter('started', signal) }, async ({ dir, root, calls, status, stderr, elapsed }) => {
       assert.equal(status, code, `${signal}\n${stderr}`);
-      // Well within the 10 second grace: the command got the signal itself, not a later SIGKILL.
       assert.ok(elapsed < 5_000, `${signal}: ${elapsed}ms`);
       assert.ok(!existsSync(path.join(dir, 'finished')), signal);
       assert.ok(await gone(path.join(dir, 'task.pid')), signal);
@@ -256,7 +233,6 @@ test.alone('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its
 });
 
 test.alone('isolated-stack.sh kills what the command left in its group after a signal', async () => {
-  // The command exits on SIGTERM; a grandchild that ignores it, writing into a pipe, does not.
   const command = ['bash', '-c', `bash -c 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/grandchild.pid"; exec sleep 20' | cat &
     touch "$DOCS_STUB_DIR/started"; wait`];
   await isolatedRun({ command: () => command, interrupt: signalAfter('started', 'SIGTERM') }, async ({ dir, root, calls, status, elapsed }) => {
@@ -290,7 +266,6 @@ test.alone('isolated-stack.sh kills a command that ignores the signal at a secon
 });
 
 test.alone('isolated-stack.sh starts nothing more after a signal during setup', async () => {
-  // npm is cancelled; and npm that ignores the signal and succeeds still stops the run.
   for (const npm of ['hang', 'resist']) {
     await isolatedRun({ npm, command: dir => ['touch', `${dir}/ran`], interrupt: signalAfter('busy', 'SIGTERM') }, ({ dir, root, calls, status, stderr, elapsed }) => {
       assert.equal(status, 143, `${npm}\n${stderr}`);
@@ -312,7 +287,6 @@ test('isolated-stack.sh skips the command after a signal during stack up and sti
 });
 
 test.alone('isolated-stack.sh stops cleaning up and keeps its root after a signal during cleanup', async () => {
-  // stack down is cancelled; and a stack down that ignores the signal and succeeds still ends cleanup.
   for (const options of [{ hang: ['down'] }, { resist: ['down'] }]) {
     await isolatedRun({ ...options, interrupt: signalAfter('busy', 'SIGTERM') }, ({ root, calls, status, stderr, elapsed }) => {
       assert.equal(status, 143, `${JSON.stringify(options)}\n${stderr}`);

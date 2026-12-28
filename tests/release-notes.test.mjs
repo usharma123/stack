@@ -22,7 +22,6 @@ test('buildReleaseNotes uses curated notes when present and appends install and 
   assert.match(notes, /runs every command on its own runtime/);
   assert.match(notes, /npm install -g @ushawarma\/stack@0\.2\.0/);
   assert.match(notes, /compare\/v0\.1\.28\.\.\.v0\.2\.0/);
-  // Nothing but Stack needs installing; `stack setup` has nothing to do.
   assert.match(notes, /nothing else needs to be installed first/);
   assert.doesNotMatch(notes, /stack setup/);
 });

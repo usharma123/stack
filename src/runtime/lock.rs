@@ -177,10 +177,10 @@ pub(crate) struct Target {
     pub artifacts: Vec<Artifact>,
 }
 
-/// How an artifact is packed: the store's own type, so the two cannot drift.
+/// How an artifact is packed: the store's own type.
 pub(crate) use crate::runtime::archive::Format;
 
-/// What an artifact is to its tool: the store's own type, so the two cannot drift.
+/// What an artifact is to its tool: the store's own type.
 pub(crate) use crate::runtime::store::Role;
 
 /// Where an artifact's digest came from when it was locked.
@@ -235,8 +235,6 @@ impl std::fmt::Display for Error {
 fn err<T>(why: impl Into<String>) -> Result<T, Error> {
     Err(Error(why.into()))
 }
-
-// ---- reading ----
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,7 +437,6 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
             } else if p.requested.is_empty() || p.resolved.is_empty() {
                 return err(format!("{at}: requested and resolved must not be empty"));
             } else if !crate::runtime::store::component(&p.resolved) {
-                // The release names its store directory.
                 return err(format!("{at}: resolved {:?} is not a plain release name (letters, digits, `.`, `_`, `+`, `-`, not starting with `.`)", p.resolved));
             }
             match (p.kind, &p.path) {
@@ -467,8 +464,6 @@ pub(crate) fn validate(lock: &Lock) -> Result<(), Error> {
                 (_, Some(_)) => return err(format!("{at}: github, url, asset, strip and bin belong to kind = \"artifact\"")),
                 _ => {}
             }
-            // A recorded tag (a GitHub artifact's release tag, Python's standalone build) must
-            // be the one every target was resolved under.
             crate::runtime::catalog::check_pin(p).map_err(|why| Error(format!("{at}: {why}")))?;
             let mut listed = BTreeSet::new();
             for platform in &p.platforms {
@@ -524,7 +519,7 @@ fn target(t: &Target) -> Result<(), Error> {
         if !a.url.starts_with("https://") || a.url.chars().any(|c| !c.is_ascii_graphic()) {
             return err(format!("{:?} is not an https URL", a.url));
         }
-        if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if !crate::hash::is_sha256_hex(&a.sha256) {
             return err(format!("{}: sha256 must be 64 lowercase hex digits", a.url));
         }
         if a.size == 0 {
@@ -567,8 +562,6 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
         if !names.insert(name) {
             return err(format!("two artifacts are written as {name:?}"));
         }
-        // The executable's name may be neither an include path, nor under one, nor above one
-        // (`jq` beside an include of `jq/plugins` would need `jq` to be a file and a directory).
         let under = |inc: &str| name == inc || name.starts_with(&format!("{inc}/")) || inc.starts_with(&format!("{name}/"));
         if let Some(other) = artifacts.iter().find(|o| o.format != Format::Bin && o.include.iter().any(|i| under(i))) {
             return err(format!("{} is written as {name:?}, where {} unpacks", a.url, other.url));
@@ -578,8 +571,7 @@ fn claims(artifacts: &[Artifact]) -> Result<(), Error> {
 }
 
 /// The order the store keeps a target's artifacts in (its `Identity`): by URL, then every other
-/// field in the store's field order. `Format` and `Role` are the store's types, so they compare
-/// alike here and there.
+/// field in the store's field order. `Format` and `Role` are the store's types.
 fn store_order(a: &Artifact, b: &Artifact) -> std::cmp::Ordering {
     a.store().cmp(&b.store())
 }
@@ -634,8 +626,6 @@ pub(crate) fn template(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
-// ---- writing ----
 
 /// The canonical text of `lock`. Refuses a lock [`validate`] refuses.
 pub(crate) fn render(lock: &Lock) -> Result<String, Error> {

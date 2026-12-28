@@ -87,7 +87,6 @@ class Runtime:
         if left:
             result['reclaimed_by_harness'] = arms.reclaim(left, self.root)
             result['after_reclaim'] = arms.owned_processes(self.root)
-        # A failed `down` can be the finding under test. Keep the root if a process survived.
         if not left:
             try:
                 arms.writable_rmtree(self.root)
@@ -157,7 +156,6 @@ def external_sigterm_exec(rt):
                 return {'error': 'the command never reached the cancellation checkpoint'}
             tree = json.loads(pidfile.read_text())
             time.sleep(0.5)
-            # Identities taken while both are certainly this check's, for the cleanup below.
             owned = [dict(arms.process_identity(pid) or {}, pid=pid) for pid in [tree['parent'], tree['child']]]
             result['before'] = subprocess.run(['ps', '-o', 'pid=,ppid=,pgid=,command=', '-p',
                                                f'{process.pid},{tree["parent"]},{tree["child"]}'], capture_output=True, text=True).stdout
@@ -170,7 +168,6 @@ def external_sigterm_exec(rt):
             if process.poll() is None:
                 process.kill()
                 process.wait()
-            # Only the exact processes this check started, re-identified before every signal.
             stop_exact(owned if tree else [])
             sentinel.terminate()
             sentinel.wait()
@@ -200,7 +197,7 @@ def removed_checkout_reclaim(rt):
         if step == 'compile':
             arms.check_service_pins(app, ['redis'])
     confirmed = data(record).get('confirmed') is True
-    shutil.rmtree(app)  # The check's own scratch checkout, after a confirmed `down`.
+    shutil.rmtree(app)
     gc = rt.stack('gc', rt.root, 'gc')
     registry = json.loads((rt.root / 'stack/state/ports.json').read_text())
     kept = [entry for entry in registry.get('reservations', []) if entry.get('project') == str(app)]
@@ -217,8 +214,6 @@ def down_before_up(rt):
     if rt.stack('compile', app, 'compile')['exit_code']:
         return {'error': 'compile failed'}
     down = rt.stack('down', app, 'down', timeout=120)
-    # Control: the same project in a sibling checkout, after `up`, stops with a confirmed `down`.
-    # It shows the fixture and `down` work, so a failure above is about never having run `up`.
     control = rt.project('started', files)
     steps = {step: rt.stack(f'control-{step}', control, step, *(['--ttl', '20m'] if step == 'up' else []), timeout=300)
              for step in ['compile', 'up', 'down']}
@@ -235,7 +230,6 @@ def secrets_before_install(rt):
              'fnox.toml': '# FAKE value for evaluation only.\n[providers.plain]\ntype = "plain"\n\n[secrets]\n'
                           'WEBHOOK_KEY = { provider = "plain", value = "fake-webhook-key-agentdx-5e1f" }\n',
              'sign.py': 'import os\nprint("key-length", len(os.environ["WEBHOOK_KEY"]))\n'}
-    # Its own cold tool store: a shared cache may already hold fnox from an earlier run.
     sub = rt.spawn({'LANG': 'en_US.UTF-8'}, cold=True)
     app = sub.project('secrets', files)
     if sub.stack('compile', app, 'compile')['exit_code']:

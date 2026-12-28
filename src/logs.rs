@@ -19,14 +19,12 @@ use std::time::Duration;
 /// [`LogPos`]). Callers keep it as an opaque string: `v2`, then
 /// `;<service, hex>:<device>:<inode>:<offset>:<generation>:<check>` per service (the generation
 /// 32 hex digits, the check 16, either `-` when there is none), or `;<service, hex>` for one with
-/// no log yet (its tail is read next time). An empty string is a cursor with no services: every
-/// service's tail is read, as a cursor read reports it. A name no service can have (see
+/// no log yet. An empty string is a cursor with no services. A service without a position is read
+/// from the start of the oldest file kept. A name no service can have (see
 /// [`crate::manifest::valid_service_name`]) makes the cursor invalid.
 ///
-/// A `v1` cursor (`<device>:<inode>:<offset>`, from Stack before generations) is still read, but
-/// device and inode alone cannot show that a file is the one it was taken in (a recycled inode
-/// matches them): its read begins at the oldest file kept, with a `rotated` gap, and the cursor
-/// it gives back is `v2`.
+/// A `v1` cursor (`<device>:<inode>:<offset>`, from Stack before generations) is still read: its
+/// read begins at the oldest file kept, with a `rotated` gap, and the cursor it gives back is `v2`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor(IndexMap<String, Option<LogPos>>);
 
@@ -46,7 +44,6 @@ impl Cursor {
         for part in parts {
             let fields: Vec<&str> = part.split(':').collect();
             let num = |v: &str| v.parse::<u64>().map_err(|_| invalid());
-            // Exactly `digits` lowercase hex digits, or `-` for none.
             let hex = |v: &str, digits: usize| -> Result<Option<u128>> {
                 match v {
                     "-" => Ok(None),
@@ -63,8 +60,6 @@ impl Cursor {
                 }
                 _ => return Err(invalid()),
             };
-            // Only a name a service can have (see `crate::manifest::valid_service_name`): a cursor
-            // is read back from a caller, and names the log file it reads.
             let name = unhex(name).filter(|n| crate::manifest::valid_service_name(n)).ok_or_else(invalid)?;
             cursor.0.insert(name, pos);
         }
@@ -176,25 +171,23 @@ impl Serialize for Logs {
     }
 }
 
+/// What `q` selects of one service. A first cursor read compiles the project only to say why there
+/// is no log.
 fn one(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
-    let mut r = match q.cursor.as_ref().and_then(|c| c.entry(service)) {
-        Some(Some(pos)) => return after(ctx, service, pos, q),
-        // Named by a cursor with no log read yet: its tail, still compiling nothing.
-        Some(None) => fresh(ctx, service, q)?,
-        None => session::logs_since(ctx, service, q.window(), q.since_start, q.since())?,
-    };
+    if let Some(cursor) = &q.cursor {
+        let entry = cursor.entry(service);
+        let report = after(ctx, service, entry.flatten(), q)?;
+        if entry.is_none() && report.pos.is_none() {
+            session::logs_since(ctx, service, 0, false, None)?;
+        }
+        return Ok(report);
+    }
+    let mut r = session::logs_since(ctx, service, q.window(), q.since_start, q.since())?;
     if q.grep.is_some() {
-        let kept: Vec<(String, u64)> = r.lines.drain(..).zip(std::mem::take(&mut r.stamps)).filter(|(l, _)| q.matches(l)).collect();
-        let skip = kept.len().saturating_sub(q.tail);
-        (r.lines, r.stamps) = kept.into_iter().skip(skip).unzip();
+        r.lines.retain(|l| q.matches(l));
+        r.lines.drain(..r.lines.len().saturating_sub(q.tail));
     }
-    // Stack's supervisor's log, or (in cursor mode) none yet: a cursor to read on from.
-    if r.pos.is_some() || q.cursor.is_some() {
-        r.cursor = Some(Cursor::one(service, r.pos).encode());
-    }
-    if q.cursor.is_some() {
-        r.timestamps = Some(r.stamps.clone());
-    }
+    r.cursor = r.pos.map(|pos| Cursor::one(service, Some(pos)).encode());
     Ok(r)
 }
 
@@ -208,34 +201,27 @@ fn started(ctx: &Ctx, service: &str, q: &Query) -> Result<Option<u64>> {
     })
 }
 
-/// The tail of `service`'s log for a cursor that names it with no log read yet: read from the
-/// file, compiling nothing; nothing (and no position) while there is no log.
-fn fresh(ctx: &Ctx, service: &str, q: &Query) -> Result<LogsReport> {
-    let started = started(ctx, service, q)?;
-    let from = q.since().map(|s| s * 1000).max(started);
-    let dir = supervisor::dir(&ctx.state, &ctx.root);
-    let (records, truncated, pos) = supervisor::tail(&dir, service, q.window(), from).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
-    let (stamps, lines) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
-    Ok(LogsReport { service: service.to_string(), lines, truncated, started_at: started.map(|ms| ms / 1000), since_start: q.since_start, cursor: None, timestamps: None, gap: None, more: false, stamps, pos })
-}
-
-/// What `service` wrote after `pos`: at most `q.tail` lines that pass `q`'s filters, from at most
-/// [`supervisor::LOGS_LIMIT`] bytes. Nothing is compiled and only the new bytes are read (no
-/// more than `q.tail` lines of them when nothing filters).
-fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport> {
+/// What `service` wrote after `pos`, or without one from the start of the oldest file kept: at
+/// most `q.tail` lines that pass `q`'s filters, from at most [`supervisor::LOGS_LIMIT`] bytes.
+/// While there is no log, no lines and no position. Nothing is compiled and only the new bytes
+/// are read (no more than `q.tail` lines of them when nothing filters).
+fn after(ctx: &Ctx, service: &str, pos: Option<LogPos>, q: &Query) -> Result<LogsReport> {
     let started = started(ctx, service, q)?;
     let from = q.since().map(|s| s * 1000).max(started);
     let dir = supervisor::dir(&ctx.state, &ctx.root);
     let filtered = q.grep.is_some() || from.is_some();
-    let read = supervisor::read_after(&dir, service, pos, if filtered { MAX_LINES } else { q.tail }, supervisor::LOGS_LIMIT)
-        .map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
+    let failed = |e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}"));
+    let pos = pos.map_or_else(|| supervisor::log_start(&dir, service), |p| Ok(Some(p))).map_err(failed)?;
+    let read = pos
+        .map(|p| supervisor::read_after(&dir, service, p, if filtered { MAX_LINES } else { q.tail }, supervisor::LOGS_LIMIT))
+        .transpose()
+        .map_err(failed)?
+        .unwrap_or_default();
     let (mut lines, mut stamps) = (Vec::new(), Vec::new());
     let (mut at, mut more) = (read.pos, read.more);
     for (i, record) in read.records.into_iter().enumerate() {
         if lines.len() == q.tail {
-            // Full: the next read starts after the last line looked at (where this one began,
-            // when none was: a tail of 0 takes nothing).
-            (at, more) = (Some(i.checked_sub(1).map_or(pos, |last| read.ends[last])), true);
+            (at, more) = (i.checked_sub(1).map(|last| read.ends[last]).or(pos), true);
             break;
         }
         if from.is_none_or(|f| record.at_ms >= f) && q.matches(&record.line) {
@@ -253,7 +239,6 @@ fn after(ctx: &Ctx, service: &str, pos: LogPos, q: &Query) -> Result<LogsReport>
         timestamps: Some(stamps),
         gap: read.gap,
         more,
-        stamps: Vec::new(),
         pos: at,
     })
 }
@@ -284,7 +269,6 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
             Ok(r) => {
                 many.services.insert(name.clone(), r);
             }
-            // A name the project does not define is the caller's mistake, not a service's state.
             Err(e) if e.code == "unknown_service" => return Err(e),
             Err(e) => {
                 many.errors.insert(name.clone(), e);
@@ -295,8 +279,6 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
         let (_, first) = many.errors.shift_remove_index(0).expect("names is not empty");
         return Err(first);
     }
-    // Every service's position (none yet for a service with no log, so later reads keep it): a
-    // service that failed keeps the one it was given. Only once Stack's supervisor's log is read.
     let positions: IndexMap<String, Option<LogPos>> =
         names.iter().map(|n| (n.clone(), many.services.get(n).and_then(|r| r.pos).or_else(|| q.cursor.as_ref()?.entry(n).flatten()))).collect();
     let any = q.cursor.is_some() || positions.values().any(Option::is_some);
@@ -307,6 +289,7 @@ pub fn fetch(ctx: &Ctx, q: &Query) -> Result<Logs> {
 /// Lines for people, prefixed with the service when several are shown. Fails when stdout
 /// does, such as a pipe whose reader is gone.
 pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std::io::Result<()> {
+    let service = crate::out::shown(service, &[]);
     crate::out::with_stdout(|out| {
         for line in lines {
             match width {
@@ -316,23 +299,6 @@ pub fn print_lines(service: &str, width: Option<usize>, lines: &[String]) -> std
         }
         out.flush()
     })
-}
-
-/// Lines of `cur` written after the ones `prev` ended with. Both are windows of one output, and
-/// `cur` was read later: the new lines start after the longest suffix of `prev` that `cur`
-/// holds. Without timestamps, identical lines can make this undercount; with no overlap at all
-/// (the window moved past `prev`), every line of `cur` is new.
-pub fn new_lines<'a>(prev: &[String], cur: &'a [String]) -> &'a [String] {
-    if prev.is_empty() {
-        return cur;
-    }
-    for end in (1..=cur.len()).rev() {
-        let m = end.min(prev.len());
-        if cur[end - m..end] == prev[prev.len() - m..] {
-            return &cur[end..];
-        }
-    }
-    cur
 }
 
 /// Print what `q` selects, then keep printing new lines every `interval` until stdout is
@@ -346,7 +312,6 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     let names = selected(ctx, q)?;
     let width = (names.len() > 1).then(|| names.iter().map(String::len).max().unwrap_or(0));
     let dir = supervisor::dir(&ctx.state, &ctx.root);
-    // Where each service's log was read to.
     let mut pos: IndexMap<String, LogPos> = IndexMap::new();
     let mut from = crate::state::now();
     for (index, name) in names.iter().enumerate() {
@@ -360,8 +325,6 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
         };
         let shown: Vec<String> = report.lines.into_iter().filter(|l| q.matches(l)).collect();
         if print_lines(name, width, &shown[shown.len().saturating_sub(q.tail)..]).is_err() {
-            // Preserve the normal order of output and errors. Once stdout is gone,
-            // validate the rest against this project without opening any more logs.
             for other in &names[index + 1..] {
                 session::check_service(&project, other)?;
             }
@@ -375,12 +338,11 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
         std::thread::sleep(interval);
         let at = crate::state::now();
         for name in &names {
-            // Every line since the last read, in as many reads as a burst takes.
             while let Ok(step) = poll(&dir, name, pos.get(name).copied(), from * 1000) {
                 if let Some(gap) = step.gap {
                     crate::diagnostic!("# {name}: some output was {} before it could be read", if gap == supervisor::Gap::Truncated { "truncated" } else { "rotated away" });
                 }
-                let fresh: Vec<String> = step.lines.into_iter().filter(|l| q.matches(l)).collect();
+                let fresh: Vec<String> = step.records.into_iter().map(|r| r.line).filter(|l| q.matches(l)).collect();
                 if print_lines(name, width, &fresh).is_err() {
                     return Ok(());
                 }
@@ -396,51 +358,20 @@ pub fn follow(ctx: &Ctx, q: &Query, interval: Duration) -> Result<()> {
     }
 }
 
-/// One read of `--follow`'s poll of a service.
-struct Polled {
-    lines: Vec<String>,
-    /// Where the next read starts; `None` while the service has no log.
-    pos: Option<LogPos>,
-    /// A limit left whole records for another read.
-    more: bool,
-    gap: Option<supervisor::Gap>,
-}
-
 /// What `name` wrote after `pos` (with what a rotation or truncation took first), or, while its
 /// log did not exist when following began (`pos` is `None`), what it has written at or after
 /// `from_ms` once it has one.
-fn poll(dir: &std::path::Path, name: &str, pos: Option<LogPos>, from_ms: u64) -> std::io::Result<Polled> {
-    Ok(match pos {
-        Some(p) => {
-            let read = supervisor::read_after(dir, name, p, MAX_LINES, supervisor::LOGS_LIMIT)?;
-            Polled { lines: read.records.into_iter().map(|r| r.line).collect(), pos: read.pos, more: read.more, gap: read.gap }
-        }
-        None => {
-            let (records, _, pos) = supervisor::tail(dir, name, MAX_LINES, Some(from_ms))?;
-            Polled { lines: records.into_iter().map(|r| r.line).collect(), pos, more: false, gap: None }
-        }
-    })
+fn poll(dir: &std::path::Path, name: &str, pos: Option<LogPos>, from_ms: u64) -> std::io::Result<supervisor::LogRead> {
+    if let Some(p) = pos {
+        return supervisor::read_after(dir, name, p, MAX_LINES, supervisor::LOGS_LIMIT);
+    }
+    let (records, _, pos) = supervisor::tail(dir, name, MAX_LINES, Some(from_ms))?;
+    Ok(supervisor::LogRead { records, pos, ..Default::default() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn v(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn new_lines_follow_the_overlap_of_successive_windows() {
-        assert_eq!(new_lines(&v(&["a", "b", "c"]), &v(&["b", "c", "d", "e"])), v(&["d", "e"]));
-        assert_eq!(new_lines(&v(&["a", "b"]), &v(&["a", "b"])), Vec::<String>::new());
-        assert_eq!(new_lines(&[], &v(&["x"])), v(&["x"]));
-        // A window that starts earlier than the last one still lines up.
-        assert_eq!(new_lines(&v(&["c", "d"]), &v(&["a", "b", "c", "d", "e"])), v(&["e"]));
-        // No overlap: the window moved past everything seen.
-        assert_eq!(new_lines(&v(&["a"]), &v(&["y", "z"])), v(&["y", "z"]));
-        assert_eq!(new_lines(&v(&["a"]), &[]), Vec::<String>::new());
-    }
 
     #[test]
     fn cursors_round_trip_and_refuse_anything_else() {
@@ -458,7 +389,6 @@ mod tests {
         assert!(Cursor::parse("").unwrap().is_empty());
         assert_eq!(Cursor::parse("v1").unwrap(), Cursor::default());
         assert_eq!(Cursor::parse("v2").unwrap(), Cursor::default());
-        // A cursor an older Stack gave: device, inode and offset, nothing to check them by.
         let old = Cursor::parse("v1;6462:1:2:3;7175696574").unwrap();
         assert_eq!(old.entry("db"), Some(Some(LogPos { dev: 1, ino: 2, offset: 3, gen: None, check: None })));
         assert_eq!(old.entry("quiet"), Some(None));
@@ -486,14 +416,12 @@ mod tests {
         ] {
             assert_eq!(Cursor::parse(&bad).unwrap_err().code, "usage", "{bad}");
         }
-        // Names no service can have: a path out of the log directory, `.`, `..`, NUL.
         for name in ["../spec", "a/b", ".", "..", "/etc/x", "nul\0"] {
             let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
             for text in [format!("v1;{hex}"), format!("v1;{hex}:1:2:3"), format!("v2;{hex}"), format!("v2;{hex}:1:2:3:-:-")] {
                 assert_eq!(Cursor::parse(&text).unwrap_err().code, "usage", "{name:?}");
             }
         }
-        // Every name a project gives a service still round-trips.
         let names = Cursor(["api.v2", "My Service", "...", "サービス"].into_iter().map(|n| (n.to_string(), None)).collect());
         assert_eq!(Cursor::parse(&names.encode()).unwrap(), names);
     }
@@ -516,7 +444,6 @@ mod tests {
             let Logs::One(report) = fetch(&ctx, &q).unwrap() else { panic!("one service") };
             assert!(report.lines.is_empty() && report.more, "{grep:?}: {report:?}");
             assert_eq!(report.pos, Some(start), "{grep:?}: the next read starts where this one did");
-            // And a read that takes lines carries on from there.
             let q = Query { tail: 10, ..q };
             let Logs::One(report) = fetch(&ctx, &q).unwrap() else { panic!("one service") };
             assert_eq!(report.lines, ["dummy one", "dummy two"], "{grep:?}");
@@ -534,7 +461,7 @@ mod tests {
     }
 
     /// Cursors as clients keep them: one naming several services, one of which has no log yet
-    /// (its tail next time, then a position), and positions in files that are gone or cut.
+    /// (its first lines next time, then a position), and positions in files that are gone or cut.
     #[test]
     fn cursors_naming_several_services_read_each_on_and_positions_in_lost_files_say_so() {
         let (state, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -551,7 +478,6 @@ mod tests {
             Logs::Many(m) => m,
             Logs::One(_) => panic!("several services"),
         };
-        // Selected by the cursor alone (nothing compiled); `db` has no log and stays named.
         let first = read(&both);
         assert_eq!(first.services["web"].lines, ["same", "same"]);
         assert!(first.services["db"].lines.is_empty() && first.errors.is_empty());
@@ -565,12 +491,9 @@ mod tests {
         assert_eq!(next.services["web"].timestamps, Some(vec![3]));
         let cursor = next.cursor.unwrap();
         assert!(Cursor::parse(&cursor).unwrap().entry("db").unwrap().is_some());
-        // Nothing new: nothing again, and the same cursor.
         let idle = read(&cursor);
         assert!(idle.services.values().all(|r| r.lines.is_empty() && r.gap.is_none() && !r.more));
         assert_eq!(idle.cursor.as_deref(), Some(cursor.as_str()));
-        // `web`'s file replaced (kept elsewhere, so the new one cannot reuse its inode), `db`'s
-        // cut under its cursor.
         std::fs::rename(supervisor::log_path(&dir, "web"), dir.join("replaced")).unwrap();
         append("web", "5 fresh\n");
         std::fs::OpenOptions::new().write(true).open(supervisor::log_path(&dir, "db")).unwrap().set_len(0).unwrap();
@@ -618,8 +541,6 @@ mod tests {
         fn append(&mut self, text: &str) {
             use std::io::Write;
             if !self.current_exists {
-                // A new file, headed before it is in place, as the writer makes one: on the inode of
-                // the file the last rotation replaced, when it recycles.
                 let fresh = if self.spare.exists() { self.spare.clone() } else { self.path.with_extension("log.new") };
                 let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&fresh).unwrap();
                 file.write_all(&supervisor::log_header(u128::from(self.current_gen) | u128::from(self.seed) << 64)).unwrap();
@@ -752,7 +673,6 @@ mod tests {
                 clock: 1_700_000_000_000,
             };
             w.write("start");
-            // The first read names the service with no position yet: its tail, and a cursor.
             let mut cursor = Cursor::one("web", None).encode();
             let q = Query { services: vec!["web".into()], tail: 5, cursor: Some(Cursor::parse(&cursor).unwrap()), ..Query::default() };
             let Logs::One(first) = fetch(&ctx, &q).unwrap() else { panic!("one service") };
@@ -791,8 +711,6 @@ mod tests {
                         by_follow.lose(&gone);
                         seen.insert("rotated");
                     }
-                    // Only where a read can tell (each reader in the current file, past its start)
-                    // and before the file grows past the cursor again: read at once.
                     7 if w.current_exists && w.partial.is_none() && [&by_cursor, &by_follow].iter().all(|r| r.at.0 == w.current_gen && r.at.1 > 0) => {
                         let gone = w.truncate();
                         by_cursor.lose(&gone);
@@ -806,13 +724,11 @@ mod tests {
                 if !read_now {
                     continue;
                 }
-                // A reader whose file is gone while its inode holds the current file.
                 for (reader, name) in [(&by_cursor, "cursor across a recycled inode"), (&by_follow, "follow across a recycled inode")] {
                     if w.current_exists && w.recycled == Some(reader.at.0) {
                         seen.insert(name);
                     }
                 }
-                // `stack logs --json --cursor`: the cursor read back from its text.
                 let tail = [1, 2, 3, 7, 100][rng.below(5) as usize];
                 let grep = (rng.below(4) == 0).then(|| "same".to_string());
                 let (gap, available, end) = by_cursor.plan(&w);
@@ -847,13 +763,12 @@ mod tests {
                 if gap.is_some() {
                     seen.insert("gap");
                 }
-                // `--follow`: one poll, in as many reads as it takes.
                 let (gap, available, end) = by_follow.plan(&w);
                 let mut got = Vec::new();
                 let mut gaps = Vec::new();
                 loop {
                     let step = poll(&dir, "web", Some(follow_pos), 0).unwrap();
-                    got.extend(step.lines);
+                    got.extend(step.records.into_iter().map(|r| r.line));
                     gaps.extend(step.gap);
                     follow_pos = step.pos.unwrap();
                     if !step.more {
@@ -866,7 +781,6 @@ mod tests {
                 by_follow.took.extend(available.iter().map(|(id, _)| *id));
                 by_follow.at = end;
             }
-            // Every record either read once, in order, or lost with a reported gap.
             for (name, reader) in [("cursor", &by_cursor), ("follow", &by_follow)] {
                 let complete: BTreeSet<usize> = (0..w.records.len()).collect();
                 let unread: BTreeSet<usize> = reader.plan(&w).1.iter().map(|(id, _)| *id).collect();

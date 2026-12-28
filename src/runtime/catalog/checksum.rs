@@ -37,7 +37,6 @@ pub(crate) fn find(text: &str, file: &str) -> Result<String, ChecksumError> {
     let mut found = None;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        // The digest ends at the first space; the two characters from there are the separator.
         let Some(end) = line.find(' ') else { continue };
         let (digest, rest) = line.split_at(end);
         let name = match rest.get(..2) {

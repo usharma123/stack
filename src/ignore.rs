@@ -2,17 +2,12 @@
 //!
 //! In a git work tree, stack lists what it generates in a `.gitignore` of its own beside it:
 //! `<skills dir>/.gitignore` names `.stack-skills.json` and each link stack recorded there;
-//! `.stack/.gitignore` ignores everything in `.stack/`. Each names itself too, so it never shows
-//! up as untracked, and each holds exact paths, so nothing else in those directories (a skill of
-//! the user's) is ignored. A tracked file stays tracked. (The `.gitignore` Stack 0.1.x wrote
-//! beside its generated tool configuration is removed by `stack compile`, see
-//! [`crate::runtime::compile::remove_generated_provider_files`].)
+//! `.stack/.gitignore` ignores everything in `.stack/`. Each names itself too, so it never shows up
+//! as untracked, and each holds exact paths, so nothing else in those directories (a skill of the
+//! user's) is ignored. A tracked file stays tracked.
 //!
-//! A `.gitignore` covers its own checkout only. `info/exclude` cannot: git reads one for the
-//! repository, shared by the main checkout and every linked worktree, so a path generated in one
-//! would be ignored where it is the user's in another. Earlier releases kept a block per
-//! checkout there; [`update`] removes every such block (under git's own `exclude.lock`), so what
-//! they hid in other checkouts shows up again.
+//! A `.gitignore` covers its own checkout only. [`update`] removes every block an earlier release
+//! kept in `info/exclude` (under git's own `exclude.lock`).
 //!
 //! A `.gitignore` stack did not write (it lacks stack's first line) or that is not a regular
 //! file is never changed: stack warns about the generated paths it leaves unignored instead.
@@ -36,9 +31,6 @@ pub fn update(root: &Path, skills_dir: Option<&str>) -> Option<String> {
     let exclude = locate(root)?;
     let mut warnings = Vec::new();
     warnings.extend(drop_shared_blocks(&exclude));
-    // Each directory is checked before anything in it is read, written or removed: a symbolic
-    // link anywhere on the way may lead to another checkout, whose files are never touched.
-    // What each directory's file names is gathered first, then each file is written once.
     let mut planned = Planned::default();
     if contained(root, Path::new(".stack"), &mut warnings, &mut Planned::default()) {
         let ignore = root.join(".stack/.gitignore");
@@ -48,8 +40,6 @@ pub fn update(root: &Path, skills_dir: Option<&str>) -> Option<String> {
             }
         }
     }
-    // A directory stack would refuse to link into, such as `.stack` by another name, holds
-    // nothing of stack's. Its normalized form (`./a//b` is `a/b`) is where the links are.
     if let Some(dir) = skills_dir
         .and_then(|dir| crate::skills::validate_dir(dir).ok())
         .filter(|dir| !crate::skills::reserved(root, dir) && contained(root, dir, &mut warnings, &mut planned))
@@ -64,7 +54,6 @@ pub fn update(root: &Path, skills_dir: Option<&str>) -> Option<String> {
                 entries.extend(links);
                 planned.add(dir, entries);
             }
-            // Which links are stack's is unknown: its file there, if any, is kept as it is.
             Err(why) => {
                 warnings.push(format!("{why}; its .gitignore there was left as it is"));
                 planned.keep(dir);
@@ -105,16 +94,10 @@ impl Planned {
 }
 
 /// Whether two existing directories are one, by device and inode.
-#[cfg(unix)]
 fn same_dir(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let id = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
     id(a).is_some_and(|a| Some(a) == id(b))
-}
-
-#[cfg(not(unix))]
-fn same_dir(a: &Path, b: &Path) -> bool {
-    a.canonicalize().ok().is_some_and(|a| Some(a) == b.canonicalize().ok())
 }
 
 /// Whether `root/dir` exists as a real directory inside the project, by the rule skill links
@@ -140,8 +123,7 @@ fn locate(root: &Path) -> Option<PathBuf> {
 
 /// [`locate`] read from the checkout itself, for the two layouts nearly every checkout has: a
 /// repository's own work tree (`.git` is its directory) and a linked worktree (`.git` is a file
-/// naming a directory that names the repository's in `commondir`). Every compile comes through
-/// here, so every command does, and asking git costs a process each time.
+/// naming a directory that names the repository's in `commondir`).
 ///
 /// `None` is "ask git", never "not a work tree": anything else (a checkout below the top of
 /// its work tree, a `.git` that is a symbolic link, a repository that is bare or names its work
@@ -160,18 +142,14 @@ fn located_plainly(root: &Path) -> Option<PathBuf> {
     } else {
         return None;
     };
-    // Configuration of this work tree alone can say it is bare or lies elsewhere.
     if !git_dir.join("HEAD").is_file() || std::fs::symlink_metadata(git_dir.join("config.worktree")).is_ok() {
         return None;
     }
     let common = match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(dir) => git_dir.join(dir.trim_end_matches(['\n', '\r'])),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && meta.is_dir() => git_dir,
-        // A `.git` file whose directory names no repository is a submodule's, or broken.
         Err(_) => return None,
     };
-    // A linked worktree is a work tree whatever the repository says of itself; a repository's
-    // own directory is one unless it says it is bare.
     let config = std::fs::read_to_string(common.join("config")).ok()?;
     if config.lines().any(|line| unusual(line, meta.is_file())) {
         return None;
@@ -233,7 +211,6 @@ fn own(root: &Path, dir: &Path, entries: &[String]) -> Option<String> {
 fn contents(entries: &[String]) -> String {
     let mut out = format!("{HEADER}\n/.gitignore\n");
     for entry in entries {
-        // A directory entry keeps its trailing `/`, so it matches the directory only.
         let (name, slash) = entry.strip_suffix('/').map_or((entry.as_str(), ""), |n| (n, "/"));
         out.push_str(&format!("/{}{slash}\n", escape(name)));
     }
@@ -253,7 +230,6 @@ fn unignored(root: &Path, dir: &Path, entries: &[String], ignore: &Path) -> Opti
     }
     let mut command = crate::git::command();
     command.arg("-C").arg(root).args(["check-ignore", "--no-index", "--"]).args(&present);
-    // Exit 1 with nothing printed: none is ignored. Anything else unreadable: assume none is.
     let ignored: Vec<PathBuf> = crate::process::output(&mut command)
         .ok()
         .filter(|o| o.status.code() == Some(0) || o.status.code() == Some(1))
@@ -282,7 +258,6 @@ fn escape(path: &str) -> String {
         }
         out.push(c);
     }
-    // Trailing spaces are dropped unless escaped.
     let kept = out.trim_end_matches(' ').len();
     let spaces = out.len() - kept;
     out.truncate(kept);
@@ -302,8 +277,6 @@ fn drop_shared_blocks(exclude: &Path) -> Option<String> {
     }
     let failed = |e: std::io::Error| Some(format!("cannot remove stack's old blocks from {}: {e}", exclude.display()));
     let lock = exclude.with_file_name("exclude.lock");
-    // The wait ends with the call's own deadline too: the other writer's lock and the file are
-    // then left as they are, and what runs next reports the timeout.
     let started = Instant::now();
     let wait = crate::process::bounded(LOCK_WAIT);
     let mut file = loop {
@@ -316,7 +289,6 @@ fn drop_shared_blocks(exclude: &Path) -> Option<String> {
         }
     };
     let held = LockFile(&lock);
-    // Read again under the lock: another writer may have changed it.
     let text = match std::fs::read_to_string(exclude) {
         Ok(text) => text,
         Err(e) => return failed(e),
@@ -387,7 +359,6 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent directory"))?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(text.as_bytes())?;
-    #[cfg(unix)]
     std::fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
@@ -431,21 +402,18 @@ mod tests {
         assert_eq!(asked, both(&main).0, "one exclude file for the repository");
         assert_eq!(read, asked, "a linked worktree");
 
-        // Below the top of a work tree, and outside any: git's to answer.
         let below = main.join("below");
         std::fs::create_dir(&below).unwrap();
         assert_eq!(located_plainly(&below), None);
         assert!(locate(&below).is_some());
         assert_eq!(located_plainly(dir.path()), None);
 
-        // A work tree named by the repository is not the directory its `.git` is in.
         let elsewhere = dir.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         git(&main, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
         assert_eq!(located_plainly(&main), None);
         git(&main, &["config", "--unset", "core.worktree"]);
 
-        // A linked worktree of a bare repository is a work tree all the same.
         let bare = dir.path().join("bare.git");
         git(dir.path(), &["clone", "-q", "--bare", main.to_str().unwrap(), bare.to_str().unwrap()]);
         let of_bare = dir.path().join("of-bare");
@@ -455,7 +423,6 @@ mod tests {
         assert_eq!(read, asked, "a linked worktree of a bare repository");
         assert_eq!(located_plainly(&bare), None, "a bare repository has no work tree");
 
-        // Configuration kept per work tree, or read from another file, can say any of that.
         git(&main, &["config", "extensions.worktreeConfig", "true"]);
         assert_eq!(located_plainly(&main), None);
         assert_eq!(located_plainly(&linked), None);
@@ -486,7 +453,6 @@ mod tests {
         assert_eq!(without_blocks(&text), format!("{user}mine\n"));
         assert_eq!(without_blocks(&format!("{BEGIN}/w/app\n/x\n{END}/w/app\n")), "");
         assert_eq!(without_blocks(user), user, "nothing of stack's: unchanged");
-        // Unterminated: not provably stack's to the end, so kept.
         let open = format!("a\n{BEGIN}/w/app\n/x\nlater\n");
         assert_eq!(without_blocks(&open), open);
     }
@@ -504,7 +470,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents(&more));
         own(root, root, &[]);
         assert!(!path.exists(), "nothing left to ignore: stack's file goes");
-        // The user's: unchanged, whatever stack would list.
         std::fs::write(&path, "mine\n").unwrap();
         own(root, root, &more);
         own(root, root, &[]);

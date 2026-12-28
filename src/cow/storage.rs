@@ -1,5 +1,4 @@
-//! Storage checks never create a directory entry. A name can be replaced between
-//! checking its identity and removing it, even inside a private scratch directory.
+//! Storage checks never create a directory entry.
 
 use super::Support;
 use std::ffi::{CStr, CString};
@@ -37,7 +36,6 @@ impl ProbeDir {
         #[cfg(target_os = "linux")]
         match anonymous(&self.file) {
             Ok(_) => return Ok(()),
-            // A filesystem or sandbox may disallow anonymous files while permitting ordinary ones.
             Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR | libc::ENOENT | libc::ENOSYS | libc::EPERM)) => {}
             Err(e) => return Err(e),
         }
@@ -64,20 +62,15 @@ fn open_dir(parent: RawFd, name: &CStr) -> io::Result<File> {
     let access = libc::O_PATH;
     #[cfg(target_os = "macos")]
     let access = libc::O_SEARCH;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let access = libc::O_RDONLY;
     open_at(parent, name, access | libc::O_DIRECTORY)
 }
 
 fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-    // SAFETY: a held directory (AT_FDCWD for /), a NUL-terminated name and the
-    // required creation mode for O_TMPFILE, ignored when opening a directory.
     let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: openat returned a new descriptor owned here.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -90,8 +83,6 @@ fn descend(mut dir: File, relative: &Path) -> io::Result<File> {
 }
 
 fn write_access(dir: &File) -> io::Result<()> {
-    // SAFETY: the directory stays open and "." is NUL-terminated. Like setup's
-    // executable check, avoid requiring faccessat2 for an ordinary Linux process.
     let rc = unsafe {
         let flags = if libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid() { 0 } else { libc::AT_EACCESS };
         libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK | libc::X_OK, flags)
@@ -101,7 +92,6 @@ fn write_access(dir: &File) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn anonymous(dir: &File) -> io::Result<File> {
-    // O_EXCL also prevents giving this unnamed inode a name via linkat.
     open_at(dir.as_raw_fd(), c".", libc::O_TMPFILE | libc::O_EXCL | libc::O_RDWR)
 }
 
@@ -113,7 +103,6 @@ fn probe_at(dir: &File) -> Support {
         src.write_all(b"stack")?;
         Ok((src, anonymous(dir)?))
     };
-    // A refusal to create anonymous files says nothing about reflink support.
     let (src, dst) = match files() {
         Ok(pair) => pair,
         Err(e) => return Support::Unknown(format!("cannot prepare anonymous files for the clone check ({e})")),
@@ -154,7 +143,6 @@ fn probe_at(dir: &File) -> Support {
     }
     let mut reply = Reply { len: 0, caps: libc::vol_capabilities_attr_t { capabilities: [0; 4], valid: [0; 4] } };
     let size = std::mem::size_of_val(&reply);
-    // SAFETY: the descriptor stays open and both C-layout buffers live through the call.
     let rc = unsafe { libc::fgetattrlist(dir.as_raw_fd(), std::ptr::addr_of_mut!(attrs).cast(), std::ptr::addr_of_mut!(reply).cast(), size, 0) };
     if rc != 0 {
         return Support::Unknown(io::Error::last_os_error().to_string());
@@ -175,11 +163,6 @@ fn clone_capability(caps: &libc::vol_capabilities_attr_t) -> Support {
     } else {
         Support::No("the volume does not support clonefile".into())
     }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn probe_at(_: &File) -> Support {
-    Support::Unknown("copy-on-write is not checked on this platform".into())
 }
 
 #[cfg(test)]
@@ -224,7 +207,6 @@ mod tests {
             let moved = tmp.path().join("moved");
             fs::rename(&original, &moved).unwrap();
             symlink(&moved, &original).unwrap();
-            // Even a link to the same directory must fail after resolution.
             assert!(descend(base.file.try_clone().unwrap(), relative).is_err(), "{part:?}");
             fs::remove_file(original).unwrap();
             fs::rename(moved, tmp.path().join(part)).unwrap();
@@ -264,7 +246,6 @@ mod tests {
         let mut src = match anonymous(&dir.file) {
             Ok(file) => file,
             Err(e) => {
-                // Accept an unsupported filesystem only if an independent open fails too.
                 let direct = fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_TMPFILE | libc::O_EXCL).open(tmp.path());
                 assert!(direct.is_err(), "O_TMPFILE works here but the probe failed: {e}");
                 assert!(matches!(probe_at(&dir.file), Support::Unknown(_)), "{e}");

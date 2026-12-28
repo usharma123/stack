@@ -10,17 +10,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The directory `var` names, else `stack` in the one `xdg` names, else `stack` in `fallback`
+/// under the home directory. Relative when the setting is.
+pub(crate) fn machine_dir(var: &str, xdg: &str, fallback: &str) -> PathBuf {
+    let set = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    set(var).unwrap_or_else(|| {
+        let base = set(xdg).unwrap_or_else(|| set("HOME").unwrap_or_else(|| ".".into()).join(fallback));
+        base.join("stack")
+    })
+}
+
 /// Resolve a relative setting once, before the supervisor changes directory to
 /// `/` and a preset changes directory again to open its own data.
 pub fn default_state_dir() -> PathBuf {
-    let dir = if let Some(dir) = std::env::var_os("STACK_STATE_DIR") {
-        PathBuf::from(dir)
-    } else if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(dir).join("stack")
-    } else {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local/state/stack")
-    };
+    let dir = machine_dir("STACK_STATE_DIR", "XDG_STATE_HOME", ".local/state");
     std::path::absolute(&dir).unwrap_or(dir)
 }
 
@@ -35,7 +38,6 @@ pub fn now() -> u64 {
 pub fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -53,31 +55,19 @@ pub fn project_key(root: &Path) -> String {
     sha256_hex(root.to_string_lossy().as_bytes())[..16].to_string()
 }
 
-/// Cross-process exclusive lock held for the lifetime of the guard.
+/// Cross-process lock held for the lifetime of the guard. Exclusive by default.
 pub struct FileLock {
     _file: File,
     /// The project's gate, held with the project lock (see [`project_lock`]).
     _gate: Option<Box<FileLock>>,
 }
 
-/// The waits between attempts at a lock another command holds, for a caller that cannot block
-/// on it (it has a deadline, or may be cancelled). Most holders are done within milliseconds
-/// (a command planning, or recording that it finished), so the first waits are short and
-/// double up to [`Backoff::LONGEST`], which is how often a long holder (`up`, `down`) is asked.
-struct Backoff(std::time::Duration);
-
-impl Backoff {
-    const LONGEST: std::time::Duration = std::time::Duration::from_millis(50);
-
-    fn new() -> Self {
-        Self(std::time::Duration::from_millis(1))
-    }
-
-    /// Sleep for the next wait, no longer than `limit`.
-    fn wait(&mut self, limit: std::time::Duration) {
-        std::thread::sleep(self.0.min(limit));
-        self.0 = (self.0 * 2).min(Self::LONGEST);
-    }
+/// The wait before asking again for a lock another command holds, for a caller that cannot block on
+/// it (it has a deadline, or may be cancelled) and has been asking since `since`: a fiftieth of that
+/// time, at least 0.35 ms and at most 50 ms.
+fn lock_pause(since: std::time::Instant) -> std::time::Duration {
+    use std::time::Duration;
+    (since.elapsed() / 50).clamp(Duration::from_micros(350), Duration::from_millis(50))
 }
 
 pub(crate) enum LockMode {
@@ -95,7 +85,7 @@ impl LockMode {
                 Self::Exclusive => file.lock_exclusive(),
             }.map_err(|e| io_error(path.display(), e));
         }
-        let mut backoff = Backoff::new();
+        let since = std::time::Instant::now();
         loop {
             let attempt = match self {
                 Self::Shared => FileExt::try_lock_shared(file),
@@ -106,7 +96,7 @@ impl LockMode {
                 Err(e) if e.raw_os_error() != fs2::lock_contended_error().raw_os_error() => {
                     return Err(io_error(path.display(), e))
                 }
-                Err(_) => backoff.wait(crate::process::bounded(Backoff::LONGEST)),
+                Err(_) => std::thread::sleep(crate::process::bounded(lock_pause(since))),
             }
             if crate::process::expired() {
                 return Err(StackError::new("lock_busy", format!("{} is still locked by another stack command", path.display()))
@@ -126,9 +116,12 @@ fn project_busy(e: StackError) -> StackError {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<Self> {
-        // Keep the inode: unlinking a lock file lets other processes lock a different inode.
+        Self::with_mode(path, LockMode::Exclusive)
+    }
+
+    pub(crate) fn with_mode(path: &Path, mode: LockMode) -> Result<Self> {
         let file = open_lock(path)?;
-        LockMode::Exclusive.acquire(&file, path).map_err(project_busy)?;
+        mode.acquire(&file, path).map_err(project_busy)?;
         Ok(Self { _file: file, _gate: None })
     }
 
@@ -138,6 +131,21 @@ impl FileLock {
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Some(Self { _file: file, _gate: None })),
             Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+            Err(e) => Err(io_error(path.display(), e)),
+        }
+    }
+
+    /// Probe a writer without creating a lock file or contending with other
+    /// readers. The caller serializes the beginning of a write separately.
+    pub(crate) fn writer_active(path: &Path) -> Result<bool> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_error(path.display(), e)),
+        };
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(false),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(true),
             Err(e) => Err(io_error(path.display(), e)),
         }
     }
@@ -180,8 +188,8 @@ impl SharedLock {
     /// Take the lock alone within `wait`; `None` while anyone else holds it.
     pub fn exclusive_within(path: &Path, wait: std::time::Duration) -> Result<Option<Self>> {
         let mut file = open_lock(path)?;
-        let until = std::time::Instant::now() + crate::process::bounded(wait);
-        let mut backoff = Backoff::new();
+        let since = std::time::Instant::now();
+        let until = since + crate::process::bounded(wait);
         loop {
             match file.try_lock_exclusive() {
                 Ok(()) if still_at(&file, path) => return Ok(Some(Self { file, path: path.to_path_buf() })),
@@ -190,7 +198,7 @@ impl SharedLock {
                     return Err(io_error(path.display(), e))
                 }
                 Err(_) if std::time::Instant::now() >= until => return Ok(None),
-                Err(_) => backoff.wait(Backoff::LONGEST),
+                Err(_) => std::thread::sleep(lock_pause(since)),
             }
         }
     }
@@ -203,28 +211,19 @@ impl SharedLock {
 }
 
 /// Whether `file` is the file now at `path`.
-fn still_at(file: &File, path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (file.metadata(), fs::metadata(path)) {
-            (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, path);
-        true
+pub(crate) fn still_at(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),
+        _ => false,
     }
 }
 
 /// Serialize compile and lifecycle changes for this project, outside its mutable directory.
 ///
 /// Planning a command shares the lock instead ([`project_lock_shared`]), so commands in one
-/// checkout plan side by side while nothing that holds it alone runs. A holder that changes
-/// the project takes the project's gate first, which new sharers pass through: a steady stream
-/// of them cannot keep it waiting, since those already planning finish and the rest wait.
+/// checkout plan side by side while nothing that holds it alone runs. A holder that changes the
+/// project takes the project's gate first, which new sharers pass through.
 pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
     let gate = FileLock::acquire(&project_file(state, root, "gate"))?;
     let mut lock = FileLock::acquire(&project_lock_path(state, root))?;
@@ -234,9 +233,8 @@ pub fn project_lock(state: &Path, root: &Path) -> Result<FileLock> {
 
 /// The project lock shared with other holders that only plan a command, or record that one
 /// finished: nothing that holds [`project_lock`] runs meanwhile. Whatever a sharer writes, it
-/// writes holding [`project_write_lock`]. A planner passes through the gate first (and waits
-/// there behind a command waiting to change the project); a finishing command does not, so it
-/// is never held up by one that is only waiting.
+/// writes holding [`project_write_lock`]. A planner passes through the gate first (and waits there
+/// behind a command waiting to change the project); a finishing command does not.
 pub fn project_lock_shared(state: &Path, root: &Path, through_gate: bool) -> Result<SharedLock> {
     if through_gate {
         drop(SharedLock::shared(&project_file(state, root, "gate")).map_err(project_busy)?);
@@ -282,9 +280,8 @@ fn read_snapshot<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, Optio
     Ok((value, Some(file)))
 }
 
-/// Plan against a private copy. Writers always replan under the exclusive lock
-/// and replace the file atomically. On Unix the open file pins its inode, so an
-/// unchanged plan can detect replacement without holding up a writer.
+/// Plan against a private copy. Writers always replan under the exclusive lock and replace the file
+/// atomically. The open file pins its inode.
 pub(crate) fn update_registry<T, R>(
     file: &Path,
     lock: &Path,
@@ -293,11 +290,7 @@ pub(crate) fn update_registry<T, R>(
 where
     T: DeserializeOwned + Default + Serialize,
 {
-    // One retry lets a batch of readers follow a write without queuing them
-    // all for the exclusive lock. Under repeated changes, take the lock.
     for _ in 0..2 {
-        #[cfg(not(unix))]
-        let _reader = SharedLock::shared(lock)?;
         let (mut current, snapshot) = read_snapshot(file)?;
         let planned = plan(&mut current);
         if matches!(planned, Ok((_, true))) {
@@ -349,16 +342,13 @@ fn write_json_with<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<(
     Ok(())
 }
 
-/// Flush `file` to the disk, as a state write waits for it before replacing a record: `fsync`.
-/// On macOS that hands the data to the drive without also flushing the drive's own cache
-/// (`F_FULLFSYNC`, which `File::sync_all` asks for): a flush of the whole device, which many
-/// checkouts starting at once queue behind one another for, and which buys durability across
-/// power loss, which Stack does not claim (Postgres, too, uses `fsync` there by default).
+/// Flush `file` to the disk, as a state write waits for it before replacing a record: `fsync`. On
+/// macOS that hands the data to the drive without also flushing the drive's own cache
+/// (`F_FULLFSYNC`, which `File::sync_all` asks for).
 fn sync_file(file: &File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: a valid open descriptor.
         if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -373,7 +363,6 @@ fn sync_file(file: &File) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn pid_alive(pid: u32) -> bool {
     match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // Zombies still have a /proc entry; treat them as gone.
         Ok(stat) => !stat
             .rsplit_once(')')
             .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
@@ -382,26 +371,15 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// Same answer as `kill -0 <pid>`: the process exists and may be signalled by us.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
 pub fn pid_alive(pid: u32) -> bool {
-    // 0 and values that wrap negative would address process groups, not one process.
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
-    // SAFETY: signal 0 performs only the existence and permission checks; nothing is delivered.
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
 }
 
-#[cfg(not(unix))]
-pub fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -409,8 +387,6 @@ mod tests {
     const ALONE: &str = "STACK_STATE_TEST_ALONE";
 
     /// Run ignored test `name` of this module in a process of its own, expecting it to pass.
-    /// A process spawned while a lock's file is open shares that open file, and so the lock,
-    /// until it execs; there, no other test's spawn can hold a lock a test just let go of.
     fn passes_alone(name: &str) {
         let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -434,8 +410,6 @@ mod tests {
             }).unwrap();
         };
 
-        // First create the missing file, then replace it. Both an error and
-        // a successful assignment can become stale while the reader plans.
         for initial in [0, 1] {
             let read = update_registry(&file, &lock, |value: &mut u32| {
                 if *value == initial {
@@ -539,7 +513,6 @@ mod tests {
         assert!(SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().is_none(), "one holder still shares it");
         drop(second);
         let alone = SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().expect("nobody holds it");
-        // A sharer waits for the exclusive holder, and gets it once that one is done.
         let (sent, got) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn({
             let path = path.clone();
@@ -553,7 +526,6 @@ mod tests {
         drop(alone);
         got.recv_timeout(std::time::Duration::from_secs(5)).expect("shared once released");
         let _shared = waiter.join().unwrap();
-        // Under a deadline, a sharer gives up when it passes.
         let _alone = {
             drop(_shared);
             SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().unwrap()
@@ -562,14 +534,12 @@ mod tests {
         assert_eq!(SharedLock::shared(&path).err().map(|e| e.code), Some("lock_busy"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_lock_file_replaced_while_it_is_locked_is_locked_anew_and_its_holder_can_tell() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pf/stack-supervisor.lock");
         let alone = SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().unwrap();
         assert!(alone.intact());
-        // A sharer waits for it; meanwhile the file is replaced (its directory recreated, say).
         let (sent, got) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn({
             let path = path.clone();
@@ -585,13 +555,10 @@ mod tests {
         fs::create_dir(dir.path().join("pf")).unwrap();
         File::create(&path).unwrap();
         assert!(!alone.intact(), "its holder sees the file it locked is gone");
-        // The waiter is let in only by the holder of the file it opened: the new file is free,
-        // yet it keeps waiting for the old one rather than slipping past.
         assert!(got.recv_timeout(std::time::Duration::from_millis(300)).is_err());
         drop(alone);
         got.recv_timeout(std::time::Duration::from_secs(5)).expect("shared once released");
         let shared = waiter.join().unwrap();
-        // What it holds is the file now at the path, which shuts out anyone opening it next.
         assert!(shared.intact());
         assert!(SharedLock::exclusive_within(&path, std::time::Duration::ZERO).unwrap().is_none());
     }

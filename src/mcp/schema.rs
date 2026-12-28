@@ -1,6 +1,6 @@
 //! The schemas sent by tools/list and used to validate tools/call.
 use super::{Policy, Profile};
-use crate::error::{Result, StackError};
+use crate::error::{did_you_mean, Result, StackError};
 use crate::session;
 use serde_json::{json, Value};
 use std::sync::LazyLock;
@@ -14,7 +14,7 @@ fn duration_schema() -> Value {
 }
 
 /// `dir` of a tool that acts on one checkout.
-const DIR_DESCRIPTION: &str = "Absolute path";
+const DIR_DESCRIPTION: &str = "Absolute";
 
 /// `dir` of `stack_init`, which is never searched upward.
 const INIT_DIR: &str = "Absolute dir to write it in";
@@ -43,8 +43,8 @@ fn labels_schema(what: &str) -> Value {
 
 /// The fleet selection of `stack_status`, `stack_logs` and `stack_down`.
 fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
-    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL worktrees of dir's repo") });
-    props["labels"] = labels_schema("Match labels");
+    props["project"] = json!({ "type": "boolean", "description": format!("{verb} ALL repo worktrees") });
+    props["labels"] = labels_schema("Filter");
     if all {
         props["all"] = json!({ "type": "boolean", "description": format!("{verb} all checkouts") });
     }
@@ -54,13 +54,9 @@ fn fleet_props(mut props: Value, verb: &str, all: bool) -> Value {
 /// `dir` of a machine-wide tool that only reports it.
 const REPORTED_DIR: &str = "Only echoed as `project`";
 
-/// The one `pattern` the tool schemas use: a fnox secret name.
+/// The one `pattern` the tool schemas use: a fnox secret name, which [`crate::secrets::malformed`]
+/// checks.
 pub(super) const SECRET_NAME_PATTERN: &str = "^[A-Z_][A-Z0-9_]*$";
-
-fn secret_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
 
 /// Arguments of one tool that cannot be given together, as on the command line.
 const CONFLICTS: &[(&str, &str, &str)] = &[
@@ -74,13 +70,19 @@ const CONFLICTS: &[(&str, &str, &str)] = &[
     ("stack_run", "timeout", "timeout_secs"),
     ("stack_gc", "dry_run", "stop_orphans"),
     ("stack_up", "no_init", "reinit"),
+    ("stack_up", "prepared", "no_init"),
+    ("stack_up", "prepared", "reinit"),
+    ("stack_up", "prepared", "from_snapshot"),
     ("stack_status", "all", "project"),
     ("stack_down", "forget_unrecorded", "project"),
     ("stack_down", "forget_unrecorded", "labels"),
 ];
 
 /// Arguments of one tool that mean something only with another, as on the command line.
-const REQUIRES: &[(&str, &str, &str)] = &[("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up")];
+const REQUIRES: &[(&str, &str, &str)] = &[
+    ("stack_exec", "ttl", "up"), ("stack_run", "ttl", "up"), ("stack_run", "prepared", "up"),
+    ("stack_run", "replace_stale", "prepared"), ("stack_up", "replace_stale", "prepared"),
+];
 
 /// Check a call's arguments against the tool's advertised `inputSchema` before anything else
 /// happens: no project is opened, no provider asked, nothing written. Unknown names, wrong
@@ -100,20 +102,15 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
     for (key, value) in args {
         let Some(property) = properties.get(key) else {
             let known: Vec<&str> = properties.keys().map(String::as_str).collect();
-            let hint = match closest(key, &known) {
-                _ if name == "stack_run" && key.starts_with("secret") => {
-                    "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
-                }
-                _ if name == "stack_run" && (key.starts_with("require") || key == "services") => {
-                    "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
-                }
-                Some(near) => format!("did you mean `{near}`? {name} accepts: {}", known.join(", ")),
-                None => format!("{name} accepts: {}", known.join(", ")),
+            let hint = if name == "stack_run" && key.starts_with("secret") {
+                "stack_run grants exactly the secrets the task declares: declare them under [tasks.<name>] secrets = [...] in stack.toml, or use stack_exec for fnox-only secrets".to_string()
+            } else if name == "stack_run" && (key.starts_with("require") || key == "services") {
+                "stack_run requires exactly the services the task declares: list them under [tasks.<name>] services = [...] in stack.toml, or use stack_exec with require".to_string()
+            } else {
+                format!("{}{name} accepts: {}", did_you_mean(key, &known), known.join(", "))
             };
             return Err(usage(format!("unknown argument `{key}`")).hint(hint));
         };
-        // The generic array diagnostic quotes an offending item. Don't repeat a
-        // malformed grant (for example an object containing a pasted value).
         if key == "secrets" && !value.is_null() {
             let names = value.as_array().and_then(|items| {
                 items.iter().map(|v| v.as_str().map(String::from)).collect::<Option<Vec<_>>>()
@@ -168,16 +165,9 @@ fn check_value(value: &Value, property: &Value) -> std::result::Result<(), Strin
         other => other.to_string(),
     };
     match kind {
-        "string" => {
-            let s = value.as_str().ok_or_else(|| format!("must be a string, not {}", shown(value)))?;
-            if property["pattern"].as_str() == Some(SECRET_NAME_PATTERN) && !secret_name(s) {
-                return Err(format!("{s:?} is not a secret name (uppercase letters, digits and _, not starting with a digit)"));
-            }
-            Ok(())
-        }
+        "string" => value.as_str().map(drop).ok_or_else(|| format!("must be a string, not {}", shown(value))),
         "boolean" => value.as_bool().map(drop).ok_or_else(|| format!("must be true or false, not {}", shown(value))),
         "integer" => {
-            // Beyond i64 (only u64 is) counts as past any maximum.
             let Some(n) = value.as_i64().or_else(|| value.as_u64().map(|_| i64::MAX)) else {
                 return Err(format!("must be a whole number, not {}", shown(value)));
             };
@@ -214,35 +204,9 @@ fn check_value(value: &Value, property: &Value) -> std::result::Result<(), Strin
     }
 }
 
-/// The accepted name `given` most likely meant: one it starts or ends, or one within two edits.
-pub(super) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
-    let given = given.to_ascii_lowercase();
-    let distance = |a: &str, b: &str| {
-        let b: Vec<char> = b.chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, ca) in a.chars().enumerate() {
-            let mut prev = row[0];
-            row[0] = i + 1;
-            for (j, cb) in b.iter().enumerate() {
-                let next = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
-                prev = row[j + 1];
-                row[j + 1] = next;
-            }
-        }
-        row[b.len()]
-    };
-    known
-        .iter()
-        .map(|k| (if k.starts_with(given.as_str()) || given.starts_with(k) { 0 } else { distance(&given, k) }, *k))
-        .filter(|(d, _)| *d <= 2)
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, k)| k)
-}
-
 /// What every tool's `structuredContent` is: the `--json` envelope. `data` is the operation's
-/// result (see each command's documentation); `error` is set instead when `ok` is false. The
-/// shape only: what each field means is in [`super::INSTRUCTIONS`] and `stack://guide`, said once
-/// rather than in every tool's definition.
+/// result (see each command's documentation); `error` is set instead when `ok` is false. The shape
+/// only: what each field means is in [`super::INSTRUCTIONS`] and `stack://guide`.
 pub(super) fn output_schema() -> Value {
     json!({
         "type": "object",
@@ -272,8 +236,6 @@ pub(super) fn output_schema() -> Value {
     })
 }
 
-// Validation and tools/list use the same immutable schemas. Only clients listing
-// the full profile need an output schema attached to each tool.
 static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(tool_definitions);
 
 pub(super) fn definition(name: &str) -> Option<&'static Value> {
@@ -323,20 +285,20 @@ fn tool(name: &str, annotations: Value, description: &str, input: Value) -> Valu
 }
 
 /// The deadline and session-cleanup contract `stack_exec` and `stack_run` share.
-const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. If cut short, the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
+const EXEC_SESSION: &str = "Own session. The timeout starts at planning, after queueing and checkout discovery. On cutoff the session is swept. After launch, timed_out has error.details[0].cleanup, as does exec_failed if recorded. Results have data.cleanup if unconfirmed. A cancelled call gets no reply.";
 
 /// `up` and `ttl` of `stack_exec` and `stack_run`.
 fn prepare_schemas(props: &mut Value) {
-    props["clean_env"] = json!({ "type": "boolean", "description": "Limit inherited env" });
-    props["up"] = json!({ "type": "boolean", "description": "Start if needed" });
-    props["ttl"] = json!({ "type": "string", "description": "Lease with up, e.g. 30m" });
+    props["clean_env"] = json!({ "type": "boolean", "description": "Restrict env" });
+    props["up"] = json!({ "type": "boolean", "description": "Start what it needs" });
+    props["ttl"] = json!({ "type": "string", "description": "With up, e.g. 30m" });
 }
 
 fn tool_definitions() -> Vec<Value> {
     let mut exec = json!({
         "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "argv (no shell); use [\"sh\",\"-c\",...] for shell" },
-        "require": { "type": "array", "items": { "type": "string" }, "description": "Required services" },
-        "require_all": { "type": "boolean", "description": "Require all services" },
+        "require": { "type": "array", "items": { "type": "string" }, "description": "Service names" },
+        "require_all": { "type": "boolean", "description": "All services" },
         "secrets": { "type": "array", "items": { "type": "string", "pattern": SECRET_NAME_PATTERN }, "description": "fnox only, no built-in keys (redacted)" },
         "timeout_secs": seconds_schema(),
         "timeout": duration_schema(),
@@ -350,12 +312,15 @@ fn tool_definitions() -> Vec<Value> {
         "timeout": duration_schema()
     });
     prepare_schemas(&mut run);
+    run["prepared"] = json!({ "type": "boolean", "description": "With up, cache by init inputs" });
+    let replace_stale = json!({ "type": "boolean", "description": "If stale, replace all prepared DBs in this checkout" });
+    run["replace_stale"] = replace_stale.clone();
     vec![
         tool("stack_inspect", annotations("Inspect stack", true, None, true, false),
             "Preview tools, skills, tasks, services, ports and env.",
             schema(json!({ "all_skills": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" } }), &[])),
         tool("stack_skill", annotations("Read tool skill", true, None, true, false),
-            "Read a tool's SKILL.md without running it.",
+            "Read a tool's SKILL.md.",
             schema(json!({ "tool": { "type": "string", "description": "Tool name" }, "name": { "type": "string" } }), &["tool"])),
         tool("stack_init", annotations("Init stack.toml", false, Some(false), false, false),
             "On manifest_missing, create stack.toml in dir if absent. Then call stack_compile.",
@@ -371,49 +336,52 @@ fn tool_definitions() -> Vec<Value> {
                 "locked": { "type": "boolean", "description": "Fail instead of changing stack.lock" },
                 "reassign_ports": { "type": "boolean", "description": "New ports" }
             }), &[])),
-        tool("stack_up", annotations("Start services", false, Some(false), true, true),
-            "Start and verify services. Unchanged services are kept, not restarted. Use stack_restart after edits.",
+        tool("stack_up", annotations("Start services", false, Some(true), true, true),
+            "Start and verify. Unchanged config: kept, not restarted.",
             schema(json!({
-                "ttl": { "type": "string", "description": "Idle lease TTL" },
-                "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner PID" },
-                "owner_ancestor": { "type": "string", "description": "Lease ancestor name" },
-                "reassign_ports": { "type": "boolean", "description": "Move conflicting ports" },
+                "ttl": { "type": "string", "description": "Idle TTL" },
+                "owner_pid": { "type": "integer", "minimum": 1, "maximum": session::MAX_OWNER_PID, "description": "Lease owner" },
+                "owner_ancestor": { "type": "string", "description": "Ancestor name" },
+                "reassign_ports": { "type": "boolean", "description": "Move busy ports" },
                 "timeout_secs": seconds_schema(),
                 "timeout": duration_schema(),
                 "no_init": { "type": "boolean" },
-                "reinit": { "type": "array", "items": { "type": "string" }, "description": "Re-run init tasks" },
-                "from_snapshot": { "type": "string", "description": "Seed from snapshot" },
+                "reinit": { "type": "array", "items": { "type": "string" }, "description": "Rerun init" },
+                "from_snapshot": { "type": "string", "description": "Seed snapshot" },
+                "prepared": { "type": "boolean", "description": "Cache by init inputs" },
+                "replace_stale": replace_stale,
                 "labels": labels_schema("Session labels")
             }), &[])),
         tool("stack_snapshot_save", annotations("Save snapshot", false, Some(false), false, false),
-            "Save seeded Postgres or Redis data for other worktrees.",
+            "Save seeded Postgres or Redis data.",
             schema(json!({
                 "name": { "type": "string" },
                 "services": { "type": "array", "items": { "type": "string" } },
+                "packed": { "type": "boolean", "description": "Pack data for faster copies" },
                 "force": { "type": "boolean" }
             }), &["name"])),
         tool("stack_snapshot_restore", annotations("Restore snapshot", false, Some(true), true, false),
-            "Replace this checkout's data with a snapshot.",
+            "Replace checkout data from a snapshot.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_snapshot_list", annotations("List snapshots", true, None, true, false),
-            "Find project snapshots to restore.",
+            "List snapshots to restore.",
             schema(json!({}), &[])),
         tool("stack_snapshot_rm", annotations("Remove snapshot", false, Some(true), true, false),
-            "Delete a snapshot to free space.",
+            "Delete a snapshot.",
             schema(json!({ "name": { "type": "string" } }), &["name"])),
         tool("stack_install", annotations("Install tools", false, Some(false), true, true),
-            "Install pins on tools_not_installed. Starts no services.",
+            "Install pins on tools_not_installed.",
             schema(json!({}), &[])),
         tool("stack_restart", annotations("Restart services", false, Some(false), false, false),
-            "Restart and verify after edits. A watch reports changes but it never reloads.",
+            "Restart after edits. Watch reports changes but it never reloads.",
             schema(json!({
                 "services": { "type": "array", "items": { "type": "string" } },
-                "changed": { "type": "boolean", "description": "Watched-changed only" },
+                "changed": { "type": "boolean", "description": "Changed and dependents" },
                 "timeout_secs": seconds_schema(),
                 "timeout": duration_schema()
             }), &[])),
         tool("stack_logs", annotations("Service logs", true, None, true, false),
-            "Read service output after a failed check.",
+            "Read logs after a failed check.",
             schema(fleet_props(json!({
                 "service": { "type": "string" },
                 "tail": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Lines (100)" },
@@ -427,19 +395,19 @@ fn tool_definitions() -> Vec<Value> {
             "Env for unwrapped tools. Omits managed passwords.",
             schema(json!({}), &[])),
         tool("stack_status", annotations("Check services", true, None, true, false),
-            "Check services and renew the lease. If watched files change, nothing reloads them, so call stack_restart.",
+            "Check and renew. When files change, nothing reloads them, so call stack_restart.",
             schema(fleet_props(json!({}), "Check", true), &[])),
         tool("stack_exec", annotations("Run command", false, None, false, true),
-            &format!("Run argv outside tasks with Stack env and no shell. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
+            &format!("Run argv outside tasks, no shell. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(exec, &["command"])),
-        tool("stack_run", annotations("Run task", false, None, false, true),
-            &format!("Run a declared task with its secrets after its services verify. Check exit_code. Unverified endpoints are withheld. {EXEC_SESSION}"),
+        tool("stack_run", annotations("Run task", false, Some(true), false, true),
+            &format!("Run a declared task with its secrets after services verify. Check exit_code. Unverified endpoints withheld. {EXEC_SESSION}"),
             schema(run, &["task"])),
         tool("stack_renew", annotations("Renew lease", false, Some(false), true, false),
             "Extend a lease during idle work.",
             schema(json!({ "ttl": { "type": "string", "description": "New TTL" } }), &[])),
         tool("stack_down", annotations("Stop services", false, Some(true), true, false),
-            "Stop services after work. Keeps data unless purge. Active commands cause stop_unconfirmed.",
+            "Stop services. Keeps data unless purge. Active commands cause stop_unconfirmed.",
             schema(fleet_props(json!({
                 "stop_supervisor": { "type": "boolean", "description": "Accepted and ignored since 0.2.0; removed in 0.3.0" },
                 "purge": { "type": "boolean", "description": "Delete service data (with labels: server must allow)" },
@@ -458,7 +426,7 @@ fn tool_definitions() -> Vec<Value> {
                 "no_size": { "type": "boolean" },
                 "project": { "type": "boolean", "description": "Only dir's project" },
                 "state": { "type": "string", "description": "Filter by state" },
-                "labels": labels_schema("Match labels"),
+                "labels": labels_schema("Filter"),
                 "worktrees": { "type": "boolean", "description": "Include unstarted worktrees" }
             }), &[], "Base dir for project/worktrees")),
         tool("stack_mv", annotations("Move checkout", false, Some(false), false, false),

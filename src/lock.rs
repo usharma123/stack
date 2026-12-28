@@ -3,8 +3,8 @@
 //! can refuse them by name. Version 4 is [`crate::runtime::lock`].
 
 use crate::error::{Result, StackError};
-use crate::tool::ToolOptions;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const LOCK_FILE: &str = "stack.lock";
 /// Version 3 also embedded an artifact table of 0.1.x's own, which Stack no longer reads.
@@ -52,6 +52,14 @@ pub struct LockedBundle {
     pub content_hash: String,
 }
 
+/// One option value: a boolean or a string.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Bool(bool),
+    String(String),
+}
+
 /// One version request and the exact version it resolved to.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LockedVersion {
@@ -67,7 +75,7 @@ pub struct LockedVersion {
     /// Options declared with the request. Part of the pin's identity: a pin with options is
     /// resolved afresh on migration.
     #[serde(default)]
-    pub options: ToolOptions,
+    pub options: BTreeMap<String, OptionValue>,
 }
 
 impl Lockfile {
@@ -80,6 +88,25 @@ impl Lockfile {
     }
 }
 
+/// `lock_invalid` for a lock of a version only a newer Stack reads.
+pub(crate) fn newer(version: i64) -> StackError {
+    keep(StackError::new("lock_invalid", format!("unsupported {LOCK_FILE} version {version}")))
+}
+
+/// `e` about a lock a newer Stack wrote: upgrade, and never a step that replaces the lock.
+pub(crate) fn keep(e: StackError) -> StackError {
+    StackError { no_next: true, ..e.hint("this stack.lock was written by a newer stack; upgrade stack") }
+}
+
+/// Whether a lock names a writer that is not this release or an older one.
+pub(crate) fn by_newer_stack(text: &str) -> bool {
+    let version = |release: &str| js_semver::Version::parse(release).ok();
+    let lock = text.parse::<toml::Table>().unwrap_or_default();
+    lock.get("written_by").and_then(|by| by.as_str()).is_some_and(|by| {
+        version(by.trim_start_matches("stack ")).is_none_or(|by| Some(by) > version(env!("CARGO_PKG_VERSION")))
+    })
+}
+
 /// Parse legacy pins from the same bytes used to select the lock version.
 pub(crate) fn parse(text: &str) -> Result<Lockfile> {
     let lock: Lockfile = toml::from_str(text).map_err(|e| {
@@ -87,11 +114,7 @@ pub(crate) fn parse(text: &str) -> Result<Lockfile> {
         StackError::new("lock_invalid", format!("{LOCK_FILE}{at}: {}", e.message()))
     })?;
     if ![V3, V2, LEGACY_VERSION].contains(&lock.version) {
-        return Err(StackError::new(
-            "lock_invalid",
-            format!("unsupported {LOCK_FILE} version {}", lock.version),
-        )
-        .hint("this stack.lock was written by a newer stack; upgrade stack"));
+        return Err(newer(lock.version.into()));
     }
     if lock.version == LEGACY_VERSION && (!lock.tools.is_empty() || !lock.services.is_empty()) {
         return Err(StackError::new(
@@ -136,7 +159,6 @@ mod tests {
 
     #[test]
     fn errors_name_the_line_and_column_unless_about_the_whole_file() {
-        // A merge can leave a key twice; the parser's message does not say which.
         let e = parse("version = 3\n\n[[tool]]\nname = \"jq\"\nname = \"yq\"\n").unwrap_err();
         assert_eq!((e.code, e.message.as_str()), ("lock_invalid", "stack.lock:5:1: duplicate key"));
         let e = parse("version = 3\n[[tool]\n").unwrap_err();
@@ -149,6 +171,6 @@ mod tests {
     fn toml_1_1_syntax_is_read() {
         let text = "version = 3\n[[tool]]\nname = \"rust\"\nrequested = \"1\"\nresolved = \"1.93.1\"\noptions = {\n  strip = \"k\\e\\x41\",\n}\n";
         let lock = parse(text).unwrap();
-        assert_eq!(lock.tools[0].options.get("strip"), Some(&crate::tool::OptionValue::String("k\u{1b}A".into())));
+        assert_eq!(lock.tools[0].options.get("strip"), Some(&OptionValue::String("k\u{1b}A".into())));
     }
 }

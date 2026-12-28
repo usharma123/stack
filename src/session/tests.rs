@@ -38,7 +38,7 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
     let ctx = Ctx { root: dir.path().to_path_buf(), cache: dir.path().join("cache"), state: dir.path().join("state"), data: dir.path().join("data") };
     let report = |services: Option<Vec<String>>| {
         let mut stack = Composed::default();
-        let task = Task { run: "true".into(), description: None, services, secrets: Vec::new() };
+        let task = Task { run: "true".into(), description: None, services, inputs: Vec::new(), secrets: Vec::new() };
         stack.tasks.insert("unit".into(), Entry { value: task, origin: "project".into() });
         Report {
             bundles: Vec::new(),
@@ -67,7 +67,6 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
             host: crate::runtime::platform::Host::current(),
         }
     };
-    // What 0.1.22 serialized for `services = []` is what an omitted list serializes as now.
     let (none, omitted, listed) = (report(Some(Vec::new())), report(None), report(Some(vec!["db".into()])));
     for normalized in [true, false] {
         assert_eq!(digest_of(&none, true, normalized), digest_of(&omitted, true, normalized));
@@ -96,8 +95,8 @@ fn an_interrupted_warm_keeps_the_completed_install_step() {
     let mut steps = Steps::default();
     let detail = json!({ "locked": ["postgres"], "plain": [], "artifacts": { "verified": ["postgres@17.12"] }, "postgres_template": { "postgres": { "status": "skipped", "reason": "ended by signal 2" } } });
     steps.ok("install", detail.clone());
-    assert!(warm_interrupted(steps.clone(), None, &[]).is_ok());
-    let e = warm_interrupted(steps, Some(2), &["postgres template for postgres: its warm's cleanup could not be confirmed (x)".to_string()]).unwrap_err();
+    assert!(warm_interrupted(&mut steps, None, &[]).is_ok());
+    let e = warm_interrupted(&mut steps, Some(2), &["postgres template for postgres: its warm's cleanup could not be confirmed (x)".to_string()]).unwrap_err();
     assert_eq!(e.code, "cancelled");
     assert!(e.message.contains("the install step completed"), "{}", e.message);
     assert_eq!(e.details[0]["warnings"][0], "postgres template for postgres: its warm's cleanup could not be confirmed (x)", "an unconfirmed cleanup is said");
@@ -136,7 +135,7 @@ fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let _deadline = crate::process::deadline_scope(Some(deadline));
     let _hook = crate::process::on_next_spawn(Box::new(|_| sleep(Duration::from_millis(150))));
-    let (result, _) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+    let result = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut None);
     assert_eq!(result, Ok(crate::pgtemplate::Warmed::Skipped { reason: "miss".into() }));
     let budget = fs::read_to_string(dir.path().join("budget")).unwrap();
     let (ms, parent) = budget.trim().strip_prefix(supervisor::WARM_ARG).unwrap().split_once(',').unwrap();
@@ -148,7 +147,7 @@ fn a_direct_version_probe_and_the_helper_share_one_budget_on_a_miss() {
 #[test]
 fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_start_a_helper() {
     use crate::process;
-    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe\nexec sleep 30", "touch helper");
+    let (dir, spec) = warm_commands("echo 'postgres (PostgreSQL) 17.12'\necho $$ > probe.new; mv probe.new probe\nexec sleep 30", "touch helper");
     for cancel in [false, true] {
         let call = process::Cancel::new();
         let _cancel = process::cancellation_scope(Some(call.clone()));
@@ -156,7 +155,6 @@ fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_
         let _deadline = process::deadline_scope(Some(deadline));
         let probe = dir.path().join("probe");
         let _hook = cancel.then(|| {
-            // Fire the cancellation only once the version has definitely been written.
             let started = probe.clone();
             let cancel = call.clone();
             process::on_next_spawn(Box::new(move |_| {
@@ -167,7 +165,8 @@ fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_
             }))
         });
         let started = Instant::now();
-        let (result, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        let mut cleanup = None;
+        let result = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut cleanup);
         assert!(started.elapsed() < Duration::from_secs(8), "the stalled probe was not stopped promptly");
         let reason = if cancel { "cancellation" } else { "deadline" };
         assert!(matches!(result, Err(Unwarmed::Failed(ref why)) if why.contains(reason)), "{result:?}");
@@ -179,7 +178,8 @@ fn a_direct_version_probe_that_prints_the_pin_then_hangs_cannot_report_a_hit_or_
         let pid = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
         assert!(crate::procinfo::process(pid).is_none(), "version probe {pid} is still running");
         fs::remove_file(&probe).unwrap();
-        let (_, cleanup) = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"));
+        let mut cleanup = None;
+        let _ = warm_template(&spec, dir.path(), Some(dir.path()), Some("17.12"), &mut cleanup);
         assert!(cleanup.is_none() && !probe.exists(), "nothing else starts after cancellation or expiry");
         assert!(!dir.path().join("helper").exists());
     }
@@ -202,11 +202,9 @@ fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
     assert!(entry.get("cleanup").is_none());
     assert_eq!(entry["reap_error"], "ECHILD");
     assert_eq!(warnings, ["postgres template for postgres: its warm could not be reaped (ECHILD)"]);
-    // Not built: true whatever the reason, a template `up` cannot key included.
     let (entry, warnings) = warm_entry("postgres", Err(Unwarmed::Failed("exit status 1: stack: LOCPATH is set".into())), None);
     assert_eq!(entry, json!({ "status": "skipped", "reason": "exit status 1: stack: LOCPATH is set" }));
     assert_eq!(warnings, ["postgres template for postgres: not built (exit status 1: stack: LOCPATH is set); the first `stack up` that makes its data directory uses a template already there or builds one if it can, and otherwise initialises the directory with initdb"]);
-    // Confirmed: nothing added.
     let confirmed = WarmCleanup { job: WarmJob::Helper, cleanup: crate::process::Cleanup::Confirmed, reap_error: None };
     let (entry, warnings) = warm_entry("postgres", Ok(crate::pgtemplate::Warmed::Cached { dir: "/t".into() }), Some(&confirmed));
     assert_eq!(entry, json!({ "status": "cached", "dir": "/t" }));
@@ -216,24 +214,20 @@ fn a_warm_whose_cleanup_is_unconfirmed_says_so() {
 #[test]
 fn a_warm_report_is_read_in_full_and_its_failures_say_what_is_known() {
     use crate::pgtemplate::Warmed;
-    // A path whose report is far over the stderr tail (and the old shared 1 KiB limit).
     let dir = PathBuf::from(format!("/{}/\"quoted\"/templates/postgres/key", "deep/".repeat(600)));
     for warmed in [Warmed::Built { dir: dir.clone() }, Warmed::Cached { dir: dir.clone() }] {
         let line = serde_json::to_string(&warmed).unwrap();
         assert!(line.len() > 2 * WARM_STDERR);
         assert_eq!(warm_outcome(&helper_ran(Some(0), &format!("{line}\n"), "", false, false)), Ok(warmed));
     }
-    // A report cut short is said to be, never read as something else.
     match warm_outcome(&helper_ran(Some(0), "{\"status\":\"bu", "", false, true)) {
         Err(Unwarmed::Unknown(why)) => assert!(why.starts_with("its report was longer than 65536 bytes"), "{why}"),
         other => panic!("{other:?}"),
     }
-    // Stopped: unknown, with what it said.
     match warm_outcome(&helper_ran(None, "", "waiting for initdb\n", true, false)) {
         Err(Unwarmed::Unknown(why)) => assert_eq!(why, "stopped by install's deadline or a cancellation before it reported: waiting for initdb"),
         other => panic!("{other:?}"),
     }
-    // Failed: not built, with the end of what it said, escaped.
     let long = format!("{}\x1b[31minitdb: error: invalid locale\n", "x".repeat(4000));
     match warm_outcome(&helper_ran(Some(1), "", &long, false, false)) {
         Err(Unwarmed::Failed(why)) => {
@@ -248,7 +242,6 @@ fn a_warm_report_is_read_in_full_and_its_failures_say_what_is_known() {
 fn a_process_found_only_by_the_last_rescan_is_still_stopped() {
     let mut worker = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let observed = crate::procinfo::process(worker.id()).unwrap();
-    // The worker shows up only once everything else already looks gone.
     let calls = std::cell::Cell::new(0);
     let rescan = || {
         calls.set(calls.get() + 1);
@@ -304,25 +297,21 @@ fn recovering_with(during: impl FnOnce(&Path, &Path) + 'static) -> (tempfile::Te
     fs::write(ctx.session_file(), serde_json::to_vec(&session).unwrap()).unwrap();
     let (index, copy) = (ctx.index_file(), ctx.session_file());
     BEFORE_REMOVAL.with(|h| *h.borrow_mut() = Some(Box::new(move || during(&index, &copy))));
-    let result = down_purging(&ctx, true, false);
+    let result = down(&ctx, &DownOptions::default());
     BEFORE_REMOVAL.with(|h| h.borrow_mut().take());
     (dir, ctx, result)
 }
 
 #[test]
 fn recovery_removes_only_records_still_as_read() {
-    // Nothing changes: both go, and the checkout is clear.
     let (_dir, ctx, result) = recovering_with(|_, _| {});
     assert_eq!(result.unwrap().removed_unreadable.len(), 2);
     assert!(!ctx.index_file().exists() && !ctx.session_file().exists());
-    // The unreadable record is repaired while `down` runs: the repair is kept, the copy that
-    // did not change goes.
     let (_dir, ctx, result) = recovering_with(|index, copy| fs::copy(copy, index).map(drop).unwrap());
     let e = result.unwrap_err();
     assert_eq!(e.code, "state_invalid", "{e:?}");
     assert!(e.message.contains(&format!("{} (changed while `down` ran)", ctx.index_file().display())), "{e:?}");
     assert!(ctx.index_file().exists() && !ctx.session_file().exists());
-    // The readable counterpart is replaced while `down` runs: the replacement is kept.
     let (_dir, ctx, result) = recovering_with(|_, copy| {
         let other = Session { id: "replacement".into(), ..serde_json::from_slice(&fs::read(copy).unwrap()).unwrap() };
         fs::write(copy, serde_json::to_vec(&other).unwrap()).unwrap();
@@ -330,7 +319,6 @@ fn recovery_removes_only_records_still_as_read() {
     assert_eq!(result.unwrap_err().code, "state_invalid");
     assert!(fs::read_to_string(ctx.session_file()).unwrap().contains("replacement"));
     assert!(!ctx.index_file().exists());
-    // Replaced by another file with the same bytes: not the file that was read, so kept.
     let (_dir, ctx, result) = recovering_with(|_, copy| {
         let bytes = fs::read(copy).unwrap();
         let fresh = copy.with_extension("new");
@@ -339,7 +327,6 @@ fn recovery_removes_only_records_still_as_read() {
     });
     assert_eq!(result.unwrap_err().code, "state_invalid");
     assert!(ctx.session_file().exists());
-    // Nothing is left under a private name, and no private name is a record.
     for dir in [ctx.index_file().parent().unwrap(), ctx.session_file().parent().unwrap()] {
         assert!(fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".removing-")));
     }
@@ -347,8 +334,6 @@ fn recovery_removes_only_records_still_as_read() {
 
 #[test]
 fn a_record_put_back_never_replaces_what_took_its_path() {
-    // The copy is replaced before it is moved aside (so the moved file is not what was read),
-    // and another file takes its path before it is put back: both stay, both are named.
     BEFORE_PUT_BACK.with(|h| {
         *h.borrow_mut() = Some(Box::new(|path: &Path| fs::write(path, "{\"id\":\"newcomer\"}").unwrap()));
     });
@@ -365,17 +350,15 @@ fn a_record_put_back_never_replaces_what_took_its_path() {
     assert_eq!(parked.len(), 1, "{parked:?}");
     assert!(fs::read_to_string(&parked[0]).unwrap().contains("replacement"));
     assert!(e.message.contains(&parked[0].display().to_string()), "{e:?}");
-    // The private name is not one the index or the project copy is read from.
     assert_ne!(parked[0].extension().and_then(|x| x.to_str()), Some("json"));
 }
 
 #[test]
 fn recovery_without_a_supervisor_clears_a_record_only_when_no_port_is_reserved() {
     let (_dir, ctx, _) = recovering_with(|_, _| {});
-    // A port reserved for this path: services may have been started (by an older Stack, say).
     fs::write(ctx.index_file(), "").unwrap();
-    crate::ports::assign(&ctx.state, &ctx.root, &[crate::ports::Request { service: "db".into(), fixed: None }], false).unwrap();
-    let e = down_purging(&ctx, true, false).unwrap_err();
+    crate::ports::assign(&ctx.state, &ctx.root, &[crate::ports::Request { service: "db".into(), fixed: None }], false, |_| false).unwrap();
+    let e = down(&ctx, &DownOptions::default()).unwrap_err();
     assert_eq!(e.code, "state_invalid");
     assert!(e.message.contains("ports are reserved") && e.message.contains("every record was kept"), "{e:?}");
     assert!(ctx.index_file().exists());
@@ -405,14 +388,14 @@ fn a_completion_applies_only_to_the_execution_it_names() {
         write_json(&dir.join(name), &Completion { session: session.into(), token: token.into(), pid, completed_at: 500 }).unwrap();
     };
     let json = |t: char| format!("{}.json", token(t));
-    write(&json('1'), "s1", &token('1'), me); // applies
-    write(&json('2'), "s1", &token('2'), me + 1); // another process's PID: never applies
-    write(&json('3'), "s1", &token('3'), me); // no longer recorded: removed
-    write(&json('5'), "s0", &token('5'), me); // another generation's: removed
-    write(&json('4'), "s1", &token('6'), me); // names another token: left alone
-    fs::write(dir.join(json('6')), "{ not json").unwrap(); // unreadable: left alone
-    write("short.json", "s1", "short", me); // not a token's name: left alone
-    write(&json('7').to_uppercase(), "s1", &token('7').to_uppercase(), me); // nor this
+    write(&json('1'), "s1", &token('1'), me);
+    write(&json('2'), "s1", &token('2'), me + 1);
+    write(&json('3'), "s1", &token('3'), me);
+    write(&json('5'), "s0", &token('5'), me);
+    write(&json('4'), "s1", &token('6'), me);
+    fs::write(dir.join(json('6')), "{ not json").unwrap();
+    write("short.json", "s1", "short", me);
+    write(&json('7').to_uppercase(), "s1", &token('7').to_uppercase(), me);
     let consumed = reconcile_executions(&state, &root, &mut session);
     assert_eq!(consumed, [dir.join(json('1'))]);
     assert_eq!(session.active_executions.keys().cloned().collect::<Vec<_>>(), [token('2'), token('4'), token('6')]);
@@ -423,8 +406,6 @@ fn a_completion_applies_only_to_the_execution_it_names() {
     let mut expected = vec![json('2'), json('4'), json('6'), json('7').to_uppercase(), "short.json".to_string()];
     expected.sort();
     assert_eq!(left, expected);
-    // A record whose PID does not match is removed once its token is no longer recorded,
-    // and a lease is never moved back.
     session.active_executions.shift_remove(&token('2'));
     session.lease.as_mut().unwrap().renewed_at = 900;
     assert!(reconcile_executions(&state, &root, &mut session).is_empty());
@@ -462,8 +443,6 @@ fn a_command_finishing_while_gc_reads_the_records_keeps_the_session_until_its_re
     fs::create_dir_all(&root).unwrap();
     let dir = completions_dir(&state, &root);
     let (go, staged) = (tmp.path().join("go"), tmp.path().join("staged.json"));
-    // A coordinator that, once told, publishes its record atomically and exits, as one
-    // that could not take the lock does.
     let mut coordinator = std::process::Command::new("sh")
         .args(["-c", r#"i=0; while [ ! -e "$1" ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; mkdir -p "$2" && mv "$3" "$2/$4""#, "sh"])
         .arg(&go)
@@ -491,8 +470,6 @@ fn a_command_finishing_while_gc_reads_the_records_keeps_the_session_until_its_re
     let completed_at = now();
     write_json(&staged, &Completion { session: "s1".into(), token: "f".repeat(64), pid: coordinator.id(), completed_at }).unwrap();
 
-    // The command finishes and its coordinator exits just after GC read the records,
-    // before GC decides which executions are gone or whether the session is idle.
     AFTER_COMPLETIONS_READ.with(|h| {
         *h.borrow_mut() = Some(Box::new(move || {
             fs::write(&go, "").unwrap();
@@ -505,7 +482,6 @@ fn a_command_finishing_while_gc_reads_the_records_keeps_the_session_until_its_re
     assert!(record.exists(), "its record waits for the next reconcile");
     assert_eq!(read_json::<Session>(&index).unwrap().lease.unwrap().renewed_at, renewed_at);
 
-    // The next one applies it: the lease counts from when the command finished.
     assert!(gc(&state).unwrap().is_empty());
     for saved in [read_json::<Session>(&index).unwrap(), read_json(&root.join(".stack/session.json")).unwrap()] {
         assert_eq!(saved.lease.unwrap().renewed_at, completed_at);
@@ -537,7 +513,6 @@ fn an_expired_startup_reports_timed_out_with_the_cut_short_step_and_its_progress
     assert_eq!(busy.details.len(), 1);
     let cause = &busy.details[0]["cause"];
     assert_eq!((cause["code"].as_str(), cause["message"].as_str()), (Some("lock_busy"), Some("held")));
-    // The cause is a full error: its registry hint and whether retrying can help.
     assert_eq!(cause["retryable"], true);
     assert!(cause["hint"].is_string(), "{cause}");
 }
@@ -555,15 +530,37 @@ fn a_setup_with_no_time_left_never_spawns() {
     assert!(!ctx.root.join("setup-ran").exists());
 }
 
+/// A supervisor that runs (this process) holds its lock. Only a record that is there, reads whole
+/// and answers the last request is returned; without a supervisor, the lock comes with it.
+#[test]
+fn what_runs_is_decided_on_a_record_that_was_read_never_on_a_failed_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let write = |applied: u64| fs::write(&path, json!({ "supervisor": supervisor::Proc::observe(std::process::id()), "applied": applied, "services": {} }).to_string()).unwrap();
+    fs::write(dir.path().join("spec.json"), json!({ "revision": 2, "services": {} }).to_string()).unwrap();
+    let running = crate::state::FileLock::try_acquire(&dir.path().join("lock")).unwrap().unwrap();
+    let mut free = None;
+    let mut settled = || settled_state(dir.path(), &mut free, Instant::now() + Duration::from_millis(100)).map(|state| state.applied).map_err(|e| e.code);
+    assert_eq!(settled(), Err("start_failed"), "no record");
+    write(1);
+    assert_eq!(settled(), Err("start_failed"), "a record of an earlier request");
+    write(2);
+    assert_eq!(settled(), Ok(2));
+    fs::write(&path, "{").unwrap();
+    assert_eq!(settled(), Err("state_invalid"), "a record that does not read");
+    drop(running);
+    assert_eq!(settled(), Err("state_invalid"), "a record that does not read, without a supervisor");
+    write(1);
+    assert_eq!(settled(), Ok(1));
+    assert!(free.is_some());
+}
+
 #[test]
 fn a_wave_first_seen_ready_after_the_deadline_cannot_release_its_dependents() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
     fs::write(ctx.root.join("stack.toml"), "[services.db]\nrun='true'\n[services.api]\nrun='true'\ndepends_on=['db']\n").unwrap();
     let mut report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
-    // The last listing already shows a running service, listening on its assigned port.
-    // Hold the listener ourselves so the very same verification can run on either side
-    // of the deadline without timing a process suspension.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     report.ports["db"] = port;
@@ -672,16 +669,13 @@ fn checks_show_people_their_redacted_urls_and_never_a_made_up_port() {
         watch_incomplete: false,
         checked_at: 0,
         data_dir: None,
-        provider_id: None,
+        server_encoding: None,
     };
     let pg = [("DATABASE_URL", "postgresql://app:***@127.0.0.1:41000/app"), ("PGHOST", "127.0.0.1"), ("PGPORT", "41000")];
-    // URLs when there are any; the rest are the same address spelled for one client.
     assert_eq!(check(true, Some(41000), &pg).endpoint_lines(), ["DATABASE_URL=postgresql://app:***@127.0.0.1:41000/app"]);
     assert_eq!(check(true, Some(41000), &pg[1..]).endpoint_lines(), ["PGHOST=127.0.0.1", "PGPORT=41000"]);
-    // Temporal's UI is a separate listener. Keep the client address visible too.
     let jobs = [("TEMPORAL_ADDRESS", "127.0.0.1:41000"), ("TEMPORAL_UI_URL", "http://127.0.0.1:41001"), ("TEMPORAL_UI_PORT", "41001")];
     assert_eq!(check(true, Some(41000), &jobs).endpoint_lines(), ["TEMPORAL_ADDRESS=127.0.0.1:41000", "TEMPORAL_UI_URL=http://127.0.0.1:41001"]);
-    // Not verified: nothing, whatever the map holds.
     assert!(check(false, Some(41000), &pg).endpoint_lines().is_empty());
     assert_eq!(check(true, Some(41000), &[]).port_label(), "41000");
     assert_eq!(check(true, None, &[]).port_label(), "-");
@@ -710,11 +704,9 @@ fn a_lease_comes_from_the_command_then_the_project_then_the_fallback() {
     assert_eq!(given.resolve(Some(7200)), (Some(60), None));
     let owned = LeaseOptions { ttl_secs: None, owner_pid: Some(42), fallback_ttl_secs: Some(DEFAULT_PREPARED_TTL), keep_existing_lease: false };
     assert_eq!(owned.resolve(Some(7200)), (None, Some(42)), "an owner is a lease: no TTL is added");
-    // `stack up` with nothing named: the project's default, else a session until `down`.
     let up = LeaseOptions::default();
     assert_eq!(up.resolve(Some(7200)), (Some(7200), None));
     assert_eq!(up.resolve(None), (None, None));
-    // `exec --up` / `run --up`: the project's default, else 30 minutes.
     let prepared = LeaseOptions { fallback_ttl_secs: Some(DEFAULT_PREPARED_TTL), ..LeaseOptions::default() };
     assert_eq!(prepared.resolve(Some(7200)), (Some(7200), None));
     assert_eq!(prepared.resolve(None), (Some(1800), None));
@@ -723,7 +715,6 @@ fn a_lease_comes_from_the_command_then_the_project_then_the_fallback() {
 #[test]
 fn concurrently_keeps_the_order_of_its_items() {
     let items: Vec<u64> = (0..20).collect();
-    // Later items finish first, so completion order differs from item order.
     let out = concurrently(&items, 4, |&i| {
         std::thread::sleep(Duration::from_millis(20 - i));
         i * 10
@@ -742,7 +733,6 @@ fn concurrently_never_exceeds_its_limit() {
         running.fetch_sub(1, Ordering::SeqCst);
     });
     let peak = peak.into_inner();
-    // Scheduling may serialize the workers; only the upper bound is promised.
     assert!(peak <= 3, "peak concurrency {peak} exceeds limit 3");
 }
 
@@ -765,9 +755,7 @@ fn only_a_launch_found_unchanged_is_saved_without_waiting_for_the_disk() {
         ..Default::default()
     };
     let before = session(10, 100, Some(60));
-    // Verified again and renewed later: the same launch.
     assert!(same_instance(&before, &session(10, 200, Some(60))));
-    // Another process, another lease, another session, a launch in progress: not.
     assert!(!same_instance(&before, &session(11, 200, Some(60))));
     assert!(!same_instance(&before, &session(10, 200, Some(120))));
     assert!(!same_instance(&before, &session(10, 200, None)));
@@ -789,7 +777,6 @@ fn concurrently_propagates_a_worker_panic() {
 }
 
 /// Environment whose PATH holds only a fake client named `bin` running `script`.
-#[cfg(unix)]
 fn fake_client(bin: &str, script: &str) -> (tempfile::TempDir, IndexMap<String, String>) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -826,21 +813,17 @@ fn dependencies_start_first_and_restarting_one_restarts_what_depends_on_it() {
         .collect();
     let all: Vec<String> = services.keys().cloned().collect();
     let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    // Waves by depth, each in declaration order; unrelated services start in the first.
     assert_eq!(dependency_waves(&services, &all), [names(&["db", "cache", "other"]), names(&["api"]), names(&["worker"])]);
-    // Only dependencies among the services started count.
     assert_eq!(dependency_waves(&services, &names(&["worker", "db"])), [names(&["worker", "db"])]);
     assert_eq!(dependents_of(&services, &names(&["db"])), names(&["api", "worker"]));
     assert_eq!(dependents_of(&services, &names(&["api"])), names(&["worker"]));
     assert!(dependents_of(&services, &names(&["worker", "other"])).is_empty());
-    // What a restart of only some services needs running first, through others too.
     assert_eq!(prerequisites_of(&services, &names(&["worker"])), names(&["api", "db", "cache"]));
     assert_eq!(prerequisites_of(&services, &names(&["worker", "api"])), names(&["db", "cache"]));
     assert!(prerequisites_of(&services, &all).is_empty());
     assert!(prerequisites_of(&services, &names(&["db", "other"])).is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     let check = |data_dir: &str| Check {
@@ -859,9 +842,8 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
         watch_incomplete: false,
         checked_at: 0,
         data_dir: Some(data_dir.into()),
-        provider_id: None,
+        server_encoding: None,
     };
-    // A host name: not a URL Stack asks over the wire, so psql is asked (see `wire`).
     let (_dir, mut env) = fake_client("psql", r#"test "$1" = -X && test "$4" = 'show server_encoding' && echo SQL_ASCII"#);
     env.insert("DATABASE_URL".into(), "postgresql://postgres@localhost:1/postgres".into());
     let warning = encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false).expect("SQL_ASCII is warned about");
@@ -872,7 +854,6 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     let (_dir, mut env) = fake_client("psql", "echo UTF8");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
     assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
-    // A query that fails, or no URL, warns about nothing.
     let (_dir, mut env) = fake_client("psql", "exit 2");
     env.insert("DATABASE_URL".into(), "postgresql://x".into());
     assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
@@ -880,15 +861,33 @@ fn a_postgres_cluster_that_is_not_utf8_is_warned_about_and_a_utf8_one_is_not() {
     assert_eq!(encoding_warning(&env, &check("/data/pg"), &IndexSet::new(), false, false), None);
 }
 
-/// A Postgres on a free port that reports `data_dir` for every query, to each connection
-/// (a bare TCP check included), until the test ends.
-fn wire_postgres(data_dir: &'static str) -> u16 {
+/// The returned closure stops and joins the server, counting bare TCP checks too.
+fn wire_postgres(data_dir: &'static str, encoding: &'static str) -> (u16, impl FnOnce() -> usize) {
     use std::io::{Read, Write};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for c in listener.incoming() {
-            let Ok(mut c) = c else { continue };
+    let (stop, stopped) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut connections = 0;
+        let mut stopping = false;
+        loop {
+            let mut c = match listener.accept() {
+                Ok((c, _)) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopping {
+                        return connections;
+                    }
+                    stopping = stopped.recv_timeout(Duration::from_millis(1)) == Err(RecvTimeoutError::Disconnected);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("accept: {e}"),
+            };
+            connections += 1;
+            c.set_nonblocking(false).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let msg = |kind: u8, body: &[u8]| [&[kind][..], &((body.len() + 4) as u32).to_be_bytes(), body].concat();
             let mut len = [0u8; 4];
             if c.read_exact(&mut len).is_err() {
@@ -896,19 +895,60 @@ fn wire_postgres(data_dir: &'static str) -> u16 {
             }
             let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
             let _ = c.read_exact(&mut startup);
-            let _ = c.write_all(&[msg(b'R', &[0, 0, 0, 0]), msg(b'Z', b"I")].concat());
+            let parameter = msg(b'S', format!("server_encoding\0{encoding}\0").as_bytes());
+            let _ = c.write_all(&[msg(b'R', &[0, 0, 0, 0]), parameter, msg(b'Z', b"I")].concat());
             let mut head = [0u8; 5];
             if c.read_exact(&mut head).is_err() {
                 continue;
             }
             let mut query = vec![0u8; u32::from_be_bytes(head[1..].try_into().unwrap()) as usize - 4];
             let _ = c.read_exact(&mut query);
-            let row = [&[0u8, 1][..], &(data_dir.len() as u32).to_be_bytes(), data_dir.as_bytes()].concat();
+            let value = match query.as_slice() {
+                b"select current_setting('data_directory')\0" => data_dir,
+                b"show server_encoding\0" => encoding,
+                other => panic!("unexpected query {other:?}"),
+            };
+            let row = [&[0u8, 1][..], &(value.len() as u32).to_be_bytes(), value.as_bytes()].concat();
             let column = [&[0u8, 1][..], b"current_setting\0", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 255, 255, 255, 255, 255, 255, 0, 0]].concat();
             let _ = c.write_all(&[msg(b'T', &column), msg(b'D', &row), msg(b'C', b"SELECT 1\0"), msg(b'Z', b"I")].concat());
         }
     });
-    port
+    (port, move || {
+        drop(stop);
+        server.join().unwrap()
+    })
+}
+
+#[test]
+fn postgres_verification_and_encoding_warning_share_one_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx { root: dir.path().to_owned(), state: dir.path().join("state"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+    fs::write(ctx.root.join("stack.toml"), "[services.db]\nrun='true'\n").unwrap();
+    let mut report = ctx.compile(crate::source::Mode::UseLock, false).unwrap();
+    report.clean_env = true;
+    for (encoding, granted) in [("UTF8", false), ("SQL_ASCII", false), ("SQL_ASCII", true)] {
+        let (port, finish) = wire_postgres("/data/pg", encoding);
+        report.ports["db"] = port;
+        report.stack.services["db"].value = Service {
+            preset: Some("postgres".into()),
+            secrets: if granted { vec!["TOKEN".into()] } else { Vec::new() },
+            ..Default::default()
+        };
+        let status = DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+        let env = IndexMap::from([("DATABASE_URL".into(), format!("postgresql://postgres@127.0.0.1:{port}/postgres"))]);
+        let checks = verify_some(&ctx, &report, &env, &[status], &Timings::new("test"), None);
+        let warnings = encoding_warnings(&report, &env, &checks);
+        assert_eq!(finish(), 1, "{encoding}, granted={granted}");
+        assert!(checks[0].ready && checks[0].identity == Some(Identity::Instance), "{checks:?}");
+        assert!(!serde_json::to_string(&checks).unwrap().contains(encoding));
+        if encoding == "UTF8" {
+            assert!(warnings.is_empty(), "{warnings:?}");
+        } else {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].contains("SQL_ASCII"), !granted, "{warnings:?}");
+            assert_eq!(warnings[0].contains("[output withheld]"), granted, "{warnings:?}");
+        }
+    }
 }
 
 #[test]
@@ -918,18 +958,15 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
         return;
     }
     let service = Service { preset: Some("postgres".into()), ..Default::default() };
-    let status = |port: u16, dir: &str| DaemonStatus { id: None, name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some(dir.into()) };
-    // No psql anywhere: the answer can only come over the wire.
+    let status = |port: u16, dir: &str| DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some(dir.into()) };
     let env = |port: u16| IndexMap::from([("DATABASE_URL".to_string(), format!("postgresql://postgres@127.0.0.1:{port}/postgres")), ("PATH".to_string(), "/nonexistent".to_string())]);
     let root = Path::new("/");
-    let port = wire_postgres("/data/this-checkout");
+    let (port, finish) = wire_postgres("/data/this-checkout", "UTF8");
     assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &env(port), None), Ok(Identity::Instance));
-    let other = wire_postgres("/data/another-checkout");
+    let (other, finish_other) = wire_postgres("/data/another-checkout", "UTF8");
     let (code, why) = verify_one(root, &service, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
     assert_eq!(code, ReasonCode::WrongInstance);
     assert!(why.contains("data dir '/data/another-checkout', expected '/data/this-checkout'"), "{why}");
-    // A granted service may have returned its launch-time secret in either a reply or
-    // a client diagnostic, even after the store has changed.
     let granted = Service { secrets: vec!["TOKEN".into()], ..service.clone() };
     let (code, why) = verify_one(root, &granted, Some(other), Some(&status(other, "/data/this-checkout")), &env(other), None).unwrap_err();
     assert_eq!(code, ReasonCode::WrongInstance);
@@ -939,25 +976,23 @@ fn an_answer_asked_over_the_wire_is_compared_as_the_clients_was() {
     let (code, why) = verify_one(root, &granted, Some(port), Some(&status(port, "/data/this-checkout")), &failing, None).unwrap_err();
     assert_eq!(code, ReasonCode::ProbeFailed);
     assert!(!why.contains("fake-launch") && why.contains("output withheld"), "{why}");
-    // A URL Stack does not read itself goes to psql, run without ~/.psqlrc.
     let (_dir, mut with_psql) = fake_client("psql", r#"test "$1" = -X && echo /data/this-checkout"#);
     with_psql.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
     assert_eq!(verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &with_psql, None), Ok(Identity::Instance));
-    // ... and when psql is not there, it is never verified.
     let mut by_name = env(port);
     by_name.insert("DATABASE_URL".into(), format!("postgresql://postgres@localhost:{port}/postgres"));
     let (code, why) = verify_one(root, &service, Some(port), Some(&status(port, "/data/this-checkout")), &by_name, None).unwrap_err();
     assert_eq!((code, why.as_str()), (ReasonCode::ProbeFailed, "psql not found on the stack's PATH"));
+    finish_other();
+    finish();
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_returns_client_output() {
     let (_dir, env) = fake_client("psql", r#"echo "$PGCONNECT_TIMEOUT $1""#);
     assert_eq!(run_probe(&env, "psql", &["arg"], &IndexSet::new(), false).unwrap(), "3 arg\n");
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
     let (_dir, env) = fake_client(
@@ -970,7 +1005,6 @@ fn run_probe_reports_the_first_stderr_line_of_a_failed_client() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn run_probe_rejects_oversized_output_instead_of_reading_its_tail() {
     let (_dir, env) = fake_client(
@@ -1001,7 +1035,6 @@ const AWKWARD: &[&str] = &[
     "ünïcødé ✓",
 ];
 
-#[cfg(unix)]
 #[test]
 fn shell_quoted_words_reach_a_command_unchanged() {
     for shell in ["sh", "bash", "zsh"] {
@@ -1009,7 +1042,7 @@ fn shell_quoted_words_reach_a_command_unchanged() {
             continue;
         }
         for value in AWKWARD {
-            let script = format!("printf '%s' {}", shell_quote(value));
+            let script = format!("printf '%s' {}", crate::runtime::task::quote(value));
             let out = Command::new(shell).args(["-c", &script]).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), *value, "{shell}: {script}");
         }
@@ -1017,7 +1050,6 @@ fn shell_quoted_words_reach_a_command_unchanged() {
 }
 
 /// A plan that runs `/bin/true`, holding a task's script (written in `cache`) when `script`.
-#[cfg(unix)]
 fn plan_running(cache: &Path, script: bool) -> ExecPlan {
     let task = crate::runtime::task::command(if script { "#!/bin/sh\ntrue" } else { "true" }, &[], cache).unwrap();
     ExecPlan {
@@ -1031,6 +1063,7 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
         execution: None,
         secrets: Vec::new(),
         secret_warnings: Vec::new(),
+        init_warnings: Vec::new(),
         redactor: Default::default(),
         task_script: task.script,
         dir: None,
@@ -1039,7 +1072,6 @@ fn plan_running(cache: &Path, script: bool) -> ExecPlan {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn only_a_refused_launch_reports_that_nothing_ran() {
     let cache = tempfile::tempdir().unwrap();
@@ -1054,14 +1086,12 @@ fn only_a_refused_launch_reports_that_nothing_ran() {
         let e = start(refused).unwrap_err();
         assert_eq!(e.code, "timed_out");
         assert!(e.message.contains("nothing ran"));
-        // A real I/O timeout may belong to a command that ran. Keep it intact.
         let e = start(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)).unwrap().unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ETIMEDOUT));
     }
 }
 
 /// `start` with every spawn busy: the thread's deadline passes while the second one runs.
-#[cfg(unix)]
 #[test]
 fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
     let cache = tempfile::tempdir().unwrap();
@@ -1082,7 +1112,6 @@ fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
     assert!(e.message.contains("did not start within 1s; nothing ran"), "{e:?}");
     assert!(e.hint.as_deref().unwrap().starts_with("raise --timeout"), "{e:?}");
     drop(_deadline);
-    // The same run's own timeout, with no thread deadline.
     let mut attempts = 0;
     let e = plan
         .start(cache.path(), Some(Duration::from_millis(100)), "raise timeout_secs", |_, _| {
@@ -1093,14 +1122,12 @@ fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
         .unwrap_err();
     assert_eq!((e.code, attempts), ("timed_out", 1), "{e:?}");
     assert!(e.hint.as_deref().unwrap().starts_with("raise timeout_secs"), "{e:?}");
-    // Busy with time left on every attempt: the error itself, for the caller to report.
     let mut attempts = 0;
     let outcome = plan.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
         attempts += 1;
         Err::<(), _>(busy())
     });
     assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), crate::runtime::task::BUSY_ATTEMPTS));
-    // A plan holding no script is never started again.
     let plain = plan_running(cache.path(), false);
     let mut attempts = 0;
     let outcome = plain.start(cache.path(), Some(Duration::from_secs(60)), "raise --timeout", |_, _| {
@@ -1108,4 +1135,20 @@ fn a_task_script_busy_until_its_deadline_is_timed_out_and_nothing_ran() {
         Err::<(), _>(busy())
     });
     assert_eq!((outcome.unwrap().unwrap_err().raw_os_error(), attempts), (Some(libc::ETXTBSY), 1));
+}
+
+#[test]
+fn expired_readiness_never_connects_to_a_live_port() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let status = DaemonStatus { name: "db".into(), status: "running".into(), pid: None, port: Some(port), data_dir: Some("/data/pg".into()) };
+    let service = Service { preset: Some("postgres".into()), ..Default::default() };
+    let _deadline = crate::process::deadline_scope(Some(std::time::Instant::now()));
+    for host in ["127.0.0.1", "localhost"] {
+        let env = IndexMap::from([("DATABASE_URL".into(), format!("postgresql://postgres@{host}:{port}/postgres"))]);
+        let err = verify_one_in(Path::new("/"), None, &service, Some(port), Some(&status), &env, None, &IndexSet::new(), true, None).unwrap_err();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "unexpected connection to {host}");
+        assert_eq!(err.0, ReasonCode::PortClosed);
+    }
 }

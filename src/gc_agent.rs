@@ -220,7 +220,6 @@ pub fn run(action: Action, enable: bool, home: &Path, discard_helper_stdout: boo
         PASSED.iter().filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_string(), v))).collect();
     let log = match platform {
         Platform::Launchd => home.join("Library/Logs/stack-gc.log"),
-        // journald keeps a user unit's output.
         Platform::Systemd => PathBuf::from("journal"),
     };
     let content = render(platform, &program()?, &env, &log);

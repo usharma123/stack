@@ -1,10 +1,9 @@
-# EXTERNAL-COMPETITOR-ARM: mise - baseline comparison only; not used by Stack
+# EXTERNAL-COMPETITOR-ARM: mise
 """The `existing` arm: a project's own `mise.toml` plus `dev.py`, the matched control for Stack.
 
-Everything the benchmark knows about this arm's mise setup lives here and in `dev.py`: its
-config file, its environment isolation, its global state and where it keeps installs. The
-shared harness (`bench/arms.py`, `bench/run.py`) and the tests reach this arm only through the
-neutral names below, so mise is named nowhere else in `bench/`.
+Everything the benchmark knows about this arm's mise setup lives here and in `dev.py`: its config
+file, its environment isolation, its global state and where it keeps installs. The shared harness
+(`bench/arms.py`, `bench/run.py`) and the tests reach this arm only through the neutral names below.
 Nothing in this module is copied into an agent's workspace; `dev.py` is, without its marker line.
 """
 import json
@@ -17,24 +16,15 @@ import uuid
 HERE = Path(__file__).resolve().parent
 MARKER = b'# EXTERNAL-COMPETITOR-ARM:'
 
-# The program this arm drives, and the project's tool config as the agent sees it.
 TOOL = 'mise'
 CONFIG_NAME = 'mise.toml'
 
-# The mise backend and version this arm installs for each service. PostgreSQL is the same
-# release Stack's preset runs (17.12). Stack's redis preset runs Valkey 8.1, which conda-forge
-# does not publish, so this arm keeps Redis 7.4.7: the same protocol and client commands, not
-# the same server build. Tool versions come from the shared pins.
 SERVICE_BACKENDS = {'postgres': ('conda:postgresql', '17.12'), 'redis': ('conda:redis-server', '7.4.7')}
 
-# Files the grader always takes from the benchmark for this arm, never from a submission.
 PROTECTED = {CONFIG_NAME, 'mise.lock', 'dev.py', '.dev.json'}
 
-# Environment variables this arm's tool reads from the caller: dropped from the inherited
-# environment, then set to per-trial stores by `isolated_env`.
 ENV_PREFIXES = ('MISE_', '__MISE')
 
-# The user's own mise config and state, hashed before and after a run (`arms.globals_snapshot`).
 GLOBAL_ROOTS = ['.config/mise']
 GLOBAL_LISTINGS = ['.local/share/mise/installs', '.local/state/mise']
 
@@ -99,7 +89,7 @@ def prepare(project, spec, pins, workspace):
     (workspace / CONFIG_NAME).write_text(tool_config(spec, pins))
     target = workspace / 'dev.py'
     target.write_bytes(dev_py())
-    shutil.copystat(HERE / 'dev.py', target)  # what the earlier copy2() preserved
+    shutil.copystat(HERE / 'dev.py', target)
     (workspace / '.dev.json').write_text(json.dumps({'project': project, 'identity': uuid.uuid4().hex}))
 
 

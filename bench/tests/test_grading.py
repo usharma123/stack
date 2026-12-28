@@ -99,7 +99,7 @@ class GradeTest(unittest.TestCase):
         self.assertEqual(result['startup_control']['outcome'], 'graded')
         self.assertTrue(result['startup_control']['passed'])
         self.assertIn('grade-control-verify', runtime.calls)
-        self.assertNotIn('grade-verify', runtime.calls)  # the failed start has no verifier receipt
+        self.assertNotIn('grade-verify', runtime.calls)
 
     def test_reference_that_also_fails_to_start_is_infrastructure(self):
         result = FakeRuntime(self.out, {'grade-up': 1, 'grade-control-up': 1}).grade(startup_control=True)
@@ -120,11 +120,11 @@ class GradeTest(unittest.TestCase):
     def test_setup_retry_that_succeeds_is_graded(self):
         result = FakeRuntime(self.out, {'grade-setup': 1}).grade()
         self.assertEqual((result['outcome'], result['setup_attempts'], result['passed']), ('graded', 2, True))
-        self.assertAlmostEqual(result['seconds']['setup'], 2e-9)  # both attempts count
+        self.assertAlmostEqual(result['seconds']['setup'], 2e-9)
 
 
 class HiddenDataTest(unittest.TestCase):
-    """Only declared grader files are copied; caches beside them are not benchmark data (review round 2, D)."""
+    """Only declared grader files are copied; caches beside them are not benchmark data."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -149,10 +149,9 @@ class HiddenDataTest(unittest.TestCase):
         self.assertEqual(result['hidden_files'], {'seed.py': arms.digest(root / 'ledger' / 'seed.py')})
         self.assertFalse((self.out / 'workspace' / '__pycache__').exists())
         self.assertFalse((self.out / 'workspace' / 'notes.txt~').exists())
-        self.assertTrue((root / 'ledger' / '__pycache__' / 'seed.cpython-312.pyc').exists())  # left as it was
+        self.assertTrue((root / 'ledger' / '__pycache__' / 'seed.cpython-312.pyc').exists())
 
     def test_this_checkout_grades_whatever_caches_it_holds(self):
-        # The real hidden/ directory, including any __pycache__ earlier runs left there.
         result = FakeRuntime(self.out).grade()
         self.assertEqual((result['outcome'], result['passed']), ('graded', True))
         self.assertEqual(set(result['hidden_files']), {'seed.py'})

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
@@ -15,7 +14,6 @@ fnox = "1.39.0"
 run = "printf 'task got %s\n' \"$DEPLOY_KEY\"; printf 'err %s\n' \"$DEPLOY_KEY\" >&2; printf 'other %s\n' \"${OTHER_KEY-unset}\""
 secrets = ["DEPLOY_KEY"]
 TOML
-# fnox's own configuration, isolated with HOME; plain values stand in for a real provider.
 cat >fnox.toml <<'TOML'
 [providers.plain]
 type = "plain"
@@ -41,7 +39,6 @@ no_leak "$T/s-run.json" "$T/s-run.err"
 stack exec --json --secret DEPLOY_KEY -- sh -c 'echo "x$DEPLOY_KEY"' >"$T/s-exec.json"
 assert_json '.ok and .data.stdout == "x[redacted:DEPLOY_KEY]\n"' "$T/s-exec.json"
 no_leak "$T/s-exec.json"
-# On the terminal the command owns its output, as documented: nothing is redacted.
 [ "$(stack exec --secret DEPLOY_KEY -- sh -c 'printf %s "$DEPLOY_KEY"')" = e2e-sentinel-deploy-4b1d ] || fail 'terminal exec did not receive the grant'
 expect_error secret_unsupported stack exec --json --secret SHORT_KEY -- true
 expect_error secret_missing stack exec --json --secret NOPE_KEY -- true
@@ -66,7 +63,6 @@ mv fnox.toml.good fnox.toml
 stack doctor --json >"$T/s-doctor.json" || true
 jq -e '(.data // .error.details)[] | select(.name == "fnox") | .ok' "$T/s-doctor.json" >/dev/null || fail "doctor's fnox check failed: $(cat "$T/s-doctor.json")"
 no_leak "$T/s-doctor.json"
-# Nothing stack wrote holds a value.
 written=(.stack .config stack.lock)
 for dir in "${STACK_STATE_DIR:-$HOME/.local/state/stack}" "${STACK_CACHE_DIR:-$HOME/.cache/stack}"; do
   [ -d "$dir" ] && written+=("$dir")

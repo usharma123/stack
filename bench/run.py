@@ -41,7 +41,7 @@ COMMAND_STEM = re.compile(r'(?:agent|(?:agent|final|grade(?:-control)?)-cleanup-
 
 
 class Cancelled(BaseException):
-    """SIGTERM/SIGHUP. Not an OSError, so no `except OSError` can swallow it."""
+    """SIGTERM/SIGHUP. Not an OSError."""
 
 
 def fingerprints():
@@ -88,8 +88,6 @@ def command_tree(process, known):
                 members[pid] = row
                 parents.add(pid)
                 grew = True
-    # Never adopt a replacement for a process already recorded, even if its current
-    # group/ancestry would otherwise qualify. exec keeps the original start identity.
     return {pid: row for pid, row in members.items() if pid not in known or arms.same_start(known[pid], row)}
 
 
@@ -113,7 +111,6 @@ def stop_tree(process):
             previous = known.get(pid)
             if previous is not None and arms.same_start(previous, row) and previous['command'] != row['command']:
                 log['exec_transitions'].append({'pid': pid, 'from': previous['command'], 'to': row['command']})
-            # A different start time means the recorded process is gone and this tree member is new.
             known[pid] = row
 
     def signal_all(signum, done):
@@ -127,8 +124,8 @@ def stop_tree(process):
     for signum, done in [(signal.SIGTERM, log['terminated']), (signal.SIGKILL, log['killed'])]:
         deadline = time.monotonic() + STOP_GRACE_SECONDS
         while True:
-            process.poll()  # reap the leader once it exits
-            refresh()  # children forked or exec'd while stopping are found and stopped too
+            process.poll()
+            refresh()
             signal_all(signum, done)
             if time.monotonic() >= deadline or not any(arms.same_process(row) for row in known.values()):
                 break
@@ -218,8 +215,7 @@ def result_lines(text):
 def acceptance(task_id, record, out):
     """Pass only when the grader printed exactly one result listing exactly the task's checks, all true.
 
-    A second result line means something other than the grader wrote to its stdout, so the
-    receipt is rejected rather than resolved by position.
+    A receipt with a second result line is rejected.
     """
     results = result_lines(stdout_of(record, out))
     result = results[0] if len(results) == 1 else None
@@ -258,11 +254,8 @@ def teardown(arm, workspace, root, env, binary, out, label, seen=None):
     while time.monotonic() < deadline and any(left.values()):
         time.sleep(0.25)
         left = arms.residue(arm, workspace, root, tracked)
-    # Clean means nothing owned is left. A failing `down` with nothing running is a product
-    # observation (`down_ok`), not a leak.
     result.update(left=left, down_ok=down_ok, ok=not any(left.values()) and not result['command_cleanup'])
     if left['owned_processes']:
-        # Arm teardown failed to stop these; the harness stops them so trials cannot interfere.
         result['reclaimed_by_harness'] = arms.reclaim(left['owned_processes'], root)
         result['after_reclaim'] = arms.residue(arm, workspace, root, tracked)
     result['disk_after_down'] = arms.disk_usage(root, arm, workspace)
@@ -281,10 +274,10 @@ def grade(task_id, arm, binary, out, label, submission, cache, locale, startup_c
           expected_submission=None):
     """Fresh runtime, grader-only data, submitted files overlaid, then the smoke test and hidden checks.
 
-    `passed` needs both gates. The project's existing smoke test, run through the arm's
-    `exec`, shows existing behaviour still works; the hidden acceptance checks show the change
-    was made. The documented task loop (`stack run test`, `dev.py test`) is recorded as a
-    product observation only, because Stack 0.1.22's `run` breaks it in service apps (R1).
+    `passed` needs both gates. The project's existing smoke test, run through the arm's `exec`,
+    shows existing behaviour still works; the hidden acceptance checks show the change was made. The
+    documented task loop (`stack run test`, `dev.py test`) is recorded as a product observation
+    only.
 
     `outcome` says how grading ended:
       graded                 every step ran, and `passed` is the verdict
@@ -325,8 +318,6 @@ def grade(task_id, arm, binary, out, label, submission, cache, locale, startup_c
         result['seconds'] = timings
         for name in ['setup', 'up']:
             for index, argv in enumerate(steps[name]):
-                # Setup only installs locked artifacts, so the harness retries it twice; `up`
-                # runs the submitted code and gets one attempt.
                 attempts = 3 if name == 'setup' else 1
                 for attempt in range(attempts):
                     record = step(argv, 900, f'{label}-{name}{index or ""}')
@@ -354,7 +345,6 @@ def grade(task_id, arm, binary, out, label, submission, cache, locale, startup_c
     if result['command_cleanup'] or (result.get('cleanup') or {}).get('command_cleanup'):
         result.update(passed=False, outcome='harness_error', error='command cleanup left survivors or unresolved identities')
     if result['outcome'] == 'startup_failed' and startup_control:
-        # After the failed runtime is cleaned up, so the control cannot collide with it.
         control = grade(task_id, arm, binary, out, f'{label}-control', HERE / 'oracles' / project, cache, locale)
         result['startup_control'] = control
         if not (control['outcome'] == 'graded' and control['passed'] is True):
@@ -383,8 +373,6 @@ def validate(args):
         summary['globals_changed'] = arms.globals_diff(before, arms.globals_snapshot())
         no_op, ref = summary.get('no_op', {}), summary.get('reference', {})
         no_op_checks = ((no_op.get('acceptance') or {}).get('checks') or {})
-        # The starting code must keep the existing smoke test green and fail the designated
-        # hidden check; the reference must pass both gates.
         summary['no_op_rejected'] = (no_op.get('outcome') == 'graded' and no_op.get('passed') is False
                                      and no_op_checks.get(task['no_op_failing_check']) is False)
         summary['reference_passed'] = ref.get('passed') is True
@@ -430,12 +418,10 @@ def make_plan(args):
     payload = {'schema': 'stack-agentdx-plan/3', 'kind': args.kind, 'created_unix_ns': time.time_ns(), 'seed': args.seed,
                'platform': args.platform, 'host': platform.platform(), 'cache': args.cache, 'locale': locale,
                'agent_harness': args.harness, 'agent_command': template, 'agent_options': options,
-               # Where each option enters argv. With no options the harness runs on its own
-               # defaults, which this plan neither records nor controls.
                'agent_options_binding': binding, 'agent_options_controlled': bool(options),
                'human_channel': 'none', 'concurrency': 1, 'budget_seconds': args.budget,
                'stack_binary': str(binary), 'stack_sha256': digest(binary), 'fingerprints': fingerprints(), 'trials': trials}
-    with Path(args.out).open('x') as handle:  # A plan is never silently replaced.
+    with Path(args.out).open('x') as handle:
         handle.write(json.dumps(payload, indent=2) + '\n')
     return payload
 
@@ -455,11 +441,10 @@ def option_text(value):
 def bind_options(template, options):
     """Check that every planned option reaches the agent's argv, and nothing contradicts it.
 
-    Each option must appear as `{option:NAME}`, and every placeholder must name a planned
-    option. A literal flag named like a planned option or `model` (`--reasoning-effort`,
-    `--model=...`) must carry that placeholder as its value, so the command cannot quietly
-    pass something else. A harness that takes settings any other way needs a wrapper that
-    does; otherwise plan no options and the run is labelled as using the harness defaults.
+    Each option must appear as `{option:NAME}`, and every placeholder must name a planned option. A
+    literal flag named like a planned option or `model` (`--reasoning-effort`, `--model=...`) must
+    carry that placeholder as its value. A harness that takes settings any other way needs a wrapper
+    that does; otherwise plan no options and the run is labelled as using the harness defaults.
     """
     used = {match[len('option:'):] for part in template for match in PLACEHOLDER.findall(part) if match.startswith('option:')}
     if used - set(options):
@@ -492,7 +477,6 @@ def trial_key(identifier):
     return hashlib.sha256(identifier.encode()).hexdigest()[:20]
 
 
-# Harness git never reads the user's or the agent's hooks, global config or fsmonitor.
 GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
 GIT = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.excludesFile=/dev/null']
 
@@ -532,7 +516,7 @@ def submission_record(baseline, workspace, tree=None):
                 target.symlink_to(value[len('symlink:'):])
             elif value != 'special':
                 shutil.copy2(workspace / relative, target)
-        files = arms.tree_files(tree)  # hash the captured bytes, never the live workspace
+        files = arms.tree_files(tree)
         env = {'GIT_DIR': baseline['git_dir'], 'GIT_WORK_TREE': str(tree), 'GIT_INDEX_FILE': str(Path(scratch) / 'index')}
         git(['read-tree', baseline['commit']], tree, env)
         git(['add', '--all', '--force', '.'], tree, env)
@@ -634,7 +618,7 @@ def seal(summary, out, trial, plan, plan_path):
     """Hash every evidence file, judge the trial with the report's own derivation, write the summary."""
     summary['evidence_sha256'] = {str(path.relative_to(out)): digest(path) for path in sorted(out.rglob('*'))
                                   if not path.is_symlink() and path.is_file()}
-    summary = json.loads(json.dumps(summary))  # judged exactly as the report will read it
+    summary = json.loads(json.dumps(summary))
     summary['problems'] = derive(summary, trial, plan, plan_path, out)[1]
     summary['valid'] = not summary['problems']
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
@@ -657,10 +641,8 @@ def review_template(args):
                                   + sorted((directory / 'transcript').rglob('*')) if not path.is_symlink() and path.is_file()},
             'reviewer': None, 'requested_model': trial['model'], 'harness': plan['agent_harness'],
             'requested_options': plan['agent_options'],
-            # Observed values come from the transcript or the harness's own receipt, never from the plan.
             'observed_model': None, 'harness_version': None, 'observed_options': None,
             'interventions': [], 'help_requests': [], 'workarounds': [],
-            # Provider-reported usage only, each bound to a file by path and sha256; null when absent.
             'tokens': None, 'cost_usd': None, 'notes': ''}
 
 
@@ -789,8 +771,6 @@ def command_schema(value):
         if not value['process_started'] and (value['exit_code'] is not None or value['timed_out']
                 or 'stopped' in value or not any(key in value for key in ['cancelled', 'launch_error'])):
             return False
-    # Older receipts omit process_started. Only an explicit false can establish that
-    # cancellation happened before a child existed; otherwise stopping must be observed.
     needs_stop = value['timed_out'] or ('cancelled' in value and value.get('process_started') is not False)
     return (not (needs_stop and 'stopped' not in value)
             and ('stopped' not in value or stopped_schema(value['stopped'])))
@@ -860,7 +840,7 @@ def receipt(directory, name, hashes, problems, schema=None):
         return None
     path = directory / name
     if not path.is_file() or digest(path) != hashes[name]:
-        return None  # reported once as changed
+        return None
     try:
         value = json.loads(path.read_text())
     except ValueError:
@@ -882,8 +862,6 @@ def command_receipt(directory, stem, hashes, problems, window=None):
     record = receipt(directory, stem + '.json', hashes, problems)
     if record is None:
         return None
-    # invoke() always re-raises external cancellation after saving this receipt. Even a
-    # clean stop or a cancellation before launch cannot belong to a completed trial.
     if 'cancelled' in record:
         problems.append(f'{stem}.json command was cancelled: {record["cancelled"]}')
     if not command_schema(record):
@@ -1070,9 +1048,6 @@ def derive(result, trial, plan, plan_path, directory):
     extra = [name for name in extra if name not in hashes and name not in {'summary.json', 'review.json'}
              and not name.startswith(REVIEW_EVIDENCE)]
     problems += [f'{name} is not in the trial evidence' for name in extra]
-    # Audit every invoked command, including observation-only loops and cleanup commands.
-    # Uncertainty is terminal for this trial; a later empty ownership scan is not recovery
-    # evidence for an identity the command already lost. Never signal that identity here.
     for name in sorted(hashes):
         if name.endswith('.json') and COMMAND_STEM.fullmatch(name[:-5]):
             command_receipt(directory, name[:-5], hashes, problems,
@@ -1081,7 +1056,6 @@ def derive(result, trial, plan, plan_path, directory):
         if name not in hashes:
             problems.append(f'{name} missing')
 
-    # The agent: its receipt, the exact planned invocation, and timing.
     agent = receipt(directory, 'agent.json', hashes, problems, command_schema)
     if agent is not None:
         if any(agent.get('stopped', {}).get(key) for key in ['survivors', 'unresolved']):
@@ -1104,7 +1078,6 @@ def derive(result, trial, plan, plan_path, directory):
             if agent.get('argv') != expected:
                 problems.append('agent invocation differs from the planned command, model or options')
 
-    # What was running when the agent stopped, and whether cleanup restored the host.
     left = receipt(directory, 'left-at-agent-exit.json', hashes, problems, residue_schema)
     if left is not None:
         if left != result.get('left_running_at_agent_exit'):
@@ -1127,7 +1100,6 @@ def derive(result, trial, plan, plan_path, directory):
         if not clean(agent_cleanup) and final_cleanup is None:
             problems.append('arm teardown left processes but no final cleanup was recorded')
 
-    # Global state and benchmark files, before and after.
     before = receipt(directory, 'globals-before.json', hashes, problems, globals_schema)
     after = receipt(directory, 'globals-after.json', hashes, problems, globals_schema)
     if before is not None and after is not None:
@@ -1140,7 +1112,6 @@ def derive(result, trial, plan, plan_path, directory):
     if after_files is not None and after_files != plan['fingerprints']:
         problems.append('benchmark files changed during the trial')
 
-    # The submission and its grade.
     submission = receipt(directory, 'submission.json', hashes, problems, submission_schema)
     if submission is not None:
         captured = directory / 'submitted-tree'
@@ -1177,8 +1148,6 @@ def derive(result, trial, plan, plan_path, directory):
         if outcome == 'graded':
             passed = graded_verdict(trial['task'], directory, hashes, 'grade', problems)
         elif outcome == 'startup_failed':
-            # A task failure only if the receipts show the submitted app failing to start and the
-            # reference passing in its control runtime.
             up = receipt(directory, 'grade-up.json', hashes, problems)
             if up is None or step_ok(up):
                 problems.append('startup_failed without a failing grade-up receipt')
@@ -1218,7 +1187,6 @@ def report(args):
             try:
                 facts, row['problems'] = derive(result, trial, plan, plan_path, directory)
             except (TypeError, ValueError, KeyError, AttributeError, OverflowError, OSError) as error:
-                # One corrupt trial cannot hide the rest of the pre-registered assignments.
                 facts, row['problems'] = {}, [f'malformed trial evidence: {type(error).__name__}: {error}']
             if not isinstance(result, dict):
                 result = {}
@@ -1242,8 +1210,6 @@ def report(args):
                 row['status'] = 'unreviewed' if review is None else 'review_invalid'
             else:
                 row['status'] = 'passed' if row['verified_task'] else ('timed_out' if row['timed_out'] else 'failed')
-                # Autonomous: verified, no human help, nothing left running at agent exit, and the
-                # arm's own teardown stopped everything without the harness reclaiming by PID.
                 row['autonomous'] = (row['verified_task'] and not review['interventions'] and row['left_running'] is False
                                      and row['arm_teardown_clean'] is True)
                 row.update(interventions=len(review['interventions']), help_requests=len(review['help_requests']),

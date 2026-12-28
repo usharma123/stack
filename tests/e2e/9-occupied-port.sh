@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
 echo 'A foreign listener on an assigned port is refused as a port conflict, never "stopped"'
-# Own bundle sources: earlier scenarios may have rewritten the shared ones (scenario 8 turns
-# pybase into a probed custom service), and this one needs the Postgres and Redis presets.
 git config --global user.email a@b
 git config --global user.name a
 git config --global init.defaultBranch main
@@ -51,8 +48,6 @@ stack logs postgres --tail 20 --json >"$T/logs-appH.json"
 assert_json '.ok and (.data.lines | length > 0) and .data.truncated == false' "$T/logs-appH.json"
 
 echo 'A generation change whose new port is taken: the old services stop, the squatter is a conflict'
-# While the services run on `moved`, reassign again: the configuration now names new ports
-# although the services still listen on the old ones. Squat the new Postgres port.
 stack compile --reassign-ports --json >"$T/reassign2-appH.json"
 next=$(jq -r '.data.ports.postgres' "$T/reassign2-appH.json")
 [[ "$next" != "$moved" ]] || fail 'second reassign kept the port'
@@ -109,8 +104,6 @@ printf '[[use]]\nbundle = "path:%s"\n[services.redis]\npreset = "redis"\nversion
 cd "$W/appJ" || exit 1
 git init -q
 stack compile >/dev/null
-# macOS does not ship GNU timeout. Give this test request its own process group so a
-# failed regression also terminates its waiting clients before the runner cleans up services.
 if ! python3 - >"$T/up-appJ.json" <<'PY'
 import os
 import signal

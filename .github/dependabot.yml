@@ -1,7 +1,5 @@
 version: 2
 updates:
-  # A release must be at least a week old before Dependabot proposes it (security updates are
-  # not delayed), so a compromised release has time to be found and yanked first.
   - package-ecosystem: github-actions
     directory: /
     schedule:

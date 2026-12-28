@@ -1,4 +1,3 @@
-// Prepare GitHub Release notes and checksummed tarball assets for a verified tag release.
 import assert from 'node:assert/strict';
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -123,7 +122,6 @@ function githubGenerateNotes({ tag, previous }) {
   }
 }
 
-/** `name=value` lines for GITHUB_OUTPUT, each value one line, so none can add another output. */
 export function outputLines(outputs) {
   return Object.entries(outputs).map(([name, value]) => {
     assert.match(name, /^[a-z][a-z0-9-]*$/, `Invalid output name ${name}`);

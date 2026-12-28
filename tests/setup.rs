@@ -1,4 +1,3 @@
-#![cfg(unix)]
 
 use serde_json::Value;
 use std::fs;
@@ -56,7 +55,6 @@ fn setup_is_an_informational_no_op_with_or_without_force() {
         assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("nothing to set up"));
     }
     assert!(!log.exists(), "no provider ran: {:?}", fs::read_to_string(&log));
-    // Nothing of 0.1.x's setup is written: no `bin` directory of the provider's programs.
     let written: Vec<_> = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "sentinels").collect();
     assert!(written.iter().all(|n| n != "bin"), "{written:?}");
 }
@@ -81,7 +79,6 @@ fn the_gc_agent_unit_passes_no_provider_variables() {
     let out = command.output().unwrap();
     let unit = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
-        // A platform with no user service manager Stack knows.
         assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_platform") || unit.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
         return;
     }
@@ -128,7 +125,6 @@ fn doctor_creates_no_named_scratch_entries_in_state_or_the_snapshot_store() {
     let state = root.join("state");
     let snapshots = state.join("snapshots");
     fs::create_dir_all(&snapshots).unwrap();
-    // A create followed by an unlink leaves an empty listing but changes the directory's mtime.
     let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     for path in [&state, &snapshots] {
         fs::File::open(path).unwrap().set_modified(then).unwrap();

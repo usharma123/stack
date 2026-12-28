@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! The README's claim, as one test: several worktrees of one repository, each with its own real
 //! Postgres and Redis, started at once, never see each other's data, ports or services, and stop
 //! completely at once.
@@ -158,8 +157,6 @@ impl Fleet {
             .process_group(0)
             .spawn()
             .unwrap();
-        // A descendant can inherit a capture pipe on macOS during concurrent spawns, keeping
-        // `Command::output` blocked even after the CLI exits. Files need no writer to close.
         let timeout = Duration::from_secs(if args.contains(&"up") { 150 } else { 90 });
         let started = Instant::now();
         let (status, timed_out) = loop {
@@ -167,7 +164,6 @@ impl Fleet {
                 break (status, false);
             }
             if started.elapsed() >= timeout {
-                // SAFETY: this is our still-unreaped child, which leads its own process group.
                 unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
                 let _ = child.kill();
                 break (child.wait().unwrap(), true);
@@ -282,9 +278,7 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
     let fleet = fleet;
     fleet.each(&["compile", "--locked"]);
 
-    // Started together, each writes its own marker using only the environment Stack gives it.
     fleet.in_parallel(|w| fleet.ok_with(w, &["up", "--timeout", "2m"], template_env));
-    // This is the very first install. Only one worktree should pay for initdb.
     let mut built = 0;
     let mut identifiers = std::collections::HashSet::new();
     for w in &fleet.worktrees {
@@ -309,8 +303,6 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
     };
     seen(&fleet);
 
-    // Distinct ports and data directories; each `status` names only its own services, verified
-    // as its own instance on its own ports.
     let statuses = fleet.each(&["status"]);
     let mut ports = Vec::new();
     let mut pids = Vec::new();
@@ -340,8 +332,6 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
     assert_eq!(data_dirs.len(), 2 * WORKTREES);
     assert_eq!(data_dirs.iter().collect::<std::collections::BTreeSet<_>>().len(), data_dirs.len(), "a data directory is shared: {data_dirs:?}");
 
-    // Stopped together: confirmed, every process gone, every port free, nothing carrying a
-    // worktree's token left.
     for down in fleet.each(&["down"]) {
         assert_eq!(down["confirmed"], true, "{down}");
     }
@@ -358,7 +348,6 @@ fn worktrees_started_together_never_touch_each_others_services_or_data() {
         assert!(status["data"]["session"].is_null() && status["data"]["healthy"] == false, "{status}");
     }
 
-    // Started again, each finds its own data where it left it.
     fleet.each(&["up", "--timeout", "2m"]);
     seen(&fleet);
     for down in fleet.each(&["down"]) {
@@ -401,7 +390,6 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
         assert!(data.iter().all(|d| d.is_dir()), "data was removed while a command ran: {data:?}");
     };
 
-    // A command started with `stack exec` still running.
     let (pids, ports, data) = up(&fleet);
     let mut exec = Command::new(stack_bin());
     let mut exec = fleet
@@ -423,7 +411,6 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     };
     let out = fleet.stack(&app, &["--json", "down", "--purge"]);
     let down: Value = serde_json::from_slice(&out.stdout).unwrap();
-    // SAFETY: kill only sends a signal, to the command this test started through Stack.
     let ended = |pid: u32| unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     if down["error"]["code"] != "stop_unconfirmed" {
         ended(sleep);
@@ -435,7 +422,6 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     ended(sleep);
     let _ = exec.wait();
 
-    // A shell that runs `stack down --purge` and carries on.
     let (pids, ports, data) = up(&fleet);
     let script = format!("'{}' -C '{}' --json down --purge; echo; echo carried-on", stack_bin().display(), app.display());
     let out = fleet.ok(&app, &["exec", "--", "/bin/sh", "-c", &script]);
@@ -445,7 +431,6 @@ fn a_running_command_keeps_down_purge_from_removing_data_while_services_stop() {
     assert!(text.contains("carried-on"), "{text}");
     stopped_and_kept(&pids, &ports, &data);
 
-    // Nothing runs: confirmed, and the data goes.
     let down = fleet.ok(&app, &["down", "--purge"]);
     assert_eq!((&down["confirmed"], &down["purge"]["complete"]), (&Value::Bool(true), &Value::Bool(true)), "{down}");
     assert!(data.iter().all(|d| !d.exists()), "{down}");
@@ -506,7 +491,6 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     assert!(first.get("warnings").is_none(), "{first}");
     let again = fleet.ok_with(&repo, &["install"], install_env);
     assert_eq!(template(&again), serde_json::json!({ "status": "cached", "dir": built }), "{again}");
-    // The real server takes install's direct path. Human output says cached too.
     let hit = fleet.stack_with(&repo, &["install"], |command| {
         install_env(command);
         command.env("STACK_TIMINGS", "1").env("LD_PRELOAD", "").env("LD_AUDIT", "");
@@ -516,8 +500,6 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     let human = String::from_utf8_lossy(&hit.stdout);
     assert!(human.contains("postgres     postgres template cached"), "{human}");
 
-    // Same key and real cluster, but not durable across boots. Install must rebuild
-    // through the preset and the next lookup must accept the replacement.
     let path = built.join("template.json");
     let mut stale: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     stale["full_flush"] = Value::Bool(false);
@@ -534,8 +516,6 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     let warmed = fleet.exec(&repo, SETTINGS);
     assert_eq!(fleet.ok(&repo, &["down"])["confirmed"], true);
 
-    // A cold start, with state of its own: it builds the template, under the same key, and
-    // its cluster has the same settings. Both checkouts share the sealed release.
     let (cold, cold_repo) = one_checkout(&installs, PG_ENV_MANIFEST, Some(&fleet));
     cold.ok_with(&cold_repo, &["up", "--timeout", "2m"], template_env);
     let lines = stack_lines(&cold, &cold_repo);
@@ -546,7 +526,6 @@ fn install_builds_the_postgres_template_the_first_up_clones() {
     assert_eq!(warmed, fresh, "a clone of the template install built has the settings of a cold start's");
     assert_eq!(fresh, "UTF8|Pacific/Honolulu|C.UTF-8|C.UTF-8", "the project's locale and time zone, not the caller's");
 
-    // Where templates cannot be kept, install warns and succeeds; nothing else changes.
     let templates = fleet.dir.path().join("state/templates");
     std::fs::remove_dir_all(&templates).unwrap();
     std::fs::write(&templates, "").unwrap();

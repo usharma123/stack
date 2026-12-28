@@ -2,14 +2,13 @@
 //! `redis-cli`.
 //!
 //! Each asks exactly what the client program is asked (`psql <url> -Atc <query>`, `redis-cli -u
-//! <url> --no-auth-warning config get dir`) and returns the text that program prints on
-//! success, so the caller compares it exactly as before. Only a connection this module can
-//! make exactly as the client would is made here: an IP address and port written in the URL
-//! (no host name, socket directory, password, query parameters or several hosts), no client
-//! variable that could change where the client connects or how (`PG*` other than the four the
-//! URL overrides and `PGCONNECT_TIMEOUT`; any `REDISCLI_*`), and no authentication. Anything
-//! else, and a server that asks for a password or another authentication method, is
-//! [`Asked::Fallback`]: the caller runs the client program as before. Never "verified".
+//! <url> --no-auth-warning config get dir`) and returns the text that program prints on success.
+//! Only a connection this module can make exactly as the client would is made here: an IP address
+//! and port written in the URL (no host name, socket directory, password, query parameters or
+//! several hosts), no client variable that could change where the client connects or how (`PG*`
+//! other than the four the URL overrides and `PGCONNECT_TIMEOUT`; any `REDISCLI_*`), and no
+//! authentication. Anything else, and a server that asks for a password or another authentication
+//! method, is [`Asked::Fallback`]: the caller runs the client program as before. Never "verified".
 //!
 //! A Postgres that refuses the connection at startup is left to psql too (it may have wanted
 //! the SSL or GSS encryption psql tries first), unless it is starting up or shutting down,
@@ -18,8 +17,6 @@
 //! would read, or no complete answer within the deadline (5 seconds, or the caller's earlier
 //! one; connecting gets at most 3, as `PGCONNECT_TIMEOUT=3` gives psql).
 
-// Managed endpoints have a separate entry point. They never use a client
-// program or downgrade to a passwordless connection.
 pub(crate) mod managed;
 
 use indexmap::IndexMap;
@@ -34,6 +31,8 @@ pub enum Asked {
     Answer(String),
     /// The question cannot be asked here exactly as the client would; run the client.
     Fallback(String),
+    /// Nothing accepted the connection.
+    ConnectFailed(String),
     /// The question was asked and got no acceptable answer.
     Failed(String),
 }
@@ -42,6 +41,8 @@ pub enum Asked {
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// Connecting, at most (what `PGCONNECT_TIMEOUT=3` gives psql).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// A connection that also stands in for the supervisor's port probe shares its shorter budget.
+pub(crate) const PORT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bytes of one message (Postgres) or one reply element (Redis); the client probes keep 16 KiB
 /// of output.
 const MESSAGE_LIMIT: usize = 16 * 1024;
@@ -58,63 +59,54 @@ fn client_vars(env: &IndexMap<String, String>, clean: bool) -> Vec<String> {
     names
 }
 
-/// `psql <url> -Atc <query>` over the wire: each row's fields joined by `|`, one row per line.
-pub fn postgres(url: &str, env: &IndexMap<String, String>, query: &str) -> Asked {
-    postgres_in(url, env, query, false)
+/// A successful wire exchange can stand in for the TCP check only when it
+/// opens the same endpoint as the supervisor reported.
+pub(crate) fn probes_endpoint(url: &str, endpoint: SocketAddr) -> bool {
+    postgres_target(url).is_some_and(|target| target.addr == endpoint)
 }
 
-pub(crate) fn postgres_in(url: &str, env: &IndexMap<String, String>, query: &str, clean: bool) -> Asked {
-    postgres_seeing(url, &client_vars(env, clean), query)
+/// `psql <url> -Atc <query>` over the wire: each row's fields joined by `|`, one row per line.
+/// With it, the `server_encoding` the server advertised. With `direct`, connecting stands in for
+/// the supervisor's port probe and gets no longer than it.
+pub(crate) fn postgres(url: &str, env: &IndexMap<String, String>, query: &str, clean: bool, direct: bool) -> (Asked, Option<String>) {
+    postgres_seeing(url, &client_vars(env, clean), query, if direct { PORT_TIMEOUT } else { CONNECT_TIMEOUT })
 }
 
 /// [`postgres`] for a client that would see the variables named `vars`.
-fn postgres_seeing(url: &str, vars: &[String], query: &str) -> Asked {
-    // The URL names host, port, user and database, which win over PGHOST, PGPORT, PGUSER and
-    // PGDATABASE; every other libpq variable could change the connection (PGHOSTADDR,
-    // PGSSLMODE, PGPASSWORD, PGOPTIONS, PGSERVICE, ...) and is left to psql.
+fn postgres_seeing(url: &str, vars: &[String], query: &str, connect_timeout: Duration) -> (Asked, Option<String>) {
     let allowed = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT"];
     if let Some(var) = vars.iter().find(|k| k.starts_with("PG") && !allowed.contains(&k.as_str())) {
-        return Asked::Fallback(format!("{var} is set"));
+        return (Asked::Fallback(format!("{var} is set")), None);
     }
-    let Some(target) = postgres_target(url) else { return Asked::Fallback("the URL is not one Stack reads itself".into()) };
-    let mut conn = match Conn::open(target.addr) {
+    let Some(target) = postgres_target(url) else { return (Asked::Fallback("the URL is not one Stack reads itself".into()), None) };
+    let mut conn = match Conn::open_within(target.addr, connect_timeout) {
         Ok(conn) => conn,
-        Err(why) => return Asked::Failed(format!("cannot connect to {}: {why}", target.addr)),
+        Err(why) => return (Asked::ConnectFailed(format!("cannot connect to {}: {why}", target.addr)), None),
     };
-    match postgres_conversation(&mut conn, &target, query, None) {
-        Ok(answer) => answer,
-        Err(why) => Asked::Failed(format!("postgres at {}: {why}", target.addr)),
-    }
+    postgres_conversation(&mut conn, &target, query, None).unwrap_or_else(|why| (Asked::Failed(format!("postgres at {}: {why}", target.addr)), None))
 }
 
 /// `redis-cli -u <url> --no-auth-warning config get dir` over the wire: the reply's elements,
 /// one per line.
-pub fn redis_dir(url: &str, env: &IndexMap<String, String>) -> Asked {
-    redis_dir_in(url, env, false)
-}
-
-pub(crate) fn redis_dir_in(url: &str, env: &IndexMap<String, String>, clean: bool) -> Asked {
+pub(crate) fn redis_dir(url: &str, env: &IndexMap<String, String>, clean: bool) -> Asked {
     redis_dir_seeing(url, &client_vars(env, clean))
 }
 
 /// [`redis_dir`] for a client that would see the variables named `vars`.
 fn redis_dir_seeing(url: &str, vars: &[String]) -> Asked {
-    // REDISCLI_AUTH gives redis-cli a password; the others are left to it too.
     if let Some(var) = vars.iter().find(|k| k.starts_with("REDISCLI_")) {
         return Asked::Fallback(format!("{var} is set"));
     }
     let Some(addr) = redis_target(url) else { return Asked::Fallback("the URL is not one Stack reads itself".into()) };
     let mut conn = match Conn::open(addr) {
         Ok(conn) => conn,
-        Err(why) => return Asked::Failed(format!("cannot connect to {addr}: {why}")),
+        Err(why) => return Asked::ConnectFailed(format!("cannot connect to {addr}: {why}")),
     };
     match redis_conversation(&mut conn) {
         Ok(answer) => answer,
         Err(why) => Asked::Failed(format!("redis at {addr}: {why}")),
     }
 }
-
-// ---- targets -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PostgresTarget {
@@ -179,8 +171,6 @@ fn decode(text: &str) -> Option<String> {
     percent_encoding::percent_decode_str(text).decode_utf8().ok().map(|s| s.into_owned())
 }
 
-// ---- connection ----------------------------------------------------------------------------
-
 enum Stream {
     Tcp(TcpStream),
     Unix(std::os::unix::net::UnixStream),
@@ -211,12 +201,16 @@ struct Conn {
 
 impl Conn {
     fn open(addr: SocketAddr) -> Result<Self, String> {
+        Self::open_within(addr, CONNECT_TIMEOUT)
+    }
+
+    fn open_within(addr: SocketAddr, connect_timeout: Duration) -> Result<Self, String> {
         let total = crate::process::bounded(TIMEOUT);
         let deadline = Instant::now() + total;
         if total.is_zero() {
             return Err("no time is left".into());
         }
-        let stream = TcpStream::connect_timeout(&addr, total.min(CONNECT_TIMEOUT)).map_err(|e| e.to_string())?;
+        let stream = TcpStream::connect_timeout(&addr, total.min(connect_timeout)).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
         Ok(Self { stream: Stream::Tcp(stream), deadline, read: 0 })
     }
@@ -269,13 +263,16 @@ impl Conn {
     }
 }
 
-// ---- Postgres (protocol 3.0) ----------------------------------------------------------------
-
-fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, scram: Option<&crate::security::auth::Scram>) -> Result<Asked, String> {
+/// Start a session as `target`'s user (with `scram`'s keys, else without authenticating) and ask
+/// `query`: the answer, and the `server_encoding` the server advertised.
+fn postgres_conversation(
+    conn: &mut Conn,
+    target: &PostgresTarget,
+    query: &str,
+    scram: Option<&crate::security::auth::Scram>,
+) -> Result<(Asked, Option<String>), String> {
     let mut body = Vec::new();
-    body.extend(196_608u32.to_be_bytes()); // 3.0
-    // No `client_encoding`: like psql on a pipe, the text comes in the server's encoding, so the
-    // bytes are the ones psql would print.
+    body.extend(196_608u32.to_be_bytes());
     for (key, value) in [("user", target.user.as_str()), ("database", target.database.as_str()), ("application_name", "stack")] {
         body.extend(key.as_bytes());
         body.push(0);
@@ -305,12 +302,11 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
         Ok((kind, body))
     };
 
-    // For a managed server require the entire SCRAM exchange here, before
-    // accepting the single AuthenticationOk shared by both paths.
     if let Some(keys) = scram {
         managed::authenticate(conn, &mut next, keys)?;
     }
     let mut authenticated = false;
+    let mut server_encoding = None;
     loop {
         let (kind, body) = next(conn)?;
         match kind {
@@ -320,23 +316,25 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
                     if scram.is_some() {
                         return Err("unexpected authentication request after SCRAM".into());
                     }
-                    // AuthenticationOk only: anything else needs credentials or a mechanism
-                    // this module does not have; psql may.
-                    return Ok(Asked::Fallback(format!("the server asks for authentication (method {code})")));
+                    return Ok((Asked::Fallback(format!("the server asks for authentication (method {code})")), None));
                 }
                 if body.len() != 4 || authenticated {
                     return Err("sent a malformed authentication message".into());
                 }
                 authenticated = true;
             }
-            // Starting up, shutting down or recovering: psql is refused the same way. Any
-            // other refusal (no such role or database, a pg_hba.conf line that wants SSL or
-            // GSS encryption, which psql would try first) is psql's to answer.
             b'E' if scram.is_some() => return Err("authenticated connection refused".into()),
             b'E' if field(&body, b'C').as_deref() == Some("57P03") => return Err(format!("refused the connection: {}", error_text(&body))),
-            b'E' => return Ok(Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body)))),
+            b'E' => return Ok((Asked::Fallback(format!("the server refused a plain connection: {}", error_text(&body))), None)),
             b'N' => notice(&body)?,
-            b'S' if authenticated && parameter_status(&body) => {}
+            b'S' if authenticated => {
+                let (name, value) = parse_parameter_status(&body).ok_or("sent a malformed ParameterStatus")?;
+                if name == b"server_encoding" {
+                    if let Some(encoding) = std::str::from_utf8(value).ok().filter(|v| is_encoding(v)) {
+                        server_encoding = Some(encoding.to_string());
+                    }
+                }
+            }
             b'K' if authenticated && body.len() == 8 => {}
             b'Z' if authenticated => {
                 ready_status(&body)?;
@@ -351,9 +349,6 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
     q.extend(query.as_bytes());
     q.push(0);
     conn.send(&q)?;
-    // The answer as psql accepts it: one RowDescription of one column, rows of that width, the
-    // command's completion, then ReadyForQuery. Notices, parameter changes and notifications may
-    // come between; anything else, or anything out of that order, fails.
     let mut described = false;
     let mut completed = false;
     let mut printed = Vec::new();
@@ -395,7 +390,6 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
             b'C' if completed => return Err("completed the command twice".into()),
             b'C' if !described => return Err("completed the command before a row description".into()),
             b'C' => {
-                // One tag, NUL-terminated.
                 if body.last() != Some(&0) || body.iter().filter(|b| **b == 0).count() != 1 {
                     return Err("sent a malformed CommandComplete".into());
                 }
@@ -413,11 +407,15 @@ fn postgres_conversation(conn: &mut Conn, target: &PostgresTarget, query: &str, 
         }
     }
     let _ = conn.send(&[b'X', 0, 0, 0, 4]);
-    // In the server's encoding, as psql prints it: what is not UTF-8 is psql's to print.
     match String::from_utf8(printed) {
-        Ok(printed) => Ok(Asked::Answer(printed)),
-        Err(_) => Ok(Asked::Fallback("the server answered text that is not UTF-8".into())),
+        Ok(printed) => Ok((Asked::Answer(printed), server_encoding)),
+        Err(_) => Ok((Asked::Fallback("the server answered text that is not UTF-8".into()), None)),
     }
+}
+
+/// Whether `value` could name a Postgres encoding.
+pub(crate) fn is_encoding(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// ReadyForQuery's one status byte: idle, in a transaction, or in a failed one.
@@ -429,8 +427,17 @@ fn ready_status(body: &[u8]) -> Result<(), String> {
 }
 
 /// ParameterStatus: a name (not empty) and a value, each NUL-terminated.
+fn parse_parameter_status(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let nul = body.iter().position(|&b| b == 0)?;
+    if nul == 0 || nul + 1 >= body.len() || body.last() != Some(&0) {
+        return None;
+    }
+    let value = &body[nul + 1..body.len() - 1];
+    (!value.contains(&0)).then_some((&body[..nul], value))
+}
+
 fn parameter_status(body: &[u8]) -> bool {
-    body.first().is_some_and(|b| *b != 0) && body.last() == Some(&0) && body.iter().filter(|b| **b == 0).count() == 2
+    parse_parameter_status(body).is_some()
 }
 
 /// NoticeResponse: fields of a type byte and a NUL-terminated value, then a NUL; severity,
@@ -505,8 +512,6 @@ fn printable(byte: u8) -> String {
     }
 }
 
-// ---- Redis (RESP2) --------------------------------------------------------------------------
-
 /// Elements a `CONFIG GET` reply may have; one parameter has two.
 const REDIS_ELEMENTS: usize = 16;
 
@@ -516,8 +521,6 @@ fn redis_conversation(conn: &mut Conn) -> Result<Asked, String> {
     let (kind, rest) = (line.as_bytes()[0], line.get(1..).unwrap_or_default());
     match kind {
         b'-' => {
-            // A server that wants credentials: redis-cli has none either (no password in the
-            // URL, no REDISCLI_AUTH), but it is the one to say so.
             let code = rest.split_whitespace().next().unwrap_or_default();
             if matches!(code, "NOAUTH" | "WRONGPASS" | "NOPERM") {
                 return Ok(Asked::Fallback(format!("the server asks for authentication ({code})")));

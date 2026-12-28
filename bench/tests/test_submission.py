@@ -17,7 +17,6 @@ import run as bench  # noqa: E402
 
 AGENT_GIT = ['git', '-c', 'user.name=agent', '-c', 'user.email=agent@example.invalid', '-c', 'commit.gpgsign=false',
              '-c', 'core.hooksPath=/dev/null', '-c', 'init.defaultBranch=main',
-             # Git's background auto-maintenance writes under .git while git_state() walks it.
              '-c', 'maintenance.auto=false']
 
 
@@ -50,7 +49,6 @@ class SubmissionTest(unittest.TestCase):
         return patch, record
 
     def test_committed_solution_is_in_the_patch(self):
-        # The review's counterexample: the agent commits its fix, so `git diff HEAD` is empty.
         (self.workspace / 'slug.mjs').write_text('fixed\n')
         self.agent('commit', '-qam', 'Fix slug')
         patch, record = self.record()
@@ -74,13 +72,13 @@ class SubmissionTest(unittest.TestCase):
     def test_rewritten_and_pruned_history_cannot_hide_the_change(self):
         (self.workspace / 'slug.mjs').write_text('fixed\n')
         self.agent('add', '-A')
-        self.agent('commit', '-q', '--amend', '-m', 'Starting point')  # replaces the starting commit
+        self.agent('commit', '-q', '--amend', '-m', 'Starting point')
         self.agent('reflog', 'expire', '--expire=now', '--all')
         self.agent('gc', '-q', '--prune=now')
         patch, record = self.record()
         self.assertEqual(record['changed'], ['M\tslug.mjs'])
         self.assertFalse(record['head_descends_from_initial'])
-        self.assertIsNone(record['agent_commits'])  # the starting commit is gone from the agent's .git
+        self.assertIsNone(record['agent_commits'])
 
     def test_unchanged_checkout_has_an_empty_patch(self):
         patch, record = self.record()
@@ -154,7 +152,7 @@ class OverlayDeletionTest(unittest.TestCase):
             self.assertFalse((target / 'legacy.py').exists())
             self.assertTrue((target / 'seed.py').exists() and (target / 'smoke.py').exists() and (target / '.venv/python').exists())
             (target / 'legacy.py').write_text('again')
-            arms.overlay(source, target)  # an oracle overlay lists only its own files
+            arms.overlay(source, target)
             self.assertTrue((target / 'legacy.py').exists())
 
 

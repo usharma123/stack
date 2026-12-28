@@ -58,8 +58,8 @@ pub(super) fn project(root: &Path) -> Result<Project> {
     Ok(Project { key, scope, forbidden, common_dir })
 }
 
-/// `path` made absolute and canonical as far as it exists, the rest appended. `None` when a
-/// missing part would climb (`..`), which cannot be judged before it exists.
+/// `path` made absolute and canonical as far as it exists, the rest appended. `None` when a missing
+/// part would climb (`..`).
 pub(super) fn canonical_lenient(path: &Path) -> Option<PathBuf> {
     let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
     let mut existing = path.as_path();
@@ -127,8 +127,8 @@ fn pointer(path: &Path, prefix: &[u8], backlink: bool) -> io::Result<PathBuf> {
     Ok(path.parent().ok_or(io::ErrorKind::InvalidData)?.join(OsStr::from_bytes(value)))
 }
 
-/// Unlike the best-effort display lookup, the store must distinguish missing metadata
-/// from an unreadable or malformed marker. Falling back could select a different store.
+/// Unlike the best-effort display lookup, the store must distinguish missing metadata from an
+/// unreadable or malformed marker.
 fn git_dirs(root: &Path) -> io::Result<Option<crate::gitdir::GitDirs>> {
     for top in root.ancestors() {
         let dot = top.join(".git");
@@ -194,7 +194,6 @@ pub(super) fn check_outside(state: &Path, project: &Project) -> Result<()> {
             .hint("set STACK_STATE_DIR (or XDG_STATE_HOME) to a directory outside every Git worktree and Git directory")
     };
     let unreadable = |dir: &Path| store_invalid(format!("cannot tell whether {} is inside a Git worktree: {} cannot be read", store.display(), dir.display()), "placement cannot be checked");
-    // Canonical spelling alone is insufficient on case-insensitive filesystems.
     let mut ancestors = std::collections::BTreeSet::new();
     for dir in store.ancestors() {
         match fs::symlink_metadata(dir) {
@@ -220,7 +219,7 @@ pub(super) fn check_outside(state: &Path, project: &Project) -> Result<()> {
     for dir in &forbidden {
         let alias = match fs::metadata(dir) {
             Ok(meta) => ancestors.contains(&(meta.dev(), meta.ino())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false, // A listed worktree may be gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(_) => return Err(unreadable(dir)),
         };
         if alias || store.starts_with(dir) {

@@ -55,7 +55,6 @@ impl Server {
             while !done.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        // Accepted sockets inherit non-blocking mode on BSD and macOS.
                         stream.set_nonblocking(false).unwrap();
                         let request = read_request(&mut stream);
                         let response = handler(&request);
@@ -262,7 +261,6 @@ fn absolute_upload_locations_do_not_receive_registry_authorization() {
         if !request.headers.contains_key("authorization") {
             return Response::new(401, "").header("WWW-Authenticate", "Basic realm=\"registry\"");
         }
-        // No blob or tag exists yet, so publish neither skips an upload nor refuses to move a tag.
         if request.method == "HEAD" || request.method == "GET" {
             Response::new(404, "")
         } else if request.method == "POST" {
@@ -306,7 +304,6 @@ fn credentials_are_withheld_from_origins_they_are_not_bound_to() {
     let registry = basic_registry();
     let elsewhere = Server::new(|_| Response::new(404, ""));
     let port = registry.origin.rsplit(':').next().unwrap();
-    // Another port, another scheme, and a lookalike host are all other origins.
     for bound in [
         elsewhere.origin.clone(),
         format!("https://127.0.0.1:{port}"),
@@ -374,7 +371,6 @@ fn anonymous_registries_keep_working_beside_bound_credentials() {
     assert_eq!(token_requests.len(), 1);
     assert!(!token_requests[0].headers.contains_key("authorization"), "credentials reached the token service");
 
-    // Without any credentials, too; and a registry that never challenges never consults them.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("stack.toml"),
@@ -465,7 +461,7 @@ fn a_malformed_realm_approval_is_reported_not_loosely_matched() {
     assert!(token.seen().is_empty());
 }
 
-/// Each case runs in its own process so the opt-in never leaks between tests.
+/// Each case runs in its own process.
 fn compile_with_plain_http(
     registry: &str,
     plain_http: Option<&str>,
@@ -494,7 +490,6 @@ const NOT_OPTED_IN: [Option<&str>; 5] = [None, Some(""), Some("0"), Some("false"
 
 #[test]
 fn only_an_explicit_opt_in_uses_plain_http_for_remote_registries() {
-    // `.invalid` never resolves, so the error reveals the scheme without any network traffic.
     for value in NOT_OPTED_IN {
         let result = compile_with_plain_http("registry.invalid:5000", value, None);
         let message = result["error"]["message"].as_str().unwrap();

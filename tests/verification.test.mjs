@@ -1,6 +1,3 @@
-// verification/lib.sh checks the TLC jar against its pinned SHA-256 on every download and every
-// use of a cached copy: a jar that does not match never runs. verify_model runs every config,
-// within VERIFY_TLC_JOBS worker slots, and reports them in table order.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -48,9 +45,6 @@ test('a failed download is reported and leaves nothing behind', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// verify_model against a stand-in `java` on PATH: each config's `<name>.fake` says how long it
-// runs, its exit code, its distinct states and the invariant it reports (- for a pass). The
-// stand-in records when each config starts and ends, with the JVM flags it was given.
 const FAKE_JAVA = `#!/usr/bin/env bash
 cfg= flags= workers=
 while [ $# -gt 0 ]; do
@@ -74,8 +68,6 @@ echo "end $cfg" >>"$FAKE_DIR/events"
 exit "$code"
 `;
 
-// A skill directory with the configs `rows` lists ([config, delay, exit, states, invariant,
-// expected states]), and the stand-in java; returns the paths.
 const fakeSkill = rows => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-'));
   const skill = path.join(dir, 'skill'), bin = path.join(dir, 'bin'), evidence = path.join(dir, 'evidence');
@@ -99,9 +91,8 @@ const events = fake => readFileSync(path.join(fake.dir, 'events'), 'utf8').trim(
 const workers = (fake, cfg) => Number(readFileSync(path.join(fake.dir, `${cfg}.workers`), 'utf8'));
 
 const ROWS = [
-  ['A.cfg', '0.6', 0, 10, '-', 11], // a mismatch, reported first, and the others still run
+  ['A.cfg', '0.6', 0, 10, '-', 11],
   ['B.cfg', '0.1', 12, 30, 'Inv', 30],
-  // Outlasts the first look for finished configs (one a second), so A starts alone and D after.
   ['C.cfg', '1.5', 0, 20, '-', 20],
   ['D.cfg', '0.1', 0, 5, '-', 5],
 ];
@@ -149,7 +140,6 @@ test('with several jobs, configs run at once, largest first, and are reported an
 test('an exhaustive search can take two slots while counterexamples and mismatches keep exact counts', () => {
   const fake = fakeSkill(ROWS);
   try {
-    // B and C start first. The single remaining slot cannot fit A, whose count is wrong.
     const result = verifyModel(fake, '3', `${VERIFY} A.cfg`);
     assert.equal(result.status, 1, result.stderr);
     assert.deepEqual(ROWS.map(([cfg]) => workers(fake, cfg)), [2, 1, 1, 1]);
@@ -186,9 +176,6 @@ test('a parallel run that is stopped stops every TLC it started', () => {
   } finally { rmSync(fake.dir, { recursive: true, force: true }); }
 });
 
-// verification/check.sh with VERIFY_SKIP_MODELS=1, the Rust regressions alone, against a stand-in
-// cargo: it reports every test it is asked for as passing, but for one named FAKE_FAIL, and
-// records the target directory of each build. Each skill's real list is read.
 const FAKE_CARGO = `#!/usr/bin/env bash
 dir=
 while [ $# -gt 0 ] && [ "$1" != --exact ]; do
@@ -240,7 +227,6 @@ test('in the Rust-only run, a listed test that does not pass fails the run', () 
   const result = rustOnly({ FAKE_FAIL: failing.replace(/^(tests\/\S+|src\/main\.rs) /, '') });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /^Rust regressions failed: session$/m);
-  // The skills after the failing one still run, so one run reports every failure.
   for (const skill of ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp']) {
     assert.match(result.stdout, new RegExp(`^== ${skill}$`, 'm'));
   }

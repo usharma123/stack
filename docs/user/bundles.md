@@ -96,6 +96,10 @@ is not verified has its endpoints withheld from the task, as `stack exec --requi
 them. A layer that omits `services` and one that sets `services = []` define different tasks, so
 they conflict until `[override.tasks.<name>]` decides.
 
+A task's optional `inputs = ["migrations/**", "seed.sql"]` tracks checkout files for
+[init and snapshot freshness](data.md#tracking-migrations-and-seed-files). Paths are
+relative to the checkout root, including for a task declared in a bundle.
+
 A task or service can list `secrets = ["API_KEY"]`. Put only names in the bundle. Stack
 grants them to that task or service from the project's private store, with an optional
 pinned fnox for missing keys. It rejects names that conflict with service endpoints,
@@ -221,7 +225,7 @@ watch = ["index.html"]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `preset` | none | Run that server with Stack's preset settings (`initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock) |
+| `preset` | none | Run that server with Stack's preset settings (`initdb -U postgres --auth=trust` for Postgres); `version` picks its release (default `latest`, pinned in stack.lock). `compile` refuses an unknown preset (`unlocked_service`) |
 | `version` | `latest` | Preset services only |
 | `run` | the preset's | Shell command (`/bin/sh -c`) the supervisor starts, in a process group of its own. It gets `$PORT`, the port stack assigned; the app gets it as `$<NAME>_PORT`, and a service without a preset also as `$<NAME>_URL` (`http://127.0.0.1:<port>`) |
 | `ready_cmd` | none | Command the supervisor runs (`sh -c`, `sh` from the stack's PATH) until it succeeds before it reports the service running. Stack runs it the same way where it checks readiness itself; one it cannot run does not pass, and the error says why |
@@ -230,8 +234,8 @@ watch = ["index.html"]
 | `identity` | none | An [identity probe](identity-probes.md): without one a custom service is verified for liveness only |
 | `watch` | `[]` | Files whose change after start `status`, `exec` and `run` report, with a `stack restart` hint |
 | `setup` | none | Command run before each start of the service (migrations, seeding, `uv sync --frozen`): `sh -c` in the project, with the stack's tools and environment and `$PORT`, once the services it `depends_on` verified. Not run when `up` keeps a running service. A failure is `setup_failed` with its exit status and last lines, and the service is not started. A signal sent to Stack meanwhile is passed on to the setup and cancels the start (`cancelled`), however the setup exits |
-| `depends_on` | `[]` | Services this one needs: they start, and pass their checks, before it does. `stack restart` of one restarts this one after it, and `up` restarting one (it died, say) stops this one first and starts it again after, so it reconnects. `stack restart` of this one alone needs the ones it depends on running and ready, or fails `dependency_not_ready` before stopping, setting up or starting anything. Names must be services of the stack, without cycles (`dependency_cycle`) |
-| `init` | none | Tasks `up` runs, in order, once per new data directory, after every service verified, such as `["migrate", "seed"]`: unlike `setup`, which runs before every start, init runs once and reaches the running service. Composed as its own key: a table with only `init` adds it to another layer's service. See [service data](data.md) |
+| `depends_on` | `[]` | Services this one needs: they start, and pass their checks, before it does. `stack restart` of one (`--changed` too) restarts this one after it, and `up` restarting one (it died, say) stops this one first and starts it again after, so it reconnects. `stack restart` of this one alone needs the ones it depends on running and ready, or fails `dependency_not_ready` before stopping, setting up or starting anything. Names must be services of the stack, without cycles (`dependency_cycle`) |
+| `init` | none | Tasks such as `["migrate", "seed"]` run in order once per new data directory. Ordinary `up` verifies every service first. A [prepared build](data.md#prepared-databases) starts applications only after copying the databases. A table with only `init` adds it to another layer's service. See [service data](data.md) |
 
 Whatever the readiness settings, `up` verifies every service itself: the supervisor reports it
 running, its process is alive, and the assigned port accepts connections, plus the preset's
@@ -283,7 +287,7 @@ not exist is recorded as having no build, with a warning.
 
 **`system` and `path:`.** `system` uses whatever the machine has on `PATH`. `path:<dir>` puts
 a directory of your own on `PATH` (its `bin` when it has one; relative to the checkout unless
-absolute; `missing_path` when it is not a directory). Neither names a release, so nothing is
+absolute; until it is a directory, `compile` warns and commands fail with `missing_path`). Neither names a release, so nothing is
 downloaded or verified and the result differs from machine to machine.
 
 Anything else fails `stack compile`:
@@ -293,7 +297,7 @@ Anything else fails `stack compile`:
 | A backend prefix (`npm:prettier`, `aqua:...`, `cargo:...`, `pipx:...`, `core:...`) | `tool_unsupported` | A catalog tool, a verified artifact, `system`, or `path:` |
 | A tool outside the catalog with no `github` or `url` | `tool_unsupported` | The same |
 | A `ref:`, `prefix:` or `sub-<n>:` version | `invalid_tool` | An exact release, a prefix such as `1.2`, or `latest` |
-| Any other key in the table (an option an older Stack accepted, such as `pubkey` or `identity`) | `invalid_tool` | Remove it |
+| Any other key in the table (an option an older Stack accepted, such as `pubkey` or `identity`), unless `[override.tools]` replaces the tool: the option is then ignored | `invalid_tool` | Remove it |
 
 The hint lists the catalog and shows the shape of an artifact declaration. A template in a
 version (`{{ ... }}`) is `invalid_tool` too.

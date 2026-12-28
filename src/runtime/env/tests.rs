@@ -97,7 +97,6 @@ fn path_follows_the_composed_manifest_not_the_sorted_lock() {
     let dir = tempfile::tempdir().unwrap();
     let mut f = Fixture::new(dir.path());
     f.stack.bin_paths = vec![PathBuf::from("/bundle/a/bin"), PathBuf::from("/bundle/b/bin")];
-    // Composed order: `uv`, `node`, `bun`; the lock sorts them by name.
     f.tool("uv", "0.9", catalog("uv", "0.9.1"), Some(located("/store/uv", &["."], &[])));
     f.tool("node", "24", catalog("node", "24.1.0"), Some(located("/store/node", &["bin"], &[])));
     f.tool("bun", "1", catalog("bun", "1.3.0"), Some(located("/store/bun", &["bin", "extra"], &[])));
@@ -116,9 +115,7 @@ fn preset_service_tools_follow_the_tools_once_per_release_unless_the_stack_names
         f.lock.services.push(service(name, tool, version));
         f.services.insert(name.into(), located(&format!("/store/{tool}/{version}/{name}"), &["bin"], &[]));
     }
-    // `bus2` runs the release `bus` already put on PATH.
     assert_eq!(f.path(), ["/store/jq/bin", "/store/nats-server/2.11.0/bus/bin", "/store/spicedb/1.40.0/authz/bin"]);
-    // A stack that names spicedb itself puts that one first and adds no service copy.
     f.tool("spicedb", "1.41", catalog("spicedb", "1.41.0"), Some(located("/store/spicedb/1.41.0", &["bin"], &[])));
     assert_eq!(f.path(), ["/store/jq/bin", "/store/spicedb/1.41.0/bin", "/store/nats-server/2.11.0/bus/bin"]);
 }
@@ -160,7 +157,6 @@ fn tool_env_expands_entry_and_state() {
     f.tool("go", "1.25", catalog("go", "1.25.0"), Some(go));
     f.tool("rust", "1.90", catalog("rust", "1.90.0"), Some(located("/store/rust", &["bin"], &[("CARGO_HOME", "{state}"), ("RUSTUP_X", "{entry}/lib:{state}/x")])));
     let env = f.compose().unwrap();
-    // An entry path that itself contains `{state}` is not expanded again.
     assert_eq!(env["GOROOT"], "/store/go/{state}");
     assert_eq!(env["GOFLAGS"], "-mod=mod");
     assert_eq!(env["CARGO_HOME"], "/state/tool-state/rust");
@@ -209,8 +205,6 @@ fn explicit_env_wins_over_tool_implicit_and_service_values() {
     assert_eq!(after["LITERAL"], "$HOME/{x}", "no shell expansion");
     assert_eq!(after["PYTHONHOME"], "/store/python");
 
-    // Each variable is overridden on its own: the project choosing uv's preference keeps the
-    // pin of the locked release.
     f.stack.env.shift_remove("UV_PYTHON");
     f.stack.env.insert("UV_PYTHON_PREFERENCE".into(), entry("managed".into()));
     let preference = f.compose().unwrap();

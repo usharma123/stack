@@ -50,15 +50,12 @@ fn references_carry_only_digests_tags_and_names_their_grammars_allow() {
         let err = digest(&bad, "lock_invalid", "the digest").unwrap_err();
         assert_eq!(err.code, "lock_invalid");
     }
-    // A value is shown bounded and escaped.
     let err = digest(&format!("x\u{1b}[31m{}", "y".repeat(500)), "oci_failed", "it").unwrap_err();
     let shown = err.message.strip_prefix("it is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
     assert!(!shown.contains('\u{1b}') && shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT && shown.ends_with("..."), "{shown}");
-    // The limit counts escaped characters: 80 DEL characters, 480 once escaped, are cut.
     let err = digest(&"\u{7f}".repeat(80), "bundle_invalid", "the layer").unwrap_err();
     let shown = err.message.strip_prefix("the layer is not a sha256 digest: \"").and_then(|m| m.strip_suffix('"')).unwrap();
     assert_eq!(shown, format!("{}...", "\\u{7f}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
-    // A short value reads as before.
     let err = digest("sha256:abc\"", "lock_invalid", "the digest").unwrap_err();
     assert_eq!(err.message, "the digest is not a sha256 digest: \"sha256:abc\\\"\"");
     for good in ["ghcr.io/acme/pybase:1.0.0", "localhost:5000/a/b-c/d__e:v_1.2-rc", "127.0.0.1:5000/x:Latest", "[::1]:5000/x:1"] {
@@ -95,8 +92,6 @@ fn token_service_failures_never_echo_the_realm_or_the_reply() {
     for hidden in ["realm-path", "dummy-scope", "dummy-reply-body"] {
         assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
     }
-    // A connection refused names its kind, never the URL tried. The error is constructed
-    // rather than provoked: a released ephemeral port can be rebound before it is dialed.
     let realm = Url::parse("http://127.0.0.1:9/realm-path?scope=dummy-scope").unwrap();
     let refused = ureq::Error::Io(io::Error::new(
         io::ErrorKind::ConnectionRefused,
@@ -122,8 +117,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
         "x".repeat(2048)
     );
 
-    // 1. Direct proof that `oci_status_err` reads at most MAX_ERROR_BODY (1 KiB) from the
-    // response body reader and escapes terminal control characters in the 200-char preview.
     struct CountingReader {
         inner: Cursor<Vec<u8>>,
         read: Arc<AtomicUsize>,
@@ -164,11 +157,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
     assert!(!err.message.contains("hidden-after-limit"));
     assert!(!err.message.contains(&"x".repeat(180)));
 
-    // 2. End-to-end loopback HTTP fixtures (proxy disabled by Client, credentials isolated via
-    // `with_credentials`) declaring a 10 MiB error body and stalling after the first ~2 KiB:
-    // an unbounded reader would block until the stall ends and lose the preview. No caller
-    // deadline is set, so a slow scheduler cannot turn a routing case into a timeout.
-    // The stall ends when the server is dropped, which also joins every thread it started.
     fn stalled_server(
         handler: impl Fn(SocketAddr, &str) -> (u16, Vec<(String, String)>, Option<usize>, Vec<u8>)
             + Send
@@ -210,8 +198,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
     let declared = Some(10 * 1024 * 1024);
     let body_bytes = payload.as_bytes().to_vec();
 
-    // 2a. Manifest GET returning 500 and 403, plus PR #48's status > 599 (600) on a redirect
-    // target, all route through `oci_status_err` with bounded reads and escaped previews.
     for (tag, expected_code, expected_status, expect_hint) in [
         ("err500", "oci_failed", 500u16, false),
         ("err403", "oci_unauthorized", 403, true),
@@ -242,7 +228,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
         drop(server);
         assert_eq!(err.code, expected_code, "{tag}: {err:?}");
         assert_eq!(err.hint.is_some(), expect_hint, "{tag}: {err:?}");
-        // A followed redirect's reply is never previewed, nor its target path shown.
         let expected = if tag == "redir600" {
             format!("(redirected to http://{}): HTTP 600", r.registry)
         } else {
@@ -253,8 +238,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
         assert!(!err.message.contains("hidden-after-limit"), "{tag}: {}", err.message);
     }
 
-    // 2b. PR #48's token error path (status > 599 with stalled 10 MiB OSC-52 body) maps
-    // through `auth_err` without reading or echoing the response body.
     let token_body = body_bytes.clone();
     let server = stalled_server(move |addr, path| {
         if path.starts_with("/secret-token-path") {
@@ -286,8 +269,6 @@ fn registry_errors_show_only_a_bounded_terminal_safe_preview() {
         assert!(!err.message.contains(hidden), "{hidden}: {}", err.message);
     }
 
-    // 2c. Blob GET returning HTTP 600 with the same stalled 10 MiB OSC-52 body also routes
-    // through `oci_status_err` with bounded reads and escaped previews.
     let layer_bytes = files(&[4]);
     let layer_digest = format!("sha256:{}", sha256_hex(&layer_bytes));
     let manifest = serde_json::to_vec(&json!({
@@ -381,7 +362,6 @@ fn plain_http_opt_in_governs_references_and_every_transport_check() {
     assert!(validate_transport_with(&local_http, plain_registry, false).is_ok());
     let lookalike = Url::parse("http://localhost.attacker.example/token").unwrap();
     assert!(validate_transport_with(&lookalike, plain_registry, false).is_err());
-    // The opt-in never permits downgrading an HTTPS registry.
     for target in [&remote_http, &local_http] {
         assert!(validate_transport_with(target, "https://registry.example", true).is_err());
     }
@@ -430,7 +410,6 @@ fn registry_origins_include_scheme_and_effective_port_and_nothing_else() {
 fn credentials_are_granted_only_to_the_configured_origin() {
     let bound = env(Some("u"), Some("p"), Some("https://registry.example"));
     assert_eq!(bound.grant("https://registry.example").unwrap(), Grant::Credentials("u".into(), "p".into()));
-    // A default port written out is the same origin; anything else is not.
     let explicit_port = env(Some("u"), Some("p"), Some("https://registry.example:443/"));
     assert_eq!(explicit_port.grant("https://registry.example").unwrap(), Grant::Credentials("u".into(), "p".into()));
     for other in [
@@ -477,7 +456,6 @@ fn token_realms_are_the_registry_origin_or_explicitly_approved_origins() {
     for approved in ["http://auth.example", "https://auth.example:8443", "https://auth.example.attacker.test", "https://example"] {
         assert!(!trusted_realm(&realm("https://auth.example/token"), registry, approved).unwrap(), "{approved}");
     }
-    // A listed value that is not an origin is reported, never loosely matched.
     for approved in ["auth.example", "https://auth.example/token"] {
         assert_eq!(trusted_realm(&realm("https://auth.example/token"), registry, approved).unwrap_err().code, "oci_auth_untrusted", "{approved}");
     }
@@ -503,7 +481,6 @@ fn basic_challenges_receive_credentials_only_at_the_configured_origin() {
         assert_eq!(err.code, code, "{credentials:?}");
         assert!(client.token.borrow().is_none());
     }
-    // A challenge from anywhere but the request's own registry is never answered.
     let redirected = Url::parse("https://other.example/v2/b/manifests/1").unwrap();
     let client = Client::default();
     let err = client
@@ -554,38 +531,30 @@ fn install_into(blob: &[u8], limits: ExtractLimits) -> (Result<()>, Vec<String>)
 }
 
 fn bundle_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("bin")).unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='x'\n").unwrap();
     fs::write(dir.path().join("bin/tool"), "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            dir.path().join("bin/tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    fs::set_permissions(
+        dir.path().join("bin/tool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     dir
 }
 
 #[test]
 fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
     let source = bundle_dir();
     let blob = archive(source.path()).unwrap();
     let cache = tempfile::tempdir().unwrap();
     let dest = cache.path().join("oci-x");
-    // Residue of a crashed installer, including a directory without owner access; staging
-    // only exists while the lock is held.
     let crashed = cache.path().join(".oci-x.staging-crashed");
     fs::create_dir_all(crashed.join("z")).unwrap();
     fs::write(crashed.join("z/partial"), "x").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(crashed.join("z"), fs::Permissions::from_mode(0o000)).unwrap();
-    }
+    fs::set_permissions(crashed.join("z"), fs::Permissions::from_mode(0o000)).unwrap();
     let leftovers = || {
         let mut names: Vec<String> = fs::read_dir(cache.path())
             .unwrap()
@@ -595,12 +564,15 @@ fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
         names
     };
 
+    let foreign = cache.path().join(".oci-x.staging-notes");
+    fs::write(&foreign, "kept").unwrap();
     let truncated = &blob[..blob.len() / 2];
     assert_eq!(
         install(truncated, &dest, EXTRACT_LIMITS).unwrap_err().code,
         "bundle_invalid"
     );
-    assert_eq!(leftovers(), [".oci-x.lock"], "failure left residue");
+    assert_eq!(leftovers(), [".oci-x.lock", ".oci-x.staging-notes"], "failure left residue");
+    fs::remove_file(foreign).unwrap();
 
     install(&blob, &dest, EXTRACT_LIMITS).unwrap();
     assert_eq!(leftovers(), [".oci-x.lock", "oci-x"]);
@@ -608,10 +580,31 @@ fn install_publishes_only_complete_trees_and_cleans_up_on_failure() {
     assert_eq!(hash, crate::hash::hash_dir(source.path()).unwrap());
     assert!(is_executable(&dest.join("bin/tool")));
 
-    // A published tree is never replaced or written into by a later installer.
     install(&files(&[10]), &dest, EXTRACT_LIMITS).unwrap();
     assert_eq!(crate::hash::hash_dir(&dest).unwrap(), hash);
     assert_eq!(leftovers(), [".oci-x.lock", "oci-x"]);
+}
+
+#[test]
+fn clean_up_leaves_what_took_the_place_of_the_staging_directory() {
+    let blob = archive(bundle_dir().path()).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let elsewhere = cache.path().join("elsewhere");
+    fs::write(&elsewhere, "kept").unwrap();
+    for link in [false, true] {
+        let mut staged = std::path::PathBuf::new();
+        let failed = install_with(&blob, &cache.path().join("oci-x"), EXTRACT_LIMITS, |at| {
+            staged = at.to_path_buf();
+            fs::remove_dir_all(at).unwrap();
+            if link { std::os::unix::fs::symlink(&elsewhere, at).unwrap() } else { fs::write(at, "kept").unwrap() }
+            Err(StackError::new("io", "refused"))
+        });
+        assert_eq!(failed.unwrap_err().code, "io");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "kept", "link: {link}");
+        install(&blob, &cache.path().join("oci-x"), EXTRACT_LIMITS).unwrap();
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "kept", "link: {link}");
+        fs::remove_dir_all(cache.path().join("oci-x")).unwrap();
+    }
 }
 
 #[test]
@@ -620,7 +613,6 @@ fn expansion_is_bounded_in_bytes_at_the_exact_limit() {
         bytes: 64 * 1024,
         entries: 100,
     };
-    // Highly compressible: kilobytes download, the limit is on what they expand to.
     let at_limit = files(&[64 * 1024]);
     let over = files(&[64 * 1024 + 1]);
     assert!(over.len() < 1024);
@@ -629,7 +621,6 @@ fn expansion_is_bounded_in_bytes_at_the_exact_limit() {
     assert_eq!(result.unwrap_err().code, "bundle_too_large");
     assert_eq!(left, [".oci-x.lock"]);
 
-    // Aggregate across files.
     let limits = ExtractLimits {
         bytes: 1200,
         entries: 100,
@@ -659,7 +650,6 @@ fn expansion_is_bounded_in_entries_at_the_exact_limit() {
 
 #[test]
 fn oversized_tar_metadata_is_bounded_before_it_is_buffered() {
-    // A GNU long name is read into memory before any entry is returned.
     let blob = tar_gz(|tar| {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(tar::EntryType::GNULongName);
@@ -727,7 +717,6 @@ fn layers_cannot_carry_content_the_hash_would_skip() {
         (gzip(&tar(|t| file_entry(t, ".git/config", b"x"))), "inside .git"),
         (gzip(&tar(|t| file_entry(t, "bin/.stack/tool", b"x"))), "inside .stack"),
         (gzip(&tar(|t| dir_entry(t, ".stack", 0o755))), "inside .stack"),
-        // However a case-insensitive filesystem would spell them.
         (gzip(&tar(|t| file_entry(t, ".GIT/config", b"x"))), "inside .GIT"),
         (gzip(&tar(|t| file_entry(t, "bin/.Stack/tool", b"x"))), "inside .Stack"),
         (gzip(&tar(|t| dir_entry(t, ".sTaCk", 0o755))), "inside .sTaCk"),
@@ -739,7 +728,6 @@ fn layers_cannot_carry_content_the_hash_would_skip() {
         assert!(err.message.contains(reason), "{}", err.message);
         assert_eq!(left, [".oci-x.lock"]);
     }
-    // Names that merely resemble them are ordinary content.
     let lookalikes = gzip(&tar(|t| {
         file_entry(t, ".gitignore", b"x");
         file_entry(t, ".GitHub/workflow", b"x");
@@ -748,7 +736,6 @@ fn layers_cannot_carry_content_the_hash_would_skip() {
     assert!(install_into(&lookalikes, EXTRACT_LIMITS).0.is_ok());
 }
 
-#[cfg(unix)]
 #[test]
 fn publishing_refuses_links_instead_of_dropping_them() {
     let source = bundle_dir();
@@ -829,7 +816,6 @@ fn data_after_the_tar_end_marker_is_bounded_and_must_be_padding() {
     padded.extend(vec![0u8; 8192]);
     assert!(install_into(&gzip(&padded), limits).0.is_ok());
 
-    // Expands far beyond the stream budget after the end marker.
     let mut expanding = archive.clone();
     expanding.extend(vec![0u8; 100_000]);
     let (result, left) = install_into(&gzip(&expanding), limits);
@@ -860,7 +846,6 @@ fn restrictive_directory_modes_cannot_block_cleanup_or_reuse() {
         names.sort();
         names
     };
-    // An unreadable directory, then a path that is rejected after it was seen.
     let escaping = gzip(&tar(|t| {
         file_entry(t, "z/f", b"x");
         dir_entry(t, "z", 0o000);
@@ -874,7 +859,6 @@ fn restrictive_directory_modes_cannot_block_cleanup_or_reuse() {
     );
     assert_eq!(leftovers(), [".oci-x.lock"]);
 
-    // The same directory, then a failure while reading the gzip trailer.
     let mut late = gzip(&tar(|t| {
         file_entry(t, "z/f", b"x");
         dir_entry(t, "z", 0o000);
@@ -887,7 +871,6 @@ fn restrictive_directory_modes_cannot_block_cleanup_or_reuse() {
     );
     assert_eq!(leftovers(), [".oci-x.lock"]);
 
-    // A published tree stays readable whatever modes its directories were archived with.
     let valid = gzip(&tar(|t| {
         file_entry(t, "z/f", b"x");
         dir_entry(t, "z", 0o000);
@@ -900,19 +883,16 @@ fn restrictive_directory_modes_cannot_block_cleanup_or_reuse() {
 
 #[test]
 fn archive_is_deterministic_and_round_trips() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("bin")).unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='x'\n").unwrap();
     fs::write(dir.path().join("bin/tool"), "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            dir.path().join("bin/tool"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
+    fs::set_permissions(
+        dir.path().join("bin/tool"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     let a = archive(dir.path()).unwrap();
     assert_eq!(a, archive(dir.path()).unwrap());
 
@@ -933,8 +913,8 @@ const STALL: Duration = Duration::from_secs(60);
 /// How far past its deadline a wait cut short may return on a loaded machine.
 const SCHEDULING_SLACK: Duration = Duration::from_millis(1500);
 
-/// Lookups that stall like an unresponsive resolver until `open` is called, or until they
-/// are dropped, so a failed assertion leaves no lookup thread parked.
+/// Lookups that stall like an unresponsive resolver until `open` is called, or until they are
+/// dropped.
 struct StalledLookups {
     open: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     calls: Arc<AtomicUsize>,
@@ -1002,7 +982,6 @@ fn lookups_end_in_time_and_never_outnumber_their_limit() {
     let lookups = StalledLookups::new();
     let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let resolver = lookups.resolver(0, addr, 2);
-    // A stalled lookup holds its caller only as long as the caller allows.
     let limit = Duration::from_millis(200);
     for _ in 0..2 {
         let start = std::time::Instant::now();
@@ -1011,35 +990,28 @@ fn lookups_end_in_time_and_never_outnumber_their_limit() {
         assert!(start.elapsed() < limit + SCHEDULING_SLACK, "{:?}", start.elapsed());
     }
     lookups.wait_for_calls(2);
-    // Both abandoned lookups still run; a third is refused rather than add a thread. Being
-    // refused waits for nothing, so it must not take anywhere near its own limit, which
-    // is only long enough to tell a refusal from a lookup that began and timed out.
     let start = std::time::Instant::now();
     let err = resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap_err();
     assert!(err.to_string().contains("have not finished"), "{err}");
     assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
     assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
     assert_eq!(lookups.running.load(Ordering::SeqCst), 2);
-    // Addresses need no lookup, and an exhausted deadline starts none.
     assert_eq!(resolver.resolve_within("127.0.0.1:5000", Duration::ZERO).unwrap(), ["127.0.0.1:5000".parse().unwrap()]);
     assert_eq!(resolver.resolve_within("[::1]:5000", Duration::ZERO).unwrap(), ["[::1]:5000".parse().unwrap()]);
     assert_eq!(resolver.resolve_within("later.test:443", Duration::ZERO).unwrap_err().kind(), io::ErrorKind::TimedOut);
 
-    // Once the resolver answers, the abandoned lookups end and free their places.
     lookups.open();
     lookups.wait_until_finished();
     assert_eq!(resolver.resolve_within("stalled.test:443", STALL).unwrap(), [addr]);
     assert_eq!(lookups.running.load(Ordering::SeqCst), 0);
 }
 
-/// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop
-/// flag rather than waiting for a wake-up connection, and dropping it joins that loop and
-/// every connection it served (each given the flag), so no fixture outlives its test.
+/// A loopback listener for fixtures, shown as its address. Its accept loop polls a stop flag, and
+/// dropping it joins that loop and every connection it served (each given the flag).
 ///
-/// Whatever a fixture records about its connections is complete only once its listener
-/// has been dropped: a connection is recorded by its own thread, some time after the
-/// client was answered or gave up. Stopping therefore first serves every connection
-/// already queued, so one the client had made is never lost unrecorded.
+/// Whatever a fixture records about its connections is complete only once its listener has been
+/// dropped: a connection is recorded by its own thread, some time after the client was answered or
+/// gave up. Stopping therefore first serves every connection already queued.
 struct Loopback {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -1057,12 +1029,9 @@ impl Loopback {
         let handle = std::thread::spawn(move || {
             let mut workers = Vec::new();
             loop {
-                // Read before accepting: an empty queue ends the loop only if it was
-                // empty after the stop was asked for.
                 let stopping = stopped.load(Ordering::SeqCst);
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        // Bounds the join should a client connect and never finish its request.
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1128,7 +1097,6 @@ fn registry() -> (Loopback, Arc<std::sync::Mutex<Vec<String>>>) {
             ("200 OK\r\nContent-Length: 100".into(), true)
         };
         let _ = write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
-        // The body is never sent; the connection stays open well past any deadline.
         let until = std::time::Instant::now() + STALL;
         while stall && !stopped.load(Ordering::SeqCst) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(10));
@@ -1141,31 +1109,18 @@ fn registry() -> (Loopback, Arc<std::sync::Mutex<Vec<String>>>) {
 fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
     let (registry, seen) = registry();
     let (addr, port) = (registry.addr, registry.addr.port());
-    // Each attempt: its name, its repository, whether its phase began, and the requests it
-    // makes before that phase. They are compared with the registry's log after the loop,
-    // once the registry is closed: only then has every request made been logged.
     let mut attempts = Vec::new();
-    // (path, lookups answered before the resolver stalls, what was cut short). The stalled
-    // lookup's answer would lead to a request for `manifests/latest`, `token` and
-    // `manifests/moved` in turn.
     for (path, answered, cut_short) in [
         ("latest", 0, "did not finish in time"),
         ("auth", 1, "did not finish in time"),
         ("redirect", 1, "did not finish in time"),
         ("body", 1, "timeout: global"),
     ] {
-        // The deadline must pass inside the phase under test. Whether a slow scheduler
-        // spent it before that phase began is told by the phase's entry (its stalled lookup
-        // began, or the response head arrived), never by the clock, and only that case is
-        // retried, with a longer deadline. Every attempt, retried or not, must still end
-        // within its own deadline plus scheduling slack.
         let mut deadline = Duration::from_millis(300);
         for attempt in 0.. {
             let lookups = StalledLookups::new();
             let client = Client::with_resolver(lookups.resolver(answered, addr, MAX_LOOKUPS))
                 .with_credentials(env(None, None, None));
-            // Each attempt names its own repository, and its token service lives under
-            // it, so every request is told apart by attempt.
             let repo = format!("/v2/{path}-{attempt}/");
             let url = format!("http://localhost:{port}{repo}manifests/{path}");
             let start = std::time::Instant::now();
@@ -1179,9 +1134,6 @@ fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
             let took = start.elapsed();
             assert!(took < deadline + SCHEDULING_SLACK, "{path}: took {took:?} for a {deadline:?} deadline: {result:?}");
 
-            // The stalled lookup now answers, late. Phase entry is counted once every
-            // lookup thread has run, however late it started: a thread only starts for a
-            // caller with time left.
             lookups.open();
             lookups.wait_until_finished();
             let entered = headed || lookups.calls.load(Ordering::SeqCst) > answered;
@@ -1199,10 +1151,6 @@ fn registry_requests_end_at_the_deadline_whatever_they_wait_for() {
             break;
         }
     }
-    // A lookup answering late makes no request with what it found, then or later: every
-    // attempt, retried ones included, made the requests before its phase and no other.
-    // Closing the registry first serves every connection made and joins every thread
-    // that logs one, so no request already made is still to be logged.
     drop(registry);
     let all = seen.lock().unwrap().clone();
     for (name, repo, entered, before) in &attempts {
@@ -1269,7 +1217,6 @@ fn status_server(
 
 #[test]
 fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
-    // 1. Manifest GET returning 600 (and 304) must fail with oci_failed, not produce a digest.
     for status in [600u16, 304] {
         let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"bad status".to_vec()));
         let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
@@ -1278,7 +1225,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
         assert!(err.message.contains(&format!("HTTP {status}")), "status {status}: {}", err.message);
     }
 
-    // Normal 403, 404 and 500 mappings stay intact.
     for (status, expected_code) in [(403u16, "oci_unauthorized"), (404, "oci_not_found"), (500, "oci_failed")] {
         let (addr, _) = status_server(move |_, _, _| (status, Vec::new(), b"reply".to_vec()));
         let r = Reference::parse(&format!("{addr}/bundle:1")).unwrap();
@@ -1290,7 +1236,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
         }
     }
 
-    // 2. Blob GET returning 600 must fail with oci_failed before digest verification.
     let blob_bytes = files(&[4]);
     let layer_digest = format!("sha256:{}", sha256_hex(&blob_bytes));
     let manifest = serde_json::to_vec(&json!({
@@ -1316,8 +1261,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
     assert_eq!(err.code, "oci_failed", "{err:?}");
     assert!(err.message.contains("HTTP 600"), "{}", err.message);
 
-    // 3. Blob HEAD returning 600 must not mark the blob present; manifest PUT returning 600
-    // must fail publish instead of reporting success.
     let (server, seen) = status_server(move |_, method, path| match (method, path) {
         ("HEAD", p) if p.contains("/blobs/") => (600, Vec::new(), Vec::new()),
         ("POST", p) if p.contains("/blobs/uploads/") => (
@@ -1334,7 +1277,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
     let err = Client::default().push(dir.path(), &r, "x", None, true).unwrap_err();
     assert_eq!(err.code, "oci_failed", "{err:?}");
     assert!(err.message.contains("HTTP 600"), "{}", err.message);
-    // The log is read once the server is closed, when every request made is in it.
     drop(server);
     let requests = seen.lock().unwrap().clone();
     assert!(
@@ -1346,8 +1288,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
         "expected manifest PUT to be attempted: {requests:?}"
     );
 
-    // 4. A token GET has its own status check. Even a parseable token in a
-    // non-200 response must stay out of both the client and the diagnostic.
     for status in [202, 206, 600] {
         let (addr, _) = status_server(move |addr, _, path| {
             if path.starts_with("/secret-token-path") {
@@ -1397,7 +1337,6 @@ fn non_success_status_codes_including_above_599_fail_all_registry_paths() {
 }
 
 /// Use the real connector and refuse a plaintext answer on an HTTPS connection.
-/// A missing rustls provider would panic here before sending a ClientHello.
 #[test]
 fn registries_and_artifact_downloads_initiate_tls() {
     use crate::runtime::fetch;
@@ -1446,10 +1385,6 @@ fn expired_budget_after_dns_starts_no_tcp_connect() {
     let resolver = DefaultResolver::default();
     let connector = bounded_connector();
 
-    // Exercise the production `bounded_connector()` (wrapping real `TcpConnector`) with an
-    // injected clock and resolved loopback listeners so the test has zero wall-clock or
-    // scheduler dependence: both zero initial budgets and budgets spent between resolution
-    // and connector entry must return the original timeout reason and open zero sockets.
     for (label, budget, elapsed, reason) in [
         ("zero global budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Global),
         ("zero connect budget", Duration::ZERO, Duration::ZERO, ureq::Timeout::Connect),
@@ -1590,12 +1525,10 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     let a2: SocketAddr = "127.0.0.1:10002".parse().unwrap();
     let a3: SocketAddr = "127.0.0.1:10003".parse().unwrap();
 
-    // 1. Zero budget is rejected before any connect attempt starts.
     let (res, seen) = run_script(&[a1, a2], Duration::ZERO, Duration::ZERO, vec![]);
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert!(seen.is_empty(), "zero budget started attempts: {seen:?}");
 
-    // 2. Budget already elapsed between details.now and connect() starts no attempt.
     let (res, seen) = run_script(
         &[a1, a2],
         Duration::from_millis(100),
@@ -1605,7 +1538,6 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert!(seen.is_empty(), "elapsed budget started attempts: {seen:?}");
 
-    // 3. Multi-address timeouts cap the next attempt by remaining time and stop once spent.
     let (res, seen) = run_script(
         &[a1, a2, a3],
         Duration::from_millis(500),
@@ -1622,7 +1554,6 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert!(*seen[0].1 <= Duration::from_millis(500), "{:?}", seen[0].1);
     assert!(*seen[1].1 <= Duration::from_millis(50), "attempt 2 exceeded remaining 50ms: {:?}", seen[1].1);
 
-    // 4. An address-specific error after budget exhaustion stops instead of trying next addr.
     let (res, seen) = run_script(
         &[a1, a2],
         Duration::from_millis(100),
@@ -1635,7 +1566,6 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert_eq!(seen.len(), 1, "second address must not run after budget spent: {seen:?}");
 
-    // 5. After a refusal, the next address can use all but 1 ms of the remaining time.
     let (res, seen) = run_script(
         &[a1, a2],
         Duration::from_millis(100),
@@ -1652,8 +1582,6 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1], (a2, UreqDuration::from_millis(80)));
 
-    // 6. The socket can return late even on success. Its share limits how long we ask it
-    // to wait. Only the shared deadline decides whether we can use the connection.
     let (res, seen) = run_script(
         &[a1, a2],
         Duration::from_millis(100),
@@ -1664,8 +1592,6 @@ fn bounded_tcp_connector_rejects_exhausted_budgets_and_caps_each_address_by_rema
     assert_eq!(seen.len(), 1);
     assert!(*seen[0].1 < Duration::from_millis(90));
 
-    // 7. The final address has no next attempt to check the clock. Neither a late
-    // success nor a late refusal may escape as the result of an expired request.
     for (delay, outcome) in [
         (80, Ok(())),
         (81, Ok(())),
@@ -1792,7 +1718,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     let a5: SocketAddr = "127.0.0.1:10105".parse().unwrap();
     let refused = || Err(ureq::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused)));
 
-    // 0. A single address still receives the full remaining budget.
     let (res, seen, elapsed) = run(
         &[a1],
         Duration::from_millis(100),
@@ -1802,9 +1727,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen, vec![(a1, UreqDuration::from_millis(100))]);
     assert_eq!(elapsed, Duration::from_millis(95));
 
-    // 1. After an address-specific refusal at 30 ms of a 100 ms budget across 3 addresses,
-    // the second address retains enough of its nominal share (>= 50 ms) to connect at 80 ms
-    // while still reserving a usable slice for the third address.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3],
         Duration::from_millis(100),
@@ -1821,8 +1743,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert!(*seen[1].1 <= Duration::from_millis(60), "a2 must leave a reserve for a3: {:?}", seen[1].1);
     assert_eq!(elapsed, Duration::from_millis(80));
 
-    // 2. When the first address times out at its share (~57 ms), the second still gets its
-    // halved nominal share (~28.5 ms) and connects if viable within remaining budget.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3],
         Duration::from_millis(100),
@@ -1837,9 +1757,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen[1].0, a2);
     assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
-    // 3. A non-final address cannot consume the entire remaining budget and starve a viable
-    // third address: after a 50 ms refusal, a2 (needing 55 ms) is capped to leave >= 10 ms
-    // (the allocator's floor) for a3, which connects within the 100 ms budget.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3],
         Duration::from_millis(100),
@@ -1856,8 +1773,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert!(*seen[2].1 >= Duration::from_millis(10), "a3 reserve below the 10 ms floor: {:?}", seen[2].1);
     assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
-    // 4. If all three addresses fail/stall, the third is still attempted and the overall
-    // 100 ms deadline is not exceeded.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3],
         Duration::from_millis(100),
@@ -1871,8 +1786,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen.len(), 3, "third address should have been tried before timing out: {seen:?}");
     assert_eq!(elapsed, Duration::from_millis(100));
 
-    // 5. A refusal at 15 s is within a1's 16 s cap. Reserving a fraction of the
-    // remaining time instead of the original budget left only 819 ms for a4 (#76).
     let (res, seen, elapsed) = run(
         &[a1, a2, a3, a4],
         Duration::from_secs(30),
@@ -1892,8 +1805,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     ]);
     assert_eq!(elapsed, Duration::from_millis(29_500));
 
-    // 6. Five addresses with 100 ms budget: even when a1 refuses at 30 ms and a2..a4 stall,
-    // reserving at least a 10 ms slot per remaining address lets a5 connect in 5 ms.
     let (res, seen, elapsed) = run(
         &[a1, a2, a3, a4, a5],
         Duration::from_millis(100),
@@ -1912,10 +1823,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     }
     assert!(elapsed <= Duration::from_millis(100), "overran budget: {elapsed:?}");
 
-    // 7. Full ureq resolver capacity (16 addresses) with a 100 ms budget where every attempt
-    // stalls: the 10 ms allocation funds at most 10 stalled attempts, so the allocator
-    // gives each of the first 10 addresses 10 ms, exhausts the 100 ms budget, and stops
-    // without trying the remaining 6 unfunded addresses.
     let sixteen: Vec<SocketAddr> = (0..16u16)
         .map(|i| SocketAddr::from(([127, 0, 0, 1], 10200 + i)))
         .collect();
@@ -1937,8 +1844,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     }
     assert_eq!(elapsed, Duration::from_millis(100));
 
-    // 8. When earlier addresses fail fast (0 ms refusal) within 100 ms, they do not consume
-    // funded 10 ms slots, so all 16 addresses are tried and the 16th connects within 100 ms.
     let mut fast_then_stalled: Vec<_> = (0..6).map(|_| (Duration::ZERO, refused())).collect();
     fast_then_stalled.extend((0..9).map(|_| (Duration::from_millis(100), Ok(()))));
     fast_then_stalled.push((Duration::from_millis(1), Ok(())));
@@ -1948,9 +1853,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen[15].0, sixteen[15]);
     assert_eq!(elapsed, Duration::from_millis(91));
 
-    // 9. With a 200 ms budget that funds 16 effective 10 ms socket attempts, all 16 addresses
-    // are tried, every passed cap is >= 10 ms (never fictional sub-10 ms caps), and the 16th
-    // connects at 191 ms within the 200 ms budget.
     let (res, seen, elapsed) = run(&sixteen, Duration::from_millis(200), stalled_16());
     assert!(res.is_ok(), "16th viable address should connect within 200 ms: {res:?}, seen={seen:?}");
     assert_eq!(seen.len(), 16, "all 16 addresses should be tried: {seen:?}");
@@ -1960,9 +1862,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     }
     assert_eq!(elapsed, Duration::from_millis(191));
 
-    // 10. With two stalled addresses and 15 ms overall, only one stalled 10 ms attempt fits
-    // (`fundable_after == 0`), so a1 gets the full 15 ms and exhausts the deadline cleanly at
-    // 15 ms without starting an unfunded second stalled attempt.
     let (res, seen, elapsed) = run(
         &[a1, a2],
         Duration::from_millis(15),
@@ -1975,8 +1874,6 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(seen, vec![(a1, UreqDuration::from_millis(15))]);
     assert_eq!(elapsed, Duration::from_millis(15));
 
-    // 11. After a refusal leaves only 5 ms, a fast peer can still connect.
-    // A stalled one gets the same 5 ms, without rounding up to 10 ms.
     let (res, seen, elapsed) = run(
         &[a1, a2],
         Duration::from_millis(15),
@@ -2002,7 +1899,7 @@ fn bounded_tcp_connector_preserves_address_fallback_shares_within_budget() {
     assert_eq!(elapsed, Duration::from_millis(15));
 }
 
-/// Protect later fallbacks when a socket returns after its share (#76).
+/// Protect later fallbacks when a socket returns after its share.
 #[test]
 fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     use std::collections::VecDeque;
@@ -2098,23 +1995,16 @@ fn bounded_tcp_connector_overrun_shortfall_falls_on_the_next_address() {
     };
     let ms = |caps: &[Duration]| caps.iter().map(|c| (c.as_secs_f64() * 1000.0).round() as u64).collect::<Vec<_>>();
 
-    // Four addresses, 1 s. a1 comes back 216.7 ms late, so a2 absorbs the shortfall.
-    // Leveling the two largest remaining shares gave a3 about 92 ms and lost this
-    // connection. With its original share a3 can take 120 ms and still finish in time.
     let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::MAX, Duration::from_millis(120)]);
     assert!(matches!(res, Ok(Some(Either::B(())))), "{res:?}, caps {caps:?}");
     assert_eq!(ms(&caps), vec![533, 50, 133], "{caps:?}");
     assert_eq!(elapsed, Duration::from_millis(920));
 
-    // The tradeoff is deliberate. A viable a2 needing 60 ms gets only 50 ms,
-    // even when the later fallbacks turn out to stall.
     let (res, caps, elapsed) = run(Duration::from_millis(750), vec![Duration::from_millis(60)]);
     assert!(matches!(res, Err(ureq::Error::Timeout(ureq::Timeout::Global))), "{res:?}");
     assert_eq!(ms(&caps), vec![533, 50, 133, 67], "{caps:?}");
     assert_eq!(elapsed, Duration::from_secs(1));
 
-    // A larger overrun reaches past the next address: a1 back at 900 ms leaves a2 the 10 ms
-    // floor (90 ms reserved), and after a2 stalls a3 gets 90 - 66.7 = 23.3 ms.
     let (_, caps, _) = run(Duration::from_millis(900), vec![]);
     assert_eq!(ms(&caps[..3]), vec![533, 10, 23], "{caps:?}");
 }
@@ -2221,8 +2111,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         let config = ureq::Agent::config_builder()
             .proxy(Some(ureq::Proxy::new(&format!("http://{proxy_addr}")).unwrap()))
             .build();
-        // Resolve the proxy address synchronously so this controlled-clock test does not
-        // depend on ureq's `DefaultResolver` thread scheduling or real `recv_timeout`.
         let resolver = FixedResolver(proxy_addr);
         let uri: Uri = "http://target.example/archive.tar.gz".parse().unwrap();
         let current_time = {
@@ -2271,8 +2159,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         (result, state, clock, start, elapsed)
     };
 
-    // 1. A fragmented CONNECT reply spaced at 120 ms intervals cannot exceed a 300 ms
-    // connect budget even though each individual fragment is shorter than 300 ms.
     let fragments = vec![
         (Duration::from_millis(120), b"HTTP/1.1 200 OK\r\n".to_vec()),
         (Duration::from_millis(120), b"X-1: a\r\n".to_vec()),
@@ -2299,8 +2185,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
     assert_eq!(*state.reads[2].after, Duration::from_millis(60));
     drop(state);
 
-    // 1b. When the global deadline is the limiting budget, the same fragmented CONNECT reply
-    // stops at the global deadline and reports Timeout::Global.
     let (res, state, _, _, elapsed) = run_connect(
         Duration::from_millis(300),
         ureq::Timeout::Global,
@@ -2314,8 +2198,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
     assert_eq!(elapsed, Duration::from_millis(300));
     assert_eq!(state.lock().unwrap().reads.len(), 3);
 
-    // 2. Time spent connecting to the proxy is deducted before writing CONNECT; once spent,
-    // no CONNECT write is attempted.
     let (res, state, _, _, elapsed) = run_connect(
         Duration::from_millis(300),
         ureq::Timeout::Connect,
@@ -2332,8 +2214,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         "CONNECT write ran after connect budget expired"
     );
 
-    // The last read can complete a valid tunnel just as the shared deadline expires.
-    // There will be no further CONNECT read on which to discover that it is too late.
     for reason in [ureq::Timeout::Connect, ureq::Timeout::Global] {
         let (res, state, _, _, elapsed) = run_connect(
             Duration::from_millis(300),
@@ -2346,8 +2226,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         assert!(matches!(res, Err(ureq::Error::Timeout(actual)) if actual == reason), "{res:?}");
     }
 
-    // 3. After CONNECT succeeds within budget, the connect deadline is released so later
-    // HTTP request/body I/O uses ureq's request/global timeout instead of the connect limit.
     let (res, state, clock, start, elapsed) = run_connect(
         Duration::from_millis(300),
         ureq::Timeout::Connect,
@@ -2370,8 +2248,6 @@ fn bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_rel
         }
         assert_eq!(*st.reads[0].after, Duration::from_millis(200));
     }
-    // Advance well past the original 300 ms connect deadline; subsequent request I/O must
-    // pass ureq's global timeout through untouched.
     *clock.lock().unwrap() = start + UreqDuration::from(Duration::from_secs(1));
     let global_timeout = NextTimeout {
         after: Duration::from_secs(10).into(),

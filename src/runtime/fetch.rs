@@ -83,12 +83,9 @@ fn bytes(n: u64) -> String {
     }
 }
 
-/// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested, so a
-/// signed download location never crosses the network in the clear. `timeout` covers the whole
-/// download, every redirect included.
+/// HTTPS only, for every hop: a redirect to plain HTTP is refused before it is requested. `timeout`
+/// covers the whole download, every redirect included.
 pub fn config(timeout: Duration) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    // As for registry requests (see `oci::Client`): `ureq` and `ureq_proto` must stay below
-    // trace under any logger, or signed redirect locations reach the log.
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -125,12 +122,11 @@ pub(crate) fn download_err(e: ureq::Error) -> String {
     }
 }
 
-/// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces
-/// or other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without
-/// dot segments, literal or percent-encoded. Backslashes are refused outright: the URL parser
-/// reads them as `/` in HTTP(S) URLs, so they could hide a dot segment from the check. So is a
-/// scheme without `//` (`https:../x`): the parser resolves it as a relative path when the scheme
-/// matches, with the scheme hiding its first segment from the check.
+/// Where the redirect `location` from `from` leads: printable ASCII only (no controls, spaces or
+/// other bytes a terminal could act on), HTTP(S) with a host and no userinfo, and without dot
+/// segments, literal or percent-encoded. Backslashes are refused outright. So is a scheme without
+/// `//` (`https:../x`): the parser resolves it as a relative path when the scheme matches, with the
+/// scheme hiding its first segment from the check.
 pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::Url> {
     if location.is_empty() || !location.iter().all(|b| b.is_ascii_graphic() && *b != b'\\') {
         return None;
@@ -152,8 +148,8 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
-/// Each GET or HEAD has one deadline across all its redirects. Check the caller's
-/// deadline at each hop because cancellation can bring it forward during a request.
+/// Each GET or HEAD has one deadline across all its redirects. Check the caller's deadline at each
+/// hop.
 pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, String> {
     let deadline = deadline.into_iter().chain(crate::process::deadline()).min();
     let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
@@ -161,6 +157,39 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
         return Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string());
     }
     Ok(remaining)
+}
+
+/// The response to `request` at `url` and the URL that gave it, after up to `max` checked
+/// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
+/// no connection in time is made once more. Each redirect response is dropped unread. `no_location`
+/// is the error for a redirect that names no target.
+pub(super) fn follow(
+    request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    url: &str,
+    deadline: Option<Instant>,
+    max: u32,
+    no_location: &str,
+) -> Result<(ureq::http::Response<ureq::Body>, url::Url), String> {
+    let mut target = url::Url::parse(url).map_err(|_| BAD_REDIRECT)?;
+    let mut redirects = 0;
+    loop {
+        let send = || {
+            let remaining = hop_timeout(deadline)?;
+            Ok::<_, String>(request(target.as_str()).config().max_redirects(0).http_status_as_error(false).timeout_global(remaining).build().call())
+        };
+        let resp = match send()? {
+            Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send()?,
+            result => result,
+        }
+        .map_err(download_err)?;
+        let status = resp.status();
+        if !status.is_redirection() || status == 304 || redirects == max {
+            return Ok((resp, target));
+        }
+        let location = resp.headers().get("Location").ok_or(no_location)?;
+        target = redirect_target(&target, location.as_bytes()).ok_or(BAD_REDIRECT)?;
+        redirects += 1;
+    }
 }
 
 /// Streams `url` into `out`, hashing and counting on the way. Follows up to [`MAX_REDIRECTS`]
@@ -177,42 +206,16 @@ pub fn stream_via(
     expect: &Expect,
 ) -> Result<Fetched, Error> {
     let limit = expect.size.map_or(expect.limit, |size| size.min(expect.limit));
-    // Refused before anything is asked for.
     if expect.size.is_some_and(|size| size > expect.limit) {
         return Err(Error::TooLarge { limit: expect.limit });
     }
     let deadline = config.timeouts().global.map(|t| Instant::now() + t);
     let max_redirects = MAX_REDIRECTS.min(config.max_redirects());
     let agent = ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default());
-    let mut target = url::Url::parse(url).map_err(|_| Error::Download(BAD_REDIRECT.into()))?;
-    let mut redirects = 0;
-    let resp = loop {
-        let remaining = hop_timeout(deadline).map_err(Error::Download)?;
-        let resp = agent
-            .get(target.as_str())
-            .config()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(remaining)
-            .build()
-            .call()
-            .map_err(|e| Error::Download(download_err(e)))?;
-        let status = resp.status();
-        if !status.is_redirection() || status == 304 {
-            break resp;
-        }
-        if redirects == max_redirects {
-            return Err(Error::Download(ureq::Error::TooManyRedirects.to_string()));
-        }
-        let Some(location) = resp.headers().get("Location") else {
-            return Err(Error::Download("download redirect has no location".into()));
-        };
-        target = redirect_target(&target, location.as_bytes()).ok_or_else(|| Error::Download(BAD_REDIRECT.into()))?;
-        redirects += 1;
-        // Dropped unread: the connection closes instead of downloading a body nobody uses.
-        drop(resp);
-    };
-    // Only 200 is the whole archive: no `Range` was sent, so a 206 is part of one and a 204 none.
+    let (resp, _) = follow(|url| agent.get(url), url, deadline, max_redirects, "download redirect has no location").map_err(Error::Download)?;
+    if resp.status().is_redirection() && resp.status() != 304 {
+        return Err(Error::Download(ureq::Error::TooManyRedirects.to_string()));
+    }
     if resp.status() != 200 {
         return Err(Error::Status(resp.status().as_u16()));
     }

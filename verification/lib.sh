@@ -1,17 +1,11 @@
 # shellcheck shell=bash
-# Shared by the TLA+ verify skills under .cursor/skills/verify-stack-*/: source it, then call
-# `verify_model <skill dir> <spec> [parallel config]` and `verify_rust <test>...` (or `verify_rust_list <file>`).
-# Needs bash, Java 11+, git, curl, and sha256sum or shasum.
 set -euo pipefail
 
 VERIFY_ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 TLA_URL=${VERIFY_TLA_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar}
 TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-# VERIFY_TLA_URL and VERIFY_TLA_JAR move the download and the cached jar (tests/verification.test.mjs);
-# the checksum is fixed.
 TLA_JAR=${VERIFY_TLA_JAR:-"$VERIFY_ROOT/target/verification/tla2tools.jar"}
 
-# Whether the file $1 has the pinned TLA+ v1.7.4 checksum.
 tla_checksum_ok() {
   local actual
   if command -v sha256sum >/dev/null 2>&1; then
@@ -22,8 +16,6 @@ tla_checksum_ok() {
   [ "$actual" = "$TLA_SHA256" ]
 }
 
-# The TLA+ tools jar, downloaded on first use, and checked against the pinned checksum on every
-# use, a cached copy included: a jar that does not match stops the run.
 tla_jar() {
   mkdir -p "$(dirname "$TLA_JAR")"
   if [ ! -f "$TLA_JAR" ]; then
@@ -47,7 +39,6 @@ tla_jar() {
   fi
 }
 
-# A fresh evidence directory for the skill named $1, recording the source it checks.
 verify_evidence() {
   mkdir -p "$VERIFY_ROOT/target/verification"
   EVIDENCE=$(mktemp -d "$VERIFY_ROOT/target/verification/$1.XXXXXX")
@@ -58,18 +49,6 @@ verify_evidence() {
   printf 'Evidence: %s\n' "$EVIDENCE"
 }
 
-# Check the spec $2 in the skill directory $1 under every config `expected.tsv` lists. Compare
-# the exit code, the violated invariant (or `-` for a pass) and the distinct states with the
-# table. Every config file in the directory
-# must be listed, and a table that lists none fails. The last row counts without a trailing
-# newline, and TLC reads its standard input from /dev/null, never from the table. Every config
-# runs even when an earlier one fails. Writes `<config>.log` and a `summary.tsv` to $EVIDENCE.
-# VERIFY_SKIP_MODELS=1 checks no model (and needs no Java), for a run of the Rust tests alone.
-# VERIFY_TLC_JOBS (default 1) limits workers across all JVMs. With two or more slots, $3 can
-# name an exhaustive search to use two. A counterexample always gets one worker because its
-# state count depends on which violation is found first. Parallel runs start the largest
-# expected state count first and still report in table order. Each JVM then gets the serial
-# collector and a heap of half the machine's memory divided by the slot count (verify_tlc_heap_mb).
 verify_model() {
   if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
     echo "Models skipped (VERIFY_SKIP_MODELS=1)"
@@ -78,7 +57,7 @@ verify_model() {
   local dir=$1 spec=$2 failed=0 checked=0 cfg exit invariant states
   local jobs=${VERIFY_TLC_JOBS:-1}
   case "$jobs" in ''|*[!0-9]*) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
-  jobs=$((10#$jobs)) # decimal, whatever its leading zeros
+  jobs=$((10#$jobs))
   [ "$jobs" -gt 0 ] || { echo "VERIFY_TLC_JOBS must be a positive integer, not '$VERIFY_TLC_JOBS'" >&2; return 2; }
   tla_jar
   for cfg in "$dir"/*.cfg; do
@@ -87,7 +66,6 @@ verify_model() {
       failed=1
     fi
   done
-  # The table's rows, in order.
   local cfgs=() exits=() invariants=() counts=() workers=() n=0
   while IFS=$'\t' read -r cfg exit invariant states || [ -n "$cfg" ]; do
     case "$cfg" in ''|'#'*|config) continue ;; esac
@@ -104,14 +82,9 @@ verify_model() {
     for ((i = 0; i < n; i++)); do order+=("$i"); done
   else
     java=(java -XX:+UseSerialGC "-Xmx$(verify_tlc_heap_mb "$jobs")m")
-    # TLC unpacks its standard modules (Naturals.tla, ...) into java.io.tmpdir; two starting at
-    # once in one directory read each other's half-written files. Give each config its own.
     own_tmp=1
-    # Largest expected state count first, so the longest configs do not start last.
     while IFS=$'\t' read -r _ i; do order+=("$i"); done < <(
       for ((i = 0; i < n; i++)); do printf '%s\t%s\n' "${counts[i]}" "$i"; done | sort -t$'\t' -k1,1nr -k2,2n)
-    # Stop every TLC still running if this run fails or is interrupted. These replace the
-    # caller's EXIT, INT and TERM traps and are cleared afterwards: no caller sets any.
     VERIFY_TLC_PIDS=()
     trap 'verify_tlc_stop' EXIT
     trap 'verify_tlc_stop; trap - EXIT; exit 130' INT
@@ -119,7 +92,6 @@ verify_model() {
   fi
   local before_collect
   while [ "$reported" -lt "$n" ]; do
-    # Start configs while there is room: one at a time in the foreground, as always, with one job.
     while [ "$next" -lt "$n" ]; do
       i=${order[next]}
       [ "$((running + workers[i]))" -le "$jobs" ] || break
@@ -134,7 +106,6 @@ verify_model() {
         running=$((running + workers[i]))
       fi
     done
-    # Collect the configs that have finished (no `wait -n` in bash 3.2).
     before_collect=$running
     for ((i = 0; i < n; i++)); do
       pid=${VERIFY_TLC_PIDS[i]-}
@@ -145,14 +116,12 @@ verify_model() {
         running=$((running - workers[i]))
       fi
     done
-    # Report, in table order, every finished config up to the first still running.
     while [ "$reported" -lt "$n" ] && [ -n "${statuses[reported]-}" ]; do
       i=$reported
       reported=$((reported + 1))
       checked=$((checked + 1))
       verify_tlc_report "${cfgs[i]}" "${exits[i]}" "${invariants[i]}" "${counts[i]}" "${statuses[i]}" || failed=1
     done
-    # A single free slot may not fit the next config. Try again immediately only on progress.
     if [ "$running" -gt 0 ] && [ "$running" -eq "$before_collect" ]; then
       sleep 1
     fi
@@ -167,9 +136,6 @@ verify_model() {
   return "$failed"
 }
 
-# Compare one finished config's log, and the TLC exit status $5, with its row of the table
-# ($1 config, $2 exit, $3 invariant, $4 distinct states); append its row to summary.tsv and
-# print it. Fails on a mismatch.
 verify_tlc_report() {
   local cfg=$1 exit=$2 invariant=$3 states=$4 status=$5 log got_inv got_states verdict=ok
   log="$EVIDENCE/${cfg%.cfg}.log"
@@ -182,7 +148,6 @@ verify_tlc_report() {
   if [ "$invariant" = - ] && ! grep -q '^Model checking completed. No error has been found.$' "$log"; then
     verdict=MISMATCH
   fi
-  # Checked here: the caller tests this function's status, which turns `set -e` off inside it.
   printf '%s\t%s\t%s\t%s\t%s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict" >>"$EVIDENCE/summary.tsv" || return 1
   printf '%-44s exit %-3s %-34s %10s distinct states  %s\n' "$cfg" "$status" "$got_inv" "$got_states" "$verdict"
   if [ "$verdict" != ok ]; then
@@ -191,9 +156,6 @@ verify_tlc_report() {
   fi
 }
 
-# The heap, in MiB, for each of $1 concurrent TLC JVMs: half the machine's memory shared
-# between them, leaving the other half for each JVM's off-heap fingerprint set, metaspace and
-# the OS (16 GB and 4 jobs: about 2 GiB each). At least 512; 1024 when the memory is unknown.
 verify_tlc_heap_mb() {
   local total_kb=
   if [ -r /proc/meminfo ]; then
@@ -207,10 +169,6 @@ verify_tlc_heap_mb() {
   echo "$mb"
 }
 
-# Become TLC with $4 workers on the spec $2 in the directory $1 under the config $3, run by the
-# java command $5..., writing `<config>.log` and `<config>.states` in $EVIDENCE. Call it in a
-# subshell, `( … )` or `&`: it changes directory and replaces the shell, so a background
-# config's PID is its JVM's.
 verify_tlc_run() {
   local dir=$1 spec=$2 cfg=$3 count=$4 tmp=()
   shift 4
@@ -222,7 +180,6 @@ verify_tlc_run() {
     -config "$cfg" "$spec" </dev/null >"$EVIDENCE/${cfg%.cfg}.log" 2>&1
 }
 
-# Stop the TLC processes verify_model started in the background, and wait for them.
 verify_tlc_stop() {
   local pid
   for pid in "${VERIFY_TLC_PIDS[@]-}"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done
@@ -230,13 +187,6 @@ verify_tlc_stop() {
   VERIFY_TLC_PIDS=()
 }
 
-# Run the named Rust tests, each exactly, and require each to pass. A name is a library test
-# (`module::tests::name`), an integration test as `tests/<crate>.rs <name>`, or a test of the
-# `stack` binary itself as `src/main.rs <name>`; each target is built and run once. Set VERIFY_SKIP_RUST=1 to check only the models; CARGO overrides the
-# command (e.g. CARGO="cargo +1.93.1"), and CARGO_BUILD_JOBS bounds the build as usual.
-# VERIFY_TARGET_DIR moves cargo's target directory (default target/verification/build, apart from
-# the usual target/ so a verification build never invalidates a developer's; CI points it at
-# target/, the directory its build cache restores). Prints `Rust: <n> tests passed`.
 verify_rust() {
   if [ "${VERIFY_SKIP_RUST:-0}" = 1 ]; then
     echo "Rust tests skipped (VERIFY_SKIP_RUST=1)"
@@ -280,9 +230,6 @@ verify_rust() {
   echo "Rust: $# tests passed (${targets[*]}; $EVIDENCE/rust.log)"
 }
 
-# verify_rust with the tests listed in the file $1, one per line (`#` comments and blank lines
-# skipped, the last line counted without a trailing newline). A missing list, or one that names no
-# test, fails.
 verify_rust_list() {
   local tests=() test
   [ -f "$1" ] || { echo "no Rust test list $1" >&2; return 1; }

@@ -1,6 +1,5 @@
-//! The Python the tests' stand-ins run, found once on the test's own PATH: tests that narrow the
-//! PATH stack sees must not change which Python the stand-ins get, and those that read TOML need
-//! `tomllib` (Python 3.11 or newer).
+//! The Python the tests' stand-ins run, found once on the test's own PATH; those that read TOML
+//! need `tomllib` (Python 3.11 or newer).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

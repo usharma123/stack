@@ -5,14 +5,6 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: {}
-# A pull request's newer run replaces its older one. The group is keyed on its merge ref
-# (refs/pull/N/merge), which carries its number, not on its branches: group names and expression
-# comparisons ignore case, and the event payload can lack the number. A dispatch on a branch
-# replaces only an earlier dispatch on that branch (names compared ignoring case): it tests the
-# branch head, not a pull request's merge ref, so it cannot stand in for a pull request's run.
-# Every main push, dispatch on main (in any case) and tag dispatch has a group of its own (its
-# run ID), so no other CI run cancels or replaces it: a release promotes a main push's artifact,
-# or a tag dispatch's. tests/ci.test.mjs evaluates these expressions.
 concurrency:
   group: >-
     ci-${{
@@ -29,19 +21,15 @@ jobs:
   validate:
     permissions:
       contents: read
-    # Self-repository syntax: validate.yml at this run's own commit (see .github/actionlint.yaml).
     uses: $/.github/workflows/validate.yml
   required:
     name: CI passed
     permissions: {}
-    # Superseded runs are cancelled, not validation failures: a cancelled run records this check as
-    # cancelled, never as a pass.
     if: ${{ always() && !cancelled() }}
     needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # The workflow's result, and its verdict job's: every job in it succeeded, none skipped.
       - name: Validation succeeded, every job of it
         timeout-minutes: 5
         run: |

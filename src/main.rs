@@ -12,7 +12,7 @@ use stack::project::{Ctx, Report};
 use stack::compose::LoadedBundle;
 use stack::contract::{self, Call};
 use stack::secrets::Grant;
-use stack::session::{self, LeaseOptions, Require};
+use stack::session::{self, DownOptions, LeaseOptions, Require};
 use stack::source::Mode;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -144,9 +144,15 @@ enum Cmd {
         #[arg(long, value_name = "SERVICE", conflicts_with = "no_init")]
         reinit: Vec<String>,
         /// Before the first start, fill each data directory that does not exist yet from this
-        /// snapshot (see `stack snapshot`); its init counts as done
+        /// snapshot (see `stack snapshot`); changed init inputs are reported as stale
         #[arg(long, value_name = "NAME")]
         from_snapshot: Option<String>,
+        /// Reuse or build a snapshot keyed by declared init inputs for new databases
+        #[arg(long, conflicts_with_all = ["no_init", "reinit", "from_snapshot"])]
+        prepared: bool,
+        /// With --prepared, discard local rows in all prepared databases of this checkout if any covered init is stale
+        #[arg(long, requires = "prepared")]
+        replace_stale: bool,
         /// Record a label on the session, as KEY=VALUE (repeatable), e.g. --label agent=claude;
         /// added to the labels it has. `ps`, `status`, `logs` and `down` select checkouts by them
         #[arg(long = "label", value_name = "KEY=VALUE")]
@@ -154,9 +160,9 @@ enum Cmd {
     },
     /// Restart services of the running session (all when none are named), then verify again
     Restart {
-        /// Services to restart; the others keep running
+        /// Services to restart, with those that depend on them; the others keep running
         services: Vec<String>,
-        /// Restart only the services whose `watch` files changed since they started
+        /// Restart only the services whose `watch` files changed since they started, and those that depend on them
         #[arg(long, conflicts_with = "services")]
         changed: bool,
         /// Give up after this long (e.g. 5m) and exit 124, like `up --timeout`. Default 10m
@@ -223,13 +229,19 @@ enum Cmd {
         /// Keep only a small set of caller variables, then apply the Stack environment
         #[arg(long)]
         clean_env: bool,
-        /// Run `stack up` for missing, stale, expired or unhealthy sessions and pending or failed init
+        /// Start the services the task needs and run their pending or failed init first
         #[arg(long)]
         up: bool,
         /// With --up: the lease of a session `up` records (default: keep the current lease; a
         /// session without one gets `[session] default_ttl` of stack.toml, else 30m)
         #[arg(long, value_name = "DURATION", requires = "up")]
         ttl: Option<String>,
+        /// With --up, reuse or build a snapshot keyed by declared init inputs
+        #[arg(long, requires = "up")]
+        prepared: bool,
+        /// With --prepared, discard local rows in all prepared databases of this checkout if any covered init is stale
+        #[arg(long, requires = "prepared")]
+        replace_stale: bool,
         /// Task name, as in [tasks.<name>], then extra arguments appended to the task's command.
         /// Every argument after the name is the task's, `--timeout` and `--json` included; a `--`
         /// right after the name is only a separator
@@ -464,6 +476,9 @@ enum SnapshotCmd {
         /// Only this service (repeatable); default every postgres and redis service
         #[arg(long = "service", value_name = "SERVICE")]
         services: Vec<String>,
+        /// Store an indexed image for repeated restores on filesystems without copy-on-write
+        #[arg(long)]
+        packed: bool,
         /// Replace a snapshot of the same name
         #[arg(long)]
         force: bool,
@@ -500,13 +515,11 @@ fn command_from_args() -> String {
 /// and `-qC down` name a directory, whatever it is called).
 fn subcommand_in(words: &[String]) -> Option<usize> {
     let words = before_separator(words);
-    let names: Vec<String> = Cli::command().get_subcommands().map(|s| s.get_name().to_string()).collect();
     let mut at = 0;
     while let Some(word) = words.get(at).map(String::as_str) {
-        if names.iter().any(|n| n == word) {
+        if Cmd::has_subcommand(word) {
             return Some(at);
         }
-        // `-C` alone, or ending a cluster of the other global short flag, takes the next word.
         let short_dir = word.len() > 1 && word.starts_with('-') && !word.starts_with("--") && word.ends_with('C') && word[1..word.len() - 1].chars().all(|c| c == 'q');
         at += if word == "--dir" || short_dir { 2 } else { 1 };
     }
@@ -518,9 +531,6 @@ fn before_separator(words: &[String]) -> &[String] {
 }
 
 fn main() -> ExitCode {
-    // Stack's own supervisor, preset runner and preset HTTP probe: hidden modes of this binary,
-    // dispatched before anything else runs (the supervisor forks, which needs a process with one
-    // thread).
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match args.get(1).and_then(|a| a.to_str()) {
         Some(stack::supervisor::SUPERVISE) if args.len() == 3 => {
@@ -552,8 +562,6 @@ fn main() -> ExitCode {
     update_call(|c| c.command = matches.subcommand_name().unwrap_or_default().to_string());
     let text_only = cli.cmd.text_only();
     let code = dispatch(cli);
-    // A reader that stopped early (head, grep -q) is normal. Any other error has already
-    // been reported once. Preserve an unhealthy status, command failure or signal.
     let failed = out::flush().is_err_and(|e| e.kind() != std::io::ErrorKind::BrokenPipe);
     if failed && text_only && code == ExitCode::SUCCESS {
         ExitCode::from(contract::exit::ERROR)
@@ -595,8 +603,6 @@ fn dispatch(cli: Cli) -> ExitCode {
             }
         });
     }
-    // Without -C, the nearest stack.toml at or above the working directory. Commands then run
-    // in the caller's directory, as they did before when it held stack.toml.
     let (root, discovery) = match &cli.dir {
         Some(dir) => match dir.canonicalize() {
             Ok(root) => (root, None),
@@ -607,10 +613,8 @@ fn dispatch(cli: Cli) -> ExitCode {
             Err(e) => return fail(cli.json, StackError::new("dir_not_found", format!("working directory: {e}"))),
         },
     };
-    // `exec` runs its command where it was called from when the project was found above it.
     let child_dir = discovery.as_ref().map(|d| d.from.clone()).filter(|from| *from != root);
-    // Steps as they start and end, for people at a terminal only.
-    let _progress = (!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten().map(stack::progress::observe);
+    let _progress = stack::progress::scope((!cli.json && !cli.quiet).then(stack::progress::Terminal::if_tty).flatten());
     let single_checkout = cli.cmd.single_checkout();
     if single_checkout {
         update_call(|c| c.dir = Some(root.clone()));
@@ -631,9 +635,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                         stack::diagnostic!("warning: {}: {missing}", image.image);
                     }
                 }
-                for warning in &r.warnings {
-                    stack::diagnostic!("warning: {warning}");
-                }
+                warn_each("warning", &r.warnings);
                 outln!("wrote {}", r.path.display());
                 outln!("next: {}", r.next.join(", then "));
             })
@@ -648,7 +650,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 out::print(format_args!("{}", skill.text));
             })
         }),
-        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, labels } => ttl
+        Cmd::Up { ttl, owner_pid, timeout, reassign_ports, no_init, reinit, from_snapshot, prepared, replace_stale, labels } => ttl
             .as_deref()
             .map(parse_duration)
             .transpose()
@@ -657,7 +659,10 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Ok((ttl_secs, owner_pid.as_ref().map(stack::lease::Owner::resolve).transpose()?, timeout, stack::labels::parse_all(labels)?))
             })
             .and_then(|(ttl_secs, owner_pid, timeout, labels)| {
-                let opts = session::UpOptions { reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(), labels, ..Default::default() };
+                let opts = session::UpOptions {
+                    reassign_ports: *reassign_ports, no_init: *no_init, reinit: reinit.clone(), from_snapshot: from_snapshot.clone(),
+                    prepared: *prepared, replace_stale: *replace_stale, labels, ..Default::default()
+                };
                 session::up_with(&ctx, LeaseOptions { ttl_secs, owner_pid, ..LeaseOptions::default() }, timeout, opts)
             })
             .map(|r| {
@@ -669,14 +674,15 @@ fn dispatch(cli: Cli) -> ExitCode {
                         outln!("{:<12} port {:<5}  {}", c.service, c.port_label(), identity_label(c.identity));
                         print_endpoints(c);
                     }
+                    if let Some(detail) = r.prepared() {
+                        outln!("prepared     {} {}", detail["outcome"].as_str().unwrap_or_default(), detail["snapshot"].as_str().unwrap_or_default());
+                    }
                     for (service, o) in &r.init {
                         let ran = if o.ran.is_empty() { String::new() } else { format!(" (ran {})", o.ran.join(", ")) };
                         outln!("{service:<12} init {}{ran}", o.status);
                     }
                     outln!("session {}", r.session.id);
-                    for w in &r.warnings {
-                        stack::diagnostic!("warning: {w}");
-                    }
+                    warn_each("warning", &r.warnings);
                 })
             }),
         Cmd::Install => session::install(&ctx).map(|r| {
@@ -686,7 +692,6 @@ fn dispatch(cli: Cli) -> ExitCode {
                 }
                 if let Some(detail) = r.steps.iter().find(|s| s["step"] == "install").map(|s| &s["detail"]) {
                     let names = |key: &str| detail[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                    // A line for each kind of install that ran; an empty one says nothing.
                     for (label, key) in [("installed (store)", "installed"), ("cached (store)", "cached")] {
                         let names = names(key);
                         if !names.is_empty() {
@@ -704,9 +709,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                     }
                 }
                 outln!("installed; nothing started");
-                for w in &r.warnings {
-                    stack::diagnostic!("warning: {w}");
-                }
+                warn_each("warning", &r.warnings);
             })
         }),
         Cmd::Logs { services, tail, since_start, since, grep, ignore_case, follow, cursor, project, labels } => fleet_filter(&root, project.as_ref(), labels, false).and_then(|fleet| logs(
@@ -744,8 +747,6 @@ fn dispatch(cli: Cli) -> ExitCode {
                 if r.passed { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
             }),
         Cmd::Status { .. } => session::status(&ctx).map(|r| {
-            // A checkout with nothing of it started (never, or since a confirmed `down`) is not
-            // a failed check: `started: false` says so. See `contract::passed`.
             let passed = r.healthy || !r.started;
             let code = emit(cli.json, &r, || {
                 match &r.session {
@@ -764,8 +765,6 @@ fn dispatch(cli: Cli) -> ExitCode {
                             outln!("{:<12} ready  port {}  {}", c.service, c.port_label(), identity_label(c.identity));
                             print_endpoints(c);
                         }
-                        // Not started, a service is only worth a line when there is more to it
-                        // than that (another program on its port, say).
                         Some(_) if !r.started => {
                             if let Some(note) = session::beyond_not_launched(c) {
                                 outln!("{:<12} {note}", c.service);
@@ -817,27 +816,27 @@ fn dispatch(cli: Cli) -> ExitCode {
                 })
             })
         }
-        Cmd::Run { task, timeout, up, ttl, clean_env } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|prepare| {
+        Cmd::Run { task, timeout, up, ttl, clean_env, prepared, replace_stale } => prepare(*up, ttl.as_deref(), false, *clean_env).and_then(|mut prepare| {
+            prepare.prepared = *prepared;
+            prepare.replace_stale = *replace_stale;
             let (task, args) = task_and_args(task);
             run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
                 prepare.task(&ctx, task, args, captured)
             })
         }),
-        Cmd::Down { keep_supervisor, purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
-            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, !*keep_supervisor, *purge))
+        Cmd::Down { purge, project, labels, .. } if !single_checkout => fleet_filter(&root, project.as_ref(), labels, false)
+            .and_then(|fleet| stack::fleet::down(&ctx, &fleet, *purge))
             .map(|r| {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));
                 if r.failed == 0 { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
             }),
-        Cmd::Down { keep_supervisor, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down_forgetting(&ctx, !*keep_supervisor, *purge, *forget_unrecorded).map(|r| {
+        Cmd::Down { keep_supervisor: _, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down(&ctx, &DownOptions { purge: *purge, forget_unrecorded: *forget_unrecorded, ..DownOptions::default() }).map(|r| {
             emit(cli.json, &r, || {
                 if r.forgotten_unrecorded > 0 {
                     outln!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);
                 }
                 outln!("stopped {} service(s); confirmed", r.stopped.len());
-                for w in &r.warnings {
-                    stack::diagnostic!("warning: {w}");
-                }
+                warn_each("warning", &r.warnings);
                 for record in &r.removed_unreadable {
                     outln!("removed unreadable session record {}", record.display());
                 }
@@ -879,14 +878,14 @@ fn dispatch(cli: Cli) -> ExitCode {
             .transpose()
             .and_then(|ttl_secs| session::renew_with(&ctx, ttl_secs))
             .map(|s| emit(cli.json, &s, || outln!("renewed session {}", s.id))),
-        Cmd::Gc { watch: true, interval, max_passes, reclaim_data, stop_orphans, .. } => {
-            gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data, *stop_orphans)
+        Cmd::Gc { watch: true, interval, max_passes, reclaim_data, .. } => {
+            gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data)
         }
-        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data, *stop_orphans).map(|r| {
+        Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
+        Cmd::Gc { reclaim_data, stop_orphans: _, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| {
             emit(cli.json, &r, || {
                 print_gc_entries(&r.entries);
-                let store_said = r.store.as_ref().is_some_and(print_store_gc);
+                let store_said = print_store_gc(&r.store);
                 if r.entries.is_empty() && !store_said {
                     outln!("nothing to reclaim");
                 }
@@ -935,7 +934,6 @@ fn dispatch(cli: Cli) -> ExitCode {
         Cmd::Snapshot { action } => snapshot(&ctx, cli.json, action),
         Cmd::Secrets { action } => secrets(&ctx, cli.json, action),
     };
-    // Without -C, a missing stack.toml says where the search looked.
     let result = result.map_err(|e| match &discovery {
         Some(d) => d.explain(e),
         None => e,
@@ -943,15 +941,11 @@ fn dispatch(cli: Cli) -> ExitCode {
     stack::process::wait_for_deferred_shutdown();
     match result {
         Ok(code) => code,
-        // `fail` gives `timed_out` 124, like `timeout(1)` and `exec --timeout`.
-        // A start the caller's signal cancelled ends as that signal would have ended it.
         Err(e) if e.code == "cancelled" => {
             let signal = stack::process::passed_on().unwrap_or(15);
-            // Reported like any failure, but the exit status is the signal's, not the error's.
             report_failure(cli.json, &e);
             ExitCode::from(contract::child_exit(None, Some(signal.into())))
         }
-        // Like an argument error clap rejects: the same code, a hint, and exit 2.
         Err(e) if e.code == "usage" => {
             let help = format!("run `stack {} --help` for usage", subcommand());
             fail(cli.json, stack::error::with_usage_hint(e, &help))
@@ -1024,7 +1018,6 @@ fn logs(ctx: &Ctx, as_json: bool, mut q: stack::logs::Query, since: Option<&str>
     }
     Ok(match stack::logs::fetch(ctx, &q)? {
         stack::logs::Logs::One(r) => emit(as_json, &r, || {
-            // On stderr, so the lines themselves stay pipeable.
             if let (Some(at), false) = (r.started_at, r.since_start) {
                 stack::diagnostic!("# current {} process started {}s ago; --since-start shows only its output",
                     r.service, stack::state::now().saturating_sub(at));
@@ -1051,7 +1044,6 @@ fn gc_agent(as_json: bool, print: bool, remove: bool, enable: bool) -> Result<Ex
         .filter(|h| h.is_absolute())
         .ok_or_else(|| StackError::new("usage", "HOME is not set to an absolute path").hint("set HOME, then run `stack setup --gc-agent` again"))?;
     let action = if print { Action::Print } else if remove { Action::Remove } else { Action::Write };
-    // With --json, stdout is the result line's alone: what launchctl or systemctl prints there is dropped.
     let r = stack::gc_agent::run(action, enable, &home, as_json)?;
     Ok(emit(as_json, &r, || match action {
         Action::Print => out::print(format_args!("{}", r.content.as_deref().unwrap_or_default())),
@@ -1131,7 +1123,6 @@ fn read_secret_input(reader: impl std::io::Read + std::io::IsTerminal, limit: us
 }
 
 fn read_secret_value() -> Result<String> {
-    // Allow room for CRLF. An extra byte always leaves an oversized value after stripping.
     let mut bytes = read_secret_input(std::io::stdin().lock(), stack::secrets::dotenv::MAX_VALUE + 2)?;
     if bytes.ends_with(b"\r\n") {
         bytes.truncate(bytes.len() - 2);
@@ -1163,13 +1154,12 @@ fn snapshot(ctx: &Ctx, as_json: bool, action: &SnapshotCmd) -> Result<ExitCode> 
         if !r.restarted.is_empty() {
             outln!("restarted and verified {}", r.restarted.join(", "));
         }
-        for w in &r.warnings {
-            stack::diagnostic!("warning: {w}");
-        }
+        warn_each("warning", &r.warnings);
     };
     match action {
-        SnapshotCmd::Save { name, services, force } => {
-            snapshot::save(ctx, name, services, *force).map(|r| emit(as_json, &r, || steps(&r, "saved")))
+        SnapshotCmd::Save { name, services, force, packed } => {
+            let save = if *packed { snapshot::save_packed } else { snapshot::save };
+            save(ctx, name, services, *force).map(|r| emit(as_json, &r, || steps(&r, "saved")))
         }
         SnapshotCmd::Restore { name } => snapshot::restore(ctx, name).map(|r| emit(as_json, &r, || steps(&r, "restored"))),
         SnapshotCmd::List => snapshot::list(ctx).map(|r| {
@@ -1225,10 +1215,8 @@ fn print_gc_plan(plan: &session::GcDryRun) {
     for t in &plan.templates {
         outln!("{}: Postgres template, {} MB, a pass would try to remove it: {}", t.dir.display(), t.bytes / 1_000_000, t.reason);
     }
-    for w in &plan.warnings {
-        stack::diagnostic!("warning: {w}");
-    }
-    let store_said = plan.store.as_ref().is_some_and(print_store_gc);
+    warn_each("warning", &plan.warnings);
+    let store_said = print_store_gc(&plan.store);
     if plan.would_reclaim.is_empty() && plan.deleted_checkouts.is_empty() && plan.unreadable.is_empty() && plan.unavailable.is_empty() && plan.templates.is_empty() && !store_said {
         outln!("nothing to reclaim");
     }
@@ -1244,16 +1232,14 @@ fn print_store_gc(store: &session::StoreGc) -> bool {
     if let Some(why) = &store.held_back {
         outln!("store: nothing removed: {why}");
     }
-    for w in &store.warnings {
-        stack::diagnostic!("warning: store: {w}");
-    }
+    warn_each("warning: store", &store.warnings);
     !store.removed.is_empty() || store.held_back.is_some()
 }
 
-fn print_gc(entries: &[session::GcEntry]) {
-    print_gc_entries(entries);
-    if entries.is_empty() {
-        outln!("nothing to reclaim");
+/// Prints each warning on stderr after `prefix`.
+fn warn_each(prefix: &str, warnings: &[String]) {
+    for warning in warnings {
+        stack::diagnostic!("{prefix}: {warning}");
     }
 }
 
@@ -1282,7 +1268,7 @@ fn print_gc_entries(entries: &[session::GcEntry]) {
 /// line with --json). A failing pass is reported and retried at the next interval; the exit
 /// code after --max-passes reflects the last pass. With --json, a pass whose line cannot be
 /// written ends the watch with exit 70.
-fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool, stop_orphans: bool) -> Result<ExitCode> {
+fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Option<u64>, reclaim_data: bool) -> Result<ExitCode> {
     let interval = interval.map(parse_duration).transpose()?.unwrap_or(60);
     if interval == 0 {
         return Err(StackError::new("usage", "--interval must be at least 1s"));
@@ -1292,7 +1278,7 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
         pass += 1;
         let mut this = call();
         this.started = std::time::Instant::now();
-        let result = session::gc_checked(state, reclaim_data, stop_orphans);
+        let result = session::gc_checked(state, reclaim_data);
         let ok = result.is_ok();
         if as_json {
             let line = match &result {
@@ -1304,14 +1290,13 @@ fn gc_watch(state: &Path, as_json: bool, interval: Option<&str>, max_passes: Opt
                     line
                 }
             };
-            // The consumer is gone, or cannot take the line: stop here, with no further pass.
             if !result_line(&line) {
                 return Ok(ExitCode::from(contract::exit::ERROR));
             }
         } else {
             match &result {
                 Ok(entries) if entries.is_empty() => {}
-                Ok(entries) => print_gc(entries),
+                Ok(entries) => print_gc_entries(entries),
                 Err(e) => print_error(e),
             }
             let _ = out::flush();
@@ -1351,20 +1336,15 @@ fn identity_label(identity: Option<session::Identity>) -> &'static str {
 
 fn report(as_json: bool, r: &Report) -> ExitCode {
     emit(as_json, r, || {
+        let short = |pin: &String| pin.chars().take(19).collect::<String>();
         for b in &r.bundles {
-            let pin = b
-                .commit
-                .as_deref()
-                .or(b.digest.as_deref())
-                .map(|c| &c[..19.min(c.len())])
-                .unwrap_or("local");
+            let pin = b.commit.as_ref().or(b.digest.as_ref()).map_or("local".into(), short);
             outln!("bundle {} @ {pin}  ({})", b.name, b.source);
             if let Some(from) = &b.moved_from {
-                outln!("  moved from {}", &from[..19.min(from.len())]);
+                outln!("  moved from {}", short(from));
             }
         }
         let s = &r.stack;
-        // Counts what is listed below, including the supervisor tool stack adds for services.
         let tools = r.versions.iter().filter(|v| v.kind == "tool").count().max(s.tools.len());
         outln!("{tools} tools, {} env, {} services, {} tasks", s.env.len(), s.services.len(), s.tasks.len());
         for v in &r.versions {
@@ -1372,10 +1352,9 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             let moved = v.moved_from.as_deref().map(|m| format!("  (moved from {m})")).unwrap_or_default();
             outln!("{} {} {} -> {resolved}{moved}", v.kind, v.name, v.requested);
         }
-        // Custom services have no release to resolve; list them too.
         for (name, entry) in &s.services {
             if let Some(transport) = r.security.transport(&entry.value) {
-                println!("service {name}: {transport}");
+                outln!("service {name}: {transport}");
             }
             if !r.versions.iter().any(|v| v.kind == "service" && v.name == *name) {
                 let kind = if entry.value.preset.is_some() { "preset" } else { "custom" };
@@ -1392,21 +1371,17 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
             let replaced = if o.replaced.is_empty() { "nothing".into() } else { o.replaced.join(", ") };
             outln!("override {}.{} (replaced: {replaced})", o.kind, o.key);
         }
-        for (list, label) in [(&r.skills, "skill"), (&r.provider_skills, "provider skill")] {
-            for k in list.iter().flatten() {
-                let at = k.version.as_deref().map(|v| format!("@{v}")).unwrap_or_default();
-                let status = serde_json::to_value(k.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-                match (&k.name, &k.entrypoint) {
-                    (Some(name), Some(entry)) if k.status == stack::skills::Status::Available => {
-                        outln!("{label} {}{at} {name}: {}", k.tool, entry.display())
-                    }
-                    _ => outln!("{label} {}{at} {status}{}", k.tool, k.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
+        for k in r.skills.iter().flatten() {
+            let at = k.version.as_deref().map(|v| format!("@{v}")).unwrap_or_default();
+            let status = serde_json::to_value(k.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            match (&k.name, &k.entrypoint) {
+                (Some(name), Some(entry)) if k.status == stack::skills::Status::Available => {
+                    outln!("skill {}{at} {name}: {}", k.tool, entry.display())
                 }
+                _ => outln!("skill {}{at} {status}{}", k.tool, k.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()),
             }
         }
-        for w in &r.warnings {
-            stack::diagnostic!("warning: {w}");
-        }
+        warn_each("warning", &r.warnings);
         if r.written {
             outln!("wrote {}", r.output.display());
         }
@@ -1421,10 +1396,10 @@ fn run_command(
     plan: impl FnOnce(bool) -> Result<session::ExecPlan>,
 ) -> Result<ExitCode> {
     let timeout = timeout.map(parse_duration).transpose()?.map(Duration::from_secs);
-    // Captured output is redacted, so values too short to redact are refused there; on the
-    // plain CLI only managed endpoint passwords are filtered. The timeout covers planning too, and the
-    // command gets what is left of it while the deadline scope lives.
     let (plan, _deadline) = session::plan_within(timeout, "raise --timeout", || plan(as_json))?;
+    for warning in &plan.init_warnings {
+        note(format_args!("stack: warning: {warning}"));
+    }
     if as_json {
         exec_json(ctx, plan, timeout)
     } else {
@@ -1507,20 +1482,17 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
         note(format_args!("stack: {warning}"));
     }
     let start_error = |e: std::io::Error| run::exec_failed(&plan.program, "start", e);
-    // A warning above can block on stderr past the deadline: launch nothing then.
     if let Some(timeout) = timeout.filter(|_| stack::process::expired()) {
         return Err(session::not_started(timeout, "raise --timeout"));
     }
     let _recorded = plan.record_spawn();
     let code = match timeout {
         None => {
-            // Like a shell: a command ended by a signal reports 128 + its number.
             use std::os::unix::process::ExitStatusExt;
             let status = plan.start_cli(&ctx.root, None, |command, _| stack::process::run_attached(command))?.map_err(start_error)?;
             status.code().or_else(|| status.signal().map(|s| 128 + s))
         }
         Some(timeout) => {
-            // What planning left of the timeout, spent from before the spawn.
             let run = plan
                 .start_cli(&ctx.root, Some(timeout), |command, left| stack::process::run_with_deadline(command, left.unwrap_or_default()))?
                 .map_err(start_error)?;
@@ -1545,16 +1517,13 @@ fn exec(ctx: &Ctx, plan: session::ExecPlan, timeout: Option<Duration>) -> Result
 /// One JSON object on stdout: the command's bounded output and exit code, never its raw stream.
 /// The process exits with the command's code (124 on timeout, like `timeout(1)`).
 fn exec_json(ctx: &Ctx, mut plan: session::ExecPlan, timeout: Option<Duration>) -> Result<ExitCode> {
-    // Large enough to mean "no limit" without overflowing deadline arithmetic.
     let timeout = timeout.unwrap_or(Duration::from_secs(365 * 24 * 3600));
-    let result = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
+    let (result, cleanup) = run::run_and_finish(ctx, &mut plan, timeout, "raise --timeout")?;
     if result["timed_out"] == true {
-        result_line(&call().failure(&run::timed_out(timeout, result, "raise --timeout")));
+        result_line(&call().failure(&run::timed_out(timeout, result, &cleanup, "raise --timeout")));
         return Ok(ExitCode::from(contract::exit::TIMED_OUT));
     }
-    // Like a shell: a command ended by a signal reports 128 + its number.
     let code = contract::child_exit(result["exit_code"].as_i64(), result["signal"].as_i64());
-    // An unwritten result must not read as success; a failing command keeps its own code.
     if !result_line(&call().success(result)) && code == contract::exit::SUCCESS {
         return Ok(ExitCode::from(contract::exit::ERROR));
     }
@@ -1571,7 +1540,7 @@ fn publish(bundle: &Path, target: &str, force: bool) -> Result<serde_json::Value
     let reference = Reference::parse(spec)?;
     let manifest = read_bundle(&dir, &dir.display().to_string())?;
     let (name, version) = (manifest.bundle.name.clone(), manifest.bundle.version.clone());
-    LoadedBundle::new(manifest, dir.clone())?; // same validation as consumers apply
+    LoadedBundle::new(manifest, dir.clone())?;
     let digest = oci::Client::default().push(&dir, &reference, &name, version.as_deref(), force)?;
     Ok(json!({
         "name": name,
@@ -1587,8 +1556,6 @@ fn usage_error(e: clap::Error) -> ExitCode {
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
         return stack::diagnostics::usage(e);
     }
-    // clap quotes the offending argument, and under `secrets` that can be a value typed where a
-    // name belongs (`secrets set NAME value`): say what is wrong without repeating any of it.
     if command_from_args() == "secrets" {
         return fail(
             json_requested(),
@@ -1604,21 +1571,17 @@ fn usage_error(e: clap::Error) -> ExitCode {
 }
 
 /// Whether `--json` was asked for, by arguments clap may not have accepted. `--json` after `--`
-/// belongs to the command being run, not to stack. Compared as OS strings: arguments need not be
-/// Unicode, and this must not panic on them.
+/// belongs to the command being run, not to stack. Never panics on an argument that is not Unicode.
 fn json_requested() -> bool {
     std::env::args_os().skip(1).take_while(|a| a != "--").any(|a| a == "--json")
 }
 
 /// `--project PATH`, spelled with a space, where `--project` takes a path only as `--project=PATH`
-/// (alone, it means this checkout's project). clap would read the path as a service of `logs`, or
-/// refuse it as an unexpected argument without saying why; this says how to write it instead.
-/// For `logs`, whose services follow, only a word that looks like a path (has a `/`, or is `.`
-/// or `..`) is taken for one: `logs --project web` is the `web` service of every checkout.
+/// (alone, it means this checkout's project). For `logs`, whose services follow, only a word that
+/// looks like a path (has a `/`, or is `.` or `..`) is taken for one: `logs --project web` is the
+/// `web` service of every checkout.
 fn project_spelling(words: &[String]) -> Option<StackError> {
     const FLEET: [&str; 4] = ["logs", "status", "down", "ps"];
-    // The subcommand: the first word naming one (`exec ls logs` runs `ls`, it is not `logs`),
-    // past the directory `-C` names.
     let words = before_separator(words);
     let at = subcommand_in(words)?;
     let cmd = words[at].as_str();
@@ -1658,7 +1621,8 @@ fn usage_text(rendered: &str) -> (String, String) {
         if let Some(usage) = line.strip_prefix("Usage: ") {
             hint.push(format!("usage: {usage}"));
         } else if let Some(tip) = line.strip_prefix("tip: ") {
-            hint.push(tip.to_string());
+            let known: Vec<&str> = tip.strip_prefix("some similar").unwrap_or_default().split('\'').skip(1).step_by(2).collect();
+            hint.push(stack::error::did_you_mean(message.split('\'').nth(1).unwrap_or_default(), &known) + tip);
         }
     }
     hint.push("run `stack --help` for usage".into());
@@ -1674,21 +1638,26 @@ fn fail(as_json: bool, e: StackError) -> ExitCode {
 /// Say what failed, as [`fail`] does, without choosing the exit code.
 fn report_failure(as_json: bool, e: &StackError) {
     if as_json {
-        // Its exit code is the error's own either way.
         result_line(&call().failure(e));
     } else {
         print_error(e);
     }
 }
 
-/// An error for people, on stderr: the message, then the hint and details that say what to do.
+/// An error for people, on stderr: the message, then the hint and details that say what to do,
+/// passed checks last.
 fn print_error(e: &StackError) {
     note(format_args!("error[{}]: {}", e.code, e.message));
     if let Some(hint) = e.effective_hint() {
         note(format_args!("  hint: {hint}"));
     }
-    for d in &e.details {
-        note(format_args!("  {}", human_detail(d)));
+    let mut details = e.details.clone();
+    details.sort_by_key(|d| d["ok"] == true);
+    for mut d in details {
+        if d.get("code").is_some() && d["error"].as_str().is_some_and(|error| e.message.contains(error)) {
+            d.as_object_mut().map(|d| d.shift_remove("error"));
+        }
+        note(format_args!("  {}", human_detail(&d)));
     }
 }
 
@@ -1701,7 +1670,6 @@ fn human_detail(detail: &serde_json::Value) -> String {
         other => other.to_string(),
     };
     let Value::Object(map) = detail else { return scalar(detail) };
-    // What a startup deadline cut short, as `timed_out` reports it.
     if let Some(cause) = map.get("cause").filter(|c| c["code"].is_string()) {
         let mut lines = vec![format!("cut short: error[{}]: {}", scalar(&cause["code"]), scalar(&cause["message"]))];
         lines.extend(cause["details"].as_array().into_iter().flatten().map(|d| format!("    {}", human_detail(d))));
@@ -1768,12 +1736,10 @@ mod tests {
             assert!(e.hint.as_deref().unwrap().contains(&format!("stack {cmd} --project={path}")), "{args:?}");
         }
         for args in [
-            // The spellings that work, and a service of every checkout.
             &["logs", "--project=/srv/app", "web"][..],
             &["logs", "--project", "web"],
             &["logs", "--project", "--since-start"],
             &["status", "--project"],
-            // Not stack's: the command being run, or after `--`.
             &["exec", "ls", "logs", "--project", "/x"],
             &["exec", "--", "stack", "logs", "--project", "/x"],
             &["run", "t", "status", "--project", "/x"],
@@ -1785,7 +1751,6 @@ mod tests {
     #[test]
     fn a_directory_named_like_a_subcommand_is_never_taken_for_one() {
         let refused = |args: &[&str]| project_spelling(&words(args));
-        // `-C`/`--dir` take the next word as the checkout's directory, whatever it is called.
         for args in [
             &["-C", "logs", "exec", "tool", "--project", "./x"][..],
             &["--dir", "status", "logs", "--project", "web"],
@@ -1794,7 +1759,6 @@ mod tests {
         ] {
             assert!(refused(args).is_none(), "{args:?}: refused");
         }
-        // The real subcommand after them is still checked.
         for (args, cmd) in [
             (&["-C", "logs", "logs", "--project", "./x"][..], "logs"),
             (&["--dir=status", "status", "--project", "app"], "status"),
@@ -1804,8 +1768,6 @@ mod tests {
             let e = refused(args).unwrap_or_else(|| panic!("{args:?}: accepted"));
             assert!(e.hint.as_deref().unwrap().contains(&format!("stack {cmd} --project=")), "{args:?}: {e:?}");
         }
-        // Every word before the subcommand is one of these options or a flag: the envelope of a
-        // refused call names the subcommand, not the directory.
         assert_eq!(subcommand_in(&words(&["-C", "logs", "exec", "x"])), Some(2));
         assert_eq!(subcommand_in(&words(&["--dir", "run", "--json", "up"])), Some(3));
         assert_eq!(subcommand_in(&words(&["-C"])), None);
@@ -1822,21 +1784,17 @@ mod tests {
 
     #[test]
     fn run_gives_the_task_every_argument_after_its_name() {
-        // Before the name, options are stack's, global ones included.
         assert_eq!(run(&["--json", "run", "--timeout", "5m", "test"]), (true, Some("5m".into()), "test".into(), vec![]));
         assert_eq!(run(&["run", "--json", "--timeout=5m", "test"]), (true, Some("5m".into()), "test".into(), vec![]));
-        // After it, every one is the task's, even those stack would know.
         assert_eq!(
             run(&["run", "test", "--timeout", "3", "--json", "-q", "--up", "x"]),
             (false, None, "test".into(), words(&["--timeout", "3", "--json", "-q", "--up", "x"]))
         );
         assert_eq!(run(&["run", "--timeout", "1s", "test", "--timeout=9"]), (false, Some("1s".into()), "test".into(), words(&["--timeout=9"])));
-        // A `--` right after the name only separates; a later one, or a second one, is the task's.
         assert_eq!(run(&["run", "test", "--", "--flag", "--"]), (false, None, "test".into(), words(&["--flag", "--"])));
         assert_eq!(run(&["run", "test", "--", "--", "x"]), (false, None, "test".into(), words(&["--", "x"])));
         assert_eq!(run(&["run", "test", "a", "--", "b"]), (false, None, "test".into(), words(&["a", "--", "b"])));
         assert_eq!(run(&["run", "--", "test", "--x"]), (false, None, "test".into(), words(&["--x"])));
-        // Without a task, or with an option stack does not know before it, the call is refused.
         assert!(Cli::try_parse_from(["stack", "run"]).is_err());
         assert!(Cli::try_parse_from(["stack", "run", "--timeout", "5m"]).is_err());
         assert!(Cli::try_parse_from(["stack", "run", "--nope", "test"]).is_err());

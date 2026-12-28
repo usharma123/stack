@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# End-to-end tests against Stack's own runtime and service supervisor and a local OCI registry, in
-# Docker: the releases each scenario locks are downloaded into the container's store. Needs the
-# eval base image (eval/images/Dockerfile.base, tagged ev-base) and Docker. Run from the repo root.
-# For the same scenarios on the host (macOS or Linux), see tests/e2e/native.sh.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 docker run --rm -v "$root":/src -v stack-cargo-registry:/usr/local/cargo/registry -w /src \

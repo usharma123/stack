@@ -89,8 +89,6 @@ fn real_bind_mounts_and_pid_namespaces_are_judged_as_the_kernel_reports_them() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
 
-    // Whether this machine lets an unprivileged process mount in namespaces of its own (Ubuntu
-    // 24.04 restricts it with AppArmor's `apparmor_restrict_unprivileged_userns`).
     let mut probe = Command::new(&unshare);
     probe.args(UNSHARE).args(["sh", "-c"]);
     probe.arg(r#"mkdir "$1/probe-a" "$1/probe-b" && mount --bind "$1/probe-a" "$1/probe-b" && umount "$1/probe-b""#).arg("sh").arg(&base);
@@ -125,14 +123,12 @@ fn real_bind_mounts_and_pid_namespaces_are_judged_as_the_kernel_reports_them() {
 /// Mount `source` on `target` (a bind mount), in this process's own mount namespace.
 fn bind(source: &Path, target: &Path) {
     let (s, t) = (CString::new(source.as_os_str().as_bytes()).unwrap(), CString::new(target.as_os_str().as_bytes()).unwrap());
-    // SAFETY: valid NUL-terminated paths; a bind mount takes no filesystem type or data.
     let rc = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
     assert_eq!(rc, 0, "bind {} on {}: {}", source.display(), target.display(), std::io::Error::last_os_error());
 }
 
 fn unmount(target: &Path) {
     let t = CString::new(target.as_os_str().as_bytes()).unwrap();
-    // SAFETY: a valid NUL-terminated path.
     let rc = unsafe { libc::umount2(t.as_ptr(), 0) };
     assert_eq!(rc, 0, "unmount {}: {}", target.display(), std::io::Error::last_os_error());
 }
@@ -151,7 +147,6 @@ fn same_device_directory_bind_mount(base: &Path) {
     std::fs::create_dir(&repos).unwrap();
     bind(&srv, &repos);
     let wt = repos.join("wt");
-    // The case a device cannot tell: one filesystem, two mounts.
     assert_eq!(checkout::device(&repos), checkout::device(base), "the bind mount is of the same filesystem");
     let (here, under) = (stack::mounts::of_path(base).unwrap().unwrap(), stack::mounts::of_path(&repos).unwrap().unwrap());
     assert_ne!(here.id, under.id, "the kernel names the bind mount apart from the directory it is on");
@@ -162,14 +157,11 @@ fn same_device_directory_bind_mount(base: &Path) {
     let mount = location.mount.clone().expect("the mount's id");
     assert_eq!(mount.id, under.id);
 
-    // Deleted while its mount is there: gone.
     std::fs::remove_dir(srv.join("wt")).unwrap();
     assert_eq!(checkout::presence(&wt, &recorded), Presence::Absent);
     std::fs::create_dir(srv.join("wt")).unwrap();
     let recorded = Recorded::of(&wt);
 
-    // The bind mount taken down: an empty directory of the same filesystem is where the
-    // checkout's mount was, which a device alone took for a deletion.
     unmount(&repos);
     assert!(std::fs::read_dir(&repos).unwrap().next().is_none());
     assert_eq!(checkout::device(&repos), recorded.device, "the directory left is on the checkout's device");
@@ -177,8 +169,6 @@ fn same_device_directory_bind_mount(base: &Path) {
     assert!(why.contains("may not be there"), "{why}");
     assert!(!checkout::gone(&wt, &recorded));
 
-    // Mounted again from the same directory and the checkout deleted from it: another mount,
-    // which only the kernel's never-reused id tells apart (Linux 6.8).
     bind(&srv, &repos);
     std::fs::remove_dir(srv.join("wt")).unwrap();
     if recorded.location.as_ref().and_then(|l| l.mount.as_ref()).is_some_and(|m| m.unique.is_some()) {
@@ -247,7 +237,6 @@ fn bind_mounts_inside_data(base: &Path) {
     assert_eq!(std::fs::read(elsewhere.join("kept")).unwrap(), b"6789");
     unmount(&sub);
 
-    // Nothing mounted inside: removed, marker and all, and nothing outside it.
     let removed = held(&entry).remove(".stack-checkout").unwrap();
     assert_eq!(removed, 5, "the bytes of data/a and data/sub/more");
     assert!(!parent.join("data").exists() && !parent.join("data.stack-checkout").exists());
@@ -273,14 +262,11 @@ fn bind_mounts_and_snapshots(base: &Path) {
     assert!(e.message.contains("inside postgres's data directory is a mount point"), "{e}");
     unmount(&sub);
 
-    // Nothing mounted inside: copied whole, and replaceable.
     assert!(!stack::snapshot::copy_data_dir(&data, &held(&entry), &copy).unwrap().is_empty());
     assert_eq!(std::fs::read(copy.join("sub/more")).unwrap(), b"45");
     assert!(!copy.join("sub/kept").exists());
     stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap();
 
-    // The data directory a mount point itself (bound on itself: the same directory, another
-    // mount): a restore never replaces it.
     bind(&data, &data);
     let e = stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap_err();
     assert_eq!(e.code, "snapshot_unsupported", "{e}");
@@ -288,7 +274,6 @@ fn bind_mounts_and_snapshots(base: &Path) {
     unmount(&data);
     stack::snapshot::replaceable("postgres", &data, &held(&entry)).unwrap();
 
-    // A snapshot whose stored service data is a bind mount: the restore check refuses it.
     let generation = base.join("snapshot-generation");
     let stored = generation.join("data/postgres");
     std::fs::create_dir_all(&stored).unwrap();
@@ -301,8 +286,6 @@ fn bind_mounts_and_snapshots(base: &Path) {
     unmount(&stored);
     stack::snapshot::stored_on_one_mount(&generation, "postgres").unwrap();
 
-    // A manifest walk can reject a mount in staging. Neither discarding the
-    // copy nor recovering it on the next command may delete the mounted files.
     let ctx = stack::project::Ctx { root: base.into(), cache: base.join("cache"), state: base.join("state"), data: base.join("tools") };
     let stage = stack::snapshot::store_dir(&ctx.state, &ctx.root).join(format!(".tmp-base-{}-1", std::process::id()));
     let nested = stage.join("data/postgres/sub");
@@ -329,7 +312,6 @@ fn pid_namespace_visibility() {
         other => panic!("an owner named from outside, still running, was judged {other:?}"),
     }
 
-    // An owner named here is judged here: alive while it runs, exited once it has.
     let mut child = Command::new("sleep").arg("60").spawn().unwrap();
     let named = OwnerIdentity::observe(child.id());
     assert_eq!(named.pid_ns, Some(here));
@@ -344,7 +326,6 @@ fn pid_namespace_visibility() {
 #[ignore = "run inside namespaces by real_bind_mounts_and_pid_namespaces_are_judged_as_the_kernel_reports_them"]
 fn inside_namespaces() {
     let base = PathBuf::from(std::env::var_os(INSIDE).expect("run by real_bind_mounts_and_pid_namespaces_are_judged_as_the_kernel_reports_them"));
-    // SAFETY: getuid cannot fail.
     assert_eq!(unsafe { libc::getuid() }, 0, "root of this user namespace only");
     same_device_directory_bind_mount(&base);
     bind_mounts_inside_data(&base);

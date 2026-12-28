@@ -25,7 +25,6 @@ class API(BaseHTTPRequestHandler):
         self.reply({'updated':ident})
 class LoopbackServer(HTTPServer):
     def server_bind(self):
-        # The ledger serves only loopback. Avoid reverse DNS before listen().
         TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address
 LoopbackServer(('127.0.0.1',int(os.environ['PORT'])),API).serve_forever()

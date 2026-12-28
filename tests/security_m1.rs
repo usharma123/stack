@@ -1,6 +1,5 @@
 //! CLI and stdio MCP, with no developer HOME, credentials or project state.
 //! STACK_TEST_BINARY selects the packaged artifact in the Services matrix.
-#![cfg(unix)]
 
 #[path = "support/releases.rs"]
 mod releases;
@@ -65,8 +64,6 @@ impl Fixture {
             }
         }
         let out = child.wait_with_output().unwrap();
-        // Cover the entire transcript, including the server's diagnostics
-        // and the text mirror, before parsing or displaying any reply.
         live::safe(&out.stdout);
         live::safe(&out.stderr);
         assert!(out.status.success());
@@ -141,7 +138,6 @@ fn advisory_security_check_is_read_only_and_passes_through_doctor_failures_and_m
     let rpc = f.mcp(&[], &[call("stack_doctor", json!({"dir": f.app}))]);
     assert_eq!(&rpc[1]["result"]["structuredContent"]["data"][4], row);
 
-    // The native runtime needs git and tar. Their absence alone should count.
     let out = f.command().env("PATH", f.work.join("empty")).args(["doctor", "--json"]).output().unwrap();
     assert_eq!(out.status.code(), Some(70));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -196,6 +192,10 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
         call("stack_snapshot_restore", json!({"name":"shared"})),
         call("stack_snapshot_rm", json!({"name":"shared"})),
         call("stack_up", json!({"from_snapshot":"shared"})),
+        call("stack_up", json!({"prepared":true})),
+        call("stack_run", json!({"task":"test","up":true,"prepared":true})),
+        call("stack_up", json!({"replace_stale":true})),
+        call("stack_run", json!({"task":"test","replace_stale":true})),
     ];
     for profile in ["full", "core"] {
         let replies = f.mcp(&["--scope", ".", "--profile", profile], &requests);
@@ -207,7 +207,7 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
             let name = tool["name"].as_str().unwrap();
             assert!(!matches!(name, "stack_ps" | "stack_gc" | "stack_mv") && !name.starts_with("stack_snapshot_"));
             let props = &tool["inputSchema"]["properties"];
-            for key in ["project", "all", "labels", "from_snapshot"] {
+            for key in ["project", "all", "labels", "from_snapshot", "prepared", "replace_stale"] {
                 if name != "stack_up" || key != "labels" {
                     assert!(props.get(key).is_none(), "{name}: {key}");
                 }
@@ -222,7 +222,6 @@ fn scoped_mcp_keeps_shared_snapshot_and_fleet_operations_out_of_both_profiles() 
     assert_eq!(inv[1]["result"]["structuredContent"]["ok"], true);
     assert_eq!(inv[2]["result"]["structuredContent"]["ok"], true);
     assert!(f.command().arg("compile").output().unwrap().status.success());
-    // Starting here must not run the normal machine-wide pre-start GC pass.
     fs::create_dir_all(f.work.join("state/sessions")).unwrap();
     fs::write(f.work.join("state/sessions/sibling.json"), b"{").unwrap();
     let launched = f.mcp(&["--scope", "."], &[call("stack_up", json!({})), call("stack_down", json!({}))]);

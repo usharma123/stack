@@ -106,7 +106,6 @@ fn executable_bits_and_links_inside_the_tree_are_kept() {
             E::Link("pkg-1.0/libdir", "lib"),
             E::Hard("pkg-1.0/bin/again", "pkg-1.0/bin/tool"),
             E::Dir("pkg-1.0/share/empty/"),
-            // Nothing left once stripped: skipped.
             E::File("README", 0o644, b"top"),
         ],
         &unpack(1, &[]),
@@ -169,12 +168,8 @@ fn links_that_leave_the_tree_are_refused() {
     refused_with(&[E::Link("bin/sh", "/bin/sh")], "absolute target");
     refused_with(&[E::Link("bin/up", "../../etc/passwd")], "outside the extracted tree");
     refused_with(&[E::Link("up", "..")], "outside the extracted tree");
-    // The reader reports an empty target as none.
     refused_with(&[E::Link("empty", "")], "has no target");
-    // Lexically inside, but through another link it resolves above the tree: `x/y/p` leads to
-    // `w`, so `x/y/p/../..` is the tree's parent.
     refused_with(&[E::Dir("w/"), E::Dir("x/y/"), E::Link("x/y/p", "../../w"), E::Link("q", "x/y/p/../..")], "resolves outside");
-    // Resolving nowhere, or in a loop, is not resolving inside.
     refused_with(&[E::Link("dangling", "missing")], "does not resolve");
     refused_with(&[E::Link("a", "b"), E::Link("b", "a")], "does not resolve");
 }
@@ -193,11 +188,9 @@ fn nothing_is_written_through_a_link_or_over_an_entry() {
 fn hard_links_outside_the_tree_are_refused() {
     refused_with(&[E::Hard("h", "../outside")], "points outside");
     refused_with(&[E::Hard("h", "/etc/passwd")], "points outside");
-    // A target not extracted (yet), a directory, or a file reached through a link.
     refused_with(&[E::Hard("h", "later"), E::File("later", 0o644, b"x")], "extracted before it");
     refused_with(&[E::Dir("d/"), E::Hard("h", "d")], "extracted before it");
     refused_with(&[E::Dir("real/"), E::File("real/f", 0o644, b"x"), E::Link("alias", "real"), E::Hard("h", "alias/f")], "extracted before it");
-    // A target `strip` or `include` leaves out is not in the tree either.
     let (_dir, result) = extract_with(&[E::File("top", 0o644, b"x"), E::Hard("pkg/h", "top")], &unpack(1, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("points outside")), "{result:?}");
     let include = vec!["bin".to_string()];
@@ -212,7 +205,6 @@ fn devices_fifos_and_other_special_entries_are_refused() {
         assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("may not hold")), "{kind:?}: {result:?}");
         assert!(fs::symlink_metadata(dir.path().join("special")).is_err(), "{kind:?}");
     }
-    // A sparse entry is refused, by the extractor or by the reader before it.
     let (_dir, result) = extract(&[E::Kind("sparse", tar::EntryType::GNUSparse)]);
     assert!(result.is_err(), "{result:?}");
 }
@@ -222,21 +214,17 @@ fn entry_count_and_size_bombs_are_refused() {
     let many: Vec<E> = (0..11).map(|_| E::Dir("d/")).collect();
     let (_dir, result) = extract_with(&many, &unpack(0, &[]), Limits { entries: 10, bytes: 1 << 20 });
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 10 entries")), "{result:?}");
-    // Skipped entries count too.
     let skipped: Vec<E> = (0..11).map(|_| E::File("x", 0o644, b"")).collect();
     let (_dir, result) = extract_with(&skipped, &unpack(1, &[]), Limits { entries: 10, bytes: 1 << 20 });
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 10 entries")), "{result:?}");
 
     let big = vec![0u8; 4096];
     let limits = Limits { entries: 100, bytes: 4096 * 2 + 10 };
-    // One entry announcing more than is left: refused before it is written.
     let (dir, result) = extract_with(&[E::File("big", 0o644, &[0u8; 9000])], &unpack(0, &[]), limits);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 8202 bytes")), "{result:?}");
     assert!(!dir.path().join("big").exists());
-    // Many entries adding up to more.
     let (_dir, result) = extract_with(&[E::File("a", 0o644, &big), E::File("b", 0o644, &big), E::File("c", 0o644, &big)], &unpack(0, &[]), limits);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("more than 8202 bytes")), "{result:?}");
-    // A raw executable is bounded the same way.
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), Limits { entries: 10, bytes: 100 });
     let result = extractor.add(Cursor::new([1u8; 101]), &Unpack { format: Format::Bin, strip: 0, include: &[], name: Some("tool") });
@@ -269,9 +257,6 @@ fn names_in_messages_are_escaped() {
 
 #[test]
 fn a_link_chain_may_not_leave_the_tree_and_come_back_in_through_its_name() {
-    // `x/y/p` leads to the tree's root, so `q` climbs above it at `..` and comes back in through
-    // the tree's own name. Resolved as a whole (`canonicalize`), `q` ends at `bin/tool`, inside;
-    // step by step it leaves the tree first, through a directory that is not the tree's.
     let dir = tempfile::tempdir().unwrap();
     let name = dir.path().file_name().unwrap().to_str().unwrap().to_string();
     let target = format!("x/y/p/../{name}/bin/tool");
@@ -283,7 +268,6 @@ fn a_link_chain_may_not_leave_the_tree_and_come_back_in_through_its_name() {
     }
     assert_eq!(fs::canonicalize(dir.path().join("q")).unwrap(), fs::canonicalize(dir.path().join("bin/tool")).unwrap(), "the case the old check let through");
 
-    // The same chain without the climb is fine, and `resolve` names the file it reaches.
     let dir = tempfile::tempdir().unwrap();
     extract_into(dir.path(), &[E::File("bin/tool", 0o755, b"tool"), E::Dir("x/y/"), E::Link("x/y/p", "../.."), E::Link("q", "x/y/p/bin/tool")]).unwrap();
     assert_eq!(resolve(dir.path(), Path::new("q")).unwrap(), Path::new("bin/tool"));
@@ -294,7 +278,6 @@ fn a_link_chain_may_not_leave_the_tree_and_come_back_in_through_its_name() {
 fn bodies_skipped_by_strip_or_include_count_against_the_expansion_budget() {
     let limits = Limits { entries: 10, bytes: 100 };
     let budget = limits.expanded();
-    // A body nothing writes, which gzip shrinks to almost nothing.
     let zeros = vec![0u8; budget as usize + 4096];
     let message = format!("expands to more than {budget} bytes");
     let (dir, result) = extract_with(&[E::File("README", 0o644, &zeros), E::File("pkg/tool", 0o755, b"x")], &unpack(1, &[]), limits);
@@ -303,7 +286,6 @@ fn bodies_skipped_by_strip_or_include_count_against_the_expansion_budget() {
     let include = vec!["bin".to_string()];
     let (_dir, result) = extract_with(&[E::File("docs/big", 0o644, &zeros)], &unpack(0, &include), limits);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains(&message)), "{result:?}");
-    // Within the budget, the same kind of archive unpacks.
     let small = vec![0u8; 50_000];
     let (dir, result) = extract_with(&[E::File("README", 0o644, &small), E::File("pkg/tool", 0o755, b"x")], &unpack(1, &[]), limits);
     result.unwrap();
@@ -321,7 +303,6 @@ fn long_name_long_link_and_pax_records_are_capped() {
     ] {
         refused_with(&[E::Meta(kind, &over), E::File("f", 0o644, b"x")], &format!("{what} of {} bytes", over.len()));
     }
-    // At the cap, a long name is read whole (and here, as a name, then refused for its `..`).
     let mut at_cap = vec![b'n'; MAX_METADATA as usize - 3];
     at_cap.extend_from_slice(b"/..");
     refused_with(&[E::Meta(tar::EntryType::GNULongName, &at_cap), E::File("f", 0o644, b"x")], "climbs out");
@@ -351,28 +332,23 @@ fn long_names_and_pax_paths_are_honoured_and_never_ambiguous() {
 
     let path = pax(&[("path", "b")]);
     let name = b"a\0".to_vec();
-    // One name two ways, or twice.
     refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::XHeader, &path), E::File("f", 0o644, b"x")], "path two different ways");
     refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("path", "a"), ("path", "b")])), E::File("f", 0o644, b"x")], "path twice");
     refused_with(&[E::Meta(tar::EntryType::GNULongName, &name), E::Meta(tar::EntryType::GNULongName, &name), E::File("f", 0o644, b"x")], "two GNU long-name records");
-    // A PAX size other than the header's: other readers would split the archive elsewhere.
     refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("size", "0")])), E::File("f", 0o644, b"x")], "PAX size disagrees");
     refused_with(&[E::Meta(tar::EntryType::XHeader, &pax(&[("GNU.sparse.map", "0,1")])), E::File("f", 0o644, b"x")], "sparse");
     refused_with(&[E::Meta(tar::EntryType::XHeader, b"garbage\n"), E::File("f", 0o644, b"x")], "malformed PAX");
     refused_with(&[E::Meta(tar::EntryType::GNULongName, b"a\0b\0"), E::File("f", 0o644, b"x")], "NUL byte");
     refused_with(&[E::File("f", 0o644, b"x"), E::Meta(tar::EntryType::GNULongName, &name)], "never comes");
-    // A matching PAX size is fine.
     let (_dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &pax(&[("size", "1")])), E::File("f", 0o644, b"x")]);
     result.unwrap();
 }
 
 #[test]
 fn pax_bodies_are_read_by_record_length() {
-    // A value may hold a newline: the length says where the record ends.
     let (dir, result) = extract(&[E::Meta(tar::EntryType::XHeader, &pax(&[("path", "odd\nname"), ("comment", "a\nb")])), E::File("f", 0o644, b"x")]);
     result.unwrap();
     assert_eq!(fs::read(dir.path().join("odd\nname")).unwrap(), b"x");
-    // The whole body must be records: nothing empty, short, keyless or left over.
     let good = pax(&[("path", "a")]);
     for (label, body) in [
         ("an empty body", Vec::new()),
@@ -395,7 +371,6 @@ fn pax_bodies_are_read_by_record_length() {
 
 #[test]
 fn global_pax_headers_may_not_shape_extraction() {
-    // Harmless keys (Git writes a `comment` with the commit) are read and ignored.
     let harmless = pax(&[("comment", "52d4f2e"), ("mtime", "1700000000"), ("uname", "root")]);
     let (dir, result) = extract(&[E::Meta(tar::EntryType::XGlobalHeader, &harmless), E::File("f", 0o644, b"x")]);
     result.unwrap();
@@ -423,11 +398,9 @@ fn a_base_256_size_wider_than_64_bits_is_refused() {
     let (dir, result) = extract(&[E::Sized("one", fits, b"x")]);
     result.unwrap();
     assert_eq!(fs::read(dir.path().join("one")).unwrap(), b"x");
-    // The reader keeps only the last 8 bytes: these would read as a size of 0 or 1.
     let mut wide = fits;
     wide[3] = 1;
     refused_with(&[E::Sized("wide", wide, b"x")], "does not fit in 64 bits");
-    // GNU's negative form: the marker byte is all ones.
     let mut negative = [0u8; 12];
     negative[0] = 0xff;
     refused_with(&[E::Sized("negative", negative, b"")], "does not fit in 64 bits");
@@ -435,7 +408,6 @@ fn a_base_256_size_wider_than_64_bits_is_refused() {
 
 #[test]
 fn a_trailing_slash_target_must_be_a_directory() {
-    // Components drop the slash; the filesystem does not: `tool/` on a file does not open.
     refused_with(&[E::File("tool", 0o755, b"x"), E::Link("a", "tool/")], "as the filesystem reads it");
     refused_with(&[E::File("tool", 0o755, b"x"), E::Link("a", "tool/.")], "as the filesystem reads it");
     let (dir, result) = extract(&[E::Dir("lib/"), E::File("lib/f", 0o644, b"x"), E::Link("l", "lib/")]);
@@ -445,13 +417,8 @@ fn a_trailing_slash_target_must_be_a_directory() {
     assert_eq!(resolve(dir.path(), Path::new("lib/")).unwrap(), Path::new("lib"));
 }
 
-// ---- hard links: one archive at a time ----
-
 #[test]
 fn pnpm_12_hard_links_point_back_to_files_the_same_archive_wrote() {
-    // The shape of pnpm 12.28's darwin-arm64 and linux-x64 archives (`tar -tvzf`): strip 0, the
-    // executable first, and six hard links in `dist/node_modules`, each to a regular file that
-    // comes earlier in the archive (two of them to the same file, two to the file just before).
     let (dir, result) = extract(&[
         E::File("pnpm", 0o755, b"pnpm"),
         E::Dir("dist/"),
@@ -473,7 +440,6 @@ fn pnpm_12_hard_links_point_back_to_files_the_same_archive_wrote() {
     assert_eq!(ino("dist/node_modules/tar/dist/commonjs/package.json"), ino("dist/node_modules/isexe/dist/commonjs/package.json"));
     assert_eq!(ino("dist/node_modules/fdir/dist/index.d.cts"), ino("dist/node_modules/fdir/dist/index.d.mts"));
     assert_eq!(mode(&dir.path().join("pnpm")), 0o755);
-    // The same layout with one link ahead of its target is refused: forward links stay out.
     refused_with(
         &[
             E::Hard("dist/node_modules/which/LICENSE", "dist/node_modules/nopt/LICENSE"),
@@ -488,13 +454,11 @@ fn a_hard_link_may_not_point_into_another_archive_or_at_another_hard_link() {
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), Limits::default());
     extractor.add(Cursor::new(tar_gz(&[E::File("lib/f", 0o644, b"x")])), &unpack(0, &[])).unwrap();
-    // The file is in the tree, but the second archive did not write it.
     match extractor.add(Cursor::new(tar_gz(&[E::Hard("bin/h", "lib/f")])), &unpack(0, &[])) {
         Err(Error::Refused(why)) => assert!(why.contains("from the same archive"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert!(fs::symlink_metadata(dir.path().join("bin/h")).is_err());
-    // A link to a link (rather than to the file both name) is refused too.
     refused_with(&[E::File("f", 0o644, b"x"), E::Hard("h1", "f"), E::Hard("h2", "h1")], "from the same archive");
 }
 
@@ -503,7 +467,6 @@ fn archives_of_one_tree_share_directories_but_not_files_or_links() {
     let dir = tempfile::tempdir().unwrap();
     let mut extractor = Extractor::new(dir.path(), Limits::default());
     extractor.add(Cursor::new(tar_gz(&[E::Dir("bin/"), E::File("bin/rustc", 0o755, b"rustc"), E::File("lib/a", 0o644, b"a")])), &unpack(0, &[])).unwrap();
-    // A second archive adding files to the same directories is a toolchain's components.
     extractor.add(Cursor::new(tar_gz(&[E::Dir("bin/"), E::File("bin/cargo", 0o755, b"cargo"), E::Link("lib/b", "a")])), &unpack(0, &[])).unwrap();
     for (entries, words) in [
         (vec![E::File("bin/rustc", 0o755, b"other")], "replaces an entry"),
@@ -519,8 +482,6 @@ fn archives_of_one_tree_share_directories_but_not_files_or_links() {
     assert_eq!(fs::read(dir.path().join("bin/rustc")).unwrap(), b"rustc");
     extractor.finish().unwrap();
 }
-
-// ---- ZIP ----
 
 /// One ZIP entry, written byte for byte by [`zip_bytes`] (names are not checked).
 struct Z<'a> {
@@ -609,13 +570,12 @@ fn zip_bytes_after(preamble: &[u8], entries: &[Z]) -> Vec<u8> {
         out.extend_from_slice(e.name);
         out.extend_from_slice(&data);
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        // Version made by: Unix (3) when there is a mode, else MS-DOS (0).
         let made_by: u16 = if e.mode.is_some() { (3 << 8) | 20 } else { 20 };
         central.extend_from_slice(&made_by.to_le_bytes());
         common(&mut central);
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
         let external = match e.dos {
             Some(attributes) => u32::from(attributes),
             None => e.mode.unwrap_or(0) << 16,
@@ -661,8 +621,6 @@ fn zip_refused(entries: &[Z], words: &str) {
 
 #[test]
 fn a_bun_zip_unpacks_its_executable_with_its_mode() {
-    // The shape of every Bun 1.4.5 release zip (`zipinfo`): made on Unix, a Stored directory
-    // `drwxr-xr-x` and the Deflated `bun` `-rwxr-xr-x` in it; the catalog strips 1.
     let body = vec![0x7fu8; 64 * 1024];
     let (dir, result) = extract_zip_bytes(
         zip_bytes(&[Z::dir("bun-darwin-aarch64/"), Z::file("bun-darwin-aarch64/bun", 0o755, &body)]),
@@ -684,7 +642,6 @@ fn zip_modes_links_and_dos_entries_are_kept_as_tar_entries_are() {
         stored,
         Z::link("pkg/bin/alias", "tool"),
         Z::link("pkg/lib/up", "../bin/tool"),
-        // Made on DOS, with no Unix mode: a trailing `/` is a directory, anything else a file.
         Z::raw(b"pkg/dos/", None, b""),
         Z::raw(b"pkg/dos/readme", None, b"dos"),
     ]);
@@ -714,7 +671,6 @@ fn zip_names_are_checked_as_raw_bytes() {
     zip_refused(&[Z::raw(b"a\0b", Some(0o100644), b"x")], "NUL");
     zip_refused(&[Z::file("/etc/x", 0o644, b"x")], "absolute or climbs out");
     zip_refused(&[Z::file("a/../../x", 0o644, b"x")], "absolute or climbs out");
-    // Two names that are the same after strip.
     let (_dir, result) =
         extract_zip_bytes(zip_bytes(&[Z::file("a/x", 0o644, b"1"), Z::file("b/x", 0o644, b"2")]), &zip_unpack(1, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("replaces an entry")), "{result:?}");
@@ -728,7 +684,6 @@ fn zip_entry_types_other_than_files_directories_and_links_are_refused() {
         assert!(fs::symlink_metadata(dir.path().join(name)).is_err());
     }
     zip_refused(&[Z::raw(b"d/", Some(0o040755), b"payload")], "bytes of content");
-    // A name ending in `/` is a directory whatever its mode says.
     let (dir, result) = extract_zip(&[Z::raw(b"f/", Some(0o100644), b"")]);
     result.unwrap();
     assert!(dir.path().join("f").is_dir());
@@ -760,29 +715,24 @@ fn encrypted_entries_and_methods_other_than_stored_and_deflated_are_refused() {
 
 #[test]
 fn a_zip_body_must_be_as_long_as_its_entry_says_and_within_the_limits() {
-    // Declared smaller than it inflates to: never more than declared is written.
     let body = vec![0u8; 4096];
     let mut short = Z::file("f", 0o644, &body);
     short.size = Some(10);
     let (dir, result) = extract_zip(&[short]);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("larger than its declared")), "{result:?}");
     assert!(fs::metadata(dir.path().join("f")).map_or(true, |m| m.len() <= 11));
-    // Declared larger than it is.
     let mut long = Z::file("f", 0o644, b"abc");
     long.size = Some(1000);
     let (_dir, result) = extract_zip(&[long]);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("unpacks to 3 bytes, but the archive says 1000")), "{result:?}");
-    // A body that does not match its CRC-32.
     let mut crc = zip_bytes(&[Z::raw(b"f", Some(0o100644), b"abc")]);
     let at = crc.windows(3).position(|w| w == b"abc").unwrap();
     crc[at] = b'x';
     let (_dir, result) = extract_zip_bytes(crc, &zip_unpack(0, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("is corrupt")), "{result:?}");
-    // A bomb: a megabyte of zeros, refused by its declared size before it is inflated.
     let zeros = vec![0u8; 1024 * 1024];
     let (_dir, result) = extract_zip_bytes(zip_bytes(&[Z::file("bomb", 0o644, &zeros)]), &zip_unpack(0, &[]), Limits { entries: 10, bytes: 1024 });
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("unpacks to more than 1024 bytes")), "{result:?}");
-    // Every entry counts, skipped ones too.
     let (_dir, result) = extract_zip_bytes(
         zip_bytes(&[Z::file("a/skip", 0o644, b"x"), Z::file("b/keep", 0o644, b"y")]),
         &zip_unpack(0, &["b".to_string()]),
@@ -793,11 +743,8 @@ fn a_zip_body_must_be_as_long_as_its_entry_says_and_within_the_limits() {
 
 #[test]
 fn a_zip_another_reader_could_read_differently_is_refused() {
-    // A name listed twice: the reader keeps only one of them.
     let (_dir, result) = extract_zip(&[Z::file("twice", 0o644, b"a"), Z::file("twice", 0o644, b"b")]);
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("duplicate file names")), "{result:?}");
-    // Bytes before the first entry: offsets that leave the preamble out (the reader finds the
-    // shift), and offsets that count it (no shift: only where the first header is shows it).
     let mut prefixed = b"#!/bin/sh\nexit 0\n".to_vec();
     prefixed.extend(zip_bytes(&[Z::file("f", 0o644, b"x")]));
     let (_dir, result) = extract_zip_bytes(prefixed, &zip_unpack(0, &[]), Limits::default());
@@ -806,7 +753,6 @@ fn a_zip_another_reader_could_read_differently_is_refused() {
     assert_eq!(zip::ZipArchive::new(Cursor::new(counted.clone())).unwrap().offset(), 0, "the shape the offset alone misses");
     let (_dir, result) = extract_zip_bytes(counted, &zip_unpack(0, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("17 bytes before its first entry")), "{result:?}");
-    // Not a ZIP archive at all.
     let (_dir, result) = extract_zip_bytes(b"not a zip".to_vec(), &zip_unpack(0, &[]), Limits::default());
     assert!(matches!(result, Err(Error::Refused(ref why)) if why.contains("not a ZIP archive")), "{result:?}");
 }
@@ -814,12 +760,9 @@ fn a_zip_another_reader_could_read_differently_is_refused() {
 #[test]
 fn dos_made_zip_entries_are_directories_by_attribute_or_by_name() {
     let (dir, result) = extract_zip(&[
-        // The DOS directory attribute, with and without the trailing slash.
         Z::dos("docs/", 0x10),
         Z::dos("more", 0x10),
-        // Only the archive attribute: the reader calls it a regular file, its name a directory.
         Z::dos("plain/", 0x20),
-        // A file: the archive attribute and no slash, written without executable bits.
         Z { body: b"text", ..Z::dos("plain/readme", 0x20) },
     ]);
     result.unwrap();

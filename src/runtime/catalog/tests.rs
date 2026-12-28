@@ -1,5 +1,6 @@
 use super::version::{compare, Spec};
 use super::*;
+use base64::engine::general_purpose::STANDARD;
 use crate::runtime::lock::{Artifact, Pin, Target};
 use crate::runtime::resolve::tests::{defaults, Recorded};
 use crate::runtime::resolve::{resolve, Wanted};
@@ -48,7 +49,6 @@ fn python_comes_from_python_build_standalone_install_only_builds() {
         assert_eq!(a.sha256, sums_line("python/SHA256SUMS-20261201", &name));
         assert!(target(&p, platform).env.is_empty());
     }
-    // An older patch comes from the release map.
     let old = tool("python", "3.13.16");
     assert!(main_artifact(&old, "linux-x64", &["bin"]).url.contains("/20261020/cpython-3.13.16+20261020-x86_64-unknown-linux-gnu-install_only.tar.gz"));
 }
@@ -72,7 +72,6 @@ fn uv_comes_from_its_release_with_sha256_sum() {
         assert_eq!((a.format, a.strip, a.checksum), (Format::TarGz, 1, Checksum::Upstream));
         assert_eq!(a.sha256, sums_line("uv/0.12.23/sha256.sum", &format!("uv-{triple}.tar.gz")));
     }
-    // latest follows the releases/latest redirect.
     assert_eq!(tool("uv", "latest").resolved, "0.13.13");
 }
 
@@ -95,7 +94,6 @@ fn node_comes_from_nodejs_org_and_skips_prereleases() {
         assert!(Recipe::Node.check_request(bad).is_err(), "{bad:?}");
     }
     assert!(Recipe::Python.check_request(">=3.12 <4").is_err());
-    // The index's newest entry is a pre-release (27.0.0-alpha): latest is the newest stable.
     let fetch = Recorded::load();
     let mut s = Session::new(&fetch);
     assert_eq!(Recipe::Node.release(&Spec::Latest, &mut s).unwrap().version, "26.14.0");
@@ -214,29 +212,45 @@ fn an_fnox_attestation_for_another_release_or_asset_url_is_refused() {
     let payload = base64_decode(bundle["dsseEnvelope"]["payload"].as_str().unwrap()).unwrap();
     let tampered = String::from_utf8(payload).unwrap().replace("releases/download/v1.39.0/fnox-aarch64-apple-darwin", "releases/download/v1.39.0/../evil");
     let mut bundle = bundle;
-    bundle["dsseEnvelope"]["payload"] = serde_json::Value::String(base64_encode(tampered.as_bytes()));
+    bundle["dsseEnvelope"]["payload"] = serde_json::Value::String(STANDARD.encode(&tampered));
     assert!(github::parse_fnox_attestation(&bundle.to_string(), "1.39.0").unwrap_err().contains("release download URL"));
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
-        }
-    }
-    out
 }
 
 #[test]
 fn base64_round_trips_and_refuses_other_alphabets() {
     for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
-        assert_eq!(base64_decode(&base64_encode(text.as_bytes())).unwrap(), text.as_bytes());
+        assert_eq!(base64_decode(&STANDARD.encode(text)).unwrap(), text.as_bytes());
     }
     assert_eq!(base64_decode("-_8"), None);
     assert_eq!(base64_decode("Z"), None);
+}
+
+#[test]
+fn base64_accepts_any_padding_and_trailing_bits_and_nothing_else() {
+    let accepted: [(&str, &[u8]); 16] = [
+        ("Zg==", b"f"),
+        ("Zg=", b"f"),
+        ("Zg", b"f"),
+        ("Zg======", b"f"),
+        ("Zm8=", b"fo"),
+        ("Zm8", b"fo"),
+        ("Zm9v", b"foo"),
+        ("Zm9v=", b"foo"),
+        ("Zm9v====", b"foo"),
+        ("Zh==", b"f"),
+        ("Zv", b"f"),
+        ("Zm9=", b"fo"),
+        ("Zm+", b"fo"),
+        ("+/+/", b"\xfb\xff\xbf"),
+        ("", b""),
+        ("====", b""),
+    ];
+    for (text, bytes) in accepted {
+        assert_eq!(base64_decode(text).as_deref(), Some(bytes), "{text:?}");
+    }
+    for text in ["Z", "Z===", "Zm9vZ", "Zg==Zg==", "=Zg", "Z=g=", "Zg== ", " Zg==", "Zg==\n", "Zm\n9v", "Zm9_", "Zm9-", "Zm.v", "Zm9\0", "Zmé"] {
+        assert_eq!(base64_decode(text), None, "{text:?}");
+    }
 }
 
 #[test]
@@ -289,7 +303,6 @@ fn checksum_files_are_read_strictly() {
     assert_eq!(find_checksum(&format!("{d}  {file}\n"), file), Ok(d.clone()));
     assert_eq!(find_checksum(&format!("{d} *{file}\r\n"), file), Ok(d.clone()));
     assert_eq!(find_checksum(&format!("{}  {file}\n", d.to_uppercase()), file), Ok(d.clone()));
-    // Lines for other files, decoys among them, are not looked at.
     let decoys = format!("{}  {file}.sig\n{}  dist/{file}\n{}  x{file}\nnot a line\n{d}  {file}\n", "b".repeat(64), "c".repeat(64), "e".repeat(64));
     assert_eq!(find_checksum(&decoys, file), Ok(d.clone()));
     assert_eq!(find_checksum(&format!("{d}  {file}.sig\n"), file), Err(ChecksumError::Missing));
@@ -299,8 +312,6 @@ fn checksum_files_are_read_strictly() {
     assert_eq!(find_checksum(&format!("{}  {file}\n", "a".repeat(63)), file), Err(ChecksumError::Length(63)));
     assert_eq!(find_checksum(&format!("{}  {file}\n", "a".repeat(128)), file), Err(ChecksumError::Length(128)));
     assert_eq!(find_checksum(&format!("{}  {file}\n", "g".repeat(64)), file), Err(ChecksumError::NotHex));
-    // A file literally named `*foo.tar.gz` (text mode) is another file, and so is one whose name
-    // has leading or trailing whitespace.
     assert_eq!(find_checksum(&format!("{d}  *{file}\n"), file), Err(ChecksumError::Missing));
     assert_eq!(find_checksum(&format!("{d}  *{file}\n"), &format!("*{file}")), Ok(d.clone()));
     assert_eq!(find_checksum(&format!("{d}   {file}\n"), file), Err(ChecksumError::Missing));
@@ -341,7 +352,6 @@ fn platforms_outside_macos_and_linux_on_x64_and_arm64_are_unsupported() {
         assert!(Platform::parse(bad).is_err(), "{bad}");
     }
     assert_eq!(Platform::parse("linux-arm64-musl").unwrap().triple(), "aarch64-unknown-linux-musl");
-    // Only Bun has baseline builds.
     let jq = Recipe::Jq.plan(&Release::plain("1.8.2"), "linux-x64-baseline").unwrap();
     assert!(matches!(jq, Planned::Unsupported(_)));
 }
@@ -392,8 +402,6 @@ fn every_name_finds_its_recipe() {
     let services: Vec<&str> = NAMES.iter().copied().filter(|n| find(n).unwrap().is_service()).collect();
     assert_eq!(services, ["cockroach", "mailpit", "meilisearch", "nats-server", "postgres", "qdrant", "spicedb", "temporal", "valkey"]);
 }
-
-// ---- stack-binaries: postgres and valkey ----
 
 const BINARIES: &str = "https://github.com/usharma123/stack-binaries";
 
@@ -455,7 +463,6 @@ fn valkey_answers_latest_7_and_8_with_the_newest_8_1_release() {
             assert_eq!(a.sha256, sums_line(&format!("stack-binaries/valkey-8.1.12/{name}.sha256"), &name));
         }
     }
-    // An exact release (a pin) means itself, when it is published; nothing else is a request.
     let fetch = Recorded::load();
     let mut s = Session::new(&fetch);
     assert_eq!(Recipe::Valkey.pinned("8.1.11", None, &mut s).unwrap().version, "8.1.11");
@@ -473,7 +480,6 @@ fn stack_binaries_has_no_musl_build_and_intel_macos_is_a_miss_until_published() 
             assert!(matches!(&planned, Planned::Unsupported(why) if why.contains("glibc")), "{planned:?}");
         }
     }
-    // Intel macOS is planned at its URL, so a later build needs no change, and is a miss today.
     let asset = format!("{BINARIES}/releases/download/postgres-17.12/postgresql-17.12-macos-x64.tar.gz");
     let fetch = Recorded::load().missing(&format!("{asset}.sha256")).missing(&asset);
     let r = binaries(Wanted::service("db", "postgres", "17"), &["macos-x64", "linux-x64"], &fetch).unwrap();
@@ -521,7 +527,6 @@ fn only_tags_of_a_release_shape_count_and_other_requests_are_refused_unasked() {
         let r = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &fetch).unwrap();
         assert_eq!(r.pin.resolved, resolved, "{tool} {requested}");
     }
-    // Requests of another shape are refused before anything is asked.
     for (tool, requested) in [("postgres", "18beta1"), ("postgres", "17.12.1"), ("postgres", "17.12.0"), ("valkey", "8.1.12.1"), ("valkey", "8.1"), ("valkey", "9.0.1"), ("valkey", "8.0.6"), ("valkey", "8.1.12-rc1")] {
         let offline = Recorded::offline();
         let e = binaries(Wanted::service("s", tool, requested), &["linux-x64"], &offline).unwrap_err();

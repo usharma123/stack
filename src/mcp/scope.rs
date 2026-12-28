@@ -13,7 +13,6 @@ use std::sync::Arc;
 pub(super) struct Scope {
     registered: PathBuf,
     pub(super) root: PathBuf,
-    // Keep the inode pinned even if the registered tree is unlinked and replaced.
     directory: File,
 }
 
@@ -33,7 +32,9 @@ impl Policy {
         } else if FLEET.contains(&name) {
             &["all", "project", "labels"]
         } else if name == "stack_up" {
-            &["from_snapshot"]
+            &["from_snapshot", "prepared", "replace_stale"]
+        } else if name == "stack_run" {
+            &["prepared", "replace_stale"]
         } else {
             &[]
         }

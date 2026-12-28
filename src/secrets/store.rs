@@ -87,12 +87,10 @@ fn cstring(name: &str) -> CString {
 
 fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> std::io::Result<File> {
     let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-    // SAFETY: name is NUL-terminated and dir is open. Mode is passed as a promoted integer.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: fd was just opened and is owned by nothing else.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -107,7 +105,6 @@ fn same_as_path(fd: &File, path: &Path) -> bool {
 #[allow(clippy::unnecessary_cast)]
 fn same_as_entry(fd: &File, dir: &File, name: &CStr) -> bool {
     let Ok(open) = fd.metadata() else { return false };
-    // SAFETY: fstatat writes the stat for the NUL-terminated name in this open directory.
     unsafe {
         let mut now: libc::stat = std::mem::zeroed();
         libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut now, libc::AT_SYMLINK_NOFOLLOW) == 0
@@ -137,22 +134,18 @@ mod acl {
     /// Whether the descriptor's file carries any extended ACL entry. A failed query (other than
     /// "no ACL") is an error.
     pub fn has_entries(fd: c_int) -> std::io::Result<bool> {
-        // SAFETY: `fd` is open; the returned ACL is freed below.
         let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
         if acl.is_null() {
             let e = std::io::Error::last_os_error();
             return if e.raw_os_error() == Some(libc::ENOENT) { Ok(false) } else { Err(e) };
         }
         let mut entry: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `acl` is a valid ACL and `entry` a valid out pointer.
         let found = if unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0 {
             Ok(true)
         } else {
             let e = std::io::Error::last_os_error();
-            // A valid but empty ACL has no first entry.
             if e.raw_os_error() == Some(libc::EINVAL) { Ok(false) } else { Err(e) }
         };
-        // SAFETY: `acl` came from acl_get_fd_np and is freed once.
         unsafe { acl_free(acl) };
         found
     }
@@ -169,7 +162,6 @@ fn verify(fd: &File, kind: Kind, path: &Path) -> Result<()> {
         let what = if kind == Kind::Dir { "a directory" } else { "a regular file" };
         return Err(store_invalid(format!("{} is not {what}", path.display()), "wrong file type"));
     }
-    // SAFETY: geteuid only reads the process's credentials.
     let euid = unsafe { libc::geteuid() };
     if st.uid() != euid {
         return Err(store_invalid(format!("{} is owned by uid {}, not by you (uid {euid})", path.display(), st.uid()), "wrong owner"));
@@ -236,9 +228,8 @@ impl Opened {
         Ok(())
     }
 
-    /// Writers holding different locks, even after external lock replacement, cannot
-    /// interfere with one another's staging files. A successor on the same lock can clean
-    /// up an interrupted write. Inodes cannot be reused while their files are held open.
+    /// Writers holding different locks, even after external lock replacement, cannot interfere with
+    /// one another's staging files. A successor on the same lock can clean up an interrupted write.
     fn staging(&self, key: &str) -> Result<String> {
         let lock = self.lock.as_ref().expect("writer holds the lock");
         let meta = lock.metadata().map_err(|e| open_failed(&self.dir_path, e))?;
@@ -277,13 +268,10 @@ impl Store {
         let state = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path)
             .map_err(|e| open_failed(&path, e))?;
         let dir_path = path.join(DIR);
-        if write {
-            // SAFETY: the name is NUL-terminated and state is an open directory.
-            if unsafe { libc::mkdirat(state.as_raw_fd(), c"secrets".as_ptr(), 0o700) } != 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(open_failed(&dir_path, e));
-                }
+        if write && unsafe { libc::mkdirat(state.as_raw_fd(), c"secrets".as_ptr(), 0o700) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(open_failed(&dir_path, e));
             }
         }
         let dir = match open_at(&state, c"secrets", libc::O_RDONLY | libc::O_DIRECTORY) {
@@ -302,9 +290,8 @@ impl Store {
         Ok(Some(opened))
     }
 
-    /// Open, verify and lock the lock file, confirming after the lock is held that it is still
-    /// the file at its name (one removed or replaced meanwhile locks nothing another command
-    /// would see). `None` when it does not exist and `create` is false.
+    /// Open, verify and lock the lock file, confirming after the lock is held that it is still the
+    /// file at its name. `None` when it does not exist and `create` is false.
     fn take_lock(&self, dir: &File, dir_path: &Path, exclusive: bool) -> Result<Option<File>> {
         let name = cstring(&self.file("lock"));
         let lock_path = dir_path.join(self.file("lock"));
@@ -313,8 +300,6 @@ impl Store {
             let fd = match open_at(dir, &name, flags) {
                 Ok(fd) => fd,
                 Err(e) if !exclusive && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                // Seen on macOS: an O_CREAT open racing other processes creating the same new
-                // name fails with ENOENT once while the directory is intact; try again.
                 Err(e) if exclusive && e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(open_failed(&lock_path, e)),
             };
@@ -376,7 +361,6 @@ impl Store {
             }
             self.replace(&opened, &body)?;
         }
-        // Also sync a no-op retry. A prior rename may have succeeded while its sync failed.
         sync_directories(&opened)?;
         Ok(out)
     }
@@ -395,10 +379,8 @@ impl Store {
         let dir = opened.dir.as_raw_fd();
         let io = |what: &str, e: std::io::Error| StackError::new("io", format!("cannot {what} {}: {}", staging_path.display(), e.kind()));
         let unlink = || {
-            // SAFETY: the name is NUL-terminated and dir is open.
             unsafe { libc::unlinkat(dir, staging.as_ptr(), 0) };
         };
-        // Only a previous writer on this very lock could have left this staging name.
         unlink();
         let mut file = open_at(&opened.dir, &staging, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
             .map_err(|e| open_failed(&staging_path, e))?;
@@ -414,7 +396,6 @@ impl Store {
             if !same_as_entry(&file, &opened.dir, &staging) {
                 return Err(store_invalid("the staging file changed during the write", "staging file replaced"));
             }
-            // SAFETY: both names are NUL-terminated and dir is open.
             if unsafe { libc::renameat(dir, staging.as_ptr(), dir, target.as_ptr()) } != 0 {
                 return Err(io("rename", std::io::Error::last_os_error()));
             }
@@ -433,7 +414,6 @@ thread_local! {
 }
 
 fn sync_directories(opened: &Opened) -> Result<()> {
-    // Sync the directory entry for the store as well as the one for the private directory.
     for dir in [&opened.dir, &opened.state] {
         let sync = || {
             #[cfg(test)]
@@ -612,7 +592,6 @@ pub struct RmReport {
 
 /// Remove one key; `secret_missing` when the store does not hold it.
 pub fn rm(state: &Path, root: &Path, key: &str) -> Result<RmReport> {
-    // A token that is not a variable name is never repeated: it may be a mistyped value.
     if !super::valid_name(key) {
         return Err(StackError::new("invalid_secret", "cannot remove <not a variable name>: secret names match [A-Z_][A-Z0-9_]*")
             .with_detail(json!({ "key": "<not a variable name>", "reason": "not an environment variable name ([A-Z_][A-Z0-9_]*)" })));
@@ -623,7 +602,6 @@ pub fn rm(state: &Path, root: &Path, key: &str) -> Result<RmReport> {
             .with_detail(json!({ "key": key, "reason": "not in the store" }))
     };
     let store = Store::new(state, root)?;
-    // Without a store there is nothing to remove, and nothing is created to say so.
     if store.read()?.is_none() {
         return Err(missing());
     }
@@ -721,7 +699,6 @@ mod tests {
         let old = store.open(true).unwrap().unwrap();
         std::fs::rename(&state, tmp.path().join("moved")).unwrap();
         std::fs::create_dir(&state).unwrap();
-        // Move even the validated child back under a different state directory.
         std::fs::rename(tmp.path().join("moved/secrets"), state.join(DIR)).unwrap();
         let err = store.replace(&old, b"fake-replaced-value").unwrap_err();
         assert_eq!(err.code, "secret_store_invalid");
@@ -747,7 +724,6 @@ mod tests {
         assert_eq!(std::fs::read(&staged).unwrap(), b"fake-other-writer");
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         drop(new);
-        // An interrupted write on the current lock is discarded by its successor.
         set(&state, &root, "TOKEN", "fake-next".into()).unwrap();
         assert!(!staged.exists());
         assert_eq!(store.read().unwrap().unwrap().get("TOKEN"), Some("fake-next"));

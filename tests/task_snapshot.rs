@@ -1,8 +1,5 @@
-#![cfg(unix)]
 //! A saved task plan, through the public API: planned, then a normal compile publishes a new
-//! definition, then the plan runs. Its own test binary, because Stack finds what it runs on this
-//! process's PATH and environment, which no other test binary may share: the failing sentinels
-//! and the loopback origin the store downloads from.
+//! definition, then the plan runs. Its own test binary.
 
 use serde_json::{json, Value};
 use stack::project::Ctx;
@@ -48,7 +45,7 @@ const NEW: &str = "echo ran=new-definition\nenv | sort";
 
 /// Run the plan as MCP runs it: its standard output, which names the definition that ran.
 fn run(ctx: &Ctx, plan: &session::ExecPlan) -> String {
-    let result = stack::run::run_captured(ctx, plan, Duration::from_secs(20), "raise timeout_secs").unwrap();
+    let (result, _) = stack::run::run_captured(ctx, plan, Duration::from_secs(20), "raise timeout_secs").unwrap();
     assert_eq!(result["exit_code"], 0, "{result}");
     let text = result.to_string();
     for sentinel in SENTINELS {
@@ -61,8 +58,6 @@ fn run(ctx: &Ctx, plan: &session::ExecPlan) -> String {
 fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile() {
     let sandbox = Sandbox::serving(vec![fnox_tool()]);
     let fixture = sandbox.work().to_path_buf();
-    // The store downloads fnox from the sandbox, and a provider would only reach the failing
-    // sentinels.
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", sandbox.bin().display()));
     std::env::set_var("STACK_TEST_ARTIFACT_ORIGIN", sandbox.server().origin());
     std::env::set_var("NATIVE_SENTINEL_LOG", fixture.join("sentinel.log"));
@@ -74,45 +69,38 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     let root = fixture.join("app");
     let ctx = Ctx { root: root.clone(), cache: sandbox.cache(), state: sandbox.state(), data: sandbox.data() };
     sandbox.write_lock(&root);
-    // A normal compile of the checkout, by the CLI in a process of its own.
     let compile = || {
         sandbox.ok_at(&root, &["compile"]);
     };
     fs::write(root.join("stack.toml"), manifest(OLD, "DEPLOY_KEY", "v1")).unwrap();
     compile();
 
-    let saved = session::plan_task(&ctx, "showenv", &[], true).unwrap();
+    let saved = session::Prepare::default().task(&ctx, "showenv", &[], true).unwrap();
     assert_eq!(saved.secrets, ["DEPLOY_KEY"]);
     let script = saved.task_script.as_ref().expect("a shebang body is written for its plan").path();
     assert_eq!(saved.program, script);
     let held = fs::read_to_string(&script).unwrap();
     assert!(held.contains("old-definition") && SENTINELS.iter().all(|s| !held.contains(s)), "{held}");
-    // The plan holds the environment planning read, and points nothing at a copy of the
-    // provider's configuration.
     let planned = planned_asset(&fixture, "v1");
     assert_eq!(saved.env["ASSET"], planned);
     let cache = ctx.cache.to_string_lossy().into_owned();
     assert!(!saved.env.values().any(|v| v.contains(&cache)), "{:?}", saved.env);
-    // Control: run at once.
     let stdout = run(&ctx, &saved);
     assert!(stdout.starts_with("ran=old-definition\n"), "{stdout}");
     assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n") && !stdout.contains("SENTRY_DSN="), "{stdout}");
     assert!(stdout.contains(&format!("\nASSET={planned}\n")), "{stdout}");
 
-    // A normal compile, in another process, publishes a new body, grant and env value.
     fs::write(root.join("stack.toml"), manifest(NEW, "SENTRY_DSN", "v2")).unwrap();
     compile();
     let inspect = sandbox.ok_at(&root, &["inspect", "--json"]);
     assert!(inspect.to_string().contains("new-definition"), "{inspect}");
 
-    // The saved plan still runs what it was planned and granted for, with its planned env.
     let stdout = run(&ctx, &saved);
     assert!(stdout.starts_with("ran=old-definition\n") && !stdout.contains("new-definition"), "{stdout}");
     assert!(stdout.contains("\nDEPLOY_KEY=[redacted:DEPLOY_KEY]\n") && !stdout.contains("SENTRY_DSN="), "{stdout}");
     assert!(stdout.contains(&format!("\nASSET={planned}\n")) && !stdout.contains("-v2\n"), "{stdout}");
 
-    // A plan made now runs the new definition with the new grant and env value.
-    let fresh = session::plan_task(&ctx, "showenv", &[], true).unwrap();
+    let fresh = session::Prepare::default().task(&ctx, "showenv", &[], true).unwrap();
     assert_eq!(fresh.secrets, ["SENTRY_DSN"]);
     assert!(fresh.task_script.is_none(), "a shell body needs no file");
     let stdout = run(&ctx, &fresh);
@@ -120,15 +108,13 @@ fn a_saved_task_plan_runs_its_planned_definition_and_grant_after_a_later_compile
     assert!(stdout.contains("\nSENTRY_DSN=[redacted:SENTRY_DSN]\n") && !stdout.contains("DEPLOY_KEY="), "{stdout}");
     assert!(stdout.contains(&format!("\nASSET={}\n", planned_asset(&fixture, "v2"))), "{stdout}");
 
-    // Deleted after planning: the plan made before still runs; planning now is refused.
     fs::write(root.join("stack.toml"), format!("[[use]]\nbundle='path:../bundle'\n{}", tools())).unwrap();
     compile();
     assert!(run(&ctx, &fresh).starts_with("ran=new-definition\n"));
     assert!(run(&ctx, &saved).starts_with("ran=old-definition\n"));
-    let refused = session::plan_task(&ctx, "showenv", &[], true).err().expect("a deleted task is refused");
+    let refused = session::Prepare::default().task(&ctx, "showenv", &[], true).err().expect("a deleted task is refused");
     assert_eq!(refused.code, "unknown_task");
 
-    // No provider ran at all, and the script is gone with its plan.
     sandbox.assert_untouched();
     drop(saved);
     drop(fresh);

@@ -12,6 +12,8 @@ pub struct StackError {
     pub message: String,
     pub hint: Option<String>,
     pub details: Vec<serde_json::Value>,
+    /// Whether the registry's next steps for the code would do harm here.
+    pub(crate) no_next: bool,
 }
 
 impl StackError {
@@ -21,6 +23,7 @@ impl StackError {
             message: message.into(),
             hint: None,
             details: Vec::new(),
+            no_next: false,
         }
     }
 
@@ -37,6 +40,33 @@ impl StackError {
     pub fn with_detail(mut self, detail: serde_json::Value) -> Self {
         self.details.push(detail);
         self
+    }
+
+    /// Name the `kind` (`service`, `task`) entry `name` that `origin` defines, unless details already say more.
+    pub(crate) fn about(self, kind: &str, name: &str, origin: &str) -> Self {
+        if !self.details.is_empty() {
+            return self;
+        }
+        self.with_detail(serde_json::json!({ (kind): name, "origin": origin }))
+    }
+
+    /// One error for `errors` (at least one): a single one unchanged, several under the code of the
+    /// first that is not retryable (of the first when all are) with `hint`, each listed in `details`
+    /// with its own code, hint and message.
+    pub(crate) fn combined(mut errors: Vec<StackError>, hint: &str) -> Self {
+        if errors.len() == 1 {
+            return errors.remove(0);
+        }
+        let code = errors.iter().find(|e| !e.retryable()).unwrap_or(&errors[0]).code;
+        let message = errors.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join("\n");
+        let details = errors.into_iter().map(|mut e| {
+            let mut detail = e.details.pop().unwrap_or_else(|| serde_json::json!({}));
+            detail["code"] = e.code.into();
+            detail["hint"] = e.effective_hint().into();
+            detail["error"] = e.message.into();
+            detail
+        }).collect();
+        Self::new(code, message).hint(hint).details(details)
     }
 
     /// The registry entry for this error's code, if it has one.
@@ -68,8 +98,9 @@ impl StackError {
     }
 
     /// The registry's next steps for this code, as commands and MCP tool calls naming `dir`.
+    /// None for a pinned port, or with `no_next`.
     pub fn next(&self, dir: Option<&Path>) -> Vec<serde_json::Value> {
-        if self.code == "port_conflict" && self.movable_ports().is_none() {
+        if self.no_next || self.code == "port_conflict" && self.movable_ports().is_none() {
             return Vec::new();
         }
         self.info().map(|i| i.next.iter().map(|n| n.render(dir)).collect()).unwrap_or_default()
@@ -126,8 +157,7 @@ pub fn shown_archive_text_within(text: &str, budget: usize) -> String {
     shown_archive_chars_within(text.chars(), budget)
 }
 
-/// One pass that stops at the first character past `budget`, so the work is bounded by the
-/// budget, not by how long (or how escape-heavy) the archive made the text.
+/// One pass that stops at the first character past `budget`.
 pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budget: usize) -> String {
     let mut shown = ShownText::within(budget);
     for c in chars {
@@ -144,9 +174,6 @@ pub(crate) fn shown_archive_chars_within(chars: impl Iterator<Item = char>, budg
 pub fn shown_archive_display(value: &dyn fmt::Display) -> String {
     use fmt::Write;
     let mut shown = ShownText::within(MAX_SHOWN_ARCHIVE_TEXT);
-    // Past the limit, the sink stops formatting with an error and has already marked the cut.
-    // A value whose own formatting fails (where `to_string` would panic) shows what it wrote,
-    // marked as cut the same way.
     if write!(shown, "{value}").is_err() && !shown.full {
         shown.mark_cut();
     }
@@ -217,7 +244,19 @@ pub fn with_usage_hint(e: StackError, help: &str) -> StackError {
     e
 }
 
-// ---- registry ------------------------------------------------------------------------------
+/// "did you mean `<name>`? " for the one of `known` that `given` most likely meant, or nothing.
+pub fn did_you_mean(given: &str, known: &[&str]) -> String {
+    closest(given, known).map(|near| format!("did you mean `{near}`? ")).unwrap_or_default()
+}
+
+/// The one of `known` that `given` most likely meant: one it starts, or one within one edit
+/// (a swap of neighbours counts as one), or two edits in a name of six characters or more.
+pub(crate) fn closest<'a>(given: &str, known: &[&'a str]) -> Option<&'a str> {
+    let given = given.to_ascii_lowercase();
+    let limit = if given.chars().count() < 6 { 1 } else { 2 };
+    let distance = |k: &str| if given.len() > 2 && k.starts_with(&given) { 0 } else { strsim::osa_distance(&given, k) };
+    known.iter().map(|k| (distance(k), *k)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, k)| k)
+}
 
 /// One error code: what it means, what to do about it, and whether retrying can help.
 #[derive(Debug)]
@@ -273,6 +312,7 @@ impl Next {
 
 const UP: Next = Next::op("up");
 const STATUS: Next = Next::op("status");
+const INIT: Next = Next::op("init");
 const COMPILE: Next = Next::op("compile");
 const INSPECT: Next = Next::op("inspect");
 const INSTALL: Next = Next::op("install");
@@ -334,8 +374,10 @@ codes! {
         "Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`.";
     "init_failed", true, [UP], "An init task of a service failed, or its data directory vanished; services are still running.",
         "Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task.";
-    "init_invalid", false, [], "A service's `init` list names an unknown or repeated task, or one that excludes the service.",
-        "Fix the `init` list in stack.toml (details name the service and task), then run `stack compile`.";
+    "init_invalid", false, [], "A service has an invalid `init` list or a task has invalid or unmatched `inputs`.",
+        "Check the task names, required services and input paths in stack.toml, then run `stack compile`.";
+    "init_stale", false, [STATUS], "Prepared startup found data initialized with a different init list, task or input.",
+        "Run `stack up --reinit <service>` to keep the data and rerun init, or add `--replace-stale` to the prepared command to discard local rows in all prepared databases of this checkout.";
     "invalid_env", false, [], "`[env]` sets a variable Stack reserves.",
         "Remove the reserved variable (such as STACK_SESSION) from `[env]`.";
     "invalid_path", false, [], "A configured path is not a directory inside the project.",
@@ -360,8 +402,8 @@ codes! {
         "Run `stack status` to see whether the service was launched; start it with `stack up`.";
     "manifest_invalid", false, [], "stack.toml is malformed or breaks a project rule.",
         "Fix stack.toml at the file, line and column the message names, then retry.";
-    "manifest_missing", false, [], "There is no readable stack.toml in the project directory.",
-        "Create a stack.toml in the project directory, or point `-C` (MCP: `dir`) at one that has it.";
+    "manifest_missing", false, [INIT], "There is no readable stack.toml in the project directory.",
+        "Run `stack init` to create one in the project directory, or point `-C` (MCP: `dir`) at one that has it.";
     "materialize_failed", true, [], "A fetched bundle commit could not be extracted.",
         "Retry; if it persists, delete the bundle's entry in Stack's cache directory and run `stack compile`.";
     "missing_path", false, [], "A bundle declares a path that is not in the bundle.",
@@ -428,8 +470,8 @@ codes! {
         "Use a declared task for built-in keys over MCP, a longer value for captured output, or `fnox exec` for files and leases.";
     "service_unavailable", false, [UP], "A required service did not verify, so the command was not run.",
         "Run `stack up` (or `stack restart <service>`), then retry.";
-    "session_busy", true, [], "Commands are still running in the session.",
-        "Wait for the running `stack exec`/`stack run` commands to finish, then retry.";
+    "session_busy", true, [], "Commands or a prepared build are still running in this checkout.",
+        "Wait for the running commands or prepared startup to finish, then retry.";
     "session_conflict", false, [], "The session record belongs to a checkout at another path (it may have been moved).",
         "Run `stack down` in the original directory, or remove the session record the message names, then `stack up`.";
     "session_stale", false, [UP], "The compiled configuration changed since the session started.",
@@ -581,7 +623,6 @@ mod tests {
         fn literals(s: &str) -> Vec<&str> {
             s.split('"').skip(1).step_by(2).filter(|w| literal(&format!("\"{w}\"")).is_some()).collect()
         }
-        // The text of a call's arguments: from after `(` to the matching `)`.
         fn call_args(s: &str) -> &str {
             let mut depth = 1;
             for (i, c) in s.char_indices() {
@@ -604,7 +645,6 @@ mod tests {
         for path in sources {
             let text = std::fs::read_to_string(&path).unwrap();
             let after = |pat: &str| text.match_indices(pat).map(|(i, _)| &text[i + pat.len()..]).collect::<Vec<_>>();
-            // A call of exactly this function, not of one whose name ends the same way.
             let calls = |name: &str| {
                 text.match_indices(name)
                     .filter(|(i, _)| !text[..*i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
@@ -614,7 +654,6 @@ mod tests {
             for rest in after("StackError::new(") {
                 found.extend(literal(rest).map(String::from));
             }
-            // Helpers given the code as an argument: their last code-like literal.
             for helper in ["into_error(", "checked(", "request(", "detach_supervisor("] {
                 for rest in calls(helper) {
                     if let Some(last) = literals(call_args(rest)).last() {
@@ -654,7 +693,6 @@ mod tests {
         for i in REGISTRY {
             assert!(i.meaning.ends_with('.') && i.hint.ends_with('.'), "{}: end meaning and hint with a period", i.code);
             assert!(!i.meaning.contains('\n') && !i.hint.contains('\n'), "{}", i.code);
-            // A default hint names an action: a command to run, or something to change.
             let actionable = i.hint.contains('`')
                 || ["Set ", "Use ", "Pass ", "Add ", "Remove ", "Fix ", "Check ", "Install ", "Delete ", "Define ", "Wait ", "Retry", "Read ", "Make ", "Publish ", "Pin ", "Drop ", "Do not", "Call ", "Create ", "Run ", "For each"]
                     .iter()
@@ -690,6 +728,20 @@ mod tests {
         conflict.details.push(serde_json::json!({ "service": "db", "port": 5432, "pinned": true }));
         assert!(conflict.next(Some(dir)).is_empty());
         assert!(StackError::new("usage", "bad").next(Some(dir)).is_empty());
+        assert_eq!(StackError::new("lock_invalid", "bad").next(None)[0]["args"], serde_json::json!({ "update": true }));
+        assert!(crate::lock::newer(99).next(None).is_empty(), "--update would discard a newer Stack's lock");
+        assert_eq!(StackError::new("manifest_missing", "none").next(None)[0]["command"], serde_json::json!(["stack", "init"]));
+    }
+
+    #[test]
+    fn suggestions_are_near_misses_only() {
+        let tools = crate::runtime::catalog::NAMES;
+        for (given, near) in [("pyhton", Some("python")), ("nodejs", Some("node")), ("postgress", Some("postgres")), ("ruby", None), ("zig", None), ("java", None), ("goose", None), ("uvicorn", None), ("postgres_exporter", None), ("", None)] {
+            assert_eq!(closest(given, &tools), near, "{given}");
+        }
+        assert_eq!(closest("purge_dry_run", &["dir", "purge"]), None);
+        assert_eq!(closest("update_if_missing", &["dir", "update"]), None);
+        assert_eq!(did_you_mean("compil", &["mcp", "completions", "compile"]), "did you mean `compile`? ");
     }
 
     #[test]
@@ -737,7 +789,6 @@ mod tests {
             assert!(expected.chars().count() <= cap, "{expected}");
             assert!(!expected.contains(|c: char| c.is_control()), "{expected:?}");
         }
-        // An io::Error wrapping a long message, as tar returns them.
         let e = std::io::Error::other(format!("failed to unpack `{}`", "p".repeat(100_000)));
         assert_eq!(shown_archive_display(&e), shown_archive_text(&e.to_string()));
     }
@@ -754,11 +805,9 @@ mod tests {
         }
         assert_eq!(shown_archive_display(&Failing("prefix".into())), "prefix...");
         assert_eq!(shown_archive_display(&Failing(String::new())), "...");
-        // Near the limit, the marker still fits within it.
         let cap = MAX_SHOWN_ARCHIVE_TEXT;
         assert_eq!(shown_archive_display(&Failing("a".repeat(cap))), format!("{}...", "a".repeat(cap - 3)));
         assert_eq!(shown_archive_display(&Failing("a".repeat(cap - 3))), format!("{}...", "a".repeat(cap - 3)));
-        // A value that formats fine and fits is not marked.
         assert_eq!(shown_archive_display(&"fits"), "fits");
     }
 

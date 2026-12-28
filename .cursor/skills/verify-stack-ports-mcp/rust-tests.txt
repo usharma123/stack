@@ -24,7 +24,7 @@ tests/integration.rs compile::deleted_projects_release_their_ports
 tests/runtime.rs a_foreign_listener_on_an_assigned_port_is_a_port_conflict_not_a_stop_failure
 tests/runtime.rs a_foreign_listener_on_a_preset_port_moves_only_that_reservation_on_request
 tests/runtime.rs a_kept_primary_does_not_grant_ownership_of_a_recompiled_preset_port
-tests/runtime.rs recovering_a_preset_port_keeps_a_running_prerequisite
+tests/runtime.rs a_port_reassigned_after_a_failed_start_reaches_what_was_left_running
 tests/data_lifecycle.rs independent_state_directories_refuse_to_take_over_a_published_port
 tests/integration.rs parallel_safety::up_reassign_ports_moves_a_port_another_program_holds_and_leaves_the_program_alone
 # mcp: read_frames / Credit, line / batch, accept / admit / start / done / finish, cancel, signals

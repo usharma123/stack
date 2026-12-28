@@ -42,8 +42,7 @@ use postmaster::psql;
 #[path = "support/releases.rs"]
 mod releases;
 
-/// Pin the supported majors independently. Deriving them from the code being
-/// tested would let a mislabeled layout silently remove its own coverage.
+/// Pin the supported majors independently.
 fn pg_bins(root: &Path) -> Vec<(String, PathBuf)> {
     let mut by_major = std::collections::BTreeMap::new();
     for (parts, version, dir) in releases::releases(root, "postgres", &["initdb", "postgres"]) {
@@ -88,8 +87,7 @@ struct Release {
     psql_error: Option<String>,
 }
 
-/// Check the whole selection before starting the first cluster. A mispackaged
-/// server or initdb cannot exercise the release named by its directory.
+/// Check the whole selection before starting the first cluster.
 fn checked_releases(root: Option<&Path>, required: bool) -> Result<Vec<Release>, String> {
     let bins = root.map(pg_bins).unwrap_or_default();
     if required && bins.is_empty() {
@@ -118,7 +116,6 @@ fn only_the_newest_supported_releases_with_matching_programs_are_selected() {
         let bin = dir.path().join("postgres").join(version).join("bin");
         fs::create_dir_all(&bin).unwrap();
         let path = bin.join(name);
-        // Fail if a preflight probe does anything except ask for the version.
         fs::write(&path, format!("#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n[ \"$*\" = --version ] || exit 1\necho '{banner}'\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     };
@@ -255,7 +252,6 @@ fn ficlone_supported(dir: &Path) -> Result<(), String> {
     let result = (|| {
         let src = std::fs::File::open(&source).map_err(|e| e.to_string())?;
         let dst = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-        // SAFETY: two valid open descriptors; FICLONE shares the source's extents or fails.
         if unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -301,12 +297,10 @@ fn shares_extents(path: &Path) -> std::io::Result<bool> {
     const FIEMAP_FLAG_SYNC: u32 = 0x1;
     const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
     let file = std::fs::File::open(path).unwrap();
-    // SAFETY: all-zero is a valid value of these plain integer structs.
     let mut map: Fiemap = unsafe { std::mem::zeroed() };
     map.length = u64::MAX;
     map.flags = FIEMAP_FLAG_SYNC;
     map.count = 64;
-    // SAFETY: a valid descriptor and a fiemap header followed by room for `count` extents.
     if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -355,7 +349,6 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
         assert!(log.contains("initialised from the template") && !log.contains("built now"), "{version}: {log}");
         let (how_b, id_b) = cloned(&log).unwrap_or_else(|| panic!("{version}: no clone in {log}"));
 
-        // The path taken, the same for both clones, and the one required.
         assert_eq!(how_a, how_b, "{version}: two clones of one template took different paths");
         eprintln!("{version}: template clone path {how_a} under {}", base.display());
         if let Some(expected) = &expected {
@@ -365,7 +358,6 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
             assert_eq!(how_a, "clonefile", "{version}: macOS clones only with clonefile");
         }
 
-        // Each clone its own cluster, as the running server says.
         let template = template_data(&templates);
         let template_id = control_system_identifier(&template);
         assert!(id_a != template_id && id_b != template_id && id_a != id_b, "{version}: identifiers template {template_id}, a {id_a}, b {id_b}");
@@ -379,7 +371,6 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
             assert_eq!(seen_in_b.as_deref(), Some("0"), "{version}: what a wrote is in b, cloned from the template after it");
         }
 
-        // On Linux, what the filesystem did: shared extents for a reflink, none for a copy.
         #[cfg(target_os = "linux")]
         {
             let untouched = largest_file(&template.join("base/1"));
@@ -391,14 +382,12 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
                     ("reflink", Ok(shared)) => assert!(shared, "{version}: {} shares no extent, yet the clone says reflink", file.display()),
                     ("reflink", Err(e)) => panic!("{version}: the extents of reflinked {} cannot be read: {e}", file.display()),
                     (_, Ok(shared)) => assert!(!shared, "{version}: {} shares an extent, yet the clone says {how_a}", file.display()),
-                    // No extent map (tmpfs): nothing can be shared there.
                     (_, Err(e)) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
                     (_, Err(e)) => panic!("{version}: the extents of {} cannot be read: {e}", file.display()),
                 }
             }
         }
 
-        // A template directory that cannot be used (a file in its place): initdb, and why.
         let blocked = tmp.path().join("blocked");
         std::fs::write(&blocked, "").unwrap();
         let log = run_preset(&bin, &version, &tmp.path().join("c/postgres"), &blocked, &tmp.path().join("c.log"), |_| {});
@@ -410,20 +399,18 @@ fn the_preset_clones_a_template_and_falls_back_to_initdb_when_it_cannot() {
     }
 }
 
-/// The budget in tests that stop a warm from outside must outlast the entire test,
-/// including the wait for initdb. Otherwise its own timeout could pass the test.
+/// The budget in tests that stop a warm from outside, longer than the entire test, including the
+/// wait for initdb.
 const WARM_BUDGET: Duration = Duration::from_secs(300);
 const START_LIMIT: Duration = Duration::from_secs(90);
 const STOP_LIMIT: Duration = Duration::from_secs(10);
 
-/// Private, unlinked pipe with both ends opened close-on-exec. Even a concurrent
-/// spawn in another test cannot inherit an end across exec. Open the reader
-/// nonblocking first so opening the two ends never waits for another process.
+/// Private, unlinked pipe with both ends opened close-on-exec. The reader is opened nonblocking
+/// first.
 fn pipe(path: &Path) -> (File, File) {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: name is NUL-terminated and inside the test's private directory.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo: {}", io::Error::last_os_error());
     let read = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
     let write = File::options().write(true).custom_flags(libc::O_NONBLOCK).open(path).unwrap();
@@ -448,8 +435,6 @@ impl Gate {
         let (events, report) = pipe(&dir.join("events"));
         let (wait, release) = pipe(&dir.join("gate"));
         command.env("EVENT_FD", report.as_raw_fd().to_string()).env("GATE_FD", wait.as_raw_fd().to_string());
-        // SAFETY: fcntl is async-signal-safe. The command owns both ends until
-        // dropped after spawn. Only this child makes the two descriptors inheritable.
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(wait.as_raw_fd(), libc::F_SETFL, 0) < 0
@@ -464,8 +449,7 @@ impl Gate {
         Self { events, _release: release }
     }
 
-    /// One event, or EOF. While the spawn hook is running the command still
-    /// holds its own writer, so check for an early exit independently.
+    /// One event, or EOF. An early exit of `leader` is checked for independently.
     fn next(events: &File, until: Instant, leader: Option<u32>) -> io::Result<Option<u8>> {
         child::poll(until, || {
             let mut byte = [0];
@@ -506,8 +490,7 @@ impl Gate {
     }
 }
 
-/// Use raw descriptors in the stand-ins. A shell reading a script can replace
-/// an inherited descriptor with the script, even fd 63 with a low open-file limit.
+/// Use raw descriptors in the stand-ins.
 const STAND_IN: &str = r#"#!/usr/bin/perl
 use POSIX ();
 my $probe = $0 =~ /postgres$/;
@@ -568,8 +551,7 @@ impl Warm {
         command
     }
 
-    /// Run without install's external sweep. Observe EOF before cleaning up the
-    /// group, so even a survivor in the leader's group still fails the test.
+    /// Run without install's external sweep. Observe EOF before cleaning up the group.
     fn run(&self, budget: Duration, parent: u32, stall: Option<&str>) -> (std::process::Output, Vec<u8>) {
         let mut command = self.command();
         command.arg(format!("warm={},{parent}", budget.as_millis()));
@@ -604,8 +586,6 @@ impl Warm {
         let started = Instant::now();
         let _hook = stack::process::on_next_spawn(Box::new(move |leader| {
             let result = Gate::wait_for_initdb(&events, leader).and_then(|()| {
-                // The macOS session helper deliberately closes all inherited
-                // descriptors. Remember its identity while the leader pins the session.
                 let mut helpers = Vec::new();
                 if cfg!(target_os = "macos") {
                     let until = Instant::now() + STOP_LIMIT;
@@ -619,7 +599,6 @@ impl Warm {
                 match how {
                     Interrupt::Cancel => cancel.cancel(),
                     Interrupt::Kill => {
-                        // SAFETY: capture cannot reap its direct child until this hook returns.
                         if unsafe { libc::kill(leader as libc::pid_t, libc::SIGKILL) } < 0 {
                             return Err(io::Error::last_os_error());
                         }
@@ -636,8 +615,6 @@ impl Warm {
         let returned = Instant::now();
         drop(command);
         let (helpers, interrupted) = receive.try_recv().unwrap().unwrap_or_else(|e| panic!("initdb: {e}: {}", ran.stderr));
-        // Both cancellation and capture's own timeout set timed_out. The latter
-        // starts only after the spawn hook has returned.
         assert!(returned.duration_since(interrupted) < CAPTURE_LIMIT, "capture's own timeout could have stopped the warm");
         assert_eq!(helpers.len(), usize::from(cfg!(target_os = "macos")), "{helpers:?}");
         assert!(gate.ended().is_empty(), "unexpected program after initdb");
@@ -687,9 +664,6 @@ enum Interrupt {
 fn the_gate_tracks_only_the_fixture_across_a_session_and_directory_change() {
     let warm = Warm::new();
     let mut command = Command::new("/bin/sh");
-    // Only the descendant keeps the pipe ends. Have it leave the original
-    // session and cwd, then use the fd bash reserves for its script at this
-    // limit. Do it after exec, away from the test runner's own descriptors.
     let launch = r#"
         ulimit -n 64 && exec /usr/bin/perl -MPOSIX -e '
             my $pid = fork() // die "fork: $!";
@@ -713,7 +687,6 @@ fn the_gate_tracks_only_the_fixture_across_a_session_and_directory_change() {
     let mut unrelated = child::Group::spawn(Command::new("cat").current_dir(warm.dir.path()).stdin(Stdio::piped())).unwrap();
     let fixture = child::Group::spawn(&mut command).unwrap();
     drop(command);
-    // Require a real event from inside the script, not just a successful spawn.
     let event = Gate::next(&gate.events, Instant::now() + START_LIMIT, Some(fixture.id())).unwrap();
     assert_eq!(event, Some(b'i'));
     assert_eq!(Gate::next(&gate.events, Instant::now(), None).unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -725,8 +698,8 @@ fn the_gate_tracks_only_the_fixture_across_a_session_and_directory_change() {
     assert!(unrelated.wait_until(Instant::now() + STOP_LIMIT).unwrap().success());
 }
 
-/// A version probe can leave a child holding its pipes, even after a successful
-/// exit. Exercise both normal retirement and timeout with that child known live.
+/// A version probe that leaves a child holding its pipes, through both normal retirement and
+/// timeout, with that child known live.
 #[test]
 fn a_probe_group_is_cleaned_up_before_its_leader_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
@@ -777,8 +750,6 @@ fn a_cancelled_warm_kills_its_initdb_and_publishes_nothing() {
 #[test]
 fn a_warm_stops_itself_when_its_budget_runs_out() {
     let warm = Warm::new();
-    // Include a whole-second tick so the fresh install's settle window
-    // does not consume the budget intended for initdb.
     std::thread::sleep(stack::pgtemplate::SETTLE + Duration::from_millis(1100));
     let (out, events) = warm.run(Duration::from_secs(5), std::process::id(), None);
     let stderr = String::from_utf8_lossy(&out.stderr);

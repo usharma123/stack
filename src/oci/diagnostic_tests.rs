@@ -22,7 +22,6 @@ impl Registry {
     fn spawn(handler: impl Fn(SocketAddr, &str, &str, &str) -> Reply + Send + Sync + 'static) -> Self {
         Self::spawn_raw(move |addr, method, path, headers| {
             let (status, extra, body) = handler(addr, method, path, headers);
-            // A 204 has no body and may not carry Content-Length (RFC 9110 §8.6).
             assert!(status != 204 || body.is_empty(), "a 204 reply cannot have a body");
             let mut reply = format!("HTTP/1.1 {status} Fixture\r\n");
             if status != 204 {
@@ -145,7 +144,6 @@ fn registry_errors_name_server_chosen_locations_by_origin_alone() {
         _ => (500, Vec::new(), b"storage failed".to_vec()),
     });
 
-    // A redirect target that fails is named by its origin, after Stack's own request.
     let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     assert_eq!(err.code, "oci_failed", "{err:?}");
@@ -153,7 +151,6 @@ fn registry_errors_name_server_chosen_locations_by_origin_alone() {
     assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/signed (redirected to {origin}): HTTP 500"));
     assert_hidden(&err, "redirect status", &["secret-object-path", "secret-signature", "storage"]);
 
-    // So is one on another origin that does not speak HTTP.
     let r = Reference::parse(&format!("{}/x:broken", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     assert_eq!(err.code, "oci_unreachable", "{err:?}");
@@ -161,8 +158,6 @@ fn registry_errors_name_server_chosen_locations_by_origin_alone() {
     assert!(err.message.starts_with(&prefix), "{}", err.message);
     assert_hidden(&err, "redirect transport", &["secret-broken", "token"]);
 
-    // An upload location's path and state, and the digest Stack appends, stay out of a
-    // failed PUT.
     let r = Reference::parse(&format!("{}/x:1", server.addr)).unwrap();
     let err = client().upload(&r, b"blob").unwrap_err();
     assert_eq!(err.code, "oci_failed", "{err:?}");
@@ -203,19 +198,16 @@ fn oci_endpoints_reject_unexpected_2xx_status_codes() {
             }
             ("GET", "/storage/secret-path") => (206, Vec::new(), b"secret-body".to_vec()),
             ("GET", p) if p == manifest_path => (206, Vec::new(), partial_manifest.clone()),
-            // Repository y serves its manifest whole and its layer in part.
             ("GET", p) if p == y_manifest_path => (200, Vec::new(), manifest.clone()),
             ("GET", p) if p == y_blob_path => (206, Vec::new(), layer[..4].to_vec()),
             ("HEAD", p) if p == *blob_path => (204, Vec::new(), Vec::new()),
             ("POST", "/v2/x/blobs/uploads/") => (202, upload, Vec::new()),
             ("PUT", p) if p.starts_with("/v2/x/blobs/uploads/session?") => (201, Vec::new(), Vec::new()),
-            // Repository w answers every write with 200 and has no tag or blob yet.
             ("GET" | "HEAD", p) if p.starts_with("/v2/w/") => (404, Vec::new(), Vec::new()),
             ("POST", "/v2/w/blobs/uploads/") => {
                 (200, vec![("Location".into(), "/v2/w/blobs/uploads/session".into())], Vec::new())
             }
             ("PUT", p) if p.starts_with("/v2/w/") => (200, Vec::new(), Vec::new()),
-            // Repository z follows the spec: 404s until published, then 202 and 201s.
             ("GET" | "HEAD", p) if p.starts_with("/v2/z/") => (404, Vec::new(), Vec::new()),
             ("POST", "/v2/z/blobs/uploads/") => {
                 (202, vec![("Location".into(), "/v2/z/blobs/uploads/session".into())], Vec::new())
@@ -227,8 +219,6 @@ fn oci_endpoints_reject_unexpected_2xx_status_codes() {
     let origin = format!("http://{}", server.addr);
     let reference = |name: &str| Reference::parse(&format!("{}/{name}", server.addr)).unwrap();
 
-    // A tag read that succeeds without the manifest names the status, not a digest of what
-    // it did not send.
     for (tag, status, body) in [("t204", 204, ""), ("t202", 202, "accepted")] {
         let err = client().resolve(&reference(&format!("x:{tag}"))).unwrap_err();
         assert_eq!(err.code, "oci_failed", "{tag}: {err:?}");
@@ -236,13 +226,11 @@ fn oci_endpoints_reject_unexpected_2xx_status_codes() {
         assert!(!err.message.contains("sha256"), "{}", err.message);
     }
 
-    // After a redirect the reply's body stays out, as for any other unexpected status.
     let err = client().resolve(&reference("x:redirected")).unwrap_err();
     assert_eq!(err.code, "oci_failed", "{err:?}");
     assert_eq!(err.message, format!("GET {origin}/v2/x/manifests/redirected (redirected to {origin}): HTTP 206"));
     assert_hidden(&err, "redirected 206", &["secret-path", "secret-body"]);
 
-    // Part of a manifest or of a layer is a status error, not a digest mismatch.
     let err = client().layer(&reference("x:1"), &manifest_digest).unwrap_err();
     assert_eq!(err.code, "oci_failed", "{err:?}");
     assert!(err.message.starts_with(&format!("GET {origin}/v2/x/manifests/{manifest_digest}")), "{}", err.message);
@@ -252,16 +240,14 @@ fn oci_endpoints_reject_unexpected_2xx_status_codes() {
     assert!(err.message.starts_with(&format!("GET {origin}/v2/y/blobs/{layer_digest}")), "{}", err.message);
     assert!(err.message.contains(": HTTP 206"), "{}", err.message);
 
-    // A 204 to a blob HEAD does not say the blob is there: it is uploaded.
     seen.lock().unwrap().clear();
-    assert_eq!(client().upload(&reference("x:1"), &layer).unwrap(), layer_digest);
+    client().upload(&reference("x:1"), &layer).unwrap();
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[0], format!("HEAD {blob_path}"));
     assert_eq!(requests[1], "POST /v2/x/blobs/uploads/");
-    assert!(requests[2].starts_with("PUT /v2/x/blobs/uploads/session?digest=sha256"), "{requests:?}");
+    assert_eq!(requests[2], format!("PUT /v2/x/blobs/uploads/session?digest={}", layer_digest.replace(':', "%3A")));
 
-    // Writes accept the spec's 202 and 201, and any other success too.
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("bundle.toml"), "[bundle]\nname='t'\n").unwrap();
     for repository in ["z", "w"] {
@@ -317,21 +303,17 @@ fn error_bodies_that_echo_a_signed_url_or_a_token_never_reach_the_error() {
         _ => (500, Vec::new(), b"unexpected".to_vec()),
     });
 
-    // A signed redirect target echoed back by the storage service.
     let r = Reference::parse(&format!("{}/x:signed", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     assert_eq!(err.code, "oci_unauthorized", "{err:?}");
     assert!(err.message.ends_with("HTTP 403 (DENIED)"), "{}", err.message);
     assert_hidden(&err, "signed redirect", &["secret-signature", "sig=", "storage", "refused"]);
 
-    // An anonymous redirect on the registry's own origin, without a query, whose path the
-    // reply echoes; a code shaped like the spec's but not among them is dropped too.
     let r = Reference::parse(&format!("{}/x:opaque", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     assert!(err.message.ends_with("HTTP 500 (BLOB_UNKNOWN)"), "{}", err.message);
     assert_hidden(&err, "same-origin redirect", &["secret-capability-path", "A1B2C3D4E5F6SECRET", "blobs"]);
 
-    // A bearer token echoed back by the registry: only the spec's codes survive.
     let r = Reference::parse(&format!("{}/x:private", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     drop(server);
@@ -394,11 +376,9 @@ fn the_wire_cap_hands_over_exactly_its_budget_however_large_the_refills() {
         n
     };
 
-    // Unarmed, a refill passes through whole.
     assert!(transport.await_input(NextTimeout::default()).unwrap());
     assert_eq!(drain(&mut transport), FILL);
 
-    // Armed, refills stop at the budget to the byte, then fail.
     let mut handed = 0;
     {
         let _cap = WireCap::arm(MAX_ERROR_WIRE);
@@ -414,13 +394,9 @@ fn the_wire_cap_hands_over_exactly_its_budget_however_large_the_refills() {
     }
     assert_eq!(handed as u64, MAX_ERROR_WIRE);
     assert!(transport.inner.delivered - FILL <= FILL, "read ahead at most one refill");
-    // What was read ahead but not handed over keeps the connection out of the pool, even
-    // though ureq's own buffer is empty.
     assert!(Buffers::input(&transport).is_empty());
     assert!(!transport.is_open());
 
-    // Disarmed again, what was read ahead flows as before, and the connection is reusable
-    // once nothing is left behind.
     assert_eq!(ERROR_WIRE_LEFT.get(), None);
     assert!(transport.await_input(NextTimeout::default()).unwrap());
     assert!(drain(&mut transport) > MAX_ERROR_WIRE as usize);
@@ -449,8 +425,6 @@ fn gzip_with_empty_blocks(empty: usize, text: &[u8]) -> Vec<u8> {
 
 #[test]
 fn compressed_registry_error_bodies_stop_at_the_wire_cap() {
-    // 1 MiB of input that decodes to nothing comes before the text, far past what arrives
-    // with the headers (at most ureq's 128 KiB input buffer) plus the wire cap.
     let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
     let small = gzip_with_empty_blocks(4, b"compressed \x1b[31mpreview");
     let server = Registry::spawn(move |_, _, path, _| {
@@ -458,25 +432,21 @@ fn compressed_registry_error_bodies_stop_at_the_wire_cap() {
         (500, vec![("Content-Encoding".into(), "gzip".into())], body)
     });
 
-    // A small compressed body is decoded and previewed, escaped.
     let r = Reference::parse(&format!("{}/x:small", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     assert!(err.message.ends_with("HTTP 500 compressed \\u{1b}[31mpreview"), "{}", err.message);
 
-    // An oversized one stops at the cap, before its text is reached.
     let r = Reference::parse(&format!("{}/x:oversized", server.addr)).unwrap();
     let err = client().resolve(&r).unwrap_err();
     drop(server);
     assert_eq!(err.code, "oci_failed", "{err:?}");
     assert!(err.message.contains("HTTP 500"), "{}", err.message);
     assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
-    // The cap holds only while an error body is read.
     assert_eq!(ERROR_WIRE_LEFT.get(), None);
 }
 
 #[test]
 fn the_wire_cap_never_reaches_a_later_response_on_the_same_client() {
-    // Larger than ureq's 128 KiB input buffer, so it needs refills after its headers.
     let manifest: Vec<u8> = (0..512 * 1024).map(|i| b"0123456789abcdef"[i % 16]).collect();
     let expected = format!("sha256:{}", sha256_hex(&manifest));
     let oversized = gzip_with_empty_blocks(200_000, b"after-the-wire-cap");
@@ -491,16 +461,12 @@ fn the_wire_cap_never_reaches_a_later_response_on_the_same_client() {
     });
     let reference = |tag: &str| Reference::parse(&format!("{}/x:{tag}", server.addr)).unwrap();
 
-    // An error read to its end returns its connection to the pool, and the next response,
-    // 32 times the cap, comes whole over that same connection.
     let client = client();
     let err = client.resolve(&reference("small-error")).unwrap_err();
     assert!(err.message.ends_with("HTTP 500 small"), "{}", err.message);
     assert_eq!(client.resolve(&reference("ok")).unwrap(), expected);
     assert_eq!(server.connections(), 1, "the connection was reused");
 
-    // A capped error, on that same connection, loses it; the next response comes whole over
-    // a new one.
     let err = client.resolve(&reference("capped-error")).unwrap_err();
     assert!(!err.message.contains("after-the-wire-cap"), "{}", err.message);
     assert_eq!(server.connections(), 1, "the capped error reused the pooled connection");
@@ -524,11 +490,8 @@ fn preview_of(body: &[u8]) -> String {
 
 #[test]
 fn registry_error_previews_replace_invalid_utf8_and_keep_whole_characters() {
-    // Invalid bytes become U+FFFD; C1 controls, which take two bytes, are escaped.
     assert_eq!(preview_of(b"bad \xff \x80 \xe2\x82 end"), "bad \u{fffd} \u{fffd} \u{fffd} end");
     assert_eq!(preview_of("csi \u{9b}31m".as_bytes()), "csi \\u{9b}31m");
-    // The 200-character preview never splits a multibyte character, and a character cut
-    // by the 1 KiB read limit lies beyond it.
     let mut body = b"a".to_vec();
     body.extend("é".repeat(600).as_bytes());
     assert_eq!(body[MAX_ERROR_BODY as usize - 1], 0xc3, "the read limit cuts an é in half");
@@ -539,8 +502,6 @@ fn registry_error_previews_replace_invalid_utf8_and_keep_whole_characters() {
 
 #[test]
 fn registry_error_previews_are_bounded_after_escaping() {
-    // Every character escapes to six: the preview still fits the shared limit, cut with
-    // the shared marker and never inside an escape.
     let preview = preview_of(&[0x1b; 1000]);
     assert_eq!(preview, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
     let preview = preview_of(format!("{}\x1b[31m", "a".repeat(195)).as_bytes());
@@ -548,7 +509,6 @@ fn registry_error_previews_are_bounded_after_escaping() {
     let preview = preview_of("\u{9b}\t\r\n".repeat(300).as_bytes());
     assert!(preview.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT, "{preview}");
     assert!(!preview.contains(|c: char| c.is_control()), "{preview:?}");
-    // A short reply is shown whole, as before.
     assert_eq!(preview_of(b"upstream connect error"), "upstream connect error");
     assert_eq!(preview_of(&[b'a'; MAX_SHOWN_ARCHIVE_TEXT]), "a".repeat(MAX_SHOWN_ARCHIVE_TEXT));
 }
@@ -562,12 +522,10 @@ fn a_registry_error_with_an_empty_body_ends_at_its_status() {
 
 #[test]
 fn an_unreadable_file_from_a_pulled_layer_is_named_bounded_and_escaped() {
-    // SAFETY: reads the effective user id; cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipped: root reads a mode 000 file");
         return;
     }
-    // Each name fits a file system's 255 bytes; the path is longer than an error shows.
     let name = format!("bad\n\x1b[31m{}/after-the-limit", "a".repeat(220));
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
@@ -593,7 +551,6 @@ fn an_unreadable_file_from_a_pulled_layer_is_named_bounded_and_escaped() {
     let err = client().pull(&r, &manifest_digest, &cache.path().join("oci-x")).unwrap_err();
     drop(server);
     assert_eq!(err.code, "io", "{err:?}");
-    // What CLI JSON and MCP carry decodes to the same escaped text.
     let json: Value = serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
     assert_eq!(json["message"].as_str(), Some(err.message.as_str()));
     assert!(!err.message.chars().any(char::is_control), "{:?}", err.message);
@@ -646,20 +603,16 @@ fn gnu_file_paths_stop_before_unpack_at_4097_normalized_bytes() {
     let raw = format!("///./p//./{leaf}");
     let unpack = |name: &str| extract(&layer_named(name.as_bytes()), dir.path(), EXTRACT_LIMITS);
 
-    // The extra byte crosses the limit only when the separator counts. No parent is created.
     let err = unpack(&format!("{raw}x")).unwrap_err();
     assert_terminal_safe(&err, "over limit", "layer entry  is longer than 4096 bytes".len());
     assert!(err.message.ends_with("... is longer than 4096 bytes"), "{err}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
-    // At exactly 4096 tar creates p before the OS rejects the very long leaf. This proves
-    // the boundary on both macOS and Linux, independently of their full path limits.
     let err = unpack(&raw).unwrap_err();
     assert_terminal_safe(&err, "at limit", "cannot extract layer: ".len());
     assert!(err.message.starts_with("cannot extract layer: "), "{err}");
     assert!(dir.path().join("p").is_dir());
 
-    // A long spelling of a short path is extractable.
     unpack(&format!("{}ok//./file", "./".repeat(4096))).unwrap();
     assert_eq!(fs::read(dir.path().join("ok/file")).unwrap(), b"x");
 }
@@ -684,7 +637,6 @@ fn pax_directory_paths_count_components_and_separators_before_creation() {
     assert_terminal_safe(&err, "long directory", "layer entry  is longer than 4096 bytes".len());
     assert!(err.message.ends_with("... is longer than 4096 bytes"), "{err}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-    // Force a filesystem error even if the OS could create the entire path.
     fs::write(dir.path().join(&component), b"file").unwrap();
     let err = unpack(&format!("{path}/")).unwrap_err();
     assert!(err.message.starts_with("cannot extract layer: "), "{err}");
@@ -706,7 +658,6 @@ fn overlong_path_errors_escape_and_cut_the_name_before_the_explanation() {
 fn long_components_round_trip_where_the_file_system_supports_them() {
     let source = tempfile::tempdir().unwrap();
     fs::write(source.path().join("a".repeat(255)), b"ascii").unwrap();
-    // APFS allows a component longer than 255 UTF-8 bytes.
     #[cfg(target_os = "macos")]
     fs::write(source.path().join("界".repeat(100)), b"wide").unwrap();
     let out = tempfile::tempdir().unwrap();
@@ -720,27 +671,23 @@ fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
     let dir = tempfile::tempdir().unwrap();
     let extract_err = |blob: Vec<u8>| extract(&blob, dir.path(), EXTRACT_LIMITS).unwrap_err();
 
-    // An entry that escapes the bundle.
     let err = extract_err(layer_named(format!("../{hostile}").as_bytes()));
     assert_terminal_safe(&err, "escape", "layer entry  escapes the bundle".len());
     assert!(err.message.starts_with("layer entry ../\\u{1b}]52;c;clipboard\\u{7}\\u{9b}31m\\n"), "{}", err.message);
     assert!(err.message.contains("aaa... escapes") && !err.message.contains("after-the-limit"), "{}", err.message);
 
-    // An entry under a name that is not UTF-8.
     let mut name = b"\xff".to_vec();
     name.extend_from_slice(hostile.as_bytes());
     let err = extract_err(layer_named(&name));
     assert_terminal_safe(&err, "non-UTF-8", "layer entry  is not valid UTF-8".len());
     assert!(err.message.contains("\u{fffd}\\u{1b}]52;c;clipboard"), "{}", err.message);
 
-    // An entry inside an excluded directory, whose path and directory share the limit.
     let padded = format!("{}.GIT", "\u{200c}".repeat(100));
     let err = extract_err(layer_named(format!("{padded}/{hostile}").as_bytes()));
     assert_terminal_safe(&err, "excluded", "layer entry  is inside , which bundles cannot contain".len());
     assert!(err.message.starts_with("layer entry \\u{200c}"), "{}", err.message);
     assert!(err.message.contains("... is inside \\u{200c}"), "{}", err.message);
 
-    // A tar error, which names the archive's own header path.
     let mut header = tar::Header::new_old();
     header.as_old_mut().name[..8].copy_from_slice(b"\x1b[2J\x9bbad");
     header.as_old_mut().size = *b"not-a-size\0\0";
@@ -751,8 +698,6 @@ fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
     assert_terminal_safe(&err, "tar error", "cannot extract layer: ".len());
     assert!(err.message.contains("\\u{1b}[2J"), "{}", err.message);
 
-    // The work is bounded by the limit, not the text: of an endless run of characters that
-    // each escape to six, at most one past the limit is looked at.
     let pulled = std::cell::Cell::new(0usize);
     let endless = std::iter::repeat_with(|| {
         pulled.set(pulled.get() + 1);
@@ -762,7 +707,6 @@ fn archive_names_and_tar_errors_in_bundle_errors_are_bounded_and_escaped() {
     assert_eq!(shown.chars().count(), 3 + (MAX_SHOWN_ARCHIVE_TEXT - 3) / 6 * 6);
     assert_eq!(pulled.get(), MAX_SHOWN_ARCHIVE_TEXT / 6 + 1);
 
-    // The limit counts escaped characters, and a cut never splits an escape.
     let shown = shown_archive_text(&"\u{1b}".repeat(500));
     assert_eq!(shown, format!("{}...", "\\u{1b}".repeat((MAX_SHOWN_ARCHIVE_TEXT - 3) / 6)));
     assert!(shown.chars().count() <= MAX_SHOWN_ARCHIVE_TEXT);

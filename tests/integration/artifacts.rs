@@ -59,9 +59,6 @@ fn locked_operations_refuse_a_version_2_lock_as_outdated_under_any_policy_and_le
     let sb = Sandbox::new("[tools]\njq = \"1.7\"\n");
     let v2 = "version = 2\n[[tool]]\nname = \"jq\"\nrequested = \"1.7\"\nresolved = \"1.7.1\"\nresolved_on = \"macos-aarch64\"\n";
     fs::write(sb.root().join("stack.lock"), v2).unwrap();
-    // Stack installs from a version 4 lock alone: locked operations refuse an older one under
-    // any policy, and leave it as it is. (Migrating it resolves the release again over the
-    // network: runtime::compile::tests cover migration.)
     for toml in ["[tools]\njq = \"1.7\"\n", "[tools]\njq = \"1.7\"\n[lock]\nplatforms = [\"current\"]\nartifacts = \"required\"\n"] {
         sb.write(toml);
         let e = sb.compile(Mode::Frozen).unwrap_err();
@@ -91,8 +88,6 @@ fn only_the_project_sets_the_artifact_policy() {
     assert_eq!(e.code, "manifest_invalid");
     assert_eq!(sb.files(), vec![None]);
 }
-
-// ---- Stack's own runtime ----------------------------------------------------------------------
 
 /// A version 4 lock pinning `tools` over `platforms` (see `native::Sandbox::lock_covering`).
 fn lock_covering(tools: &[native::Tool], platforms: &[&str], misses: &[(&str, &str)]) -> String {
@@ -151,7 +146,6 @@ fn native_removed_pins_and_unlisted_platforms_are_dropped_from_the_lock_alone() 
     sb.write_lock(&lock_covering(&[jq(), fnox()], &[&host, &other], &[]));
     sb.compile(Mode::Frozen).unwrap();
     sb.write(&format!("[tools]\njq = \"1.7.1\"\n[lock]\nplatforms = [\"{host}\"]\n"));
-    // Dropping a pin or a platform needs the lock alone.
     let report = sb.compile(Mode::UseLock).unwrap();
     assert!(report.lock_changed);
     let tools = sb.rows("tool");
@@ -170,10 +164,8 @@ fn native_required_coverage_fails_before_anything_is_written() {
     assert_eq!(e.code, "artifact_unlocked", "{e:?}");
     assert_eq!(e.details, [serde_json::json!({ "name": "jq", "version": "1.7.1", "platform": other, "state": "missing" })], "{e:?}");
     assert_eq!(sb.files(), before);
-    // What has no build is not fixed by compiling again.
     let hint = e.hint.as_deref().unwrap();
     assert!(hint.contains("list fewer platforms") && !hint.contains("`stack compile`"), "{hint}");
-    // A tool the native runtime cannot pin at all is refused before any policy applies.
     sb.write(&format!("[tools]\n\"npm:prettier\" = \"3.6.2\"\n[lock]\nplatforms = [\"{other}\"]\nartifacts = \"required\"\n"));
     assert_eq!(sb.compile(Mode::UseLock).unwrap_err().code, "tool_unsupported");
     assert_eq!(sb.files(), before);
@@ -191,19 +183,16 @@ fn native_required_artifacts_under_the_default_platforms_cover_a_stack_with_a_se
     for row in sb.rows("tool").iter().chain(&sb.rows("service")) {
         assert_eq!(platforms_of(row), (defaults.clone(), defaults.clone()), "every default platform built: {row:?}");
     }
-    // Locked operations refuse a machine the default does not list (an Intel Mac).
     if native::default_platforms().contains(&native::platform().as_str()) {
         sb.compile(Mode::Frozen).unwrap();
     } else {
         let e = sb.compile(Mode::Frozen).unwrap_err();
         assert_eq!((e.code, e.details[0]["state"].as_str()), ("artifact_unlocked", Some("unlisted")));
     }
-    // A tools-only project may still list Intel macOS itself.
     let intel = "platforms = [\"macos-arm64\", \"macos-x64\"]\n";
     sb.write(&format!("[tools]\njq = \"1.7.1\"\n[lock]\n{intel}artifacts = \"required\"\n"));
     sb.write_lock(&lock_covering(&[jq()], &["macos-arm64", "macos-x64"], &[]));
     sb.compile(Mode::UseLock).unwrap();
-    // A stack that lists it fails on the tool without that build, and writes nothing.
     sb.write(&stack(intel));
     sb.write_lock(&lock_covering(&tools, &["macos-arm64", "macos-x64"], &[("fnox", "macos-x64")]));
     let before = sb.files();

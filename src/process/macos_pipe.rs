@@ -1,7 +1,5 @@
 //! The helper needs its two descriptors between fork and exec. No successful exec,
 //! including an unrelated Command::spawn racing setup, should inherit either end.
-//! In particular, pipe followed by F_SETFD leaves a window no registry lock can
-//! close for callers outside the registry.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -17,15 +15,11 @@ pub(super) fn make() -> io::Result<(OwnedFd, OwnedFd)> {
     if FORCE_FIFO.with(std::cell::Cell::get) {
         return fifo();
     }
-    // pipe2 is available starting with macOS 27. Keep the binary loadable on macOS 13.
     type Pipe2 = unsafe extern "C" fn(*mut libc::c_int, libc::c_int) -> libc::c_int;
-    // SAFETY: lookup in the current process, with a NUL-terminated symbol name.
     let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"pipe2".as_ptr()) };
     if symbol.is_null() {
         return fifo();
     }
-    // SAFETY: the non-null symbol has sys/unistd.h's pipe2 signature. A successful
-    // call initializes two new descriptors owned exclusively here.
     unsafe {
         let pipe2 = std::mem::transmute::<*mut libc::c_void, Pipe2>(symbol);
         let mut fds = [-1; 2];
@@ -41,7 +35,6 @@ fn fifo() -> io::Result<(OwnedFd, OwnedFd)> {
     let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
     let path = dir.path().join("control");
     let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: valid private path, mode grants access only to its owner.
     super::os_check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) })?;
     let flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let read = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path)?;
@@ -49,7 +42,6 @@ fn fifo() -> io::Result<(OwnedFd, OwnedFd)> {
     std::fs::remove_file(path)?;
     dir.close()?;
     for fd in [read.as_raw_fd(), write.as_raw_fd()] {
-        // SAFETY: both ends are open, owned and have no other mutable status flags.
         super::os_check(unsafe { libc::fcntl(fd, libc::F_SETFL, 0) })?;
     }
     Ok((read.into(), write.into()))

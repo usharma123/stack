@@ -1,7 +1,7 @@
-//! One open procfs root per session scan. Reopening even a single path by name (including
-//! the zombie check inside the liveness fallback) could silently switch PID namespaces.
+//! One open procfs root per session scan.
 
-use super::{liveness_with, parse_linux_stat_is_dead_zombie, parse_linux_stat_process, scan_session_with, session_lookup, SessionScan};
+use super::procfs::*;
+use super::{liveness_with, scan_session_with, session_lookup, SessionScan};
 use rustix::fs::{self, Dir, Mode, OFlags};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -34,15 +34,15 @@ impl View {
         let status = self.read("self/status").map_err(|e| format!("cannot read /proc/self/status ({e})"))?;
         let root = self.0.fd().map_err(|e| format!("cannot inspect /proc ({e})"))?;
         let has_pid_ns = fs::readlinkat(root, "self/ns/pid", Vec::new()) != Err(rustix::io::Errno::NOENT);
-        super::verify_proc_namespace_fields(&stat, &status, std::process::id(), has_pid_ns)
+        verify_proc_namespace_fields(&stat, &status, std::process::id(), has_pid_ns)
     }
 
     fn verify_mount(&self) -> Result<(), String> {
         let root = self.0.fd().map_err(|e| format!("cannot inspect /proc ({e})"))?;
         let info = self.read(&format!("self/fdinfo/{}", root.as_raw_fd()));
-        let id = info.ok().and_then(|info| super::parse_fdinfo_mnt_id(&info));
+        let id = info.ok().and_then(|info| parse_fdinfo_mnt_id(&info));
         let mounts = self.read("self/mountinfo").map_err(|e| format!("cannot read /proc/self/mountinfo ({e})"))?;
-        super::verify_proc_mountinfo(&mounts, id)
+        verify_proc_mountinfo(&mounts, id)
     }
 
     fn zombie(&self, pid: u32) -> Option<bool> {
@@ -51,8 +51,6 @@ impl View {
 
     pub(super) fn verified_pids(&mut self, mut expired: impl FnMut() -> bool) -> Result<(Vec<u32>, Option<String>), String> {
         self.verify_namespace()?;
-        // Preserve visible members on a restricted mount or partial directory read. Only
-        // an enumeration with no observation gaps can confirm that a session is empty.
         let mut incomplete = self.verify_mount().err();
         let mut pids = Vec::new();
         for entry in &mut self.0 {
@@ -97,14 +95,12 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 
-    // An actual session leader for getsid and signal-zero checks. It exits on stdin EOF.
     struct Leader(Child);
 
     impl Leader {
         fn start() -> Self {
             let mut command = Command::new("cat");
             command.stdin(Stdio::piped()).stdout(Stdio::null());
-            // SAFETY: setsid is async-signal-safe.
             unsafe {
                 command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
             }

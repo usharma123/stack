@@ -19,8 +19,10 @@
 //! asked for (see [`Client::pull`] and `source::fetch_oci`).
 
 use crate::error::{io_error, shown_archive_display, shown_archive_text, shown_archive_text_within, Result, StackError, MAX_SHOWN_ARCHIVE_TEXT};
-use crate::hash::{is_executable, list_files, sha256_hex};
+use crate::hash::{is_executable, is_sha256_hex, list_files, sha256_hex};
+use crate::runtime::store::remove_dir_forcibly;
 use crate::state::FileLock;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Compression, GzBuilder};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -50,10 +52,9 @@ const MAX_BLOB: u64 = 256 * 1024 * 1024;
 /// This 1 KiB limit applies to the decoded bytes (after any gzip decoding by ureq).
 const MAX_ERROR_BODY: u64 = 1024;
 /// Most bytes of a connection's plaintext (after TLS, before any content decoding) handed to ureq
-/// while one registry error body is read, beyond those already handed over with its headers: a
-/// gzip stream can take input without producing output, so [`MAX_ERROR_BODY`] alone bounds what
-/// is kept, not what is decoded. The transport below may read ahead of this into its own buffer
-/// (one refill, at most ureq's input buffer), but none of that reaches the decoder.
+/// while one registry error body is read, beyond those already handed over with its headers. The
+/// transport below may read ahead of this into its own buffer (one refill, at most ureq's input
+/// buffer), but none of that reaches the decoder.
 const MAX_ERROR_WIRE: u64 = 16 * 1024;
 /// Longest one registry request may take, host lookup and body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,8 +120,6 @@ impl Reference {
         if repository.is_empty() || reference.is_empty() {
             return Err(invalid());
         }
-        // The registry is a host and an optional port: nothing that could add userinfo, a path,
-        // a query or a fragment to the URLs built from it.
         if !registry.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')) {
             return Err(invalid());
         }
@@ -158,10 +157,9 @@ impl Reference {
 }
 
 /// Whether `value` is a SHA-256 digest as registries and stack.lock write it: `sha256:` and 64
-/// lowercase hex digits. Nothing else may name a cache directory or a registry path: `..`, `/`,
-/// `?` or `#` in one would reach another path or another request.
+/// lowercase hex digits. Nothing else may name a cache directory or a registry path.
 pub fn is_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    value.strip_prefix("sha256:").is_some_and(is_sha256_hex)
 }
 
 /// `value`, checked to be a digest (see [`is_digest`]); `code` and `what` (where it came from)
@@ -181,7 +179,6 @@ fn path_component(part: &str) -> bool {
     if bytes.is_empty() || !alnum(&bytes[0]) || !alnum(&bytes[bytes.len() - 1]) {
         return false;
     }
-    // Separators: '.', '_', '__' or any run of '-', always between letters or digits.
     let mut i = 0;
     while i < bytes.len() {
         if alnum(&bytes[i]) {
@@ -227,12 +224,6 @@ impl Default for Client {
 
 impl Client {
     fn with_resolver(resolver: impl ureq::unversioned::resolver::Resolver) -> Self {
-        // Stack installs no `log` logger, so ureq's own logging goes nowhere. At trace level
-        // ureq can log full request paths and queries and `Location` values, and ureq-proto
-        // the raw HTTP bytes it handles, request headers such as `Authorization` included: a
-        // program embedding Stack with a logger installed must keep `ureq` and `ureq_proto`
-        // below trace.
-        // Handle redirects explicitly so they cannot carry auth to another origin.
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -273,9 +264,7 @@ thread_local! {
     static ERROR_WIRE_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Caps the bytes this thread's connections deliver at `limit` while it is held. ureq reads a
-/// response body on the calling thread, through the connection's transport, so this bounds the
-/// encoded input behind ureq's decoder.
+/// Caps the bytes this thread's connections deliver at `limit` while it is held.
 struct WireCap;
 
 impl WireCap {
@@ -309,8 +298,8 @@ impl<In: Transport> Connector<In> for WireCapConnector {
 }
 
 /// Hands ureq input through its own buffer, moving bytes over from `inner`'s only as an armed
-/// [`WireCap`] allows: each refill moves at most the remaining budget, so no single read can
-/// pass it. Output goes straight to `inner`'s buffer.
+/// [`WireCap`] allows: each refill moves at most the remaining budget. Output goes straight to
+/// `inner`'s buffer.
 #[derive(Debug)]
 struct WireCapTransport<T> {
     inner: T,
@@ -460,9 +449,6 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             now,
             timeout,
             current_time: details.current_time.clone(),
-            // ureq 3.6 deducts proxy setup time on each CONNECT read and write.
-            // Refuse a late proxy connection here, before even asking the transport
-            // to write the first byte with a zero timeout.
             run_connector: if details.config.proxy().is_some() {
                 Arc::new(move |proxy| {
                     let transport = run_connector(proxy)?;
@@ -475,8 +461,6 @@ impl<C: Connector<()>> Connector<()> for BoundedConnector<C> {
             register_shutdown: details.register_shutdown.clone(),
         };
         let result = self.0.connect(&bounded, chained);
-        // CONNECT or TLS can finish on a final read that returns late. Once the
-        // chain returns, the next request phase no longer checks the connect limit.
         remaining_timeout(&bounded)?;
         result
     }
@@ -509,20 +493,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             return self.inner.connect(details, None).map(|t| t.map(Either::B));
         }
 
-        // Keep ureq's geometric shares and give each funded attempt a 10 ms slot.
-        // A fast refusal leaves time to try more addresses. With less than 20 ms
-        // left, give the current attempt all remaining time. ureq 3.6 caps even
-        // its 10 ms minimum socket timeout at the remaining budget.
-        //
-        // Protect later fallbacks (#76). Reserve their shares of the original budget
-        // even after a refusal. With four addresses and 30 s, a refusal at 15 s leaves
-        // 9 / 4 / 2 s. Recomputing the reserve from time left gives the last address
-        // only 819 ms and loses a connection that takes 1.5 s.
-        //
-        // A late return costs the next address time first, down to its floor. Only
-        // then does the shortfall reach later addresses. With four addresses and 1 s,
-        // a timeout back at 750 ms leaves about 50 / 133 / 67 ms. Leveling the first
-        // two of those at 92 ms would lose a third address that needs 120 ms.
         const MIN_PER_ADDRESS_TIMEOUT: Duration = Duration::from_millis(10);
         let num_addrs = details.addrs.len();
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(num_addrs as i32));
@@ -580,8 +550,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
             };
 
             let result = self.inner.connect(&attempt, None);
-            // A socket can succeed or refuse after its timer expires. Accept a
-            // working connection past its share only while the shared budget lasts.
             remaining_timeout(details)?;
             match result {
                 Ok(Some(transport)) => return Ok(Some(Either::B(transport))),
@@ -608,13 +576,6 @@ impl<In: Transport, C: Connector<()>> Connector<In> for BoundedTcpConnector<C> {
 }
 
 fn is_addr_specific_error(e: &io::Error) -> bool {
-    #[cfg(windows)]
-    const WSAEACCES: i32 = 10013;
-    #[cfg(windows)]
-    if e.raw_os_error() == Some(WSAEACCES) {
-        return true;
-    }
-
     matches!(
         e.kind(),
         io::ErrorKind::ConnectionRefused
@@ -629,11 +590,10 @@ type Lookup = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 
 /// Host lookups that end with the request making them.
 ///
-/// ureq resolves a host before its request timeout applies, and the system resolver cannot be
-/// interrupted. So each lookup runs on a thread of its own while the request waits only as long
-/// as it may: REQUEST_TIMEOUT, cut short by the caller's deadline. A lookup that outlives its
-/// request finishes unread; no request is ever made with what it finds. At most `max` lookups
-/// run at once, abandoned ones included; beyond that a lookup fails rather than add a thread.
+/// Each lookup runs on a thread of its own while the request waits only as long as it may:
+/// REQUEST_TIMEOUT, cut short by the caller's deadline. A lookup that outlives its request finishes
+/// unread; no request is ever made with what it finds. At most `max` lookups run at once, abandoned
+/// ones included; beyond that a lookup fails rather than add a thread.
 struct Resolver {
     lookup: Arc<Lookup>,
     running: &'static AtomicUsize,
@@ -694,12 +654,10 @@ impl Resolver {
         let slot = LookupSlot(self.running);
         let (lookup, host) = (self.lookup.clone(), netloc.to_owned());
         let (found, result) = mpsc::sync_channel(1);
-        // Should the thread not start, the closure is dropped with the slot in it.
         std::thread::Builder::new()
             .name("registry-lookup".into())
             .spawn(move || {
                 let addrs = lookup(&host);
-                // Freed before the answer is sent, so a caller that receives it can look up again.
                 drop(slot);
                 let _ = found.send(addrs);
             })?;
@@ -774,7 +732,6 @@ impl CredentialEnv {
                     "registry {origin} asked for authentication, but STACK_OCI_USERNAME and STACK_OCI_PASSWORD are not bound to a registry origin; Stack sent no credentials"
                 )))
             }
-            // Not echoed: a malformed value may hold userinfo.
             Some(value) => registry_origin(value).ok_or_else(|| {
                 unbound(
                     "STACK_OCI_REGISTRY is not a registry origin (scheme://host[:port], no path, query or userinfo); Stack sent no credentials".into(),
@@ -801,33 +758,12 @@ fn registry_origin(value: &str) -> Option<String> {
         && url.path() == "/"
         && url.query().is_none()
         && url.fragment().is_none()
-        // `Url` accepts `https:host`; an origin is written with `//`.
         && value.split_once("://").is_some();
     bare.then(|| url.origin().ascii_serialization())
 }
 
 fn basic(user: &str, pass: &str) -> String {
-    use std::fmt::Write;
-    // Minimal base64 so we don't pull in a crate for one header.
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let input = format!("{user}:{pass}").into_bytes();
-    let mut out = String::from("Basic ");
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            } else {
-                let _ = out.write_char('=');
-            }
-        }
-    }
-    out
+    format!("Basic {}", STANDARD.encode(format!("{user}:{pass}")))
 }
 
 /// Bound DNS, connection and response body reads by the caller's remaining time.
@@ -845,18 +781,12 @@ fn auth_err(realm: &Url, registry: &str, e: ureq::Error) -> StackError {
     let at = realm.origin().ascii_serialization();
     match e {
         ureq::Error::StatusCode(code) => {
-            let mut err = StackError::new(
-                if code == 401 || code == 403 { "oci_unauthorized" } else { "oci_failed" },
-                format!("authenticate at the token service {at}: HTTP {code}"),
-            );
-            if code == 401 || code == 403 {
-                err = err.hint(format!(
-                    "if you trust {registry}, set STACK_OCI_USERNAME and STACK_OCI_PASSWORD for it with STACK_OCI_REGISTRY={registry}; credentials are sent only to that origin"
-                ));
+            let mut err = status_err(&format!("authenticate at the token service {at}"), registry, code, "");
+            if code == 404 {
+                err.code = "oci_failed";
             }
             err
         }
-        // Report transport failures without displaying the URL or the underlying error.
         other => {
             let reason = match other {
                 ureq::Error::Io(e) if e.kind() == io::ErrorKind::TimedOut => "request did not finish in time".into(),
@@ -940,9 +870,9 @@ const OCI_ERROR_CODES: [&str; 14] = [
     "TOOMANYREQUESTS",
 ];
 
-/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`) that
-/// are among [`OCI_ERROR_CODES`], as Stack's own copies, at most four and each once. Nothing of
-/// the body itself is kept: a server could put anything in `code`, a token included.
+/// The `code`s of a distribution-spec error body (`{"errors": [{"code": "DENIED", ...}]}`) that are
+/// among [`OCI_ERROR_CODES`], as Stack's own copies, at most four and each once. Nothing of the
+/// body itself is kept.
 fn registry_error_codes(body: &[u8]) -> Vec<&'static str> {
     let Ok(body) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
     let Some(errors) = body.get("errors").and_then(Value::as_array) else { return Vec::new() };
@@ -997,15 +927,11 @@ fn transport_reason(e: ureq::Error) -> String {
 
 /// Whether `status` is a success for a registry request with `method`.
 ///
-/// `GET` of a manifest or blob succeeds with exactly 200: Stack never sends `Range`, so a 206 is
-/// only part of the content, a 204 has none, and a 202 says the request was accepted but not
-/// completed, whatever status text it carries; any of them would otherwise be taken for the
-/// content (a tag resolving to the digest of empty bytes, a partial layer reported as a digest
-/// mismatch). `HEAD` of a blob, which asks only whether it exists, also succeeds with exactly
-/// 200: publishing skips a blob's upload only then, and any other final status means the upload
-/// is attempted. Writes (`POST` and `PUT` of uploads and manifests) accept any 2xx, for
-/// compatibility with registries that answer with another success than the spec's 202 or 201;
-/// nothing is read from their bodies.
+/// `GET` of a manifest or blob succeeds with exactly 200. `HEAD` of a blob, which asks only whether
+/// it exists, also succeeds with exactly 200: publishing skips a blob's upload only then, and any
+/// other final status means the upload is attempted. Writes (`POST` and `PUT` of uploads and
+/// manifests) accept any 2xx, for compatibility with registries that answer with another success
+/// than the spec's 202 or 201; nothing is read from their bodies.
 fn accepts(method: &str, status: StatusCode) -> bool {
     match method {
         "GET" | "HEAD" => status == StatusCode::OK,
@@ -1093,9 +1019,6 @@ impl Client {
                 continue;
             }
             if !accepts(method, status) {
-                // The reply may echo what this request carried: credentials, or a location the
-                // registry chose (an upload session or any redirect target, whose path alone
-                // can be a capability).
                 let secret = authorized || destination == Destination::UploadLocation || redirects > 0;
                 return Err(if secret {
                     oci_status_codes_err(&context(), &registry, resp)
@@ -1161,7 +1084,6 @@ impl Client {
             if let Grant::Credentials(u, p) = &grant {
                 req = req.header("Authorization", basic(u, p));
             }
-            // Auth requests never follow redirects, even to another approved origin.
             let resp = req.call().map_err(|e| auth_err(&realm, registry, e))?;
             if resp.status().is_redirection() {
                 return Err(StackError::new(
@@ -1249,24 +1171,16 @@ impl Client {
     }
 
     /// Check a bundle cached at `dest` with no evidence tying it to `manifest`, by fetching that
-    /// manifest and its layer (each verified against its digest) and expanding the layer beside
-    /// it: the cached tree is reused only when its content hash (`cached`) is the layer's, and its
-    /// evidence is then recorded, so that later uses need no registry. Anything else is
-    /// `content_hash_mismatch`, and the cached tree, which other projects may be using, is left
-    /// for a person to remove.
+    /// manifest and its layer (each verified against its digest) and expanding the layer beside it:
+    /// the cached tree is reused only when its content hash (`cached`) is the layer's, and its
+    /// evidence is then recorded. Anything else is `content_hash_mismatch`, and the cached tree,
+    /// which other projects may be using, is left for a person to remove.
     pub fn verify_cached(&self, r: &Reference, manifest: &str, dest: &Path, cached: &str) -> Result<()> {
         digest(manifest, "oci_failed", "the manifest digest to verify")?;
         let (layer, blob) = self.layer(r, manifest)?;
         let (parent, name) = cache_slot(dest)?;
         let _lock = FileLock::acquire(&parent.join(format!(".{name}.lock")))?;
-        let prefix = format!(".{name}.verify-");
-        // Only one verifier holds the lock: any other such directory was left by a crash.
-        for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                remove_tree(&entry.path());
-            }
-        }
-        let staging = Staging(tempfile::Builder::new().prefix(&prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?.keep());
+        let staging = Staging::new(parent, &format!(".{name}.verify-"))?;
         extract(&blob, &staging.0, EXTRACT_LIMITS)?;
         let content_hash = crate::hash::hash_dir(&staging.0)?;
         if content_hash != cached {
@@ -1326,8 +1240,6 @@ impl Client {
         let config = b"{}".to_vec();
         let manifest = Self::manifest(&layer, &config, title, version);
         let digest = format!("sha256:{}", sha256_hex(&manifest));
-        // Consumers that resolved this tag earlier pinned its old digest; silently moving it
-        // makes `compile --update` change their bundle. Republishing identical content is fine.
         if !force {
             match self.resolve(r) {
                 Ok(existing) if existing != digest => {
@@ -1365,11 +1277,11 @@ impl Client {
         serde_json::to_vec(&manifest).expect("manifest serializes")
     }
 
-    fn upload(&self, r: &Reference, blob: &[u8]) -> Result<String> {
+    fn upload(&self, r: &Reference, blob: &[u8]) -> Result<()> {
         let digest = format!("sha256:{}", sha256_hex(blob));
         let head = format!("{}/blobs/{digest}", r.base());
         if self.send("HEAD", &head, None, None).is_ok() {
-            return Ok(digest);
+            return Ok(());
         }
         let start = format!("{}/blobs/uploads/", r.base());
         let resp = self.send(
@@ -1393,7 +1305,7 @@ impl Client {
             None,
             Some((blob, "application/octet-stream")),
         )?;
-        Ok(digest)
+        Ok(())
     }
 }
 
@@ -1402,8 +1314,8 @@ impl Client {
 /// Installers of one destination serialize on a sibling lock file, recheck `dest` under it, and
 /// extract into their own uniquely named staging directory. Only a complete extraction is renamed
 /// into place; every failure removes the staging directory. A competing installer that already
-/// published `dest` counts as success. Staging directories left by a crashed installer are
-/// removed by the next one, which is safe because staging only exists while the lock is held.
+/// published `dest` counts as success. Staging directories left by a crashed installer are removed
+/// by the next one.
 pub fn install(blob: &[u8], dest: &Path, limits: ExtractLimits) -> Result<()> {
     install_with(blob, dest, limits, |_| Ok(()))
 }
@@ -1427,25 +1339,9 @@ fn install_with(blob: &[u8], dest: &Path, limits: ExtractLimits, before: impl Fn
     if dest.exists() {
         return Ok(());
     }
-    let prefix = format!(".{name}.staging-");
-    for entry in fs::read_dir(parent)
-        .map_err(|e| io_error(parent.display(), e))?
-        .flatten()
-    {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            remove_tree(&entry.path());
-        }
-    }
-    let staging = Staging(
-        tempfile::Builder::new()
-            .prefix(&prefix)
-            .tempdir_in(parent)
-            .map_err(|e| io_error(parent.display(), e))?
-            .keep(),
-    );
+    let staging = Staging::new(parent, &format!(".{name}.staging-"))?;
     extract(blob, &staging.0, limits)?;
     before(&staging.0)?;
-    // Once renamed, nothing is left at the staging path for the guard to remove.
     fs::rename(&staging.0, dest).map_err(|e| io_error(dest.display(), e))
 }
 
@@ -1490,36 +1386,27 @@ impl Evidence {
 }
 
 /// A staging directory, removed with everything in it when dropped (under the install lock).
+/// Anything else that took its place is left alone.
 struct Staging(std::path::PathBuf);
 
-impl Drop for Staging {
-    fn drop(&mut self) {
-        remove_tree(&self.0);
+impl Staging {
+    /// A new directory in `parent`, named with `prefix`, once the directories a crashed command left
+    /// there under the same prefix are removed.
+    fn new(parent: &Path, prefix: &str) -> Result<Self> {
+        for entry in fs::read_dir(parent).map_err(|e| io_error(parent.display(), e))?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = remove_dir_forcibly(&entry.path());
+            }
+        }
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(parent).map_err(|e| io_error(parent.display(), e))?;
+        Ok(Self(dir.keep()))
     }
 }
 
-/// Best-effort recursive removal, first granting the owner access to every directory so that
-/// one without write or search permission cannot keep its contents in place.
-fn remove_tree(path: &Path) {
-    fn grant(path: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return;
-            };
-            if !meta.is_dir() {
-                return;
-            }
-            let mode = meta.permissions().mode() | 0o700;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-                grant(&entry.path());
-            }
-        }
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = remove_dir_forcibly(&self.0);
     }
-    grant(path);
-    let _ = fs::remove_dir_all(path);
 }
 
 /// Unpack only regular files and directories, within `limits`, refusing any entry that would
@@ -1581,18 +1468,12 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
         for part in path.components() {
             let prefix = relative.as_os_str().len();
             match part {
-                // Count only the separators between normal components. Check before folding
-                // or copying a long name, and before tar can build an error naming the full
-                // destination or create any of its parents.
                 std::path::Component::Normal(part) if prefix + usize::from(prefix != 0) + part.len() > MAX_ENTRY_PATH_BYTES => {
                     let shown = shown_archive_display(&path.display());
                     return Err(malformed(&format!("entry {shown} is longer than {MAX_ENTRY_PATH_BYTES} bytes"))
                         .hint("shorten the path inside the bundle and publish it again"));
                 }
-                // Never hashed, so never let into the shared cache (`archive` never writes them).
                 std::path::Component::Normal(part) if crate::hash::excluded(part) => {
-                    // Both pieces share the one limit; the directory is short unless padded
-                    // with the code points `excluded` ignores.
                     let part = shown_archive_text_within(&part.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 4);
                     let path = shown_archive_text_within(&path.to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT - part.chars().count());
                     return Err(malformed(&format!("entry {path} is inside {part}, which bundles cannot contain")))
@@ -1611,14 +1492,11 @@ fn extract(blob: &[u8], into: &Path, limits: ExtractLimits) -> Result<()> {
             }
         }
         if kind.is_dir() {
-            // Created with default permissions, not the archived mode: a directory without
-            // owner access could not be filled, hashed or cleaned up.
             fs::create_dir_all(into.join(&relative)).map_err(invalid)?;
             continue;
         }
         unpack_in(entry, &into, &invalid)?;
     }
-    // Tar stops at its end marker; the gzip trailer behind it has not been checked yet.
     let mut stream = archive.into_inner();
     let mut chunk = [0u8; 8192];
     loop {
@@ -1641,8 +1519,6 @@ fn unpack_in<R: Read>(
     into: &Path,
     invalid: &impl Fn(std::io::Error) -> StackError,
 ) -> Result<()> {
-    // `unpack_in` strips leading `/` and refuses symlinked parents outside `into`; it skips
-    // entries containing `..`, which `extract` has already rejected rather than dropped.
     if entry.unpack_in(into).map_err(invalid)? {
         Ok(())
     } else {

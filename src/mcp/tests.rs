@@ -1,5 +1,6 @@
 use super::*;
-use super::schema::{closest, output_schema, SECRET_NAME_PATTERN};
+use super::schema::{output_schema, SECRET_NAME_PATTERN};
+use crate::error::closest;
 
 /// Run one `tools/call` with every tool offered. `roots` are the client's MCP roots: `None`
 /// when it offers none.
@@ -17,12 +18,16 @@ fn project(name: &str, args: &Value, roots: Option<&[PathBuf]>) -> Result<Option
 
 #[test]
 fn startup_timeouts_are_whole_seconds_of_at_least_one() {
-    assert_eq!(startup_timeout(&json!({})).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": null })).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": 1 })).unwrap(), Duration::from_secs(1));
-    assert_eq!(startup_timeout(&json!({ "timeout_secs": 86400 })).unwrap(), Duration::from_secs(86400));
+    let startup_timeout = |args: Value| {
+        validate("stack_up", &args)?;
+        timeout_arg(&args, session::DEFAULT_STARTUP_TIMEOUT)
+    };
+    assert_eq!(startup_timeout(json!({})).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
+    assert_eq!(startup_timeout(json!({ "timeout_secs": null })).unwrap(), session::DEFAULT_STARTUP_TIMEOUT);
+    assert_eq!(startup_timeout(json!({ "timeout_secs": 1 })).unwrap(), Duration::from_secs(1));
+    assert_eq!(startup_timeout(json!({ "timeout_secs": 86400 })).unwrap(), Duration::from_secs(86400));
     for bad in [json!(0), json!(-1), json!(1.5), json!("30"), json!(true), json!([5])] {
-        let e = startup_timeout(&json!({ "timeout_secs": bad })).unwrap_err();
+        let e = startup_timeout(json!({ "timeout_secs": bad })).unwrap_err();
         assert_eq!(e.code, "usage", "{bad}");
     }
 }
@@ -48,13 +53,11 @@ fn every_tool_advertises_the_envelope_its_results_follow() {
     for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         assert_eq!(tool["outputSchema"], output_schema(), "{}", tool["name"]);
     }
-    // An error result and a success result both fit it.
     let failed = call(&json!({ "name": "stack_nope", "arguments": {} }), None);
     assert_eq!(failed["isError"], true);
     assert!(fits(&failed["structuredContent"], &output_schema()), "{failed}");
     let usage = call(&json!({ "name": "stack_exec", "arguments": { "command": "echo hi" } }), None);
     assert!(fits(&usage["structuredContent"], &output_schema()) && usage["structuredContent"]["error"]["hint"].is_string(), "{usage}");
-    // Read-only: inspect writes nothing and asks no provider for an `[env]`-only project.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("stack.toml"), "[env]\nA = 'b'\n").unwrap();
     let fine = call(&json!({ "name": "stack_inspect", "arguments": { "dir": dir.path() } }), None);
@@ -92,7 +95,6 @@ fn arguments_are_checked_before_a_project_is_opened() {
     validate("stack_status", &Value::Null).unwrap();
     let e = validate("stack_status", &json!({ "dir": 5 })).unwrap_err();
     assert!(e.message.contains("`dir` must be a string"), "{}", e.message);
-    // An unknown tool is named as such, whatever its arguments, before any directory is read.
     let called = call(&json!({ "name": "stack_nope", "arguments": { "dir": "/does/not/exist" } }), None);
     assert_eq!(called["structuredContent"]["error"]["code"], "unknown_tool");
     let called = call(&json!({ "name": "stack_status", "arguments": { "dir": "/does/not/exist", "extra": 1 } }), None);
@@ -123,7 +125,6 @@ fn the_project_is_an_absolute_dir_or_the_only_root_never_the_cwd() {
     assert_eq!(project("stack_status", &json!({ "dir": dir.path() }), None).unwrap(), Some(root.clone()));
     let only = [dir.path().to_path_buf()];
     assert_eq!(project("stack_status", &json!({}), Some(&only)).unwrap(), Some(root.clone()));
-    // An explicit dir wins over roots.
     assert_eq!(project("stack_status", &json!({ "dir": dir.path() }), Some(&[PathBuf::from("/a"), PathBuf::from("/b")])).unwrap(), Some(root.clone()));
     for roots in [None, Some(&[][..]), Some(&[PathBuf::from("/a"), PathBuf::from("/b")][..])] {
         let e = project("stack_down", &json!({}), roots).unwrap_err();
@@ -133,22 +134,17 @@ fn the_project_is_an_absolute_dir_or_the_only_root_never_the_cwd() {
     let e = project("stack_down", &json!({ "dir": "." }), None).unwrap_err();
     assert!(e.message.contains("absolute"), "{}", e.message);
     assert_eq!(project("stack_down", &json!({ "dir": "/does/not/exist" }), None).unwrap_err().code, "dir_not_found");
-    // Machine-wide tools need none, and take the only root when there is one.
     assert_eq!(project("stack_gc", &json!({}), None).unwrap(), None);
     assert_eq!(project("stack_ps", &json!({}), Some(&only)).unwrap(), Some(root.clone()));
     let called = call(&json!({ "name": "stack_status", "arguments": { "dir": "/does/not/exist" } }), None);
     assert!(called["structuredContent"].get("project").is_none(), "an unresolved dir is not reported as the project");
-    // Whatever the server's working directory, a call without `dir` names none.
     let called = call(&json!({ "name": "stack_down", "arguments": {} }), None);
     assert_eq!(called["structuredContent"]["error"]["code"], "usage", "{called}");
-    // A machine-wide mv given relative paths and no `dir` has nothing to resolve them against.
     let called = call(&json!({ "name": "stack_mv", "arguments": { "from": "a", "to": "b" } }), None);
     assert!(called["structuredContent"]["error"]["message"].as_str().unwrap().contains("must be an absolute path"), "{called}");
-    // Every result names the checkout it acted on.
     std::fs::write(dir.path().join("stack.toml"), "[env]\nA = 'b'\n").unwrap();
     let called = call(&json!({ "name": "stack_inspect", "arguments": { "dir": dir.path() } }), None);
     assert_eq!(called["structuredContent"]["project"], json!(root), "{called}");
-    // `dir` is optional in the schema (roots may supply it) but never defaults to the cwd.
     for tool in tools_for(Profile::Full, &Policy::default()).as_array().unwrap() {
         let dir = tool["inputSchema"]["properties"]["dir"]["description"].as_str().unwrap();
         assert!(!dir.contains("cwd") && !dir.contains("default"), "{}: {dir}", tool["name"]);
@@ -165,7 +161,8 @@ fn timeouts_take_seconds_or_a_duration_but_not_both() {
     assert_eq!(timeout_arg(&json!({ "timeout": null, "timeout_secs": null }), default).unwrap(), default);
     assert_eq!(timeout_arg(&json!({}), default).unwrap(), default);
     for bad in [json!({ "timeout": "0s" }), json!({ "timeout": "soon" }), json!({ "timeout": "5x" }), json!({ "timeout": 5 })] {
-        assert_eq!(timeout_arg(&bad, default).unwrap_err().code, "usage", "{bad}");
+        let refused = validate("stack_up", &bad).and_then(|()| timeout_arg(&bad, default));
+        assert_eq!(refused.unwrap_err().code, "usage", "{bad}");
     }
     for tool in ["stack_up", "stack_restart", "stack_exec", "stack_run"] {
         let mut args = json!({ "timeout": "5m", "timeout_secs": 300 });
@@ -193,7 +190,6 @@ fn stack_run_points_a_requirement_argument_at_the_tasks_services() {
 
 #[test]
 fn every_tool_says_what_it_does_and_how_it_behaves() {
-    // Each tool names a concrete use case, trigger or effect.
     let mut guidance = std::collections::BTreeMap::from([
         ("stack_compile", "lock_outdated"),
         ("stack_doctor", "Diagnose"),
@@ -232,7 +228,6 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
         if tool["annotations"]["readOnlyHint"] == true {
             assert!(tool["annotations"].get("destructiveHint").is_none(), "{name}: a read-only tool destroys nothing");
         }
-        // Only an argument whose name says it all goes without a description.
         const SELF_EXPLANATORY: &[&str] = &["force", "dry_run", "from", "to", "task", "service", "services", "ignore_case", "no_size", "no_init", "name"];
         for (key, property) in tool["inputSchema"]["properties"].as_object().unwrap() {
             let described = property["description"].as_str().is_some_and(|d| !d.is_empty());
@@ -245,7 +240,7 @@ fn every_tool_says_what_it_does_and_how_it_behaves() {
     for name in ["stack_inspect", "stack_status", "stack_logs", "stack_skill", "stack_doctor", "stack_ps", "stack_env"] {
         assert_eq!(annotation(name, "readOnlyHint"), true, "{name}");
     }
-    for name in ["stack_down", "stack_gc"] {
+    for name in ["stack_up", "stack_run", "stack_down", "stack_gc"] {
         assert_eq!(annotation(name, "destructiveHint"), true, "{name}");
     }
     for name in ["stack_up", "stack_down", "stack_compile", "stack_install"] {
@@ -259,7 +254,6 @@ fn labels_are_an_object_of_strings_checked_before_anything_runs() {
     let e = validate("stack_up", &json!({ "labels": { "agent": 1 } })).unwrap_err();
     assert!(e.message.contains("`labels` key \"agent\": must be a string"), "{}", e.message);
     assert!(validate("stack_up", &json!({ "labels": ["agent=claude"] })).unwrap_err().message.contains("must be an object"));
-    // A key the CLI's --label would refuse is refused the same way, before any project is opened.
     let called = call(&json!({ "name": "stack_up", "arguments": { "dir": "/", "labels": { "bad key": "v" } } }), None);
     assert_eq!(called["structuredContent"]["error"]["code"], "usage", "{called}");
     assert!(called["structuredContent"]["error"]["hint"].as_str().unwrap().contains("KEY=VALUE"), "{called}");
@@ -273,7 +267,6 @@ fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
     let by_label = json!({ "labels": { "agent": "claude" }, "purge": true });
     let allowed = Policy { host_purge: true, ..Policy::default() };
     for profile in [Profile::Full, Profile::Core] {
-        // Refused before anything is located or stopped: no dir, no roots, nothing runs.
         let called = call_in(profile, Policy::default(), &json!({ "name": "stack_down", "arguments": by_label }), None);
         let error = &called["structuredContent"]["error"];
         assert_eq!(error["code"], "host_purge_disabled", "{profile:?}: {called}");
@@ -283,7 +276,6 @@ fn a_machine_wide_purge_needs_the_servers_consent_and_a_scoped_one_does_not() {
     let refused = |args: Value| permitted(&Policy::default(), "stack_down", &args).is_err();
     assert!(refused(by_label.clone()));
     assert!(refused(json!({ "dir": "/w", "labels": { "a": "b" }, "purge": true })), "dir does not scope a label selection");
-    // Scoped to one checkout or dir's project, or not purging: as before.
     assert!(!refused(json!({ "dir": "/w", "purge": true })));
     assert!(!refused(json!({ "dir": "/w", "project": true, "purge": true })));
     assert!(!refused(json!({ "dir": "/w", "project": true, "labels": { "a": "b" }, "purge": true })));
@@ -311,7 +303,6 @@ fn fleet_calls_by_label_or_all_need_no_checkout_and_by_project_need_one() {
     assert_eq!(project("stack_down", &json!({ "project": true }), None).unwrap_err().code, "usage");
     assert!(validate("stack_status", &json!({ "all": true, "project": true })).unwrap_err().message.contains("cannot be given together"));
     assert!(validate("stack_down", &json!({ "forget_unrecorded": true, "labels": { "a": "b" } })).is_err());
-    // Without a selection a fleet tool acts on one checkout, as before.
     let ctx = ctx(None);
     assert!(!fleet_filter(&json!({}), &ctx).unwrap().active());
     assert_eq!(fleet_filter(&json!({ "project": true }), &ctx).unwrap_err().code, "usage");
@@ -357,7 +348,6 @@ fn tools_list_stays_small_and_keeps_the_output_schema() {
     let (full, core) = (size(Profile::Full), size(Profile::Core));
     assert!(full < 26_800, "full tools/list is {full} bytes");
     assert!(core < 10_000, "core tools/list is {core} bytes");
-    // The envelope keeps its whole shape, without the prose said once in the instructions.
     let schema = output_schema();
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&schema["properties"]), ["ok", "passed", "command", "stack_version", "schema", "duration_ms", "project", "data", "error"]);
@@ -372,7 +362,6 @@ fn tools_list_stays_small_and_keeps_the_output_schema() {
 #[test]
 fn the_core_profile_offers_the_daily_loop_and_names_the_rest_unknown() {
     assert_eq!(names(Profile::Core), ["stack_up", "stack_restart", "stack_logs", "stack_status", "stack_exec", "stack_run", "stack_down", "stack_ps"]);
-    // The same definitions as the full profile, without the output schema.
     let full = tools_for(Profile::Full, &Policy::default());
     for tool in tools_for(Profile::Core, &Policy::default()).as_array().unwrap() {
         let mut same = full.as_array().unwrap().iter().find(|t| t["name"] == tool["name"]).unwrap().clone();
@@ -384,7 +373,6 @@ fn the_core_profile_offers_the_daily_loop_and_names_the_rest_unknown() {
     assert_eq!((refused["isError"].clone(), error["code"].clone()), (json!(true), json!("unknown_tool")), "{refused}");
     assert!(error["hint"].as_str().unwrap().contains("--profile full"), "{error}");
     assert!(refused["structuredContent"].get("project").is_none(), "nothing was resolved: {refused}");
-    // A name no profile has is unknown as on a full server; core tools are checked as ever.
     let unknown = call_in(Profile::Core, Policy::default(), &json!({ "name": "stack_nope", "arguments": {} }), None);
     assert_eq!(unknown["structuredContent"]["error"]["code"], "unknown_tool");
     assert!(!unknown["structuredContent"]["error"]["hint"].as_str().unwrap_or_default().contains("--profile"), "{unknown}");
@@ -401,7 +389,6 @@ fn dir_finds_the_nearest_manifest_up_to_the_worktree_root_except_for_init() {
     let deep = repo.join("src/deep");
     std::fs::create_dir_all(&deep).unwrap();
     std::fs::create_dir(repo.join(".git")).unwrap();
-    // Above the worktree root does not count: the call keeps its own `dir`.
     std::fs::write(top.join("stack.toml"), "[env]\nA = 'b'\n").unwrap();
     assert_eq!(project("stack_status", &json!({ "dir": deep }), None).unwrap(), Some(deep.clone()));
     let missing = call(&json!({ "name": "stack_inspect", "arguments": { "dir": deep } }), None);
@@ -414,18 +401,14 @@ fn dir_finds_the_nearest_manifest_up_to_the_worktree_root_except_for_init() {
     std::fs::write(repo.join("stack.toml"), "[env]\nA = 'b'\n").unwrap();
     assert_eq!(project("stack_status", &json!({ "dir": deep }), None).unwrap(), Some(repo.clone()));
     assert_eq!(project("stack_status", &json!({ "dir": repo }), None).unwrap(), Some(repo.clone()));
-    // A single root inside the checkout finds it too.
     assert_eq!(project("stack_down", &json!({}), Some(std::slice::from_ref(&deep))).unwrap(), Some(repo.clone()));
     let found = call(&json!({ "name": "stack_inspect", "arguments": { "dir": deep } }), None);
     assert_eq!(found["structuredContent"]["ok"], true, "{found}");
     assert_eq!(found["structuredContent"]["project"], json!(repo), "the envelope names the checkout found");
-    // The nearest wins.
     std::fs::write(repo.join("src/stack.toml"), "").unwrap();
     assert_eq!(project("stack_status", &json!({ "dir": deep }), None).unwrap(), Some(repo.join("src")));
-    // Project-scoped `stack_ps` walks upward just like `stack_status`.
     assert_eq!(project("stack_ps", &json!({ "dir": deep, "project": true }), None).unwrap(), Some(repo.join("src")));
 
-    // stack_init writes in exactly `dir`; machine-wide tools search nothing either.
     assert_eq!(project("stack_init", &json!({ "dir": deep }), None).unwrap(), Some(deep.clone()));
     assert_eq!(project("stack_mv", &json!({ "dir": deep, "from": "a", "to": "b" }), None).unwrap(), Some(deep.clone()));
     let init = call(&json!({ "name": "stack_init", "arguments": { "dir": deep } }), None);
@@ -433,7 +416,6 @@ fn dir_finds_the_nearest_manifest_up_to_the_worktree_root_except_for_init() {
     assert_eq!(init["structuredContent"]["project"], json!(deep));
     assert!(deep.join("stack.toml").is_file());
 
-    // Still absolute, still existing, and never a regular file.
     assert_eq!(project("stack_status", &json!({ "dir": "repo/src" }), None).unwrap_err().code, "usage");
     assert_eq!(project("stack_status", &json!({ "dir": repo.join("nope") }), None).unwrap_err().code, "dir_not_found");
     assert_eq!(project("stack_status", &json!({ "dir": repo.join("stack.toml") }), None).unwrap_err().code, "usage");
@@ -469,17 +451,14 @@ fn arguments_describe_what_they_do_now() {
     }
 }
 
-#[cfg(unix)]
 fn make_fifo(path: &std::path::Path) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `cpath` is a NUL-terminated path; `mkfifo` creates a FIFO at that path.
     let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
     assert_eq!(rc, 0, "mkfifo({}) failed: {}", path.display(), std::io::Error::last_os_error());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed() {
     use std::fs::OpenOptions;
@@ -601,7 +580,6 @@ fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_uncon
             let _ = self.release.flush();
             self.stop_server();
             if let Some(pid) = self.worker_pid {
-                // Release FIFO should end the worker; wait briefly and only clean up if still running.
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 while crate::procinfo::liveness(pid) != crate::procinfo::Liveness::Gone
                     && std::time::Instant::now() < deadline
@@ -637,8 +615,6 @@ fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_uncon
     let stdout = fixture.server().stdout.take().unwrap();
     let stderr = fixture.server().stderr.take().unwrap();
 
-    // Each stream's whole text arrives on its own channel once the stream closes, so a
-    // failure report never blocks on a pipe a stray descendant still holds.
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stdout_done_tx, stdout_done) = mpsc::channel();
     std::thread::spawn(move || {
@@ -816,8 +792,6 @@ fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_uncon
         "worker {worker_pid} must be running before cancellation"
     );
 
-    // Cancel the in-flight `stack_exec` (`up: true`) while its setup worker is live, then
-    // close stdin so the MCP server finishes the cancelled call and exits.
     writeln!(
         stdin,
         "{}",
@@ -880,7 +854,6 @@ fn a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_uncon
 
 #[test]
 fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
-    // Non-first detail (as on `cancelled` setup errors where details[0] owns signal/setup/not_started).
     let non_first = json!({
         "structuredContent": {
             "ok": false,
@@ -901,7 +874,6 @@ fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
     let msg = cancelled_unconfirmed_warning("stack_up", &non_first).expect("expected warning");
     assert!(msg.contains("cancelled stack_up") && msg.contains("4242") && msg.contains("wait failed"), "{msg}");
 
-    // Doubly nested `cause` (as produced by `plan_within` -> `startup_timed_out` -> `run_setups`).
     let nested_cause = json!({
         "structuredContent": {
             "ok": false,
@@ -929,7 +901,6 @@ fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
     let msg = cancelled_unconfirmed_warning("stack_exec", &nested_cause).expect("expected warning");
     assert!(msg.contains("cancelled stack_exec") && msg.contains("5151") && msg.contains("last observed running"), "{msg}");
 
-    // Nested `start_error` and `restart_error` wrappers are searched too.
     for wrapper in ["start_error", "restart_error"] {
         let wrapped = json!({
             "structuredContent": {
@@ -951,7 +922,6 @@ fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
         assert!(msg.contains("6161"), "{wrapper}: {msg}");
     }
 
-    // Confirmed cleanup (direct or nested) produces no warning.
     let confirmed = json!({
         "structuredContent": {
             "ok": false,
@@ -969,7 +939,6 @@ fn cancelled_unconfirmed_warning_finds_non_first_and_nested_setup_cleanup() {
     assert_eq!(cancelled_unconfirmed_warning("stack_exec", &confirmed), None);
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "run by a_cancelled_mcp_exec_with_up_warns_once_on_stderr_when_setup_cleanup_is_unconfirmed"]
 fn cancelled_mcp_exec_with_up_server_child() {
@@ -1002,7 +971,6 @@ fn cancelled_mcp_exec_with_up_server_child() {
             SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
         ];
         let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
-        // SAFETY: installs a read-only seccomp-BPF filter in this isolated child process only.
         let rc_nnp = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
         assert_eq!(rc_nnp, 0, "PR_SET_NO_NEW_PRIVS failed: {}", std::io::Error::last_os_error());
         let rc_seccomp = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog, 0, 0) };

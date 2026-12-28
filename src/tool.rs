@@ -1,58 +1,33 @@
-//! Tool requests: a version, and the options 0.1.x accepted for some tools.
+//! Tool requests: a version, a verified artifact, and the keys Stack refuses.
 //!
 //! `tools.<name>` is a version request (`"1.93"`) or a table with `version` (and, on Stack's
 //! own runtime, a verified artifact's keys: [`take_artifact`]). Both forms canonicalise to one
 //! [`ToolSpec`], so `"1.93"` and `{ version = "1.93" }` are the same value for composition and
 //! locking.
-//!
-//! The options of 0.1.x ([`ALLOWED`]: a Cargo build-cache wrapper switch for Rust and four
-//! signer settings) are still parsed and checked as they were, so a stack that sets one is
-//! refused by name with the reason it would have been, and otherwise by [`check_native`],
-//! which supports none.
 
 use crate::error::{Result, StackError};
-use serde::{Deserialize, Serialize, Serializer};
-use std::collections::BTreeMap;
-
-/// One option value. Options are scalars; tables and arrays are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum OptionValue {
-    Bool(bool),
-    String(String),
-}
-
-/// Options in a canonical (sorted) order, so equal requests compare and serialise equal.
-pub type ToolOptions = BTreeMap<String, OptionValue>;
+use serde::{Serialize, Serializer};
 
 /// A tool request in canonical form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
     /// The version request (`3.13`, `latest`, `system`), or an exact release once pinned.
     pub version: String,
-    pub options: ToolOptions,
+    /// The keys besides `version`, such as the options of Stack 0.1.x. None is supported:
+    /// [`check_options`] refuses the first.
+    pub options: toml::Table,
 }
 
-/// A plain string when there are no options, so stacks without options read and digest as
-/// they always did; otherwise a table with `version` first.
+/// The version, as a plain string: a request with options is refused before any report.
 impl Serialize for ToolSpec {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        if self.options.is_empty() {
-            return s.serialize_str(&self.version);
-        }
-        let mut map = s.serialize_map(Some(self.options.len() + 1))?;
-        map.serialize_entry("version", &self.version)?;
-        for (key, value) in &self.options {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
+        s.serialize_str(&self.version)
     }
 }
 
 impl ToolSpec {
     pub fn new(version: impl Into<String>) -> Self {
-        Self { version: version.into(), options: ToolOptions::new() }
+        Self { version: version.into(), options: toml::Table::new() }
     }
 
     /// The same options at another version (an exact release in place of a request).
@@ -85,47 +60,13 @@ impl ToolSpec {
             Some(other) => return Err(invalid(format!("`version` must be a string, found {}", other.type_str()))),
             None => return Err(invalid("a table must set `version`".into())),
         };
-        let mut options = ToolOptions::new();
-        for (key, value) in table.iter().filter(|(k, _)| *k != "version") {
-            let Some(allowed) = ALLOWED.iter().find(|a| a.key == key) else {
-                // A fetched bundle's key is shown escaped and bounded, like other bundle text.
-                let key = if origin.starts_with("bundle:") { crate::error::shown_archive_text(key) } else { key.clone() };
-                return Err(invalid(format!("option `{key}` is not supported")));
-            };
-            if !(allowed.eligible)(name) {
-                return Err(invalid(format!("option `{key}` {}", allowed.applies_to)));
-            }
-            let value = match (allowed.kind, value) {
-                (Kind::Bool, toml::Value::Boolean(b)) => OptionValue::Bool(*b),
-                (Kind::String, toml::Value::String(s)) => {
-                    if templated(s) {
-                        return Err(invalid(format!("option `{key}` {TEMPLATE}")));
-                    }
-                    if let Some(why) = (allowed.check)(s) {
-                        return Err(invalid(format!("option `{key}` {why}")));
-                    }
-                    OptionValue::String(s.clone())
-                }
-                (kind, other) => {
-                    return Err(invalid(format!("option `{key}` must be a {}, found {}", kind.name(), other.type_str())))
-                }
-            };
-            options.insert(key.clone(), value);
-        }
+        let mut options = table.clone();
+        options.remove("version");
         Ok(Self { version, options })
-    }
-
-    /// Whether the request turns the Cargo build-cache wrapper on ([`CACHE_WRAPPER_OPTION`]).
-    pub fn wraps_cargo(&self) -> bool {
-        self.options.get(CACHE_WRAPPER_OPTION) == Some(&OptionValue::Bool(true))
     }
 }
 
-/// The 0.1.x option that built Rust through Mr Boxington's Cargo wrapper.
-pub const CACHE_WRAPPER_OPTION: &str = "mr_boxington";
-
-/// Template syntax is refused in versions and option strings: 0.1.x rendered them as templates
-/// (`exec()` included), so a stack that relied on it is told rather than read literally.
+/// Template syntax is refused in versions.
 const TEMPLATE: &str = "must not contain template syntax (`{{`, `{%` or `{#`)";
 
 /// Requests that name something other than a release (`system`, `path:`, `ref:`), so no
@@ -138,86 +79,6 @@ pub fn unversioned(request: &str) -> bool {
 /// Text with template syntax (`{{`, `{%` or `{#`).
 pub fn templated(value: &str) -> bool {
     ["{{", "{%", "{#"].iter().any(|t| value.contains(t))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Kind {
-    Bool,
-    String,
-}
-
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Kind::Bool => "boolean",
-            Kind::String => "string",
-        }
-    }
-}
-
-/// One allowlisted option.
-struct Allowed {
-    key: &'static str,
-    kind: Kind,
-    eligible: fn(&str) -> bool,
-    /// Completes "option `<key>` ..." when the tool is not eligible.
-    applies_to: &'static str,
-    /// Why a string value is refused, if it is.
-    check: fn(&str) -> Option<&'static str>,
-}
-
-/// The 0.1.x options, each checked as 0.1.x checked it so that a stack setting one is refused
-/// with the same reason; [`check_native`] refuses any that passes.
-const ALLOWED: &[Allowed] = &[
-    Allowed { key: CACHE_WRAPPER_OPTION, kind: Kind::Bool, eligible: is_rust, applies_to: "applies only to `rust`", check: |_| None },
-    Allowed { key: "pubkey", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: minisign_key },
-    Allowed { key: "identity", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
-    Allowed { key: "identity_prefix", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
-    Allowed { key: "issuer", kind: Kind::String, eligible: may_use_signer_backend, applies_to: SIGNER_ONLY, check: nonempty },
-];
-
-/// Completes "option `<key>` ..." for a signer option on a tool 0.1.x could not have installed
-/// through its signed-release backend.
-const SIGNER_ONLY: &str = "was specific to the retired packslip backend in Stack 0.1.x";
-
-/// The Rust toolchain, by its plain or `core:` name.
-fn is_rust(name: &str) -> bool {
-    matches!(name, "rust" | "core:rust")
-}
-
-/// A tool named with 0.1.x's signed-release backend (`<backend>:<host>/<owner>/<repo>`).
-fn names_signer_backend(name: &str) -> bool {
-    name.strip_prefix("packslip:").is_some_and(|rest| !rest.is_empty())
-}
-
-/// A registry short name (`fnox`), with no backend prefix.
-fn is_registry_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains(':')
-}
-
-/// The signer options may apply: the name says the signed-release backend, or it is a
-/// registry name that 0.1.x could have installed through it.
-fn may_use_signer_backend(name: &str) -> bool {
-    names_signer_backend(name) || is_registry_name(name)
-}
-
-/// Mr Boxington itself (`mbx`, or its full name, plain or backend-qualified), which
-/// [`CACHE_WRAPPER_OPTION`] needed among the tools.
-pub fn is_cache_wrapper(name: &str) -> bool {
-    matches!(name.rsplit([':', '/']).next(), Some("mbx" | "mr-boxington"))
-}
-
-fn nonempty(value: &str) -> Option<&'static str> {
-    value.trim().is_empty().then_some("must not be empty")
-}
-
-/// A minisign public key line: base64 of the `Ed` algorithm tag, an 8-byte key id and a 32-byte
-/// key (42 bytes, 56 characters, so always starting `RW`). A path to a `.pub` file was never
-/// accepted: resolved against an unspecified directory, it does not pin the key's contents.
-fn minisign_key(value: &str) -> Option<&'static str> {
-    let base64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let ok = value.len() == 56 && value.starts_with("RW") && value.bytes().all(base64);
-    (!ok).then_some("must be the literal minisign public key line (56 base64 characters starting `RW`), not a path or a whole .pub file")
 }
 
 /// The keys of a generic verified artifact, `tools.<name> = { version, github | url, asset,
@@ -263,11 +124,29 @@ pub(crate) fn take_artifact(name: &str, value: &mut toml::Value, origin: &str) -
     };
     let spec = crate::runtime::lock::ArtifactSpec { github, url, asset, strip, bin };
     crate::runtime::catalog::generic::validate(name, &spec).map_err(|e| invalid(e.to_string()))?;
-    // An exact version, refused here rather than when resolving, so inspect and compile agree.
     if let Some(toml::Value::String(version)) = table.get("version") {
         crate::runtime::catalog::generic::version(name, version).map_err(|e| invalid(e.to_string()))?;
     }
     Ok(Some(spec))
+}
+
+/// `text` from the layer `origin`, escaped and bounded when that is a bundle.
+fn shown(text: &str, origin: &str) -> String {
+    if origin.starts_with("bundle:") {
+        crate::error::shown_archive_text(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A composed request with a key besides `version` is `invalid_tool` naming the key, unless
+/// [`check_native`] refuses its name for the backend.
+pub(crate) fn check_options(name: &str, spec: &ToolSpec, origin: &str) -> Result<()> {
+    let Some(key) = spec.options.keys().next().filter(|_| !name.contains(':')) else { return Ok(()) };
+    let key = shown(key, origin);
+    Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
+        .hint(format!("remove `{key}` from tools.{name}"))
+        .with_detail(serde_json::json!({ "tool": name, "origin": origin, "option": key })))
 }
 
 /// Version selectors 0.1.x understood and Stack's own runtime does not.
@@ -276,14 +155,15 @@ const RETIRED_SELECTORS: [&str; 2] = ["ref:", "prefix:"];
 /// Whether the native runtime can honour the composed request `tools.<name>` (defined by
 /// `origin`), `artifact` saying whether it declares a verified artifact:
 /// - a backend-qualified name (`npm:`, `aqua:`, `core:`, ...) is `tool_unsupported`;
-/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) or any 0.1.x option is `invalid_tool`;
+/// - a retired selector (`ref:`, `prefix:`, `sub-<n>:`) is `invalid_tool`;
 /// - `system` and `path:<dir>` are accepted for any name;
 /// - otherwise the tool is a catalog recipe or a verified artifact, else `tool_unsupported`.
 pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: bool) -> Result<()> {
-    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": spec.version });
+    let detail = || serde_json::json!({ "tool": name, "origin": origin, "requested": shown(&spec.version, origin) });
     let catalog_hint = || {
         format!(
-            "use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
+            "{}use a tool in Stack's catalog ({}), declare a verified artifact (tools.{name} = {{ version = \"...\", github = \"owner/repo\", asset = \"...\", bin = [\"...\"] }}), or use `system` or `path:<dir>`",
+            crate::error::did_you_mean(name, &crate::runtime::catalog::NAMES),
             crate::runtime::catalog::NAMES.join(", ")
         )
     };
@@ -300,11 +180,6 @@ pub(crate) fn check_native(name: &str, spec: &ToolSpec, origin: &str, artifact: 
     if let Some(selector) = retired {
         return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) = {version:?} uses the `{selector}` selector, which Stack's own runtime does not support"))
             .hint("pin a release (`1.2`, `1.2.3` or `latest`) and run `stack compile`")
-            .with_detail(detail()));
-    }
-    if let Some(key) = spec.options.keys().next() {
-        return Err(StackError::new("invalid_tool", format!("tools.{name} ({origin}) sets option `{key}`, which Stack's own runtime does not support"))
-            .hint(format!("remove `{key}` from tools.{name}"))
             .with_detail(detail()));
     }
     if artifact || version == "system" {
@@ -339,11 +214,15 @@ mod tests {
         }
     }
 
-    const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-
     fn parse(name: &str, text: &str) -> Result<ToolSpec> {
         let doc: toml::Table = toml::from_str(&format!("v = {text}")).unwrap();
         ToolSpec::parse(name, &doc["v"], "project")
+    }
+
+    /// Why `tools.<name>` = `text` is refused, as a compile finds out: by its form, then by what
+    /// it asks for.
+    fn refusal(name: &str, text: &str, origin: &str) -> StackError {
+        ToolSpec::parse(name, &value(text), origin).and_then(|spec| check_options(name, &spec, origin).and_then(|()| check_native(name, &spec, origin, false))).unwrap_err()
     }
 
     #[test]
@@ -357,89 +236,78 @@ mod tests {
 
     #[test]
     fn options_of_0_1_still_parse_so_that_they_are_refused_by_name() {
-        let spec = parse("rust", "{ version = \"1.93\", mr_boxington = true }").unwrap();
-        assert!(spec.wraps_cargo());
-        assert!(!parse("core:rust", "{ version = \"1.93\", mr_boxington = false }").unwrap().wraps_cargo());
-        let spec = parse(
-            "packslip:example.com/acme/tool",
-            &format!("{{ version = \"1\", pubkey = \"{KEY}\", identity = \"a\", identity_prefix = \"b\", issuer = \"c\" }}"),
-        )
-        .unwrap();
-        // Canonical order is sorted, whatever order the table used.
-        let keys: Vec<&str> = spec.options.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["identity", "identity_prefix", "issuer", "pubkey"]);
-        // A registry name may set them too; a table with options serialises as one.
-        let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
-        assert_eq!(serde_json::to_value(&fnox).unwrap(), serde_json::json!({ "version": "1.39.0", "identity": "https://ci/x" }));
+        for (name, option) in [
+            ("rust", "mr_boxington = true"),
+            ("fnox", "pubkey = \"RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\""),
+            ("fnox", "identity = \"https://ci/x\""),
+            ("fnox", "identity_prefix = \"b\""),
+            ("fnox", "issuer = \"c\""),
+        ] {
+            let text = format!("{{ version = \"1.39.0\", {option} }}");
+            assert_ne!(parse(name, &text).unwrap(), ToolSpec::new("1.39.0"), "{name} {option}: differs from the plain request");
+            let key = option.split(' ').next().unwrap();
+            let e = refusal(name, &text, "project");
+            assert_eq!(e.code, "invalid_tool", "{name} {option}");
+            assert!(e.message.starts_with(&format!("tools.{name} (project) sets option `{key}`")), "{}", e.message);
+            assert_eq!(e.hint, Some(format!("remove `{key}` from tools.{name}")));
+        }
     }
 
     #[test]
     fn an_unsupported_option_from_a_bundle_is_shown_escaped_and_bounded() {
         let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
-        let in_origin = |text: &str, origin: &str| {
-            let doc: toml::Table = toml::from_str(&format!("v = {text}")).unwrap();
-            ToolSpec::parse("jq", &doc["v"], origin).unwrap_err()
-        };
         let hostile = format!("{{ version = \"1\", \"\\tx\\u001b[31m{}\" = true }}", "k".repeat(300));
-        let err = in_origin(&hostile, "bundle:b");
+        let err = refusal("jq", &hostile, "bundle:b");
         assert!(!err.message.contains(|c: char| c.is_control()), "{:?}", err.message);
         assert!(!serde_json::to_string(&err).unwrap().contains("\\u001b"), "no raw escape reaches the JSON");
-        let shown = err.message.strip_prefix("tools.jq in bundle:b: option `").and_then(|m| m.strip_suffix("` is not supported")).unwrap();
+        let unsupported = "`, which Stack's own runtime does not support";
+        let shown = err.message.strip_prefix("tools.jq (bundle:b) sets option `").and_then(|m| m.strip_suffix(unsupported)).unwrap();
         assert!(shown.starts_with("\\tx\\u{1b}[31mkkk") && shown.ends_with("..."), "{shown}");
         assert!(shown.chars().count() <= cap, "{}", shown.chars().count());
-        // An ordinary key reads as it always did, from a bundle or the project.
         for origin in ["bundle:b", "project"] {
-            let err = in_origin("{ version = \"1\", pin = \"x\" }", origin);
-            assert_eq!(err.message, format!("tools.jq in {origin}: option `pin` is not supported"));
+            let err = refusal("jq", "{ version = \"1\", pin = \"x\" }", origin);
+            assert_eq!(err.message, format!("tools.jq ({origin}) sets option `pin{unsupported}"));
         }
     }
 
     #[test]
     fn everything_else_is_invalid_tool_with_a_hint() {
         for (name, text, why) in [
-            ("jq", "{ version = \"1\", mr_boxington = true }", "applies only to `rust`"),
-            ("rust", "{ version = \"1\", pin = \"x\" }", "`pin` is not supported"),
-            ("rust", "{ version = \"1\", mr_boxington = \"yes\" }", "must be a boolean, found string"),
             ("rust", "{ mr_boxington = true }", "must set `version`"),
             ("rust", "{ version = 1 }", "`version` must be a string"),
             ("rust", "{ version = \"\" }", "`version` is empty"),
-            ("rust", "{ version = \"1\", mr_boxington = { a = 1 } }", "must be a boolean, found table"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", identity = [\"a\"] }", "must be a string, found array"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", pubkey = \"./keys/tool.pub\" }", "literal minisign public key"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", issuer = \" \" }", "must not be empty"),
-            ("github:jdx/fnox", "{ version = \"1\", identity = \"a\" }", "packslip backend"),
-            ("aqua:jqlang/jq", "{ version = \"1\", pubkey = \"x\" }", "packslip backend"),
             ("jq", "3", "found integer"),
             ("jq", "\"{{ exec(command='touch x') }}\"", "template syntax"),
             ("jq", "{ version = \"{% if true %}1{% endif %}\" }", "template syntax"),
-            ("fnox", "{ version = \"1\", identity = \"{{ exec(command='touch x') }}\" }", "option `identity` must not contain template syntax"),
-            ("packslip:x.dev/a/b", "{ version = \"1\", issuer = \"{# c #}\" }", "template syntax"),
             ("jq", "[\"1\"]", "found array"),
         ] {
-            let e = parse(name, text).unwrap_err();
+            let e = refusal(name, text, "project");
             assert_eq!(e.code, "invalid_tool", "{name} {text}");
             assert!(e.message.contains(why), "{name} {text}: {}", e.message);
             assert!(e.message.starts_with(&format!("tools.{name} in project: ")), "{}", e.message);
             assert!(e.hint.as_deref().unwrap().starts_with(&format!("tools.{name} accepts")), "{e:?}");
+        }
+        for (name, text, key) in [
+            ("jq", "{ version = \"1\", mr_boxington = true }", "mr_boxington"),
+            ("rust", "{ version = \"1\", pin = \"x\" }", "pin"),
+            ("rust", "{ version = \"1\", mr_boxington = \"yes\" }", "mr_boxington"),
+            ("rust", "{ version = \"1\", mr_boxington = { a = 1 } }", "mr_boxington"),
+            ("fnox", "{ version = \"1\", identity = \"{{ exec(command='touch x') }}\" }", "identity"),
+        ] {
+            let e = refusal(name, text, "project");
+            assert_eq!(e.code, "invalid_tool", "{name} {text}");
+            assert!(e.message.starts_with(&format!("tools.{name} (project) sets option `{key}`")), "{}", e.message);
+            assert_eq!(e.hint, Some(format!("remove `{key}` from tools.{name}")));
+            assert_eq!(e.details, [serde_json::json!({ "tool": name, "origin": "project", "option": key })]);
         }
         for name in ["rust", "fnox", "custom"] {
             let hint = parse(name, "1").unwrap_err().hint.unwrap();
             for supported in ["version", "verified artifact", "system", "path:<dir>"] {
                 assert!(hint.contains(supported), "{hint}");
             }
-            for retired in [CACHE_WRAPPER_OPTION, "pubkey", "identity", "issuer"] {
+            for retired in ["mr_boxington", "pubkey", "identity", "issuer"] {
                 assert!(!hint.contains(retired), "{hint}");
             }
-        }
-    }
-
-    #[test]
-    fn the_cache_wrapper_is_recognised_by_any_of_its_names() {
-        for name in ["mbx", "mr-boxington", "packslip:github.com/jdx/mr-boxington", "github:jdx/mr-boxington", "aqua:jdx/mbx"] {
-            assert!(is_cache_wrapper(name), "{name}");
-        }
-        for name in ["rust", "mbx-extra", "cargo:mbxd"] {
-            assert!(!is_cache_wrapper(name), "{name}");
         }
     }
 
@@ -455,12 +323,10 @@ mod tests {
         assert_eq!(spec.github.as_deref(), Some("axllent/mailpit"));
         assert_eq!((spec.strip, spec.bin.as_slice()), (1, [".".to_string()].as_slice()));
         assert_eq!(ToolSpec::parse("mailpit", &v, "project").unwrap(), ToolSpec::new("1.22.3"));
-        // Nothing to take from a plain request.
         assert_eq!(take_artifact("jq", &mut value("\"1.8\""), "project").unwrap(), None);
         assert_eq!(take_artifact("jq", &mut value("{ version = \"1.8\" }"), "project").unwrap(), None);
-        // Left in the request, the same keys are unsupported options.
-        let e = ToolSpec::parse("mailpit", &value("{ version = \"1\", github = \"a/b\" }"), "project").unwrap_err();
-        assert!(e.message.contains("option `github` is not supported"), "{}", e.message);
+        let e = refusal("mailpit", "{ version = \"1\", github = \"a/b\" }", "project");
+        assert!(e.message.contains("sets option `github`"), "{}", e.message);
         for (text, why) in [
             ("{ version = \"1\", github = \"a/b\", asset = \"x\", strip = -1, bin = [\".\"] }", "`strip` = -1"),
             ("{ version = \"1\", github = \"a/b\", asset = \"x\", bin = \".\" }", "`bin` must be an array"),
@@ -485,15 +351,17 @@ mod tests {
             assert_eq!(e.code, "tool_unsupported", "{name}");
             assert!(!e.retryable());
         }
+        for (name, option) in [("core:rust", "mr_boxington = true"), ("packslip:x.dev/a/b", "pubkey = \"x\""), ("github:jdx/fnox", "identity = [\"a\"]")] {
+            let e = refusal(name, &format!("{{ version = \"1\", {option} }}"), "project");
+            assert_eq!(e.code, "tool_unsupported", "{name}: the backend is refused before its options");
+        }
         let e = ok("ruby", "3.4", false).unwrap_err();
         assert_eq!(e.code, "tool_unsupported");
         assert!(e.hint.unwrap().contains("verified artifact"));
         for version in ["ref:main", "prefix:3.13", "sub-1:latest"] {
             assert_eq!(ok("python", version, false).unwrap_err().code, "invalid_tool", "{version}");
         }
-        let fnox = parse("fnox", "{ version = \"1.39.0\", identity = \"https://ci/x\" }").unwrap();
-        let e = check_native("fnox", &fnox, "project", false).unwrap_err();
-        assert_eq!(e.code, "invalid_tool");
-        assert!(e.message.contains("sets option `identity`"), "{}", e.message);
+        let e = refusal("unlisted", "\"1\\n\\u001b[31mMARK\"", "bundle:b");
+        assert_eq!(e.details[0]["requested"], "1\\n\\u{1b}[31mMARK");
     }
 }

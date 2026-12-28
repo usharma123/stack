@@ -1,11 +1,10 @@
 //! Recipes for the services Stack builds itself: PostgreSQL and Valkey, published as release
 //! assets of `usharma123/stack-binaries`.
 //!
-//! That repository releases several tools, so its `releases/latest` names whichever shipped last
-//! and is never asked. Versions come only from its tags as Git serves them (`info/refs`), each
-//! tool under its own prefix, and an exact request is checked against them too, so a version
-//! that was never published fails instead of locking a build that does not exist. Each asset
-//! has a `.sha256` file beside it (`<digest>  <asset>`).
+//! That repository's `releases/latest` is never asked. Versions come only from its tags as Git
+//! serves them (`info/refs`), each tool under its own prefix, and an exact request is checked
+//! against them too, so a version that was never published fails. Each asset has a `.sha256` file
+//! beside it (`<digest> <asset>`).
 //!
 //! The archives hold one top-level directory (`<name>-<version>-<platform>/`) with `bin/`,
 //! `lib/`, `share/` (licences under `share/licenses/`) and a build record; everything is kept,
@@ -143,8 +142,6 @@ pub(super) fn plan(recipe: Recipe, release: &Release, p: Platform, platform: &st
         let what = if recipe == Recipe::Postgres { "PostgreSQL" } else { "Valkey" };
         return Ok(Planned::Unsupported(format!("Stack's {what} Linux builds are linked against glibc")));
     }
-    // Intel macOS is not built yet: its URL is still planned, so it is a recorded miss until
-    // a build is published, which then needs no change here.
     let (tag, asset) = naming(recipe, &release.version, platform);
     let url = format!("https://github.com/{REPO}/releases/download/{tag}/{asset}");
     let digest = Digest::Listed { url: format!("{url}.sha256"), file: asset };

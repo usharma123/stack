@@ -13,7 +13,7 @@
 //!   required service is down (before any download), installs what is missing, then composes
 //!   and verifies again; only that second pass is used.
 
-use super::{observed, verify_session, Check, Ctx, Session};
+use super::{listing, verify_session, Check, Ctx, Session};
 use crate::error::{io_error, Result, StackError};
 use crate::project::Report;
 use crate::runtime::env::{self, Located};
@@ -32,16 +32,14 @@ use std::path::{Path, PathBuf};
 pub(crate) fn store(ctx: &Ctx) -> Store {
     let store = Store::open(ctx.data.join("store"));
     match test_origin() {
-        // Plain HTTP to loopback, and no redirect followed: nothing leaves this machine.
         Some(origin) => store.with_download_origin(origin),
         None => store,
     }
 }
 
 /// Debug builds only: `STACK_TEST_ARTIFACT_ORIGIN` (an `http://` loopback origin) serves every
-/// artifact in place of the origin its lock names, over plain HTTP, so integration tests
-/// download from a local fixture. Only downloads go there: store keys keep the lock's URLs.
-/// Release builds never read it.
+/// artifact in place of the origin its lock names, over plain HTTP. Only downloads go there: store
+/// keys keep the lock's URLs. Release builds never read it.
 #[cfg(debug_assertions)]
 fn test_origin() -> Option<url::Url> {
     let url = url::Url::parse(&std::env::var("STACK_TEST_ARTIFACT_ORIGIN").ok()?).ok()?;
@@ -221,10 +219,9 @@ impl<'a> Releases<'a> {
     }
 }
 
-/// The caller's `PATH`, keeping only entries that are UTF-8 text: one that is not cannot be
-/// written into the command's environment, and is left out rather than failing the command.
-/// An empty entry (the current directory) is left out too, and `None` when nothing is left:
-/// the command's `PATH` then has no caller component at all.
+/// The caller's `PATH`, keeping only entries that are UTF-8 text; one that is not is left out. An
+/// empty entry (the current directory) is left out too, and `None` when nothing is left: the
+/// command's `PATH` then has no caller component at all.
 fn caller_path() -> Option<OsString> {
     let path = std::env::var_os("PATH")?;
     let kept: Vec<PathBuf> = std::env::split_paths(&path).filter(|p| p.to_str().is_some_and(|s| !s.is_empty())).collect();
@@ -326,7 +323,7 @@ impl Releases<'_> {
         let checks = if self.report.stack.services.is_empty() {
             Vec::new()
         } else {
-            let statuses = observed(self.ctx, self.report, session);
+            let statuses = listing(self.ctx, self.report);
             let checks = verify_session(self.ctx, self.report, &env, &statuses, session, timings);
             timings.mark("verify");
             checks
@@ -372,8 +369,6 @@ pub(super) fn install<'a>(ctx: &'a Ctx, report: &'a Report, trust: Trust) -> Res
     Ok((detail, releases))
 }
 
-// ---- gc ----
-
 /// What `stack gc` did with Stack's store, or would do (`dry_run`).
 #[derive(Debug, Serialize)]
 pub struct StoreGc {
@@ -396,10 +391,8 @@ pub struct StoreGc {
 fn known_checkouts(state: &Path) -> (BTreeMap<PathBuf, crate::checkout::Recorded>, Vec<String>) {
     let mut out: BTreeMap<PathBuf, crate::checkout::Recorded> = BTreeMap::new();
     let mut unavailable = Vec::new();
-    let indexes = session_indexes(state).unwrap_or_else(|why| {
-        unavailable.push(format!("session records: {why}"));
-        Vec::new()
-    });
+    let (indexes, unread) = super::session_indexes(state);
+    unavailable.extend(unread.map(|why| format!("session records: {why}")));
     for index in indexes {
         match super::gc_pass::readable_session(state, &index) {
             Ok(Ok(Some(session))) => match super::checkout_state(&session) {
@@ -457,26 +450,6 @@ fn referenced_by(store: &Store, root: &Path, into: &mut BTreeSet<store::EntryNam
         }
     }
     Ok(())
-}
-
-/// The session index files under `state`: none when there is no `sessions` directory, an error
-/// when it (or an entry of it) cannot be read.
-fn session_indexes(state: &Path) -> std::result::Result<Vec<PathBuf>, String> {
-    let dir = state.join("sessions");
-    let listed = match std::fs::read_dir(&dir) {
-        Ok(listed) => listed,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_error(dir.display(), e).message),
-    };
-    let mut paths = Vec::new();
-    for entry in listed {
-        let path = entry.map_err(|e| io_error(dir.display(), e).message)?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
 }
 
 /// `stack gc` of Stack's store: the entries no known checkout's lock references, unused for

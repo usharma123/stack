@@ -35,6 +35,10 @@ pub struct OverrideRecord {
 pub struct Composed {
     pub tools: IndexMap<String, Entry<ToolSpec>>,
     pub env: IndexMap<String, Entry<String>>,
+    /// Declarations before expansion, used only for portable init and snapshot
+    /// keys. Runtime configuration and session identity keep the expanded paths.
+    #[serde(skip)]
+    pub(crate) templates: Templates,
     pub services: IndexMap<String, Entry<Service>>,
     pub tasks: IndexMap<String, Entry<Task>>,
     pub bin_paths: Vec<PathBuf>,
@@ -44,6 +48,13 @@ pub struct Composed {
     /// reports show it beside the stack.
     #[serde(skip)]
     pub init: IndexMap<String, Entry<Vec<String>>>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Templates {
+    pub env: IndexMap<String, String>,
+    pub tasks: IndexMap<String, String>,
+    pub services: IndexMap<String, Entry<Service>>,
 }
 
 #[derive(Debug)]
@@ -57,6 +68,7 @@ struct Conflict {
 pub struct LoadedBundle {
     pub manifest: BundleManifest,
     pub dir: PathBuf,
+    templates: Templates,
 }
 
 impl LoadedBundle {
@@ -66,9 +78,18 @@ impl LoadedBundle {
         let dir_str = dir.to_string_lossy().to_string();
         let expand = |s: &mut String| *s = s.replace(BUNDLE_DIR_VAR, &dir_str);
 
-        manifest.env.values_mut().for_each(expand);
-        for task in manifest.tasks.values_mut() {
-            expand(&mut task.run);
+        let mut templates = Templates::default();
+        for (name, value) in &mut manifest.env {
+            if value.contains(BUNDLE_DIR_VAR) {
+                templates.env.insert(name.clone(), value.clone());
+                expand(value);
+            }
+        }
+        for (name, task) in &mut manifest.tasks {
+            if task.run.contains(BUNDLE_DIR_VAR) {
+                templates.tasks.insert(name.clone(), task.run.clone());
+                expand(&mut task.run);
+            }
         }
         for (name, service) in manifest.services.iter_mut() {
             service.validate(name, &origin)?;
@@ -79,26 +100,29 @@ impl LoadedBundle {
                 )
                 .hint("bundles must use port = \"auto\"; fixed ports belong in a project's [override.services]"));
             }
+            let original = service.clone();
             service.run.as_mut().map(expand);
             service.ready_cmd.as_mut().map(expand);
             if let Some(probe) = service.identity.as_mut() {
                 expand(&mut probe.command);
             }
             service.watch.iter_mut().for_each(expand);
+            if original != *service {
+                templates.services.insert(name.clone(), Entry { origin: origin.clone(), value: original });
+            }
         }
         for bin in &manifest.paths.bin {
             bin_dir(&dir, bin, &origin)?;
         }
-        Ok(Self { manifest, dir })
+        Ok(Self { manifest, dir, templates })
     }
 }
 
 /// `paths.bin` entry `bin` as a directory of the bundle at `dir`, whose content the bundle's hash
 /// covers: a relative path of plain names, none of them `..` or a directory the hash excludes
-/// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as
-/// it is, so neither spelling nor a link can put a directory outside the bundle on PATH.
+/// (`.git`, `.stack`), each a real directory rather than a symbolic link. Checked on the tree as it
+/// is.
 fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
-    // `why` may show `shown` characters of bundle text too: both share the one limit.
     let escapes_showing = |why: &str, shown: usize| {
         let bin = shown_archive_text_within(bin, MAX_SHOWN_ARCHIVE_TEXT - shown);
         StackError::new("bundle_invalid", format!("{origin} declares paths.bin '{bin}', which {why}"))
@@ -121,8 +145,6 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
         named = true;
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // A leading part of `bin`, so given half the limit, cut at its start: it ends
-                // in the link's own name.
                 let link = shown_tail_within(&path.strip_prefix(dir).unwrap_or(&path).to_string_lossy(), MAX_SHOWN_ARCHIVE_TEXT / 2);
                 return Err(escapes_showing(
                     &format!("passes through the symbolic link {}/{link}", dir.display()),
@@ -150,7 +172,6 @@ fn bin_dir(dir: &Path, bin: &str, origin: &str) -> Result<()> {
 /// many were left out.
 fn shown_excluded_name(name: &str) -> String {
     let shown = shown_archive_text_within(name, MAX_SHOWN_ARCHIVE_TEXT / 4);
-    // An excluded name never ends in `...` itself.
     if !shown.ends_with("...") {
         return shown;
     }
@@ -196,7 +217,6 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         merge("init", &mut out.init, &init, &origin, &mut conflicts);
         merge("tasks", &mut out.tasks, &b.manifest.tasks, &origin, &mut conflicts);
         for bin in &b.manifest.paths.bin {
-            // Checked again here: compose may run long after the bundle was loaded.
             bin_dir(&b.dir, bin, &origin)?;
             out.bin_paths.push(b.dir.join(bin));
         }
@@ -238,37 +258,40 @@ pub fn compose(bundles: &[LoadedBundle], project: &ProjectManifest) -> Result<Co
         })
         .details(details));
     }
+    for (name, e) in &out.tools {
+        tool::check_options(name, &e.value, &e.origin)?;
+    }
 
+    for b in bundles {
+        let origin = format!("bundle:{}", b.manifest.bundle.name);
+        let t = &b.templates;
+        for (name, value) in &t.env {
+            if out.env[name].origin == origin {
+                out.templates.env.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in &t.tasks {
+            if out.tasks[name].origin == origin {
+                out.templates.tasks.insert(name.clone(), value.clone());
+            }
+        }
+        for (name, value) in &t.services {
+            if out.services[name].origin == origin {
+                out.templates.services.insert(name.clone(), value.clone());
+            }
+        }
+    }
     validate_tasks(&out)?;
     validate_service_dependencies(&out)?;
     crate::init_tasks::validate(&out)?;
-    validate_tool_options(&out)?;
     crate::secrets::validate_declarations(&out, project.security)?;
     Ok(out)
 }
 
-/// Each `tools.<name>` of one layer in canonical form; a value outside the allowlist is
+/// Each `tools.<name>` of one layer in canonical form; a value that is no version request is
 /// `invalid_tool` naming the layer.
 fn tool_specs(tools: &IndexMap<String, toml::Value>, origin: &str) -> Result<IndexMap<String, ToolSpec>> {
     tools.iter().map(|(name, value)| Ok((name.clone(), ToolSpec::parse(name, value, origin)?))).collect()
-}
-
-/// The 0.1.x build-cache option ([`tool::CACHE_WRAPPER_OPTION`]) took effect only with Mr
-/// Boxington among the tools; a stack that sets it without is refused for that reason, as it was
-/// before `check_native` refused the option itself.
-fn validate_tool_options(out: &Composed) -> Result<()> {
-    let has_mbx = out.tools.keys().any(|name| tool::is_cache_wrapper(name));
-    if let Some((name, e)) = out.tools.iter().find(|(_, e)| e.value.wraps_cargo()) {
-        if !has_mbx {
-            return Err(StackError::new(
-                "invalid_tool",
-                format!("tools.{name} ({}) sets {}, but no layer adds Mr Boxington, which that option needs", e.origin, tool::CACHE_WRAPPER_OPTION),
-            )
-            .hint(format!("remove `{}` from tools.{name}: Stack's own runtime does not support it", tool::CACHE_WRAPPER_OPTION))
-            .with_detail(json!({ "tool": name, "origin": e.origin, "option": tool::CACHE_WRAPPER_OPTION })));
-        }
-    }
-    Ok(())
 }
 
 fn merge<T: Clone + PartialEq>(
@@ -336,6 +359,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
         for dependency in &service.value.depends_on {
             if dependency == name {
                 return Err(StackError::new("dependency_cycle", format!("service '{name}' ({}) depends on itself", service.origin))
+                    .about("service", name, &service.origin)
                     .hint("remove it from its own depends_on"));
             }
             if !out.services.contains_key(dependency) {
@@ -344,12 +368,11 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
                     "unknown_service",
                     format!("service '{name}' ({}) depends on '{dependency}', which no layer defines", service.origin),
                 )
-                .hint(format!("services: {}", known.join(", "))));
+                .about("service", name, &service.origin)
+                .hint(format!("{}services: {}", crate::error::did_you_mean(dependency, &known), known.join(", "))));
             }
         }
     }
-    // Depth-first, in declaration order: a service met again while its own dependencies are
-    // being walked closes a cycle.
     fn walk<'a>(out: &'a Composed, name: &'a str, path: &mut Vec<&'a str>, done: &mut Vec<&'a str>) -> Result<()> {
         if done.contains(&name) {
             return Ok(());
@@ -357,6 +380,7 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
         if let Some(start) = path.iter().position(|n| *n == name) {
             let cycle: Vec<&str> = path[start..].iter().copied().chain([name]).collect();
             return Err(StackError::new("dependency_cycle", format!("services depend on each other in a cycle: {}", cycle.join(" -> ")))
+                .about("service", name, &out.services[name].origin)
                 .hint("remove one of these depends_on entries"));
         }
         path.push(name);
@@ -381,7 +405,6 @@ fn validate_service_dependencies(out: &Composed) -> Result<()> {
 pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
     let root = root.to_string_lossy();
     for (name, e) in out.env.iter_mut() {
-        // Checked before expanding, so that a root spelled with braces is not refused.
         let rest = e.value.replace(PROJECT_ROOT_VAR, "");
         if let Some(syntax) = ["{{", "{%", "{#"].into_iter().find(|s| rest.contains(s)) {
             return Err(StackError::new(
@@ -391,7 +414,10 @@ pub(crate) fn literal_env(out: &mut Composed, root: &Path) -> Result<()> {
             .hint(format!("write the value out in full; for a literal pair such as `{{{{`, there is no escape: move the value into a task, which may split it across shell quotes ({})", crate::runtime::task::LITERAL_ALTERNATIVE))
             .with_detail(json!({ "env": name, "origin": e.origin, "syntax": syntax })));
         }
-        e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+        if e.value.contains(PROJECT_ROOT_VAR) {
+            out.templates.env.entry(name.clone()).or_insert_with(|| e.value.clone());
+            e.value = e.value.replace(PROJECT_ROOT_VAR, &root);
+        }
     }
     Ok(())
 }
@@ -409,10 +435,11 @@ fn validate_tasks(out: &Composed) -> Result<()> {
                     "unknown_service",
                     format!("task '{name}' ({}) requires service '{service}', which no layer defines", task.origin),
                 )
+                .about("task", name, &task.origin)
                 .hint(if known.is_empty() {
                     "this stack defines no services; use services = [] if this task needs none".to_string()
                 } else {
-                    format!("services: {}", known.join(", "))
+                    format!("{}services: {}", crate::error::did_you_mean(service, &known), known.join(", "))
                 }));
             }
         }
@@ -420,7 +447,7 @@ fn validate_tasks(out: &Composed) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -506,7 +533,6 @@ mod tests {
         let hostile = format!("\x1b[2J\n{}after-the-limit", "a".repeat(300));
         symlink(&outside, bundle.join(&hostile[..10])).unwrap();
         for bin in [format!("../{hostile}"), format!(".git/{hostile}"), format!("missing/{hostile}"), hostile[..10].to_string()] {
-            // As a TOML string can carry it: escaped in the file, raw once parsed.
             let toml_bin = toml::Value::String(bin.clone()).to_string();
             let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
             let err = LoadedBundle::new(parsed, bundle.clone()).err().unwrap_or_else(|| panic!("{bin:?} was accepted"));
@@ -525,26 +551,21 @@ mod tests {
             let parsed: BundleManifest = toml::from_str(&format!("[bundle]\nname = 'b'\n[paths]\nbin = [{toml_bin}]\n")).unwrap();
             LoadedBundle::new(parsed, bundle.clone()).err().unwrap().message
         };
-        // An excluded directory padded with characters `excluded` ignores, each shown escaped.
         let padded = format!(".g{}it", "\u{200c}".repeat(60));
         let message = error(&format!("{padded}/{}", "a".repeat(300)));
         let fixed = "bundle:b declares paths.bin '', which is inside , which is not bundle content".chars().count();
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
         assert!(message.contains("...', which is inside .git (padded with 60 invisible characters), which"), "{message}");
-        // However long the padding, the directory's name stays visible.
         let message = error(&format!(".{}STACK/bin", "\u{feff}".repeat(500)));
         assert!(message.contains("which is inside .STACK (padded with 500 invisible characters), which"), "{message}");
         assert!(message.chars().count() <= fixed + cap, "{message}");
-        // A symbolic link whose name escapes to more than the limit, inside a long path.
         let link = "\x1b".repeat(40);
         symlink(bundle.join("bin"), bundle.join(&link)).unwrap();
         let message = error(&format!("{link}/{}", "a".repeat(300)));
         let fixed = format!("bundle:b declares paths.bin '', which passes through the symbolic link {}/", bundle.display()).chars().count();
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
-        // Cut at its start: the end of the link's name is what shows.
         assert!(message.ends_with(&format!("symbolic link {}/...{}", bundle.display(), "\\u{1b}".repeat(16))), "{message}");
         assert!(!message.chars().any(char::is_control), "{message:?}");
-        // A long parent before the link: the link's own name is still shown, at the end.
         let parent = "p".repeat(120);
         fs::create_dir(bundle.join(&parent)).unwrap();
         symlink(bundle.join("bin"), bundle.join(&parent).join("link")).unwrap();
@@ -552,7 +573,6 @@ mod tests {
         assert!(message.chars().count() <= fixed + cap, "{} > {}: {message}", message.chars().count(), fixed + cap);
         assert!(message.ends_with("ppp/link"), "{message}");
         assert!(message.contains("which passes through the symbolic link"), "{message}");
-        // Ordinary paths read as before.
         assert_eq!(
             error(".git/hooks"),
             "bundle:b declares paths.bin '.git/hooks', which is inside .git, which is not bundle content"

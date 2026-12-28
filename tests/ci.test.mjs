@@ -1,20 +1,3 @@
-// Policies the workflows must keep, read from their structure: what actionlint and zizmor do not
-// enforce on their own, or what only this repository requires.
-//
-// ci.yml and validate.yml are pinned deny-by-default (PINNED, below): every key at workflow, job
-// and step level must be one the test names, with exactly the value it names, as readYaml reads
-// it; any other key fails. readYaml accepts a strict subset of YAML (see its comment) and refuses
-// the rest naming file and line. That GitHub reads the two files the same way is not checked
-// here: at this writing they parse to the same documents under @actions/workflow-parser 0.3.62.
-// Expressions (`${{ }}`) are compared as raw text; where a test also evaluates one (per matrix
-// leg, or per event for concurrency), that is an additional check, never a substitute for the pin.
-// The only things left unpinned are step display names (`name`) and step ids (`id`), within these
-// limits: a name may interpolate only `${{ matrix.<key> }}` for a key every leg defines; an id is
-// a string matching [A-Za-z_][A-Za-z0-9_-]*, not starting with __, of at most 99 characters, and
-// unique in its job ignoring case; and every steps.<id> read by an expression in a pinned field
-// must exist, compared ignoring case (validate.yml's verdict reads its one step's id). Within
-// those limits, renaming a step, or adding or changing an id nothing reads, fails nothing; any
-// other change fails until the same change is made here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -22,42 +5,23 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// A strict reader for the YAML the workflows use. It accepts only spellings it cannot misread,
-// in one line grammar: block mappings and sequences, each level indented exactly two spaces
-// deeper than its parent (sequences under their key); keys that are identifiers
-// ([A-Za-z_][A-Za-z0-9_-]*); exactly one space after `key:`, after `- ` and before a trailing
-// ` # comment`; plain and single-quoted scalars; block scalars only where the workflows use them
-// (`run: |`, `path: |`, `group: >-`, `cancel-in-progress: >-`), their first content line exactly
-// two spaces deeper than their key; one-line flow collections of scalars spelled `[a, b]` and
-// `{ k: v, k: v }`, an item or value single-quoted only as a whole and holding no other quote;
-// and anchors and aliases to an anchor defined earlier and not enclosing the alias. Anything
-// else throws, naming file and line: tabs, trailing spaces, whitespace-only lines, merge keys,
-// tags, double quotes, complex keys, multi-line plain scalars, documents, duplicate keys or
-// anchors.
 function readYaml(source, file = 'input') {
   const fail = (n, why) => {
     throw new Error(`${file}:${n + 1}: ${why}\n(readYaml reads only the YAML the workflows use: to use more, extend it and its fixtures in tests/ci.test.mjs first.)`);
   };
-  // Only spaces are trimmed (tabs are refused): any other whitespace, a no-break space say, stays
-  // part of the value, so a pin sees it.
   const strip = s => s.replace(/^ +| +$/g, '');
   const lines = source.split('\n').map((raw, n) => {
     if (raw.includes('\t')) fail(n, 'tab');
     if (raw.includes('\r')) fail(n, 'a carriage return (CRLF line endings)');
-    // Inside a block scalar a whitespace-only or space-ended line is content YAML keeps; refused
-    // everywhere, so the reader never has to decide whether it is.
     if (raw.endsWith(' ')) fail(n, raw.trim() === '' ? 'a whitespace-only line (a blank line must be empty)' : 'trailing spaces');
     return { n, raw, indent: raw.match(/^ */)[0].length, text: strip(raw) };
   });
-  // The block scalar header each key may take: none other may take one.
   const blockKeys = { run: '|', path: '|', group: '>-', 'cancel-in-progress': '>-' };
   const anchors = new Map();
   const reserved = Symbol('an anchor being read');
   const meaningful = l => l.text !== '' && !l.text.startsWith('#');
   const next = i => { while (i < lines.length && !meaningful(lines[i])) i++; return i; };
 
-  // A value without its trailing ` #` comment: quotes count only in quoted and flow values (after
-  // any anchor: `&a 'b #c'` is quoted).
   const uncomment = (s, n) => {
     const quotes = /^(?:&[\w-]+ )?['\[{]/.test(s);
     let q = false;
@@ -89,21 +53,15 @@ function readYaml(source, file = 'input') {
     return m[1].replace(/''/g, "'");
   };
   const scalar = (s, n) => s.startsWith("'") ? quoted(s, n) : plain(s, n);
-  // `[a, b]` or `{ k: v, k: v }` on one line, of scalars only.
   const flow = (s, n) => {
     const open = s[0];
     const close = open === '[' ? ']' : '}';
     if (s.at(-1) !== close) fail(n, `unterminated flow collection: ${s}`);
     let body = s.slice(1, -1);
-    // `{ k: v, k: v }` and `[a, b]` exactly: one space inside a mapping's braces, none inside
-    // brackets, `, ` between items.
     if (open === '{' && body !== '') {
       if (!/^ [^ ](?:.*[^ ])? $/.test(body)) fail(n, `a flow mapping must be spelled { k: v, k: v }: ${s}`);
       body = body.slice(1, -1);
     }
-    // A quote opens only at the start of an item (or of a mapping entry's value): elsewhere YAML
-    // reads an apostrophe as text, so `[a'b, c'd]` is two items. Any other quote is refused, so
-    // no item can be read as more or fewer items than YAML reads.
     const items = [];
     let item = '';
     let q = false;
@@ -139,7 +97,6 @@ function readYaml(source, file = 'input') {
     }
     return map;
   };
-  // A block scalar's lines after line i, more indented than parent.
   const blockScalar = (header, i, parent) => {
     if (header !== '|' && header !== '>-') fail(i, `unsupported block scalar header (only | and >- are read): ${header}`);
     const body = [];
@@ -162,8 +119,6 @@ function readYaml(source, file = 'input') {
     }
     return { value: header === '>-' ? value : `${value}\n`, end: j };
   };
-  // The value after `key:` (or `- `, with no key) on line i (rest), whose block children are
-  // deeper than parent.
   const value = (rest, i, parent, key) => {
     let anchor = null;
     const a = rest.match(/^&([\w-]+)(?: ([^ ].*))?$/);
@@ -172,8 +127,6 @@ function readYaml(source, file = 'input') {
       anchor = a[1];
       rest = a[2] ?? '';
       if (anchors.has(anchor)) fail(i, `anchor ${anchor} defined twice`);
-      // Reserved while its own value is read: an anchor of the same name inside it is a duplicate,
-      // and an alias to it there a cycle.
       anchors.set(anchor, reserved);
     }
     let result;
@@ -209,7 +162,6 @@ function readYaml(source, file = 'input') {
       if (l.indent < indent) break;
       if (l.indent > indent) fail(l.n, 'unexpected indentation');
       if (/^-( |$)/.test(l.text)) fail(l.n, 'a sequence item where a mapping key was expected (sequences must be indented under their key)');
-      // Keys are identifiers: none can be read as a number, a boolean or null.
       const m = l.text.match(/^([A-Za-z_][A-Za-z0-9_-]*):(?: ([^ ].*))?$/);
       if (!m) fail(l.n, /^[^\s:]+: {2}/.test(l.text) ? `more than one space after a key's colon: ${l.text}` : `unsupported mapping entry (keys match [A-Za-z_][A-Za-z0-9_-]*): ${l.text}`);
       if (m[1] === '__proto__') fail(l.n, 'the key __proto__');
@@ -231,8 +183,6 @@ function readYaml(source, file = 'input') {
       const rest = l.text.slice(2);
       let r;
       if (/^[^\s:'"{}\[\],#&*!|>]+:( |$)/.test(rest)) {
-        // A mapping that starts on the item's line: read it as if `- ` were indentation. It
-        // strips its values' trailing comments itself (a `#` inside a quoted value is not one).
         lines[i] = { ...l, indent: indent + 2, text: rest };
         r = mapping(i, indent + 2);
       } else r = value(uncomment(rest, l.n), i, indent);
@@ -254,12 +204,9 @@ function readYaml(source, file = 'input') {
 const dir = '.github/workflows';
 const texts = Object.fromEntries(readdirSync(dir).filter(f => /\.ya?ml$/.test(f))
   .map(f => [f, readFileSync(`${dir}/${f}`, 'utf8')]));
-// Every assertion below on a workflow's structure reads it through readYaml: anchors and aliases
-// resolved, block scalars folded. Only the pinned actions' version comments are read as text.
 const workflows = Object.fromEntries(Object.entries(texts).map(([f, text]) => [f, readYaml(text, f)]));
 const validate = workflows['validate.yml'];
 
-// GitHub's expression truthiness, and its conversion of a value to a string.
 const truthy = v => !(v === false || v === null || v === undefined || v === 0 || v === '' || Number.isNaN(v));
 const text = v => v === null || v === undefined ? '' : String(v);
 
@@ -279,17 +226,12 @@ function tokenize(expression) {
   return tokens;
 }
 
-// GitHub's expression syntax, the subset the workflows' tested expressions use: string, number
-// and boolean literals, context paths, ! == != && ||, parentheses, format(), startsWith() and the
-// status functions. Strings compare and startsWith() matches ignoring case, as GitHub's do;
-// anything else throws.
 function evaluate(expression, context) {
   const tokens = tokenize(expression);
   const number = v => v === null ? 0 : typeof v === 'boolean' ? Number(v) : typeof v === 'string' ? (v.trim() === '' ? 0 : Number(v)) : v;
   const equal = (a, b) => typeof a === 'string' && typeof b === 'string' ? a.toLowerCase() === b.toLowerCase()
     : typeof a === typeof b ? a === b : number(a) === number(b);
   const functions = {
-    // GitHub's format(): {N} for an argument that exists, {{ and }} for braces; anything else throws.
     format: (pattern, ...args) => text(pattern).replace(/\{\{|\}\}|\{(\d+)\}|[{}]/g, (token, i) => {
       if (token === '{{') return '{';
       if (token === '}}') return '}';
@@ -298,7 +240,6 @@ function evaluate(expression, context) {
       return text(args[Number(i)]);
     }),
     startsWith: (a, b) => text(a).toLowerCase().startsWith(text(b).toLowerCase()),
-    // Job status, from context.$status: { failed, cancelled }.
     always: () => true,
     cancelled: () => Boolean(context.$status?.cancelled),
     failure: () => Boolean(context.$status?.failed),
@@ -336,8 +277,6 @@ function evaluate(expression, context) {
   return value;
 }
 
-// The `${{ }}` expressions of a workflow value, in order, with the literal text around them. An
-// expression ends at the first `}}` outside a string literal.
 function segments(template) {
   const parts = [];
   let i = 0;
@@ -358,7 +297,6 @@ function segments(template) {
   return parts.filter(p => p.expression !== undefined || p.text !== '');
 }
 
-// A workflow value: one expression alone gives its value, otherwise a string; non-strings as is.
 function interpolate(template, context) {
   if (typeof template !== 'string') return template;
   const parts = segments(template);
@@ -366,14 +304,12 @@ function interpolate(template, context) {
   return parts.map(p => p.expression !== undefined ? text(evaluate(p.expression, context)) : p.text).join('');
 }
 
-// An `if:` (with or without `${{ }}`), evaluated; no `if:` means success().
 function condition(value, context) {
   if (value === undefined) return !context.$status?.failed && !context.$status?.cancelled;
   assert.equal(typeof value, 'string', `a condition that is not an expression: ${JSON.stringify(value)}`);
   return truthy(segments(value).some(p => p.expression !== undefined) ? interpolate(value, context) : evaluate(value, context));
 }
 
-// The context paths an `if:` reads, and the functions it calls.
 function references(value) {
   const parts = segments(value);
   const expressions = parts.some(p => p.expression !== undefined) ? parts.map(p => p.expression ?? '') : [value];
@@ -384,12 +320,8 @@ function references(value) {
   };
 }
 
-// A job's `needs`, as a list.
 const needsOf = job => job.needs === undefined ? [] : Array.isArray(job.needs) ? job.needs : [job.needs];
 
-// A job's matrix legs: the product of its axes, or its `include:` rows; one leg with no matrix.
-// Forms the workflows do not use (exclude, both axes and include, an expression for a matrix,
-// an empty axis, other strategy keys) throw, so none slips past the checks below.
 function legs(name, job) {
   if (job.strategy === undefined) return [{}];
   const strategy = job.strategy;
@@ -413,7 +345,6 @@ function legs(name, job) {
   return axes.reduce((all, [key, values]) => all.flatMap(leg => values.map(v => ({ ...leg, [key]: v }))), [{}]);
 }
 
-// The runner a leg of a job takes, and its OS.
 function runner(name, job, leg) {
   assert.equal(typeof job['runs-on'], 'string', `${name}: runs-on`);
   const value = interpolate(job['runs-on'], { matrix: leg });
@@ -426,12 +357,8 @@ function osOf(runnerName) {
   assert.fail(`unknown runner ${runnerName}`);
 }
 
-// A step's label in failure messages: its name, id, action or first line. It never fails, so a
-// step without a display name (they are optional) is still reported.
 const label = step => step.name ?? step.id ?? step.uses ?? String(step.run).split('\n')[0];
 
-// The steps a leg of a job runs, their `if:` evaluated against its runner OS and matrix, by
-// content (as STEPS holds them). `event` is the run's trigger: a pull request's unless given.
 function ran(name, job, leg, event = 'pull_request') {
   const os = osOf(runner(name, job, leg));
   assert.ok(Array.isArray(job.steps), `${name}: steps`);
@@ -439,7 +366,6 @@ function ran(name, job, leg, event = 'pull_request') {
 }
 
 const platforms = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'];
-// Each platform's runner and release target.
 const native = {
   'linux-x64': { runner: 'ubuntu-24.04', target: 'x86_64-unknown-linux-musl' },
   'linux-arm64': { runner: 'ubuntu-24.04-arm', target: 'aarch64-unknown-linux-musl' },
@@ -448,20 +374,13 @@ const native = {
 };
 const linux = platform => platform.startsWith('linux-');
 
-// ci.yml and validate.yml, pinned in full (see the comment at the top of this file). Each step
-// below is a workflow step without its display name and id: its command (`run`, the whole
-// script), `env`, action (`uses`, with its commit SHA) and inputs (`with`), condition,
-// `timeout-minutes` and any other key. A maintainer changing a workflow copies the change here,
-// so the test's diff shows the same change as the workflow's.
 const script = (...lines) => `${lines.join('\n')}\n`;
 const CHECKOUT_ACTION = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1';
 const SETUP_NODE_ACTION = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce';
 const UPLOAD_ACTION = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9';
 const DOWNLOAD_ACTION = 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333';
-// Test and debug builds keep line tables only; never set for the release builds.
 const TEST_DEBUG = { CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' };
 const CACHE_ACTION = { uses: 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0', 'timeout-minutes': 5 };
-// Checks writes the debug dependencies for each OS and CPU. Other test jobs only read them.
 const RUST_CACHE = { ...CACHE_ACTION, with: { 'shared-key': 'checks', 'save-if': false } };
 const CHECKOUT = { uses: CHECKOUT_ACTION, 'timeout-minutes': 5, with: { 'persist-credentials': false } };
 const SETUP_NODE = { uses: SETUP_NODE_ACTION, 'timeout-minutes': 5, with: { 'node-version': '24.16.0', 'package-manager-cache': false } };
@@ -511,7 +430,7 @@ const REGISTRY = { 'timeout-minutes': 5, if: 'matrix.registry', run: script(
   '  exit 1',
   'fi',
   'echo "STACK_E2E_REGISTRY=localhost:5000" >> "$GITHUB_ENV"',
-) }; // Start a local OCI registry
+) };
 const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: 'reflink', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
   'if ! command -v mkfs.xfs >/dev/null; then',
   '  sudo apt-get update -qq && sudo apt-get install -yqq xfsprogs',
@@ -539,15 +458,14 @@ const XFS = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_TE
   'STACK_SNAPSHOT_TEST_DIR="$mnt" STACK_SNAPSHOT_CLONE=reflink \\',
   '  cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-reflink.log"',
   "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-reflink.log\"",
-) }; // Postgres template clone and snapshot on XFS with reflink (FICLONE)
+) };
 const NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { STACK_REQUIRE_LINUX_NAMESPACES: '1', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
   'restricted=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)',
   'echo "kernel $(uname -r); apparmor_restrict_unprivileged_userns=$restricted"',
   'if [ "$restricted" = 1 ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi',
   'cargo +1.93.1 test --locked --test linux_namespaces -- --nocapture',
   'cargo +1.93.1 test --locked --lib -- process::tests::linux_pid1_deferred_shutdown_exits_128_plus_signal_with_single_warning --exact --nocapture',
-) }; // Real bind mounts and PID namespace visibility (Linux namespaces)
-// The steps only Linux legs run; every leg runs every other step of its job.
+) };
 const COMPILE_NAMESPACES = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: TEST_DEBUG, run: 'cargo +1.93.1 test --locked --no-run --test linux_namespaces' };
 const PREPARE_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 5, run: script(
   'case "$(uname -m)" in',
@@ -565,7 +483,6 @@ const TEST_PG18 = { if: "runner.os == 'Linux'", 'timeout-minutes': 10, env: { ST
   `grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"`,
 ) };
 const LINUX_ONLY = [MUSL, CLIPPY_MUSL, REGISTRY, XFS, NAMESPACES, COMPILE_NAMESPACES, PREPARE_PG18, TEST_PG18];
-// darwin-x64's clippy runs on the darwin-arm64 leg, cross-checking, instead of on the Intel runner.
 const CLIPPY = { if: "matrix.platform != 'darwin-x64'", run: 'cargo +1.93.1 clippy --locked --all-targets -- -D warnings', 'timeout-minutes': 15 };
 const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-arm64' }}", 'timeout-minutes': 15, run: script(
   'rustup target add --toolchain 1.93.1 x86_64-apple-darwin',
@@ -573,7 +490,6 @@ const CLIPPY_DARWIN_X64 = { if: "${{ !cancelled() && matrix.platform == 'darwin-
 ) };
 const BUILD_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'pull_request' }}" };
 const SEED_CACHE = { ...CACHE_ACTION, if: "${{ github.event_name == 'push' }}", with: { 'lookup-only': true } };
-// The steps only some platforms' legs run, and those platforms (beside the Linux-only ones).
 const PLATFORM_ONLY = new Map([
   [CLIPPY, platforms.filter(p => p !== 'darwin-x64')],
   [CLIPPY_DARWIN_X64, ['darwin-arm64']],
@@ -598,7 +514,7 @@ const STEPS = {
       'mkdir -p "$RUNNER_TEMP/nextest"',
       'tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"',
       'echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"',
-    ) }, // Install nextest
+    ) },
     { run: 'cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail', 'timeout-minutes': 15, env: TEST_DEBUG },
     CLIPPY_DARWIN_X64,
   ],
@@ -630,13 +546,13 @@ const STEPS = {
       "if [ \"$RUNNER_OS\" = Linux ]; then file -b dist-bin/stack | grep -Eq 'statically linked|static-pie linked'; fi",
       'dist-bin/stack --version',
       'mkdir -p "$RUNNER_TEMP/evidence/smoke" "$RUNNER_TEMP/evidence/scenarios"',
-    ) }, // Verify the packaged binary is the one built from this commit
-    { 'timeout-minutes': 25, env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' }, // Clean-machine smoke (setup, doctor, compile --locked, up, exec and run, down)
+    ) },
+    { 'timeout-minutes': 25, env: { STACK_SMOKE_EVIDENCE: '${{ runner.temp }}/evidence/smoke', STACK_SMOKE_SECONDS: '660' }, run: 'bash tests/e2e/clean-machine.sh dist-bin/stack' },
     { 'timeout-minutes': 40, env: { TRIPWIRE_RESULTS: '${{ runner.temp }}/evidence/tripwire-results.jsonl' }, run: `${tripwire}/run.sh --network dist-bin/stack` },
     REGISTRY,
     { 'timeout-minutes': 25, env: { STACK_E2E_RESULTS: '${{ runner.temp }}/evidence/e2e-results.jsonl', STACK_E2E_EVIDENCE: '${{ runner.temp }}/evidence/scenarios' }, run: 'bash tests/e2e/native-shards.sh dist-bin/stack' },
     { if: 'always()', 'timeout-minutes': 1, run: 'cat "$RUNNER_TEMP/evidence/e2e-results.jsonl" || true' },
-    RUST, // Install Rust for the packaged-binary tests
+    RUST,
     { ...RUST_CACHE, env: TEST_DEBUG },
     { 'timeout-minutes': 15, env: TEST_DEBUG, run: script(
       'scripts/ci/service-releases.sh dist-bin/stack "$RUNNER_TEMP/service-releases"',
@@ -664,7 +580,7 @@ const STEPS = {
     ) },
     TEST_PG18,
     { 'timeout-minutes': 15, env: { STACK_REQUIRE_WORKTREE_ISOLATION: '1', ...TEST_DEBUG }, run: 'cargo +1.93.1 test --locked --test worktree_isolation -- --nocapture' },
-    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' }, // Postgres template clone on the runner's filesystem (${{ matrix.clone }})
+    { 'timeout-minutes': 10, env: { STACK_TEST_BINARY: '${{ github.workspace }}/dist-bin/stack', STACK_REQUIRE_PGTEMPLATE: '1', STACK_PGTEMPLATE_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: 'cargo +1.93.1 test --locked --test pg_template_preset -- --nocapture' },
     { 'timeout-minutes': 10, env: { STACK_SNAPSHOT_CLONE: '${{ matrix.clone }}', CARGO_PROFILE_DEV_DEBUG: 'line-tables-only' }, run: script(
       'if [ "$RUNNER_OS" = Linux ]; then',
       '  fs=$(findmnt -no FSTYPE -T "${TMPDIR:-/tmp}")',
@@ -673,7 +589,7 @@ const STEPS = {
       'fi',
       'cargo +1.93.1 test --locked --test data_lifecycle -- snapshot_copies_say_how_they_were_made_and_warn_of_a_full_copy --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/snapshot-copy.log"',
       "grep -q 'test result: ok. 1 passed' \"$RUNNER_TEMP/snapshot-copy.log\"",
-    ) }, // Snapshot copy on the runner's filesystem (${{ matrix.clone }})
+    ) },
     XFS,
     NAMESPACES,
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'services-evidence-${{ matrix.platform }}', path: '${{ runner.temp }}/evidence/', 'if-no-files-found': 'warn', 'retention-days': 7 } },
@@ -703,7 +619,7 @@ const STEPS = {
       'test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }',
       'echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"',
       '"$JAVA_HOME_17_X64/bin/java" -version',
-    ) }, // Require Java 17
+    ) },
     { run: 'verification/check.sh "$SKILL"', 'timeout-minutes': 40 },
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-${{ matrix.skill }}', path: script(
       'target/verification/${{ matrix.skill }}.*/',
@@ -720,7 +636,7 @@ const STEPS = {
       '  sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client',
       'fi',
       'psql --version',
-    ) }, // Require psql
+    ) },
     { run: 'verification/check.sh', 'timeout-minutes': 30, env: { CARGO: 'cargo +1.93.1' } },
     { if: 'always()', uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'verification-rust', path: 'target/verification/*.*/', 'if-no-files-found': 'warn', 'retention-days': 14 } },
   ],
@@ -736,7 +652,7 @@ const STEPS = {
       'node scripts/package.mjs',
       'mkdir dist',
       'npm pack ./npm --pack-destination dist --ignore-scripts',
-    ) }, // Assemble checked binaries
+    ) },
     { uses: UPLOAD_ACTION, 'timeout-minutes': 5, with: { name: 'npm-package', path: 'dist/*.tgz', 'if-no-files-found': 'error', 'retention-days': 30 } },
   ],
   install: [
@@ -746,14 +662,12 @@ const STEPS = {
     { run: 'node scripts/smoke-install.mjs dist/*.tgz', 'timeout-minutes': 5 },
   ],
   verdict: [
-    // Its id, verdict, is the one the job's outputs read (checked below).
     { 'timeout-minutes': 1, env: { NEEDS: '${{ toJSON(needs) }}' }, run: script(
       'jq -r \'to_entries[] | "\\(.key): \\(.value.result)"\' <<<"$NEEDS"',
       'if ! jq -e -s \'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))\' <<<"$NEEDS" >/dev/null; then exit 1; fi',
       'echo verdict=passed >> "$GITHUB_OUTPUT"',
     ) },
   ],
-  // ci.yml's "CI passed".
   required: [
     { 'timeout-minutes': 5, run: script(
       'echo "validate: $RESULT, verdict: ${VERDICT:-none}"',
@@ -762,14 +676,12 @@ const STEPS = {
     ), env: { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' } },
   ],
 };
-// A step as the table holds it: everything but its display name and id.
 const content = step => {
   const { name, id, ...rest } = step;
   return rest;
 };
 
 const READ = { contents: 'read' };
-// The Rust regressions' job's environment.
 const FORMAL_RUST_ENV = {
   CARGO_PROFILE_DEV_DEBUG: 'line-tables-only', STACK_REQUIRE_PSQL: '1', VERIFY_SKIP_MODELS: '1',
   VERIFY_TARGET_DIR: '${{ github.workspace }}/target',
@@ -790,8 +702,6 @@ const servicesJob = platform => ({
   strategy: { matrix: { include: [{ runner: native[platform].runner, platform, ...SERVICES[platform] }] } },
   'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 110, steps: STEPS.services,
 });
-// Each workflow in full, every key at every level: nothing else may be set. Folded scalars are
-// pinned as the reader folds them, their lines joined by spaces.
 const PINNED = {
   'ci.yml': {
     name: 'CI',
@@ -874,8 +784,6 @@ const PINNED = {
   },
 };
 
-// actual equals expected exactly: the same keys at every level (none missing, none extra), the
-// same array lengths, and the same scalars (===, so 5 is not '5'). Fails naming where.
 function pin(actual, expected, where) {
   if (expected === null || typeof expected !== 'object') {
     assert.equal(actual, expected, where);
@@ -892,9 +800,6 @@ function pin(actual, expected, where) {
   for (const key of Object.keys(expected)) pin(actual[key], expected[key], `${where}.${key}`);
 }
 
-// Each validation job's environment for a matrix leg, evaluated: an additional check on the raw
-// text pinned above.
-// The checkout's path, github.workspace, where an environment reads it.
 const WORKSPACE = '/home/runner/work/stack/stack';
 const JOB_ENV = {
   checks: leg => ({ TARGET: native[leg.platform].target, PLATFORM: leg.platform }),
@@ -903,7 +808,6 @@ const JOB_ENV = {
   'formal-rust': () => ({ ...FORMAL_RUST_ENV, VERIFY_TARGET_DIR: `${WORKSPACE}/target` }),
 };
 
-// Every job of every workflow, with its steps, for the policies that hold everywhere.
 const allJobs = Object.entries(workflows).flatMap(([file, w]) => Object.entries(w.jobs).map(([name, job]) => ({ file, name, job })));
 
 test('the reader refuses YAML it does not understand', () => {
@@ -963,15 +867,11 @@ test('the reader refuses YAML it does not understand', () => {
     ['a key with a dot', 'a.b: c\n'],
     ['a flow mapping key that reads as a number', 'a: { 01: b }\n'],
   ];
-  // Keys Object.prototype has are ordinary keys.
   assert.deepEqual(Object.keys(readYaml('jobs:\n  constructor: 1\n  toString: 2\n  hasOwnProperty: 3\n  lint: 4\n', 'keys').jobs), ['constructor', 'toString', 'hasOwnProperty', 'lint']);
   assert.deepEqual(Object.keys(readYaml('a: { constructor: 1, toString: 2 }\n', 'flow keys').a), ['constructor', 'toString']);
   for (const [why, source] of refuses) assert.throws(() => readYaml(source, why), Error, why);
-  // Only spaces are trimmed: a no-break space stays in the value.
   assert.deepEqual(readYaml('a: [main\u00a0, b]\nc: d\u00a0\ne: f # g\n', 'no-break space'), { a: ['main\u00a0', 'b'], c: 'd\u00a0', e: 'f' });
-  // A `#` inside a quoted value, on an item's first key or any other, is not a comment.
   assert.deepEqual(readYaml("a:\n  - b: 'c #1' # d\n    e: 'f #2'\n  - 'g #3'\n  - &h 'i #4'\n", 'quoted #'), { a: [{ b: 'c #1', e: 'f #2' }, 'g #3', 'i #4'] });
-  // A whole flow item or value may be single-quoted, with '' for an apostrophe.
   assert.deepEqual(readYaml("a: ['b, c', 'd''e', f]\ng: { h: 'i, j', k: l }\n", 'quoted flow'), { a: ['b, c', "d'e", 'f'], g: { h: 'i, j', k: 'l' } });
   assert.deepEqual(readYaml("a: &x\n  b: 'c''d' # note\n  e: [f, 'g, h']\ni: *x\ngroup: >-\n  k\n  l\n\n  m\nrun: |\n  o\n  p\nq:\n  - &y\n    r: 1\n  - *y\n  - { s: true, t: null }\n", 'fixture'),
     { a: { b: "c'd", e: ['f', 'g, h'] }, i: { b: "c'd", e: ['f', 'g, h'] }, group: 'k l\nm', run: 'o\np\n', q: [{ r: 1 }, { r: 1 }, { s: true, t: null }] });
@@ -1010,10 +910,6 @@ test('every action is pinned by a full commit SHA, or is this repository at the 
       assert.ok(/^\$\//.test(ref) || /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/.test(ref), `${file}: ${name}: uses ${ref}`);
     }
   }
-  // The version a SHA stands for is a comment, so only the text shows it. Every line that
-  // mentions `uses:` (outside comments) is one occurrence of it, spelled `uses: <ref> # vN` (or a
-  // local `$/` workflow, which has no version): so each occurrence carries its own version, and
-  // none can take its ref from an alias, an anchor, a flow mapping or a block scalar.
   for (const [file, source] of Object.entries(texts)) {
     source.split('\n').forEach((line, n) => {
       if (!line.includes('uses:') || /^ *#/.test(line)) return;
@@ -1034,10 +930,7 @@ test('no run script interpolates an expression; values reach scripts through env
 test('every runner job and step has a timeout, runs a command, and none continues on error or changes the shell', () => {
   for (const [file, w] of Object.entries(workflows)) assert.equal(w.defaults?.run?.shell, undefined, `${file}: a default shell`);
   for (const { file, name, job } of allJobs) {
-    // Every run step uses the runner's default shell (bash -e on Linux and macOS): a `shell:`
-    // without -e would let a failing command pass. None is allowed.
     assert.equal(job.defaults?.run?.shell, undefined, `${file}: job ${name} sets a default shell`);
-    // A job may fail its run only by failing: none, and no step, may continue on error.
     assert.ok(!('continue-on-error' in job), `${file}: job ${name} sets continue-on-error`);
     if (job.uses !== undefined) continue;
     assert.ok(Number.isInteger(job['timeout-minutes']) && job['timeout-minutes'] > 0, `${file}: job ${name} has no timeout`);
@@ -1057,9 +950,6 @@ test('a matrix with several legs runs them all to the end', () => {
   }
 });
 
-// What a Services leg compiles before its tests is what they run on its OS: a target compiled
-// and never run wastes the leg's time, and one run but not compiled first compiles inside its
-// test step's timeout.
 test('each Services leg compiles exactly the test targets its later steps run', () => {
   const targets = command => [...command.matchAll(/(?:^| )--(lib|test (\S+))(?= |$)/g)].map(([, kind, test]) => test ?? kind);
   const cargoTests = run => String(run).split('\n').filter(line => /cargo \+1\.93\.1 test /.test(line));
@@ -1078,13 +968,8 @@ test('each Services leg compiles exactly the test targets its later steps run', 
   }
 });
 
-// rust-cache keys on the CARGO* variables its step sees: the step and every build after it that
-// uses what it restored (tests, a debug build, the verifier's) must see the same debug setting, or
-// the cache is keyed for a build nothing runs and each build compiles with settings the others
-// did not. Clippy emits no debug info, so it is not one of them.
 test('every job that restores rust-cache builds its tests and debug binaries with line tables only', () => {
   const builds = /cargo \+1\.93\.1 (?:test|build|nextest) |^verification\/check\.sh/m;
-  // The release builds use separate caches of release objects (see the build test).
   const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(step => step.uses?.startsWith('Swatinem/rust-cache@')));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
     ['checks', 'formal-rust', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
@@ -1193,7 +1078,6 @@ test('every platform runs every check, and builds its release binary once for pa
     assert.equal(interpolate(upload.with.name, { matrix: leg }), `native-${platform}`);
     assert.equal(interpolate(upload.with.path, { matrix: leg }), `artifacts/${platform}/`);
     assert.equal(upload.with['if-no-files-found'], 'error');
-    // Dispatches and pushes to main can supply a release. Neither may restore a cache.
     const clean = ran(name, job, leg, 'workflow_dispatch');
     assert.doesNotMatch(JSON.stringify(clean), /actions\/cache|rust-cache|nextest|CARGO_PROFILE/, `${name}: clean dispatch`);
     assert.deepEqual(clean.at(-1), content(upload), `${name}: dispatch ends at upload`);
@@ -1205,10 +1089,6 @@ test('every platform runs every check, and builds its release binary once for pa
   assert.deepEqual(needsOf(validate.jobs.package).toSorted(), builds.toSorted(), 'package waits for every build and nothing else');
 });
 
-// The checks job's test run: nextest's ci profile, pinned line by line (comments aside). No
-// retries, so a flaky test fails the run; a hung test is terminated well inside the step timeout.
-// Tests with a tight deadline run in a limited group, each matched by its name with any module
-// prefix, and every name must still be exactly one test, so a rename cannot drop it silently.
 test('checks run the tests under nextest\'s ci profile: every failure reported, none retried, a hung test terminated', () => {
   const settings = readFileSync('.config/nextest.toml', 'utf8').split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
   const early = ['supervisor_failure_preserves_ownership_instead_of_confirming_cleanup',
@@ -1240,7 +1120,6 @@ test('checks run the tests under nextest\'s ci profile: every failure reported, 
   assert.equal(new Set(names).size, names.length, 'each test in one override');
   const sources = (dir) => readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.rs')).map(f => readFileSync(path.join(dir, f), 'utf8'));
   const code = [...sources('src'), ...sources('tests')].join('\n');
-  // Priority and thread limits are independent. The lease test still needs both.
   assert.ok(names.includes(early[1]), 'the prioritized lease test keeps its thread limit');
   for (const name of new Set([...names, ...early])) {
     const defined = code.match(new RegExp(`#\\[test\\]\\s*(?:#\\[[^\\]]*\\]\\s*)*fn ${name}\\(`, 'g')) ?? [];
@@ -1257,7 +1136,6 @@ test('only Intel Macs finish installing Rust before Node tests, and either failu
   const files = readdirSync('tests').filter(f => f.endsWith('.test.mjs')).sort().map(f => `tests/${f}`);
   const run = (platform, rust, node) => {
     const target = native[platform].target;
-    // Neither stub can call a real installer or start a nested test suite.
     const result = spawnSync('/bin/bash', ['-ec', `
       rustup() { echo "rustup $*"; installed=yes; return ${rust}; }
       node() {
@@ -1286,7 +1164,6 @@ test('only Intel Macs finish installing Rust before Node tests, and either failu
   }
 });
 
-// Evaluated per leg, so moving a lint between legs cannot drop a target.
 test('clippy lints six targets once each: each Linux host and its musl release target, and both macOS targets', () => {
   const host = { 'linux-x64': 'x86_64-unknown-linux-gnu', 'linux-arm64': 'aarch64-unknown-linux-gnu', 'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin' };
   const checks = validate.jobs.checks;
@@ -1317,14 +1194,11 @@ test('ci.yml and validate.yml are pinned in full: every key at workflow, job and
   for (const [file, expected] of Object.entries(PINNED)) {
     const { jobs, ...workflow } = workflows[file];
     const { jobs: expectedJobs, ...expectedWorkflow } = expected;
-    // At workflow level: no env, defaults, run-name or anything else the table does not name.
     pin(workflow, expectedWorkflow, `${file}: the workflow`);
     assert.deepEqual(Object.keys(jobs).sort(), Object.keys(expectedJobs).sort(), `${file}: its jobs`);
     for (const [name, job] of Object.entries(jobs)) {
       const { steps, ...fields } = job;
       const { steps: expectedSteps, ...expectedFields } = expectedJobs[name];
-      // Every job-level key: runs-on, needs, timeout-minutes, strategy, env, defaults,
-      // permissions, if, continue-on-error, concurrency, outputs, uses, name, and any other.
       pin(fields, expectedFields, `${file}: job ${name}`);
       if (expectedSteps === undefined) { assert.equal(steps, undefined, `${file}: job ${name}: steps`); continue; }
       assert.ok(Array.isArray(steps), `${file}: job ${name}: steps`);
@@ -1334,10 +1208,7 @@ test('ci.yml and validate.yml are pinned in full: every key at workflow, job and
   }
 });
 
-// Step names and ids are the only things left unpinned, so the test constrains what they can do.
 test('step ids are well formed and unique, step names read only the matrix, and every steps.<id> an expression reads exists', () => {
-  // The expressions of a value, recursively: the `${{ }}` parts of strings, and an `if:` written
-  // without `${{ }}` as a whole.
   const expressions = (value, key) => {
     if (typeof value === 'string') {
       const parts = segments(value).filter(p => p.expression !== undefined).map(p => p.expression);
@@ -1357,7 +1228,6 @@ test('step ids are well formed and unique, step names read only the matrix, and 
       }
       const folded = ids.map(id => id.toLowerCase());
       assert.equal(new Set(folded).size, folded.length, `${file}: job ${name}: step ids ${ids.join(', ')} are not unique ignoring case`);
-      // A display name may interpolate only a key every matrix leg of its job defines.
       for (const step of steps.filter(step => 'name' in step)) {
         assert.equal(typeof step.name, 'string', `${file}: job ${name}: step name ${JSON.stringify(step.name)}`);
         for (const { expression } of segments(step.name).filter(p => p.expression !== undefined)) {
@@ -1366,9 +1236,7 @@ test('step ids are well formed and unique, step names read only the matrix, and 
             `${file}: job ${name}: step name ${step.name} interpolates \${{${expression}}}; a step name may read only \${{ matrix.<key> }} for a key of every leg`);
         }
       }
-      // steps.<id> references, read only from expressions in pinned fields (never names or ids).
       const { steps: _, ...fields } = job;
-      // Context names and ids compare ignoring case, as GitHub's do; bracket access is not read.
       const all = [...expressions(fields), ...steps.flatMap(step => expressions(content(step)))];
       for (const e of all) assert.doesNotMatch(e, /\bsteps\s*\[/i, `${file}: job ${name}: bracket access in \${{${e}}} is not supported: write steps.<id>`);
       const read = all.flatMap(tokenize).filter(t => /^steps\./i.test(t.name ?? '')).map(t => t.name.split('.')[1]);
@@ -1390,7 +1258,6 @@ test('every validation job\'s environment, evaluated per matrix leg (beside its 
   }
 });
 
-// Compared by content, so renaming a step fails nothing here either.
 test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linux-only ones; platform-only ones on their platforms', () => {
   for (const file of Object.keys(PINNED)) {
     for (const [name, job] of Object.entries(workflows[file].jobs)) {
@@ -1406,8 +1273,6 @@ test('every matrix leg runs exactly its job\'s steps: on macOS, all but the Linu
   }
 });
 
-// No install waits for Services. The macOS installs run one after the other, so that they keep
-// the macOS bound below without it: darwin-arm64's runs whatever darwin-x64's result.
 test('every install waits only for package (darwin-arm64 also for darwin-x64), on every platform', () => {
   const installs = Object.keys(validate.jobs).filter(name => name.startsWith('install'));
   assert.deepEqual(installs.toSorted(), ['install-darwin-arm64', 'install-darwin-x64', 'install-linux']);
@@ -1426,12 +1291,9 @@ test('every install waits only for package (darwin-arm64 also for darwin-x64), o
   assert.equal(runs('success', 'success', true), false, 'a cancelled run stops');
   const runners = installs.flatMap(name => legs(name, job(name)).map(leg => runner(name, job(name), leg)));
   assert.deepEqual(runners.toSorted(), platforms.map(p => native[p].runner).toSorted(), 'install once on every platform');
-  // Each runs the same steps: package's tarball, installed and smoked.
   for (const name of installs) assert.deepEqual(job(name).steps.map(content), STEPS.install, `${name}: steps`);
 });
 
-// Weighted by its macOS matrix legs, the largest set of validate jobs none of which waits on
-// another (directly or not): the most macOS jobs one run can have in progress at once.
 test('no run has more than four macOS jobs in progress at once', () => {
   const jobs = validate.jobs;
   const weight = name => legs(name, jobs[name]).filter(leg => osOf(runner(name, jobs[name], leg)) === 'macOS').length;
@@ -1455,8 +1317,6 @@ test('no run has more than four macOS jobs in progress at once', () => {
   assert.ok(most <= 4, `${most} macOS jobs can run at once`);
 });
 
-// A job skipped by a condition still lets its workflow succeed: the verdict job must wait for
-// every job, fail unless each succeeded, and "CI passed" must require it.
 test('"CI passed" requires every validation job to succeed, none skipped', () => {
   const { verdict } = validate.jobs;
   assert.ok(verdict, 'validate.yml has a verdict job');
@@ -1470,17 +1330,12 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.deepEqual(verdict.outputs, { verdict: `\${{ steps.${step.id}.outputs.verdict }}` });
   assert.equal(validate.on.workflow_call.outputs.verdict.value, '${{ jobs.verdict.outputs.verdict }}');
 
-  // Jobs may be conditional only on the results of those they need, never on the event; steps
-  // only on the runner and the matrix (the real differences between platforms) or on status,
-  // with the one exception below.
   const conditional = Object.fromEntries(Object.entries(validate.jobs).filter(([, job]) => 'if' in job).map(([name, job]) => [name, job.if]));
   assert.deepEqual(conditional, {
     'install-darwin-arm64': "${{ !cancelled() && needs.package.result == 'success' }}",
     verdict: '${{ !cancelled() }}',
   });
   const status = ['always', 'cancelled', 'failure', 'success'];
-  // `exact` are the single paths allowed outside `roots`: of the runner, only runner.os, the one
-  // property ran() models. Model another in ran() before allowing it here.
   const allowed = (value, roots, where, exact = []) => {
     assert.equal(typeof value, 'string', `${where}: a condition that is not an expression: ${JSON.stringify(value)}`);
     const { paths, functions } = references(value);
@@ -1493,7 +1348,6 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   };
   for (const [name, job] of Object.entries(validate.jobs)) {
     if ('if' in job) allowed(job.if, ['needs'], name);
-    // Only the two cache steps in each release build read the event, as modeled by ran().
     for (const step of job.steps) {
       if (!('if' in step)) continue;
       const cache = name.startsWith('build-') && step.uses === CACHE_ACTION.uses && [BUILD_CACHE.if, SEED_CACHE.if].includes(step.if);
@@ -1502,7 +1356,6 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   }
 
   const ci = workflows['ci.yml'];
-  // Every pull request, every main push and any dispatch: no filter may drop a run.
   assert.deepEqual(ci.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
   assert.deepEqual(Object.keys(ci.jobs).toSorted(), ['required', 'validate'], 'every job of the run lives in validate.yml, which the verdict covers');
   assert.equal(ci.jobs.validate.uses, '$/.github/workflows/validate.yml');
@@ -1512,13 +1365,10 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.equal(required.if, '${{ always() && !cancelled() }}');
   assert.equal(required.steps.length, 1);
   const [gate] = required.steps;
-  // The gate's one assertion must run whenever the job does, in the default shell (bash -e).
   assert.ok(!('if' in gate), `the gate step is conditional: ${gate.if}`);
   assert.ok(!('shell' in gate), `the gate step sets shell: ${gate.shell}`);
   assert.deepEqual(gate.env, { RESULT: '${{ needs.validate.result }}', VERDICT: '${{ needs.validate.outputs.verdict }}' });
   assert.equal(gate.run, 'echo "validate: $RESULT, verdict: ${VERDICT:-none}"\ntest "$RESULT" = success\ntest "$VERDICT" = passed\n');
-  // A failed validation: the gate job still runs; its only step, with no if:, follows no failed
-  // step and so runs; and it fails.
   assert.equal(condition(required.if, { needs: { validate: { result: 'failure' } }, $status: { failed: true } }), true, 'the gate runs after a failed validation');
   const gateExit = (result, verdictOutput) => {
     const dir = mkdtempSync(path.join(tmpdir(), 'stack-gate-'));
@@ -1536,8 +1386,6 @@ test('"CI passed" requires every validation job to succeed, none skipped', () =>
   assert.notEqual(gateExit('failure', 'passed'), 0);
 });
 
-// The verdict step's script from validate.yml, run under bash with and without -e (the runner's
-// default shell is bash -e; the script must not depend on it): only all-success passes.
 test('the verdict step passes only when every job succeeded', t => {
   if (spawnSync('jq', ['--version'], { timeout: 10000 }).status !== 0) {
     t.skip('jq is not installed here (the runner images list it on all four platforms; the verdict runs on Ubuntu)');
@@ -1553,7 +1401,6 @@ test('the verdict step passes only when every job succeeded', t => {
     ['malformed JSON', '{"lint": {"result": "success"', false],
     ['an empty object', '{}', false],
     ['empty input', '', false],
-    // Neither can come from toJSON(needs); the check still refuses them.
     ['an array of success records', JSON.stringify([{ result: 'success' }]), false],
     ['a failed object, then a successful one', `${results({ lint: 'failure' })}\n${results({ lint: 'success' })}`, false],
   ];
@@ -1600,11 +1447,9 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
   const { group, 'cancel-in-progress': cancel } = concurrency;
 
   const repository = 'usharma123/stack';
-  // A run's context; `attempt` > 1 is a rerun, with its original's run ID and SHA.
   const pr = (number, head, base, run, { fork = false, payload = true, attempt = 1 } = {}) => ({ github: {
     event_name: 'pull_request', ref: `refs/pull/${number}/merge`, ref_name: `${number}/merge`, head_ref: head, base_ref: base,
     sha: `merge${run}`, run_id: String(run), run_attempt: String(attempt), repository,
-    // GitHub documents that a fork's pull request event can arrive with an empty payload.
     event: payload ? { pull_request: { number, head: { ref: head, repo: { full_name: fork ? 'someone/stack' : repository } }, base: { ref: base } } } : {},
   } });
   const dispatch = (ref, sha, run, attempt = 1) => ({ github: {
@@ -1615,7 +1460,6 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
     event_name: 'push', ref: 'refs/heads/main', ref_name: 'main', head_ref: '', base_ref: '', sha, run_id: String(run), run_attempt: String(attempt), repository, event: {},
   } });
 
-  // [description, context, expected group class (same class = same group), cancels in progress]
   const cases = [
     ['PR 5 (topic into main)', pr(5, 'topic', 'main', 1), 'pr5', true],
     ['PR 5, a newer push', pr(5, 'topic', 'main', 2), 'pr5', true],
@@ -1649,7 +1493,7 @@ test('concurrency: a pull request replaces only its own runs, and no main or tag
     assert.equal(typeof g, 'string', name);
     assert.match(g, /^ci-.+/, `${name}: group ${g}`);
     assert.equal(c, cancels, `${name}: cancel-in-progress`);
-    return { name, cls, g: g.toLowerCase() }; // GitHub compares group names ignoring case.
+    return { name, cls, g: g.toLowerCase() };
   });
   for (const a of evaluated) for (const b of evaluated) {
     assert.equal(a.g === b.g, a.cls === b.cls, `${a.name} (${a.g}) and ${b.name} (${b.g}) ${a.cls === b.cls ? 'must' : 'must not'} share a group`);
@@ -1664,13 +1508,10 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     .map(name => name.slice('verify-stack-'.length));
   assert.deepEqual(known.sort(), onDisk.sort());
   const { formal, 'formal-rust': rust } = validate.jobs;
-  // The models: one leg per skill, checking no Rust test.
   assert.deepEqual(legs('formal', formal).map(leg => leg.skill).sort(), onDisk);
   assert.equal(formal.env.VERIFY_SKIP_RUST, '1');
   assert.ok(!('VERIFY_SKIP_MODELS' in formal.env), 'the model legs check their models');
   assert.deepEqual(formal.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh "$SKILL"']);
-  // The Rust regressions: every skill the verifier knows (check.sh with no skill runs its list,
-  // `known`, and fails unless each runs its own), with psql required, in one job.
   assert.equal(rust.strategy, undefined, 'one job, one build');
   assert.deepEqual(rust.steps.filter(step => /verification\/check\.sh/.test(step.run ?? '')).map(step => step.run), ['verification/check.sh']);
   assert.equal(rust.env.VERIFY_SKIP_MODELS, '1');
@@ -1680,6 +1521,5 @@ test('the formal verification jobs run every skill the verifier knows', () => {
     const list = readFileSync(`${skillRoot}/verify-stack-${skill}/rust-tests.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
     assert.ok(list.length > 0, `${skill}: its Rust list names no test`);
   }
-  // The build lands where rust-cache restores to (target/, the workspace default).
   assert.equal(interpolate(rust.env.VERIFY_TARGET_DIR, { github: { workspace: '/w' } }), '/w/target');
 });

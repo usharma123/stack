@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! `stack doctor` and MCP `stack_doctor` check pinned releases in the store. Artifacts come
 //! from loopback. Failing sentinels for the retired programs come first on PATH and log any
 //! invocation. No test may leave a log or any of the old provider's files.
@@ -260,7 +259,6 @@ fn doctor_finds_changed_tools_and_presets_without_installing_or_running_them() {
     let script = "#!/bin/sh\necho 1 >> \"$NATIVE_WORK/ran\"\n";
     let sandbox = Sandbox::serving(vec![
         Tool::artifact("demo", "1.0.0", Payload::tar_gz("demo", script)),
-        // A service name can coincide with the tool that has its own check.
         Tool::service("fnox", "nats-server", "2.11.0", Payload::tar_gz("nats-server", script)),
     ]);
     let app = sandbox.work().join("app");
@@ -275,7 +273,6 @@ fn doctor_finds_changed_tools_and_presets_without_installing_or_running_them() {
     let healthy = sandbox.ok_at(&app, &["--json", "doctor"]);
     assert_eq!(checks(&healthy).iter().filter(|c| c["name"] == "store").count(), 2, "{healthy}");
 
-    // Same size, permissions and receipt. Only a full comparison with the manifest can tell.
     for tool in sandbox.tools() {
         let file = sandbox.entries(&tool.name, &tool.version)[0].join("bin").join(&tool.name);
         let mode = fs::metadata(&file).unwrap().permissions();
@@ -296,7 +293,6 @@ fn doctor_finds_changed_tools_and_presets_without_installing_or_running_them() {
         assert!(check["hint"].as_str().unwrap().contains("stack install"), "{check}");
     }
 
-    // A second project uses only local tools, even though it shares this damaged store.
     let other = sandbox.work().join("other");
     fs::create_dir(&other).unwrap();
     fs::write(other.join("stack.toml"), "[tools]\nsh = 'system'\ndemo = 'path:.'\n").unwrap();
@@ -392,7 +388,6 @@ fn a_healthy_fnox_is_described_and_never_asked_for_values() {
     let detail = fnox["detail"].as_str().unwrap();
     assert!(detail.starts_with(&format!("fnox 1.0.0 at {}; ", exe.display())), "{fnox}");
     assert!(detail.ends_with("4 key(s) described, 1 declared by tasks and injectable"), "{fnox}");
-    // The version 4 lock's writer is read on the native runtime.
     let stack = check(&payload, "stack");
     assert!(stack["detail"].as_str().unwrap().contains("note: stack.lock was last written by stack 0.0.9"), "{stack}");
     let runs = f.fnox_runs();
@@ -434,7 +429,6 @@ fn a_fnox_configuration_error_fails_the_check_without_its_message() {
 fn a_changed_file_in_the_store_entry_fails_the_check_and_nothing_from_it_runs() {
     let f = Fixture::new(&["DEPLOY_KEY"]);
     f.ok(&["--json", "install"]);
-    // The entry's fnox changed after it was sealed, by the user who owns the store.
     let exe = f.entry().join("bin/fnox");
     let mode = fs::metadata(&exe).unwrap().permissions().mode();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
@@ -460,7 +454,6 @@ fn a_relative_data_directory_never_runs_another_fnox_at_that_path_in_the_project
     f.relative.set(true);
     f.ok(&["--json", "install"]);
     let entry = f.entry();
-    // The same relative path, read from the project root fnox runs in, holds another fnox.
     let impostor = f.app().join(entry.strip_prefix(f.work()).unwrap()).join("bin/fnox");
     fs::create_dir_all(impostor.parent().unwrap()).unwrap();
     write_exe(
@@ -472,7 +465,6 @@ fn a_relative_data_directory_never_runs_another_fnox_at_that_path_in_the_project
     let fnox = check(&payload, "fnox");
     assert!(fnox["detail"].as_str().unwrap().starts_with(&format!("fnox 1.0.0 at {}; ", entry.join("bin/fnox").display())), "{fnox}");
     assert_eq!(f.fnox_runs().len(), 2, "the store's fnox described on each route");
-    // A command's secrets come from the store's fnox too.
     let exec = f.ok(&["--json", "exec", "--secret", "DEPLOY_KEY", "--", "sh", "-c", "test -n \"$DEPLOY_KEY\" && echo granted"]);
     assert!(exec["data"]["stdout"].as_str().unwrap().contains("granted"), "{exec}");
     assert_eq!(f.fnox_runs().len(), 4, "described and resolved by the store's fnox");
@@ -493,7 +485,6 @@ fn an_error_kind_stack_does_not_recognise_is_never_echoed() {
         let fnox = check(&payload, "fnox");
         assert!(fnox["detail"].as_str().unwrap().contains("failed with an error stack does not recognise"), "{fnox}");
         assert!(!text.contains(value), "{value} echoed by doctor: {text}");
-        // The secrets of a command and of a task, on the CLI and over MCP.
         let exec = ["--json", "exec", "--secret", "DEPLOY_KEY", "--", "true"];
         let run = ["--json", "run", "deploy"];
         for args in [&exec[..], &run[..]] {

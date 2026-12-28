@@ -50,13 +50,9 @@ from existing import arm as existing_arm  # noqa: E402
 ARMS = ('stack', 'existing')
 SCHEMA = 'stack-runtime-compare/3'
 FIXTURE_HOST = 'https://fixture.invalid'
-# Node 22's darwin-arm64 release unpacks to about 6,000 files and 190 MB; the synthetic large
-# tool defaults to roughly that, so warm verification hashes a realistic amount.
 LARGE_FILES = 6000
 LARGE_MB = 180
 
-
-# ---- scenarios ----
 
 def listener_service(name):
     """A custom `run` service that is ready once it listens on its assigned port."""
@@ -113,8 +109,7 @@ class Artifact:
 
 def build_archive(name, files, size):
     """`bin/<name>` (prints that it ran) and `files` filler files under `lib/`, `size` bytes in
-    all. Filler content is distinct per file but compresses well, so packing stays fast while
-    unpacking and hashing see the full size."""
+    all. Filler content is distinct per file but compresses well."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode='w:gz', compresslevel=1) as tar:
         def add(path, body, mode=0o644):
@@ -186,8 +181,6 @@ def scenarios(large_files=LARGE_FILES, large_mb=LARGE_MB):
 
 
 
-# ---- loopback servers ----
-
 class Origin:
     """Serves the artifacts on 127.0.0.1 and records every request it answers."""
 
@@ -197,7 +190,7 @@ class Origin:
         origin = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802 (http.server's name)
+            def do_GET(self):  # noqa: N802
                 origin.requests.append(self.path)
                 body = files.get(self.path)
                 self.send_response(200 if body is not None else 404)
@@ -247,8 +240,6 @@ class ProxyTrap:
         self.server.server_close()
 
 
-# ---- counting child processes ----
-
 def make_shims(directory, log, path):
     """A shim for every executable name on `path` that logs its PID, its name and its first
     argument to `log`, then `exec`s the real program. With `directory` first on PATH, the log
@@ -285,8 +276,6 @@ def read_process_log(text):
         names[name] = names.get(name, 0) + 1
     return {'count': len(first), 'names': dict(sorted(names.items()))}
 
-
-# ---- running one arm ----
 
 class Harness:
     """What one harness run shares: the binary, its options, the order of every invocation, the
@@ -566,8 +555,6 @@ def probe_redirect(harness):
     return {'honoured': bool(origin.requests), 'requests': len(origin.requests), 'install_ok': installed['ok'],
             'error': (installed.get('error') or {}).get('code')}
 
-
-# ---- summary ----
 
 def summarize(arm_result):
     """One row per measured step: the median wall time of the valid samples, how many samples

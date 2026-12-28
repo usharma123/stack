@@ -164,7 +164,7 @@ impl Credentials {
                 format!("postgresql://postgres{pwd}@{tail}")
             }
             Kind::Redis => {
-                let auth = if private { format!("{pwd}@") } else { String::new() };
+                let auth = if private { format!("default{pwd}@") } else { String::new() };
                 match &self.socket {
                     Some(dir) => {
                         let path = dir.socket().to_str().expect("checked ASCII socket path").to_owned();
@@ -264,8 +264,6 @@ pub(crate) fn create(dir: &Path, name: &str, endpoint: Managed, port: u16) -> io
         None
     };
     let mut creds = Credentials { name: name.into(), endpoint, port, socket, scram, password, file: PathBuf::new() };
-    // A shell can read line one with its builtin read. The command text
-    // printed by Stack contains only this generation-specific file name.
     let mut record = format!("{}\n", creds.password).into_bytes();
     serde_json::to_writer(&mut record, &creds)?;
     creds.file = slot.join(sha256_hex(&record));
@@ -318,9 +316,6 @@ pub(crate) fn for_process(dir: &Path, name: &str, generation: &str, process: &Pr
 /// password, and do not remove unexpected files or follow links.
 fn clear_slot(slot: &Path, state: &Path, owner: Option<&Directory>) -> io::Result<()> {
     private_dir(slot, false)?;
-    // Retire passwords even when a replaced socket or an unknown entry
-    // prevents removal of the directory. Keep the ownership record for
-    // a retry. Never follow a link while cleaning up.
     let mut unexpected = false;
     for entry in slot.read_dir()? {
         let entry = entry?;
@@ -379,7 +374,6 @@ pub(crate) fn clear_all(dir: &Path) -> io::Result<()> {
     let root = root(dir, false)?;
     let mut result = Ok(());
     for entry in root.read_dir()? {
-        // A damaged slot must not keep a sibling's password on disk.
         result = result.and(entry.and_then(|entry| {
             if !entry.file_name().to_str().is_some_and(digest_name) {
                 return Err(denied("unexpected local credential directory"));
@@ -419,6 +413,9 @@ mod tests {
         assert!(!format!("{loaded:?}").contains(PREFIX));
         assert!(contains_password(&loaded.bindings(true)["DATABASE_URL"]));
         assert!(!contains_password(&loaded.bindings(false)["DATABASE_URL"]));
+        let redis = create(&dir, "cache", Managed { kind: Kind::Redis, ..pg }, 21878).unwrap();
+        assert_eq!(redis.bindings(true)["REDIS_URL"], format!("redis://default:{}@127.0.0.1:21878", redis.password));
+        assert_eq!(redis.bindings(false)["REDIS_URL"], "redis://127.0.0.1:21878");
         assert!(for_process(&dir, "db", c.generation(), &Proc { started: me.started + 1, ..me.clone() }).is_err());
         assert!(for_process(&dir, "db", "../access.conf", &me).is_err());
         fs::write(c.access_path(), b"local all all trust\n").unwrap();

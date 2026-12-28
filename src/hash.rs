@@ -19,16 +19,43 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
+/// Whether `value` is a SHA-256 as Stack writes one: 64 lowercase hex digits.
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Size and SHA-256 of an already opened regular file, with bounded memory.
+pub(crate) fn hash_file(file: fs::File) -> std::io::Result<(u64, String)> {
+    use std::io::{BufRead, BufReader};
+    let mut file = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    loop {
+        let bytes = match file.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let n = bytes.len();
+        size += n as u64;
+        hasher.update(bytes);
+        file.consume(n);
+    }
+    Ok((size, hex(&hasher.finalize())))
+}
+
 /// Directory names that are never bundle content, at any depth: not hashed, not archived,
 /// refused in OCI layers, and never read at compose time (see `paths.bin`).
 pub const EXCLUDED: [&str; 2] = [".git", ".stack"];
 
-/// Whether `name` is one of [`EXCLUDED`], however a case-insensitive filesystem (macOS) would
-/// spell it: `.Git` there is the repository Git uses, and `.STACK` the directory Stack writes
-/// its state into, so case is folded (with the letters that fold to these, such as `ſ` to `s`)
-/// and the code points HFS+ ignores in names are dropped, as Git itself does when it protects
-/// `.git`. Folded on every platform, so a tree is the same bundle content wherever it is hashed.
+/// Whether `name` is one of [`EXCLUDED`], however a case-insensitive filesystem (macOS) would spell
+/// it: case is folded (with the letters that fold to these, such as `ſ` to `s`) and the code points
+/// HFS+ ignores in names are dropped. Folded on every platform.
 pub fn excluded(name: &std::ffi::OsStr) -> bool {
+    if name.is_ascii() {
+        return EXCLUDED.iter().any(|reserved| name.eq_ignore_ascii_case(reserved));
+    }
     name.to_str().is_some_and(|name| {
         let folded: String = name
             .chars()
@@ -40,9 +67,7 @@ pub fn excluded(name: &std::ffi::OsStr) -> bool {
 }
 
 /// The first entry under `root`, at any depth, whose name is one of [`EXCLUDED`] (see
-/// [`excluded`]), relative to `root`. A tree expanded from an OCI layer has none (they are
-/// refused there), so one found in a cached tree means it was filled some other way (by an
-/// earlier Stack, which compared names exactly), with content its hash does not cover.
+/// [`excluded`]), relative to `root`.
 pub fn first_excluded(root: &Path) -> Result<Option<PathBuf>> {
     fn walk(root: &Path, dir: &Path) -> Result<Option<PathBuf>> {
         for entry in fs::read_dir(dir).map_err(|e| io_error(shown_path(root, dir), e))? {
@@ -65,17 +90,14 @@ pub fn first_excluded(root: &Path) -> Result<Option<PathBuf>> {
 /// Content hash of a bundle tree: relative paths, executable bits and file contents.
 ///
 /// A bundle is regular files and directories only. A symbolic link (or socket, FIFO or device)
-/// anywhere in the tree is `bundle_invalid` rather than skipped: skipped, its target would be
-/// readable through the bundle without being covered by the hash. Paths must be UTF-8 so that
-/// distinct names never hash alike. Git checkouts, local directories and OCI layers all pass
-/// through here, so every transport holds bundles to the same rule.
+/// anywhere in the tree is `bundle_invalid` rather than skipped. Paths must be UTF-8. Git
+/// checkouts, local directories and OCI layers all pass through here.
 pub fn hash_dir(root: &Path) -> Result<String> {
     Ok(hash_keeping(root, "")?.0)
 }
 
 /// [`hash_dir`], and the bytes of the file at `keep` (relative to `root`) exactly as they were
-/// hashed, when the tree has one: what is parsed from it is then what the hash covers, however
-/// the file changes afterwards.
+/// hashed, when the tree has one.
 pub fn hash_keeping(root: &Path, keep: &str) -> Result<(String, Option<Vec<u8>>)> {
     let files = list_files(root)?;
     let mut hasher = Sha256::new();
@@ -111,7 +133,6 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
         let path = entry.path();
         let name = entry.file_name();
         let rel = path.strip_prefix(root).expect("path under root").to_path_buf();
-        // Checked before the exclusions, so a non-UTF-8 name cannot pose as one.
         if name.to_str().is_none() {
             return Err(StackError::new(
                 "bundle_invalid",
@@ -119,8 +140,6 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
             )
             .hint("rename the file; bundle paths must be UTF-8"));
         }
-        // Whatever their type: a worktree's or submodule's `.git` is a file. Never read through
-        // a bundle, so never hashed.
         if excluded(&name) {
             continue;
         }
@@ -141,7 +160,6 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
     Ok(())
 }
 
-#[cfg(unix)]
 pub fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
@@ -149,19 +167,32 @@ pub fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
-pub fn is_executable(_path: &Path) -> bool {
-    false
-}
-
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn file_hash_covers_empty_files_full_buffers_and_a_short_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        let bytes = (0..=255).cycle().take(2 * 65536 + 3).collect::<Vec<u8>>();
+        for n in [0, 65536, bytes.len()] {
+            fs::write(&path, &bytes[..n]).unwrap();
+            let hashed = hash_file(fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(hashed, (n as u64, sha256_hex(&bytes[..n])));
+        }
+    }
 
     fn tree() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -173,26 +204,20 @@ mod tests {
 
     #[test]
     fn a_tree_of_regular_files_hashes_as_before() {
-        // Pinned (path, NUL, executable bit, length, contents per file, sorted): every
-        // stack.lock records hashes computed this way, so legitimate trees must not change.
         let dir = tree();
         let hash = hash_dir(dir.path()).unwrap();
         assert_eq!(hash, "sha256:791895fe3cb2f9c3a1ec36911896904511a4d63a32999f99ea9e2287e835bc12");
-        // Excluded directories and a worktree's `.git` file are not content, whatever they hold.
         fs::create_dir_all(dir.path().join(".stack/state")).unwrap();
         fs::write(dir.path().join(".stack/state/x"), "x").unwrap();
         fs::write(dir.path().join("bin/.git"), "gitdir: elsewhere\n").unwrap();
         symlink("/etc", dir.path().join(".stack/link")).unwrap();
         assert_eq!(hash_dir(dir.path()).unwrap(), hash);
-        // Nor are they spelled another way, which on a case-insensitive filesystem is the same
-        // directory: Git's repository there, or the state Stack writes.
         fs::create_dir_all(dir.path().join("bin/.Stack")).unwrap();
         fs::write(dir.path().join("bin/.Stack/x"), "x").unwrap();
         if fs::create_dir(dir.path().join(".GIT")).is_ok() {
             fs::write(dir.path().join(".GIT/config"), "[remote]\n").unwrap();
         }
         assert_eq!(hash_dir(dir.path()).unwrap(), hash);
-        // The file kept is the one hashed, byte for byte.
         let (again, kept) = hash_keeping(dir.path(), "bundle.toml").unwrap();
         assert_eq!((again, kept.as_deref()), (hash.clone(), Some(&b"[bundle]\nname = 'b'\n"[..])));
         assert_eq!(hash_keeping(dir.path(), "missing.toml").unwrap().1, None);
@@ -247,16 +272,13 @@ mod tests {
             assert_eq!(json["message"].as_str(), Some(err.message.as_str()), "{label}");
         };
 
-        // A symbolic link, refused by name.
         let dir = tree();
         symlink("tool", dir.path().join("bin").join(&hostile)).unwrap();
         safe(&hash_dir(dir.path()).unwrap_err(), "link");
 
-        // SAFETY: reads the effective user id; cannot fail.
         if unsafe { libc::geteuid() } == 0 {
-            return; // root reads and lists whatever the modes say
+            return;
         }
-        // A file that cannot be read, when hashed.
         let dir = tree();
         let file = dir.path().join("bin").join(&hostile);
         fs::write(&file, "x").unwrap();
@@ -266,7 +288,6 @@ mod tests {
         safe(&err, "unreadable file");
         assert!(err.message.starts_with(&format!("{}/bin/bad", dir.path().display())), "{}", err.message);
 
-        // A directory that cannot be listed, when hashed and when searched for exclusions.
         let dir = tree();
         let sub = dir.path().join(&hostile);
         fs::create_dir(&sub).unwrap();
@@ -295,7 +316,6 @@ mod tests {
     fn names_that_are_not_utf8_are_refused() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tree();
-        // Some file systems (APFS) refuse such names outright; nothing to check there.
         if fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"bin/\xff")), "x").is_err() {
             return;
         }

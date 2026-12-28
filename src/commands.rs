@@ -1,27 +1,26 @@
-//! The commands Stack starts for a checkout (`exec`, `run`, and the MCP server's `stack_exec`
-//! and `stack_run`), as `status` and `down` report them. Nothing here signals anything.
+//! The commands Stack starts for a checkout (`exec`, `run`, the MCP server's `stack_exec`
+//! and `stack_run`, and each service's `setup`), as `status` and `down` report them. Nothing here
+//! signals anything.
 //!
 //! **The registry.** Every such command is registered before it is spawned and removed once it
-//! ended, in `<state>/commands/<identity>.json`, keyed by the checkout's identity (its
-//! directory's device, inode and creation time, see [`crate::checkout::identity`]): not by its
-//! path, so a move keeps it and a directory recreated at the path has another; and not in the
-//! session record, so it exists without a session and outlives `down`. An entry names the Stack
-//! process that runs the command (its coordinator) and, once spawned, the command itself, each
-//! by PID and start time, with how it was started (`exec`, `run <task>`, through MCP) and the
-//! program's name, never its arguments. An entry is live while its command is that very process
-//! (or, before the spawn, while its coordinator is), so a PID handed to another process later
-//! never counts. Entries are read and written under `<identity>.lock`; commands register while
-//! they plan, under the project lock `down` holds throughout, so none can register before
-//! `down` looks and start after it.
+//! ended, in `<state>/commands/<identity>.json`, keyed by the checkout's identity (its directory's
+//! device, inode and creation time, see [`crate::checkout::identity`]); a move keeps it and a
+//! directory recreated at the path has another; it exists without a session and outlives `down`. An
+//! entry names the Stack process that runs the command (its coordinator) and, once spawned, the
+//! command itself, each by PID and start time, with how it was started (`exec`, `run <task>`,
+//! `setup <service>`, through MCP) and the program's name, never its arguments. An entry is live
+//! while its command is that very process (or, before the spawn, while its coordinator is), so a PID handed to another
+//! process later never counts. Entries are read and written under `<identity>.lock`; commands
+//! register while they plan, under the project lock `down` holds throughout, so none can register
+//! before `down` looks and start after it.
 //!
 //! **The mark.** Every command also gets the checkout's command mark
 //! ([`crate::checkout::COMMAND_VAR`]), which what it starts inherits unless it clears its
-//! environment. `down` (not `status`, which reads only the registry) also searches every
-//! process's environment for it, to find what a command left running after it ended, also in a
-//! process group or session of its own; it searches until two passes agree, so a process that
-//! forks and exits while it searches does not hide its child. Not found that way: a process
-//! whose environment cannot be read (another user's; on macOS, Apple's own binaries such as
-//! `/bin/sh` and `/bin/sleep`), or that cleared it.
+//! environment. `down` (not `status`, which reads only the registry) also searches every process's
+//! environment for it, to find what a command left running after it ended, also in a process group
+//! or session of its own; it searches until two passes agree. Not found that way: a process whose
+//! environment cannot be read (another user's; on macOS, Apple's own binaries such as `/bin/sh` and
+//! `/bin/sleep`), or that cleared it.
 //!
 //! **Never stopped.** A process that is a registered command or coordinator of any checkout, or
 //! carries a command mark, is never signalled by `down`, whatever else its environment holds
@@ -30,6 +29,7 @@
 use crate::error::{io_error, Result, StackError};
 use crate::procinfo::{self, Process};
 use crate::state::{write_json_unsynced, FileLock};
+use crate::supervisor::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
@@ -41,27 +41,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Observed {
     pub pid: u32,
     pub started: u64,
-    /// The boot it was observed in (see [`procinfo::boot_id`]); Linux start times count from
-    /// boot, so a record from another boot names nothing that runs now.
+    /// The boot it was observed in (see [`procinfo::boot_id`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
 }
 
 impl Observed {
-    fn of(p: &Process) -> Self {
+    pub(crate) fn of(p: &Process) -> Self {
         Self { pid: p.pid, started: p.started, boot: procinfo::boot_id() }
     }
 
-    /// The process observed, while it is still that process.
-    fn current(&self) -> Option<Process> {
-        if self.boot.is_some() && self.boot != procinfo::boot_id() {
+    /// The process observed, unless it is shown to have ended: another boot, another process at its
+    /// PID, or none. One whose details cannot be read is given as it was observed.
+    pub(crate) fn running(&self) -> Option<Process> {
+        if self.boot.is_some() && procinfo::boot_id().is_some_and(|now| self.boot != Some(now)) {
             return None;
         }
-        Process { pid: self.pid, parent: 0, group: 0, started: self.started }.current()
+        let observed = Process { pid: self.pid, parent: 0, group: 0, started: self.started };
+        match procinfo::process(self.pid) {
+            Some(now) => now.same(&observed).then_some(now),
+            None => (procinfo::liveness(self.pid) != procinfo::Liveness::Gone).then_some(observed),
+        }
     }
 
     fn is(&self, p: &Process) -> bool {
-        self.pid == p.pid && self.started == p.started && self.current().is_some()
+        self.pid == p.pid && self.started == p.started && self.running().is_some()
     }
 }
 
@@ -69,7 +73,7 @@ impl Observed {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     id: String,
-    /// `exec`, `run <task>`, `mcp stack_exec` or `mcp stack_run <task>`.
+    /// `exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>` or `setup <service>`.
     started_by: String,
     /// The program's file name.
     program: String,
@@ -92,8 +96,8 @@ enum State {
 
 impl Entry {
     fn state(&self) -> State {
-        match (&self.command, self.coordinator.current()) {
-            (Some(command), _) => command.current().map_or(State::Over, State::Live),
+        match (&self.command, self.coordinator.running()) {
+            (Some(command), _) => command.running().map_or(State::Over, State::Live),
             (None, Some(coordinator)) => State::Live(coordinator),
             (None, None) => State::Unrecorded,
         }
@@ -163,13 +167,8 @@ fn update(path: &Path, lock: &Path, change: impl FnOnce(&mut Vec<Entry>)) -> Res
     let mut entries = read(path)?;
     entries.retain(|e| !matches!(e.state(), State::Over));
     change(&mut entries);
-    // Removed when empty: the lock file beside it stays (a lock file is never removed), and
-    // keeps the checkout's command mark recognised (see [`Exempt`]).
     if entries.is_empty() {
-        match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(path.display(), e)),
-            _ => Ok(()),
-        }
+        crate::session::remove_if_exists(path)
     } else {
         write_json_unsynced(path, &entries)
     }
@@ -199,6 +198,8 @@ pub fn serving_mcp() {
 pub enum StartedBy<'a> {
     Exec,
     Run(&'a str),
+    /// The `setup` of the service named, which `up` or `restart` runs.
+    Setup(&'a str),
 }
 
 impl StartedBy<'_> {
@@ -209,6 +210,7 @@ impl StartedBy<'_> {
             (StartedBy::Exec, true) => "mcp stack_exec".into(),
             (StartedBy::Run(task), false) => format!("run {task}"),
             (StartedBy::Run(task), true) => format!("mcp stack_run {task}"),
+            (StartedBy::Setup(service), _) => format!("setup {service}"),
         }
     }
 }
@@ -223,8 +225,7 @@ thread_local! {
     pub(crate) static STDERR_FAILS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Write a diagnostic line to stderr. An output error is ignored (`eprintln!` would panic): a
-/// diagnostic must never end the process, or unwind past a command it left running.
+/// Write a diagnostic line to stderr. An output error is ignored.
 fn diagnose(message: &str) {
     #[cfg(test)]
     if let Some(n) = STDERR_FAILS.with(|f| f.get()) {
@@ -321,19 +322,14 @@ fn writer_thread(job: impl FnOnce() + Send + 'static) -> std::io::Result<std::th
 
 type Recording = std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>;
 
-/// Record the process `pid` as the command of `handle`'s entry: observed now, while the child
-/// cannot have been reaped, and written beside its start.
+/// Record the process `pid` as the command of `handle`'s entry.
 fn record_spawn(handle: &Handle, recording: &Recording, pid: u32) {
-    // Observed now, while the child cannot have been reaped; written beside its start.
     let process = procinfo::process(pid);
     let record = |handle: Handle, process| {
         if let Err(e) = handle.record(process) {
             diagnose(&format!("stack: cannot record the command's process in the command registry ({e}); once this Stack process is gone, `stack down` is not confirmed until `stack down --forget-unrecorded`"));
         }
     };
-    // Beside the command, so it does not wait for the write. A thread that cannot be
-    // started (a process or thread limit) must not lose the record or end this process
-    // with the command running: the write is then made here.
     let (theirs, observed) = (handle.clone(), process.clone());
     match writer_thread(move || record(theirs, observed)) {
         Ok(write) => {
@@ -380,15 +376,15 @@ impl Drop for Registration {
 /// report it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunningCommand {
-    /// Always `command`, so a `stop_unconfirmed` detail for a command is told from one for a
-    /// service's process.
+    /// Always `command`.
     pub kind: &'static str,
     /// The command's process; none while a registered command is being started.
     pub pid: Option<u32>,
     /// The program's name (never its arguments).
     pub program: String,
     /// How it was started: `exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`,
-    /// `older stack`; for a process found by its environment alone, what that shows.
+    /// `setup <service>`, `older stack`; for a process found by its environment alone, what that
+    /// shows.
     pub started_by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running_secs: Option<u64>,
@@ -404,10 +400,6 @@ pub struct RunningCommand {
     /// may be an MCP server) nor another checkout's process.
     #[serde(skip)]
     in_hint: bool,
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn age(p: &Process) -> Option<u64> {
@@ -454,6 +446,23 @@ pub fn listed(state: &Path, root: &Path) -> Result<(Vec<RunningCommand>, Option<
     Ok((entries.iter().filter_map(|e| e.live().map(|p| from_entry(e, &p))).collect(), unknown))
 }
 
+/// `session_busy` while a service's `setup` runs, or may, for the checkout at `root`.
+/// The caller holds the project lock, so the Stack process that ran it is gone.
+pub fn refuse_setup(state: &Path, root: &Path) -> Result<()> {
+    let entries = read(&files(state, root)?.0)?;
+    let Some(e) = entries.iter().find(|e| e.started_by.starts_with("setup ") && !matches!(e.state(), State::Over)) else { return Ok(()) };
+    let pid = e.command.as_ref().map(|c| c.pid);
+    Err(StackError::new("session_busy", format!("a service's {} still runs, or may, though the Stack process that started it is gone", e.started_by))
+        .hint("wait until the setup and everything it started have ended (`stack down` stops the services and lists both), then run the command again; without a pid in the details, check that they are gone (`ps`) and run `stack down --forget-unrecorded`")
+        .details(vec![json!({ "pid": pid, "started_by": e.started_by })]))
+}
+
+/// Whether a command registered for the checkout `identity` runs, or may: one whose process was
+/// never recorded counts, and so does a registry that cannot be read.
+pub fn may_run(state: &Path, identity: &str) -> bool {
+    read(&dir(state).join(format!("{identity}.json"))).map_or(true, |entries| entries.iter().any(|e| !matches!(e.state(), State::Over)))
+}
+
 /// Most searches of every process's environment for the mark before `down` settles for what it
 /// found.
 const MARK_PASSES: usize = 5;
@@ -497,8 +506,6 @@ fn marked(mark: &str) -> Vec<Process> {
 /// The registry is read under its lock; one that cannot be read, or that holds an unrecorded
 /// entry, is an error.
 pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt) -> Result<Vec<RunningCommand>> {
-    // A registry this `down` could not read when it decided what to stop (so it stopped no
-    // leftover) is not confirmed by this `down`, even if it has become readable since.
     if let Some(e) = &exempt.blind {
         let again = StackError::new("state_invalid", e.message.clone());
         return Err(match &e.hint {
@@ -507,7 +514,7 @@ pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt
         });
     }
     let (path, lock) = files(state, root)?;
-    let me = procinfo::process(std::process::id());
+    let me = std::process::id();
     let _lock = FileLock::acquire(&lock)?;
     let entries = read(&path)?;
     if let Some(e) = entries.iter().find(|e| matches!(e.state(), State::Unrecorded)) {
@@ -515,13 +522,13 @@ pub fn after_down(state: &Path, root: &Path, older_pids: &[u32], exempt: &Exempt
             .hint("check that this command no longer runs (`ps`), then run `stack down --forget-unrecorded`, which removes only such entries"));
     }
     let mut found: Vec<RunningCommand> = Vec::new();
-    let mut pids: Vec<u32> = me.iter().map(|m| m.pid).collect();
+    let mut pids: Vec<u32> = vec![me];
     for e in &entries {
         let Some(live) = e.live() else { continue };
-        let itself = me.as_ref().is_some_and(|m| match &e.command {
-            Some(c) => c.pid == m.pid,
-            None => m.parent == e.coordinator.pid,
-        });
+        let itself = match &e.command {
+            Some(c) => c.pid == me,
+            None => std::os::unix::process::parent_id() == e.coordinator.pid,
+        };
         if itself {
             continue;
         }
@@ -574,7 +581,6 @@ fn older(recorded: &[u32], known: &[u32], exempt: &Exempt) -> Vec<RunningCommand
         .filter_map(|pid| procinfo::process(*pid))
         .filter(|p| !exempt.coordinator(p))
         .map(|p| {
-            // Possibly an older MCP server: never named as something to stop.
             let mut c = from_process(&p, "older stack", "session");
             c.in_hint = false;
             c
@@ -620,12 +626,11 @@ pub fn confirm(stopped: usize, running: Result<Vec<RunningCommand>>) -> Result<(
 }
 
 /// The processes `down`, `up` and a supervisor's recovery must never signal, as the registries
-/// prove it: every live registered command and coordinator of any checkout in this Stack state
-/// (by PID, start time and boot), any process carrying the command mark of a checkout that ever
+/// prove it: every live registered command and coordinator of any checkout in this Stack state (by
+/// PID, start time and boot), any process carrying the command mark of a checkout that ever
 /// registered a command here (its lock file stays), and any process carrying the mark of the
-/// checkout this is loaded for, which needs no registry. A mark of any other
-/// value exempts nothing. Each decision is taken once and kept, so one `down` stops and reports
-/// by the same answer.
+/// checkout this is loaded for, which needs no registry. A mark of any other value exempts nothing.
+/// Each decision is taken once and kept.
 #[derive(Debug, Default)]
 pub struct Exempt {
     /// Live registered processes, with the identity of the registry naming them and whether
@@ -839,7 +844,6 @@ mod tests {
         SPAWN_WRITE_FAILS.with(|f| f.set(false));
         assert!(failed.is_err());
         let (path, lock) = files(&state, &root).unwrap();
-        // Its coordinator then dies without removing it.
         std::mem::forget(registration);
         update(&path, &lock, |entries| entries[0].coordinator = gone()).unwrap();
         let none = Exempt::default();
@@ -847,7 +851,6 @@ mod tests {
         assert!(error.message.contains("never recorded") && error.message.contains("exec"), "{}", error.message);
         assert!(error.hint.as_deref().unwrap().contains("--forget-unrecorded") && !error.hint.as_deref().unwrap().contains("delet"), "{:?}", error.hint);
         assert!(confirm(0, after_down(&state, &root, &[], &none)).unwrap_err().details[0]["kind"] == "registry");
-        // Another command registered meanwhile: listed beside the unknown one, and kept.
         let mut live = register(&state, &root, StartedBy::Run("t"), Path::new("/bin/true")).unwrap();
         let (listed, unknown) = listed(&state, &root).unwrap();
         assert_eq!(listed.len(), 1);

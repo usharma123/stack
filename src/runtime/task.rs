@@ -1,5 +1,5 @@
 //! The command a declared task runs: `stack run`, MCP `stack_run` and service init tasks all
-//! build it here, through `session::plan_task`, under the project lock that plans the task.
+//! build it here, through `session::Prepare::task`, under the project lock that plans the task.
 //!
 //! A task's body runs as Stack 0.1.x ran it through its old task runner, as recorded by running
 //! that runner (the parity table in this module's tests):
@@ -19,33 +19,24 @@
 //! - The task runs in the project root, with the planned environment, standard input
 //!   inherited, and exits with the status of the shell or script.
 //!
-//! Two differences are deliberate (the known-difference rows of the parity table):
+//! Two differences from it (the known-difference rows of the parity table):
 //!
-//! - The old runner left some arguments unquoted, so a shell that expands braces (bash as `sh`, as on
-//!   macOS) turned `{a,b}` into two arguments. Every argument here that is not made only of
-//!   characters no shell treats specially is single-quoted, and reaches the task as written.
-//! - The old runner ran a body it judged to be one simple external command (such as
-//!   `basename /tmp/example`; one with a pipe it gave to `sh`) directly, without a shell. Here
-//!   every body without `#!` runs in `sh`, so such a task fails with `command_not_found` when
-//!   the task's `PATH` has no `sh`, where the old runner ran it. Stack does not reproduce that
-//!   judgement.
+//! - Every argument that is not made only of characters no shell treats specially is single-quoted,
+//!   and reaches the task as written.
+//! - Every body without `#!` runs in `sh`, so a task whose body is one simple external command
+//!   fails with `command_not_found` when its `PATH` has no `sh`.
 //!
 //! Nothing the old runner added to the task's environment (its task name, project root and the
 //! like) is set, and its own `[task] $ …` lines are not printed.
 //!
-//! Task bodies are not templates: until 0.3.0, [`check_body`] refuses every `{{`, `{%` and
-//! `{#` at compile time (shell text such as `${#name}` included), so a body written for the old
-//! runner's Tera templates fails with a migration message instead of running with another meaning.
-//! `{{bundle_dir}}` in a bundle's task is expanded by Stack when the bundle is loaded, before
-//! that check.
+//! Task bodies are not templates: until 0.3.0, [`check_body`] refuses every `{{`, `{%` and `{#` at
+//! compile time (shell text such as `${#name}` included). `{{bundle_dir}}` in a bundle's task is
+//! expanded by Stack when the bundle is loaded, before that check.
 //!
-//! Known leak: a shebang script's directory is reclaimed only when it is complete and its lock
-//! free (see [`Script`]). A Stack killed while writing one leaves a hidden `.stack-task-…`
-//! directory, and one killed while removing its own can leave a directory whose lock file is
-//! already gone; neither is ever removed, since nothing tells it from one being written or
-//! removed right now (its age cannot: its writer may be paused). Reclaiming them needs a lock
-//! on the scripts directory itself, held by writers from before an entry is created until it
-//! is renamed and by removers throughout, and by the sweep while it looks.
+//! Known leak: a shebang script's directory is reclaimed only when it is complete and its lock free
+//! (see [`Script`]). A Stack killed while writing one leaves a hidden `.stack-task-…` directory,
+//! and one killed while removing its own can leave a directory whose lock file is already gone;
+//! neither is ever removed.
 
 use crate::error::{io_error, Result, StackError};
 use std::borrow::Cow;
@@ -143,12 +134,7 @@ pub const LITERAL_ALTERNATIVE: &str = "'{''{'";
 /// Refuse template syntax in task `name`'s `body` (defined by `origin`): Stack runs a body as
 /// written, and templates are no longer evaluated.
 ///
-/// Every `{{`, `{%` and `{#` is refused, wherever it is, shell syntax such as `${#VAR}`
-/// included: telling a Tera tag from shell text is not reliably possible (`${##}` is both), and
-/// a body Stack 0.1.x would have rewritten must never run with a different meaning. Every body
-/// this refuses either failed or was rewritten by 0.1.x, so no task that worked is broken.
-/// Keep the migration error for upgrades from 0.1.28 throughout the 0.2 series.
-/// Remove it in Stack 0.3.0.
+/// Every `{{`, `{%` and `{#` is refused, wherever it is, shell syntax such as `${#VAR}` included.
 pub fn check_body(name: &str, origin: &str, body: &str) -> Result<()> {
     let Some(syntax) = TEMPLATE_SYNTAX.iter().find(|s| body.contains(*s)) else { return Ok(()) };
     Err(StackError::new(
@@ -194,12 +180,10 @@ impl Script {
         let prefix = format!(".{ENTRY_PREFIX}");
         let mut builder = tempfile::Builder::new();
         builder.prefix(&prefix).rand_bytes(ENTRY_RANDOM);
-        #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let staging = builder.tempdir_in(&parent).map_err(|e| io_error(parent.display(), e))?;
         let lock = staging.path().join(LOCK);
         let lock = create_new(&lock, 0o600).map_err(|e| io_error(lock.display(), e))?;
-        // Nobody else can know this file yet, so this cannot wait.
         fs2::FileExt::try_lock_exclusive(&lock).map_err(|e| io_error(staging.path().display(), e))?;
         let script = staging.path().join(SCRIPT);
         let mut file = create_new(&script, 0o700).map_err(|e| io_error(script.display(), e))?;
@@ -208,7 +192,6 @@ impl Script {
         let staged = staging.path().file_name().expect("a temporary directory has a name").to_os_string();
         let name = staged.to_str().and_then(|n| n.strip_prefix('.')).expect("named from an ASCII prefix and random ASCII").to_string();
         let dir = parent.join(name);
-        // A failed rename leaves `staging` to remove itself.
         std::fs::rename(staging.path(), &dir).map_err(|e| io_error(dir.display(), e))?;
         let _ = staging.keep();
         Ok(Self { dir, lock: Some(lock) })
@@ -222,21 +205,17 @@ impl Script {
 
 impl Drop for Script {
     fn drop(&mut self) {
-        // Removed while still locked, so no sweep can take the name meanwhile; one that cannot
-        // be removed now is left unlocked, for the next sweep.
         let _ = std::fs::remove_dir_all(&self.dir);
         drop(self.lock.take());
     }
 }
 
 /// `<cache>/tasks`, created this user's only if missing, and absolute (the task runs from the
-/// project root, not from where Stack started). A symlink there is refused, not followed: it
-/// could make the sweep, or a script, land outside Stack's cache.
+/// project root, not from where Stack started). A symlink there is refused, not followed.
 fn scripts_dir(cache: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(cache).map_err(|e| io_error(cache.display(), e))?;
     let parent = cache.canonicalize().map_err(|e| io_error(cache.display(), e))?.join(PURPOSE);
     let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(&parent) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_error(parent.display(), e)),
@@ -274,25 +253,20 @@ fn sweep(parent: &Path) {
     }
 }
 
-/// `path` created new, with `mode` on Unix, never through a link.
+/// `path` created new, with `mode`, never through a link.
 fn create_new(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
     options.open(path)
 }
 
 /// An existing regular file opened for locking: refused when a link, a directory, a FIFO or
-/// anything else is in its place. Opened for writing too, which an exclusive lock needs on
-/// some file systems (NFS), and without blocking, so a FIFO cannot hold the open up; what was
-/// opened is checked on the descriptor itself.
+/// anything else is in its place. Opened for writing too, and without blocking; what was opened is
+/// checked on the descriptor itself.
 fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -308,16 +282,12 @@ pub(crate) const BUSY_ATTEMPTS: u32 = 10;
 const BUSY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(1);
 const BUSY_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Start a task's script with `attempt`, given what is left of `timeout`, again while the
-/// kernel refuses to run the script because a file descriptor open for writing it exists
-/// (`ETXTBSY`, Linux): another thread of this process forked while Stack was writing the
-/// script, and the copy keeps that descriptor until it runs its own program or exits, which
-/// takes moments. That error comes from the spawn itself, raw, before anything of the task has
-/// run, so starting again cannot run it twice. Attempts are bounded in number, and by
-/// `timeout` and this thread's deadline: a wait that would pass either is not made. Once
-/// either has passed, or the call was cancelled, no attempt follows a wait, and a busy attempt
-/// (the last one too) ends the retry with `None`: nothing ran, and the run's time is up.
-/// Otherwise the last attempt's outcome.
+/// Start a task's script with `attempt`, given what is left of `timeout`, again while the kernel
+/// refuses to run the script because a file descriptor open for writing it exists (`ETXTBSY`,
+/// Linux). Attempts are bounded in number, and by `timeout` and this thread's deadline: a wait that
+/// would pass either is not made. Once either has passed, or the call was cancelled, no attempt
+/// follows a wait, and a busy attempt (the last one too) ends the retry with `None`: nothing ran,
+/// and the run's time is up. Otherwise the last attempt's outcome.
 pub fn retry_busy<T>(timeout: Option<std::time::Duration>, attempt: impl FnMut(Option<std::time::Duration>) -> std::io::Result<T>) -> Option<std::io::Result<T>> {
     retry_busy_with(timeout, attempt, std::thread::sleep, crate::process::remaining, crate::process::cancelled)
 }
@@ -336,15 +306,11 @@ fn retry_busy_with<T>(
     let room = || [left(), deadline_left()].into_iter().flatten().min();
     let mut wait = BUSY_WAIT_FIRST;
     for tried in 1..=BUSY_ATTEMPTS {
-        // Right before every attempt after the first: the wait may have outlasted the time
-        // left, or the call been cancelled during it.
         if tried > 1 && (cancelled() || room().is_some_and(|room| room.is_zero())) {
             return None;
         }
         match attempt(left()) {
             Err(e) if busy(&e) => {
-                // Nothing ran. The time ran out or the call was cancelled while trying: that
-                // is the outcome, whatever the number of attempts left.
                 if cancelled() || room().is_some_and(|room| room.is_zero()) {
                     return None;
                 }
@@ -363,11 +329,8 @@ fn retry_busy_with<T>(
 /// Whether `e` is the spawn's own `ETXTBSY`: raw, as the failed exec reports it. A wrapped
 /// error (from waiting on a started command) never is.
 fn busy(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    return e.get_ref().is_none() && e.raw_os_error() == Some(libc::ETXTBSY);
-    #[cfg(not(unix))]
-    return false;
+    e.get_ref().is_none() && e.raw_os_error() == Some(libc::ETXTBSY)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

@@ -6,17 +6,12 @@ use std::io::{self, LineWriter, Write};
 use std::os::fd::RawFd;
 use std::sync::{LazyLock, Mutex};
 
-/// Write all of `bytes` to `fd` with `write(2)` itself: no buffer that could deliver them later,
-/// and every error the system reports comes back. std's `Stdout` is not used for results because
-/// it reports success for a descriptor that is not open for writing (it discards `EBADF`), and
-/// because its line buffer keeps what a failed write left behind and flushes it at exit, after
-/// the failure was reported.
+/// Write all of `bytes` to `fd` with `write(2)` itself, unbuffered, reporting every error the
+/// system gives.
 ///
 /// A short write continues and `EINTR` retries. Anything else ends the write, including `EAGAIN`
-/// from a non-blocking descriptor that is full: whoever made stdout non-blocking asked that
-/// writers not wait, std's `write_all` fails there too, and waiting would hold a timed command
-/// past its deadline for a reader that may never come. No write is repeated after an error, so
-/// nothing can follow a reported failure; at most a prefix was written before it.
+/// from a non-blocking descriptor that is full. No write is repeated after an error, so nothing can
+/// follow a reported failure; at most a prefix was written before it.
 pub fn write_fd(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     write_all(bytes, |part| write_some(fd, part))
 }
@@ -39,10 +34,8 @@ fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
     if bytes.is_empty() {
         return Ok(0);
     }
-    // Darwin refuses a single write of more than INT_MAX bytes.
     let len = bytes.len().min(i32::MAX as usize - 1);
     loop {
-        // SAFETY: bytes is readable for len bytes and write only reads them.
         match unsafe { libc::write(fd, bytes.as_ptr().cast(), len) } {
             n if n > 0 => return Ok(n as usize),
             0 => return Err(io::ErrorKind::WriteZero.into()),
@@ -56,8 +49,7 @@ fn write_some(fd: RawFd, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 
-/// A diagnostic or a large fragment passed through by LineWriter may exceed the
-/// datagram limit. EMSGSIZE sent no bytes, so a smaller piece is safe for text.
+/// A diagnostic or a large fragment passed through by LineWriter may exceed the datagram limit.
 /// Never split a structured reply after its descriptor has refused it.
 fn write_text(fd: RawFd, mut offered: &[u8]) -> io::Result<usize> {
     loop {
@@ -90,7 +82,6 @@ impl Raw {
 
 impl Write for Raw {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // The latch sits below LineWriter. Even a flush on drop cannot resubmit a prefix.
         self.check()?;
         write_text(self.fd, buf).inspect_err(|e| {
             self.failure = Some(copy_error(e));
@@ -122,8 +113,22 @@ pub(crate) fn with_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) 
     write(&mut *out)
 }
 
+/// Write `args` exactly: a script, a document or shell code. A line for people is [`outln!`].
 pub fn print(args: std::fmt::Arguments<'_>) {
     let _ = with_stdout(|out| out.write_fmt(args));
+}
+
+/// `text` with each control character that is not one of `kept` escaped.
+pub fn shown(text: impl std::fmt::Display, kept: &[char]) -> String {
+    let mut shown = String::new();
+    for c in text.to_string().chars() {
+        if c.is_control() && !kept.contains(&c) {
+            shown.extend(c.escape_debug());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// Flush a final fragment and return the first error, if any.
@@ -147,11 +152,11 @@ impl Write for Completions {
     }
 }
 
-/// A line of human-readable output on stdout.
+/// A line of human-readable output on stdout, its control characters but newline and tab escaped.
 #[macro_export]
 macro_rules! outln {
     ($($arg:tt)*) => {
-        $crate::out::print(format_args!("{}\n", format_args!($($arg)*)))
+        $crate::out::print(format_args!("{}\n", $crate::out::shown(format_args!($($arg)*), &['\n', '\t'])))
     };
 }
 

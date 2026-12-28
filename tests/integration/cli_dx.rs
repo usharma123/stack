@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Project discovery and the other CLI ergonomics, in a native sandbox.
 
 use serde_json::{json, Value};
@@ -23,7 +22,6 @@ impl Fixture {
         for name in ["bin", "bundle", "app/src/deep"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
-        // The checkout is its own Git worktree, so discovery stops at `app`.
         fs::create_dir(root.join("app/.git")).unwrap();
         fs::write(root.join("bundle/bundle.toml"), bundle).unwrap();
         fs::write(root.join("app/stack.toml"), "[[use]]\nbundle='path:../bundle'\n").unwrap();
@@ -48,7 +46,13 @@ impl Fixture {
 
     /// Append `text`'s lines to what Stack's supervisor kept of `service`'s output, stamped now.
     fn logs(&self, service: &str, text: &str) {
-        let dir = self.root.join("state/supervisors").join(stack::state::project_key(&self.app())).join("logs");
+        self.logs_in(&self.app(), service, text);
+    }
+
+    /// [`Fixture::logs`] of the checkout `at`.
+    fn logs_in(&self, at: &Path, service: &str, text: &str) {
+        let at = at.canonicalize().unwrap();
+        let dir = self.root.join("state/supervisors").join(stack::state::project_key(&at)).join("logs");
         fs::create_dir_all(&dir).unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
         let stamped: String = text.lines().map(|l| format!("{now} {l}\n")).collect();
@@ -83,7 +87,6 @@ impl Fixture {
         use std::io::Write;
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
-        // The server answers calls on different checkouts concurrently, so replies are matched by id.
         let mut answered: Vec<Value> = stdout(&out)
             .lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
@@ -123,16 +126,95 @@ fn a_subdirectory_finds_its_project_and_exec_runs_where_it_was_called() {
     let inspect = json_result(&fixture.ok_in(&deep, &["inspect", "--json"]));
     assert_eq!(inspect["ok"], true, "{inspect}");
     assert_eq!(inspect["project"], json!(fixture.app()));
-    // The child runs in the caller's directory, and STACK_PROJECT names the project.
     let out = fixture.ok_in(&deep, &["exec", "--", "sh", "-c", "pwd -P; echo $STACK_PROJECT"]);
     assert_eq!(stdout(&out), format!("{}\n{}\n", deep.display(), fixture.app().display()));
     let out = fixture.ok_in(&deep, &["--json", "exec", "--", "pwd", "-P"]);
     let result = json_result(&out);
     assert_eq!(result["project"], json!(fixture.app()));
     assert_eq!(result["data"]["stdout"], format!("{}\n", deep.display()));
-    // An explicit -C keeps the project root as the working directory.
     let out = fixture.ok_in(&deep, &["-C", fixture.app().to_str().unwrap(), "exec", "--", "pwd", "-P"]);
     assert_eq!(stdout(&out), format!("{}\n", fixture.app().display()));
+}
+
+#[test]
+fn text_from_a_bundle_is_shown_without_its_control_characters() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let show = |rest: &str, args: &[&str]| {
+        fs::write(fixture.root().join("bundle/bundle.toml"), format!("[bundle]\nname='test'\n{rest}")).unwrap();
+        let _ = fs::remove_file(fixture.app().join("stack.lock"));
+        fixture.command_in(&fixture.app(), args).output().unwrap()
+    };
+    for (rest, ok) in [
+        ("[tools]\nfoo = \"path:missing\\u001b[31mMARK\"\n", true),
+        ("[services.db]\npreset='redis'\nversion=\"x\\u001b[31mMARK\"\n", false),
+        ("[services.db]\nrun='true'\nidentity={ command='true', timeout=\"1x\\u001b[31mMARK\" }\n", false),
+    ] {
+        let out = show(rest, &["inspect"]);
+        assert_eq!(out.status.success(), ok, "{rest}: {out:?}");
+        let shown = [stdout(&out), String::from_utf8(out.stderr).unwrap()];
+        for text in &shown {
+            assert!(!text.contains(|c: char| c.is_control() && c != '\n' && c != '\t'), "{rest}: {text:?}");
+        }
+        assert!(shown[1].contains("\\u{1b}[31mMARK") && shown[1].lines().count() > 1, "{rest}: {shown:?}");
+        assert_eq!(shown[0].contains("\\u{1b}[31mMARK"), ok, "{rest}: {shown:?}");
+    }
+    let json = json_result(&show("[tools]\nfoo = \"path:missing\\u001b[31mMARK\"\n", &["inspect", "--json"]));
+    assert_eq!(json["data"]["versions"][0]["requested"], "path:missing\u{1b}[31mMARK", "{json}");
+}
+
+#[test]
+fn an_error_quotes_the_projects_own_text_whole_and_once() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n");
+    let text = "a\r\n\"b\\c";
+    let url = format!("https://example.com/{}#badEND", "u".repeat(210));
+    let long = "9".repeat(500);
+    for (manifest, message) in [
+        (format!("[tools]\njq = {:?}\n", format!("ref:{text}")), format!("tools.jq (project) = {:?} uses the `ref:` selector, which Stack's own runtime does not support", format!("ref:{text}"))),
+        (format!("[override.tools]\njq = {text:?}\n"), format!("tools.jq (override) = {text:?}: {text:?} is not a version: write an exact version, a prefix such as 3.13, or latest")),
+        (format!("[tools]\njq = 'x{long}'\n"), format!("tools.jq (project) = \"x{long}\": \"x{long}\" is not a version: write an exact version, a prefix such as 3.13, or latest")),
+        (format!("[services.db]\npreset = 'redis'\nversion = {text:?}\n"), format!("services.db (project): version = {text:?} is not available")),
+        (format!("[tools]\nt = {{ version = '1', url = '{url}' }}\n"), format!("tools.t in project: tools.t: url = \"{url}\" may not hold #, spaces or control characters")),
+        ("[services.db]\nrun = 'true'\nport = ['abc']\n".into(), "service 'db' in project has port [\"abc\"]; use \"auto\" or 1-65535".into()),
+        ("[services.db]\nrun = 'true'\nidentity = { command = 'true', timeout = \"it's\" }\n".into(), "service 'db' in project: identity timeout: invalid duration 'it's'".into()),
+    ] {
+        fs::write(fixture.app().join("stack.toml"), &manifest).unwrap();
+        let out = fixture.command_in(&fixture.app(), &["inspect", "--json"]).output().unwrap();
+        assert_eq!(json_result(&out)["error"]["message"], message, "{manifest}");
+        let out = fixture.command_in(&fixture.app(), &["inspect"]).output().unwrap();
+        let human = String::from_utf8(out.stderr).unwrap();
+        assert!(human.lines().next().unwrap().ends_with(&message), "{manifest}: {human}");
+    }
+}
+
+#[test]
+fn log_lines_have_an_escaped_prefix_and_the_services_own_bytes() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let dir = fixture.root().join("c\u{1b}[31mMARK");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[services.\"w\\u001b[31mMARK\"]\nrun='true'\n").unwrap();
+    fixture.ok_in(&dir, &["compile"]);
+    let raw = "\u{1b}[31mred\u{1b}[0m";
+    for service in ["web", "w\u{1b}[31mMARK"] {
+        fixture.logs_in(&dir, service, raw);
+    }
+    let lines = |args: &[&str]| stdout(&fixture.ok_in(&dir, args)).lines().map(String::from).collect::<Vec<_>>();
+    let logs = lines(&["logs"]);
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert!(logs.iter().any(|l| l.starts_with("w\\u{1b}[31mMARK") && l.ends_with(&format!(" | {raw}"))), "{logs:?}");
+    let mut fleet = lines(&["logs", "--project"]);
+    fleet.sort();
+    assert_eq!(fleet, [format!("[c\\u{{1b}}[31mMARK:w\\u{{1b}}[31mMARK] {raw}"), format!("[c\\u{{1b}}[31mMARK:web] {raw}")]);
+}
+
+#[test]
+fn output_of_programs_and_services_keeps_its_control_characters() {
+    let fixture = Fixture::new("[bundle]\nname='test'\n[services.web]\nrun='true'\n");
+    let raw = "\u{1b}[31mred\u{1b}[0m\u{7}\r";
+    let out = fixture.ok(&["exec", "--", "sh", "-c", "printf '\\033[31mred\\033[0m\\007\\r'; printf '\\033[1m' >&2"]);
+    assert_eq!(stdout(&out), raw);
+    assert!(out.stderr.ends_with(b"\x1b[1m"), "{out:?}");
+    fixture.logs("web", &format!("{raw}|"));
+    assert_eq!(stdout(&fixture.ok(&["logs", "web"])), format!("{raw}|\n"));
 }
 
 #[test]
@@ -148,11 +230,9 @@ fn without_a_manifest_the_error_says_where_it_looked_and_points_at_init() {
     let message = error["message"].as_str().unwrap();
     assert!(message.contains(&deep.display().to_string()) && message.contains(&format!("up to {}", fixture.app().display())), "{message}");
     assert!(error["hint"].as_str().unwrap().contains("stack init"), "{error}");
-    // A stack.toml above the worktree root is not this checkout's.
     fs::write(fixture.root().join("stack.toml"), "").unwrap();
     let out = fixture.command_in(&deep, &["inspect", "--json"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "manifest_missing");
-    // `-C` means exactly that directory: no search, and the plain error.
     let out = fixture.command_in(fixture.root(), &["-C", deep.to_str().unwrap(), "inspect", "--json"]).output().unwrap();
     let error = &json_result(&out)["error"];
     assert_eq!(error["code"], "manifest_missing", "{error}");
@@ -188,7 +268,6 @@ fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own() {
     let app = fixture.app();
     let deep = app.join("src/deep");
     fixture.ok(&["compile"]);
-    // Started inside the checkout: the server's working directory still decides nothing.
     let replies = fixture.mcp(
         &deep,
         &[
@@ -199,21 +278,15 @@ fn mcp_dir_finds_its_project_like_the_cli_and_never_uses_the_servers_own() {
         ],
     );
     assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
-    // A directory inside the checkout finds its stack.toml, as the CLI does from there.
     assert_eq!(replies[1]["ok"], true, "{}", replies[1]);
     assert_eq!(replies[1]["project"], app.to_str().unwrap());
     assert_eq!(replies[2]["error"]["code"], "usage", "{}", replies[2]);
-    // The command runs where `dir` points, like `stack exec` from a subdirectory.
     assert_eq!(replies[3]["data"]["stdout"], format!("{}\n{}\n", deep.display(), app.display()), "{}", replies[3]);
     assert_eq!(replies[3]["project"], app.to_str().unwrap());
-    // stack_init means exactly `dir`: a new project inside this one, never this one's stack.toml.
-    // Sent after stack_exec so concurrent MCP dispatch (keyed on `app` vs `deep`) cannot create
-    // `deep/stack.toml` before stack_exec resolves its project.
     let init = fixture.mcp(&deep, &[("stack_init", json!({ "dir": deep }))]);
     assert_eq!(init[0]["ok"], true, "{}", init[0]);
     assert_eq!(init[0]["project"], deep.to_str().unwrap());
     assert!(deep.join("stack.toml").is_file());
-    // With no stack.toml up to the worktree root, the error says where the search went.
     fs::remove_file(deep.join("stack.toml")).unwrap();
     fs::remove_file(app.join("stack.toml")).unwrap();
     let replies = fixture.mcp(&app, &[("stack_inspect", json!({ "dir": deep }))]);
@@ -257,7 +330,6 @@ fn datagram_output(mut command: Command, stream: Stream) -> Output {
 
     let (reader, writer) = UnixDatagram::pair().unwrap();
     for (socket, option, size) in [(&writer, libc::SO_SNDBUF, 16_000i32), (&reader, libc::SO_RCVBUF, 1 << 20)] {
-        // SAFETY: the option takes a single int and both sockets belong to this test.
         let rc = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option, std::ptr::addr_of!(size).cast(), size_of_val(&size) as _) };
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     }
@@ -354,8 +426,6 @@ fn completions_and_long_log_lines_reach_a_datagram_socket_whole() {
 #[test]
 fn joining_a_diagnostic_line_cannot_lose_it_on_datagram_stderr() {
     let fixture = Fixture::new(TWO);
-    // A message that fits by itself but exceeds the send buffer with its prefix on
-    // macOS, then one that also exceeds the larger effective send buffer on Linux.
     for size in [15_979, 48_000] {
         let name = "x".repeat(size);
         let command = || fixture.command_in(&fixture.app(), &["logs", &name]);
@@ -386,13 +456,11 @@ fn follow_checks_all_names_but_reads_no_more_logs_after_losing_stdout() {
         }
         child.wait_with_output().unwrap()
     };
-    // Keep the output and validation order on a healthy stream.
     let healthy = follow("nope", Stdio::piped());
     assert_eq!(healthy.status.code(), Some(70));
     assert_eq!(stdout(&healthy), "web  | one\n");
     assert!(String::from_utf8_lossy(&healthy.stderr).contains("error[unknown_service]"));
 
-    // Reading worker's absent log would warn. An unknown name must still be rejected.
     for name in ["worker", "nope"] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -418,13 +486,10 @@ fn logs_of_every_service_are_prefixed_filtered_and_split_per_service() {
     let result = json_result(&fixture.ok(&["logs", "--json", "--grep", "error", "-i"]));
     assert_eq!(result["data"]["services"]["web"]["lines"], json!(["GET /x 500 Error"]), "{result}");
     assert_eq!(result["data"]["services"]["worker"]["lines"], json!(["error: retrying"]));
-    // One named service keeps the single-service shape; --tail counts matching lines.
     let result = json_result(&fixture.ok(&["logs", "web", "--json", "--grep", "GET", "--tail", "1"]));
     assert_eq!(result["data"]["lines"], json!(["GET /x 500 Error"]), "{result}");
-    // --since keeps that window: everything here was written just now.
     let result = json_result(&fixture.ok(&["logs", "web", "--since", "10m", "--json"]));
     assert_eq!(result["data"]["lines"].as_array().unwrap().len(), 3, "{result}");
-    // Nothing is asked of a provider process.
     let log = fixture.provider_calls();
     assert!(!log.contains("daemons"), "{log}");
 
@@ -465,16 +530,13 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     let fixture = Fixture::new(TWO);
     let log = fixture.log_file("web");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
-    // The current writer starts every new log with its own generation, even on a reused inode.
     let begin_generation = |generation: u128| fs::write(&log, format!("# stack log {generation:032x}\n")).unwrap();
     begin_generation(1);
     fixture.logs("web", "one\n");
-    // Without a cursor: as before, plus where the read got to.
     let first = fixture.logs_json(&["web"]);
     assert_eq!(first["lines"], json!(["one"]), "{first}");
     assert!(first.get("timestamps").is_none(), "existing clients see what they saw: {first}");
     let cursor = first["cursor"].as_str().unwrap().to_string();
-    // Repeated lines are each returned, once, with when they were read.
     fixture.logs("web", "same\nsame\n");
     let next = fixture.logs_json(&["web", "--cursor", &cursor]);
     assert_eq!(next["lines"], json!(["same", "same"]), "{next}");
@@ -485,7 +547,6 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     let none = fixture.logs_json(&["web", "--cursor", &cursor]);
     assert_eq!(none["lines"], json!([]), "{none}");
     assert!(none.get("gap").is_none() && none.get("more").is_none(), "{none}");
-    // A record still being written waits for its newline.
     let mut file = fs::OpenOptions::new().append(true).open(fixture.log_file("web")).unwrap();
     std::io::Write::write_all(&mut file, format!("{now} half").as_bytes()).unwrap();
     assert_eq!(fixture.logs_json(&["web", "--cursor", &cursor])["lines"], json!([]));
@@ -493,14 +554,12 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     let whole = fixture.logs_json(&["web", "--cursor", &cursor]);
     assert_eq!(whole["lines"], json!(["half done"]), "{whole}");
     let cursor = whole["cursor"].as_str().unwrap().to_string();
-    // --tail caps a read; `more` says to read again.
     fixture.logs("web", "a\nb\nc\n");
     let capped = fixture.logs_json(&["web", "--tail", "2", "--cursor", &cursor]);
     assert_eq!((capped["lines"].clone(), capped["more"].clone()), (json!(["a", "b"]), json!(true)), "{capped}");
     let rest = fixture.logs_json(&["web", "--tail", "2", "--cursor", capped["cursor"].as_str().unwrap()]);
     assert_eq!(rest["lines"], json!(["c"]), "{rest}");
     let cursor = rest["cursor"].as_str().unwrap().to_string();
-    // Rotated once: followed into the new file. Twice: the loss is said.
     let older = fixture.log_file("web").with_extension("log.1");
     fixture.logs("web", "before rotation\n");
     fs::rename(fixture.log_file("web"), &older).unwrap();
@@ -518,7 +577,6 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     let lost = fixture.logs_json(&["web", "--cursor", rotated["cursor"].as_str().unwrap()]);
     assert_eq!((lost["lines"].clone(), lost["gap"].clone()), (json!(["x", "y"]), json!("rotated")), "{lost}");
 
-    // A cursor read compiles nothing: it works while stack.toml cannot be compiled.
     let cursor = lost["cursor"].as_str().unwrap().to_string();
     fixture.logs("web", "z\n");
     fs::write(fixture.app().join("stack.toml"), "this is not toml [[[").unwrap();
@@ -527,6 +585,40 @@ fn a_log_cursor_returns_each_line_once_with_its_time_and_says_what_it_missed() {
     assert_eq!(json_result(&out)["ok"], false, "a read without a cursor still checks the project");
     let out = fixture.command_in(&fixture.app(), &["logs", "web", "--json", "--cursor", "nonsense"]).output().unwrap();
     assert_eq!(json_result(&out)["error"]["code"], "usage");
+}
+
+#[test]
+fn an_empty_cursor_begins_with_the_oldest_line_kept_and_pages_to_the_last() {
+    let fixture = Fixture::new(TWO);
+    let app = fixture.app();
+    fixture.logs("web", "1\n2\n");
+    fs::rename(fixture.log_file("web"), fixture.log_file("web").with_extension("log.1")).unwrap();
+    fixture.logs("web", "3\n3\n5\n");
+    fixture.logs("worker", "k1\nk2\n");
+    let cli = |cursor: &str| fixture.logs_json(&["web", "--tail", "2", "--cursor", cursor]);
+    let mcp = |cursor: &str| fixture.mcp(&app, &[("stack_logs", json!({ "dir": app, "service": "web", "tail": 2, "cursor": cursor }))])[0]["data"].clone();
+    for read in [&cli as &dyn Fn(&str) -> Value, &mcp] {
+        let (mut lines, mut cursor, mut more) = (Vec::new(), String::new(), true);
+        while more {
+            let page = read(&cursor);
+            assert!(page.get("gap").is_none() && page["timestamps"].as_array().unwrap().len() == page["lines"].as_array().unwrap().len(), "{page}");
+            lines.extend(page["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()));
+            cursor = page["cursor"].as_str().unwrap().to_string();
+            more = page["more"] == true;
+        }
+        assert_eq!(lines, ["1", "2", "3", "3", "5"]);
+    }
+    let both = fixture.logs_json(&["--tail", "1", "--cursor", ""]);
+    for (service, line) in [("web", "1"), ("worker", "k1")] {
+        assert_eq!((&both["services"][service]["lines"], &both["services"][service]["more"]), (&json!([line]), &json!(true)), "{both}");
+    }
+    let found = fixture.logs_json(&["web", "--grep", "3", "--tail", "1", "--cursor", ""]);
+    assert_eq!((&found["lines"], &found["more"]), (&json!(["3"]), &json!(true)), "{found}");
+    assert_eq!(fixture.logs_json(&["web", "--tail", "2"])["lines"], json!(["3", "5"]), "without a cursor, the last lines");
+
+    fs::remove_file(fixture.log_file("web")).unwrap();
+    fs::write(app.join("stack.toml"), "this is not toml [[[").unwrap();
+    assert_eq!(fixture.logs_json(&["web", "--cursor", ""])["lines"], json!(["1", "2"]), "only the rotated file is left, and nothing is compiled");
 }
 
 #[test]
@@ -593,8 +685,6 @@ fn follow_prints_new_lines_until_interrupted() {
         }
         output
     });
-    // Append after each flush so the repeated line comes from a later poll. The final
-    // marker catches a replay of the previous line. Stop the child even on a timeout.
     let mut seen = 0;
     for (i, line) in expected.iter().enumerate() {
         if i > 0 {
@@ -605,11 +695,9 @@ fn follow_prints_new_lines_until_interrupted() {
         }
         seen += 1;
     }
-    // SAFETY: signals a child this test started and has not reaped.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
     let status = child.wait().unwrap();
     let output = reader.join().unwrap();
-    // Like `tail -f`: the interrupt ends it, after every line read so far was written.
     assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
     assert_eq!(seen, expected.len(), "timed out waiting for live output: {output:?}");
     assert_eq!(output, expected.concat());
@@ -621,7 +709,6 @@ fn follow_prints_new_lines_until_interrupted() {
 #[test]
 fn env_withholds_exactly_what_exec_withholds() {
     let fixture = Fixture::new(TWO);
-    // Stack renders WEB_URL and WEB_PORT itself.
     fs::write(fixture.app().join("stack.toml"), "[[use]]\nbundle='path:../bundle'\n[env]\nPLAIN = \"it's\"\n").unwrap();
     fixture.ok(&["compile"]);
     fixture.ok(&["install"]);
@@ -635,7 +722,6 @@ fn env_withholds_exactly_what_exec_withholds() {
     assert_eq!(withheld, ["web", "worker"], "{env}");
     assert!(data["env"].as_object().unwrap().keys().all(|k| !native::retired::VARIABLE_PREFIXES.iter().any(|p| k.starts_with(p))), "{env}");
 
-    // Shell output says so in a comment and evaluates to the same values.
     let out = fixture.ok(&["env", "--shell", "bash"]);
     let text = stdout(&out);
     assert!(text.contains("# stack: web not verified ("), "{text}");
@@ -676,7 +762,6 @@ fn completions_print_without_a_project() {
 #[test]
 fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anything() {
     let fixture = Fixture::new("[bundle]\nname='test'\n");
-    // A HOME of the test's own: nothing is written to, or loaded into, this machine's.
     let home = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let out = fixture.command_in(fixture.root(), args).env("HOME", home.path()).env_remove("XDG_CONFIG_HOME").output().unwrap();
@@ -697,7 +782,6 @@ fn the_gc_agent_is_written_printed_and_removed_under_home_without_loading_anythi
     assert_eq!(written["data"]["ran"], false);
     let content = fs::read_to_string(&expected).unwrap();
     assert!(content.contains("gc") && content.contains("--watch"), "{content}");
-    // The store it collects is the one the caller uses.
     assert!(content.contains(&fixture.root().join("state").display().to_string()), "{content}");
     let command = written["data"]["command"].as_str().unwrap();
     assert!(command.contains(if cfg!(target_os = "macos") { "launchctl bootstrap" } else { "systemctl --user" }), "{command}");
@@ -714,8 +798,6 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("[bundle]\nname='test'\n");
     let home = tempfile::tempdir().unwrap();
-    // Stand-ins found first on PATH: they load nothing, and say so on stdout. With `LOADED` they
-    // leave that marker instead of warning on stderr (which that case closes).
     let shims = tempfile::tempdir().unwrap();
     for name in ["launchctl", "systemctl"] {
         let shim = shims.path().join(name);
@@ -732,13 +814,10 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         assert!(out.status.success(), "{args:?}: {text} {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(text.matches('\n').count(), 1, "{args:?}: {text}");
         assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
-        // What the loader prints on stdout is dropped; its stderr is still the caller's.
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(!text.contains("loader says:") && !said.contains("loader says:"), "{args:?}: {text} {said}");
         assert!(said.contains("loader warns"), "{args:?}: {said}");
     }
-    // A stderr nobody reads does not fail the call: the marker shows the loader ran to its end,
-    // past its write to stdout.
     for args in [&["setup", "--gc-agent", "--enable", "--json"][..], &["setup", "--gc-agent", "--remove", "--enable", "--json"]] {
         let marker = shims.path().join("loaded");
         let _ = fs::remove_file(&marker);
@@ -760,7 +839,6 @@ fn a_talkative_agent_loader_never_writes_into_the_json_result() {
         assert_eq!(json_result(&out)["data"]["ran"], true, "{args:?}: {text}");
         assert!(marker.exists(), "{args:?}: the loader did not finish");
     }
-    // Without --json the loader's output stays where it was, on stdout.
     let out = run(&["setup", "--gc-agent", "--enable"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("loader says:"), "{}", String::from_utf8_lossy(&out.stdout));
 }
@@ -821,7 +899,6 @@ fn init_detect_adds_what_the_checkout_suggests_on_the_cli_and_over_mcp() {
     for field in ["warnings", "images"] {
         assert!(replies[1]["data"].get(field).is_none(), "{}", replies[1]);
     }
-    // Without detect, the result is what it always was: no `detected` key.
     assert!(replies[1]["data"].get("detected").is_none(), "{}", replies[1]);
     assert_eq!(replies[1]["data"]["tools"], json!([]), "{}", replies[1]);
 }
@@ -854,7 +931,6 @@ fn detection_discloses_migration_gaps_on_both_transports_without_echoing_secrets
         let written = fs::read_to_string(dir.join("stack.toml")).unwrap();
         assert!(written.contains("node = \">=20 <23\"") && written.contains("pnpm = \"9.15.9\""), "{written}");
         assert!(!reply.to_string().contains("private-value") && !written.contains("private-value"));
-        // Remove only the unchanged input before the sandbox checks for provider files.
         assert_eq!(fs::read_to_string(dir.join(INPUT)).unwrap(), ORIGINAL);
         fs::remove_file(dir.join(INPUT)).unwrap();
     }

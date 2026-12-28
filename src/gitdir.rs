@@ -1,7 +1,6 @@
 //! What a checkout's Git directory says, read from its files without running `git`: where the
-//! worktree's Git directory and the repository's common directory are, and which branch and
-//! commit `HEAD` names. `ps` reads this for every checkout it lists, so it must cost a few file
-//! reads, never a process.
+//! worktree's Git directory and the repository's common directory are, and which branch and commit
+//! `HEAD` names. Costs a few file reads, never a process.
 //!
 //! Only what Git itself writes is understood: a `.git` directory, or a `.git` file holding
 //! `gitdir: <path>` (a linked worktree or a submodule), whose Git directory may name the common
@@ -24,16 +23,14 @@ pub struct GitDirs {
     pub common_dir: PathBuf,
 }
 
-/// Read at most `limit` bytes of UTF-8 from `path` without blocking on FIFOs or non-regular files.
-fn read_bounded_file(path: &Path, limit: u64) -> Option<String> {
+/// Read at most `limit` bytes of UTF-8 from `path`, opened with `flags`, without blocking on FIFOs
+/// or non-regular files.
+pub(crate) fn read_bounded_file(path: &Path, limit: u64, flags: libc::c_int) -> Option<String> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
+    opts.custom_flags(libc::O_NONBLOCK | flags);
     let file = opts.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -52,7 +49,7 @@ const PACKED_REFS_LIMIT: u64 = 4 * 1024 * 1024;
 /// One path as Git writes it. Preserve spaces in the path and reject a bad
 /// pointer instead of interpreting a usable-looking first line on its own.
 fn git_path(file: &Path, prefix: &str) -> Option<PathBuf> {
-    let text = read_bounded_file(file, SMALL_GIT_FILE)?;
+    let text = read_bounded_file(file, SMALL_GIT_FILE, 0)?;
     let path = text.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
     (!path.is_empty() && !path.contains(['\r', '\n', '\0'])).then(|| PathBuf::from(path))
 }
@@ -63,8 +60,6 @@ fn git_path(file: &Path, prefix: &str) -> Option<PathBuf> {
 pub fn locate(start: &Path) -> Option<GitDirs> {
     for dir in start.ancestors() {
         let dot = dir.join(".git");
-        // Only an absent .git permits looking in the parent. An unreadable
-        // directory or a broken pointer must not select an enclosing repository.
         let meta = match fs::symlink_metadata(&dot) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
@@ -79,7 +74,6 @@ pub fn locate(start: &Path) -> Option<GitDirs> {
             return None;
         };
         let git_dir = fs::canonicalize(&git_dir).ok()?;
-        // Validate that the resolved directory actually looks like a Git directory.
         if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
             return None;
         }
@@ -111,7 +105,7 @@ pub(crate) fn repository(start: &Path) -> Option<GitDirs> {
     if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
         return None;
     }
-    let head = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE)?;
+    let head = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE, 0)?;
     let head = head.trim_end_matches(['\r', '\n']);
     if object_name(head).is_none() {
         let name = head.strip_prefix("ref: refs/")?;
@@ -146,7 +140,7 @@ const MAX_DEPTH: usize = 5;
 
 /// [`Head`] of the worktree whose directories are `dirs`.
 pub fn head(dirs: &GitDirs) -> Head {
-    let Some(text) = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE) else { return Head::default() };
+    let Some(text) = read_bounded_file(&dirs.git_dir.join("HEAD"), SMALL_GIT_FILE, 0) else { return Head::default() };
     let text = text.trim();
     match text.strip_prefix("ref:") {
         Some(name) => {
@@ -162,10 +156,8 @@ fn resolve(dirs: &GitDirs, name: &str, depth: usize) -> Option<String> {
     if depth > MAX_DEPTH || name.split('/').any(|part| part.is_empty() || part == "..") {
         return None;
     }
-    // A worktree's own refs (`refs/bisect`, `refs/worktree`) are in its Git directory, the
-    // shared ones in the common directory.
     for base in [&dirs.git_dir, &dirs.common_dir] {
-        if let Some(text) = read_bounded_file(&base.join(name), SMALL_GIT_FILE) {
+        if let Some(text) = read_bounded_file(&base.join(name), SMALL_GIT_FILE, 0) {
             let text = text.trim();
             return match text.strip_prefix("ref:") {
                 Some(next) => resolve(dirs, next.trim(), depth + 1),
@@ -179,7 +171,7 @@ fn resolve(dirs: &GitDirs, name: &str, depth: usize) -> Option<String> {
 /// `name`'s object in `packed-refs`: lines of `<object> <ref>`, with `#` comments and `^` peeled
 /// lines (which follow the tag they peel).
 fn packed(common: &Path, name: &str) -> Option<String> {
-    let text = read_bounded_file(&common.join("packed-refs"), PACKED_REFS_LIMIT)?;
+    let text = read_bounded_file(&common.join("packed-refs"), PACKED_REFS_LIMIT, 0)?;
     text.lines().filter(|l| !l.starts_with('#') && !l.starts_with('^')).find_map(|l| {
         let (object, rest) = l.split_once(' ')?;
         (rest.trim() == name).then(|| object_name(object).map(String::from)).flatten()
@@ -231,7 +223,7 @@ fn parse_worktrees_z(text: &str) -> Vec<Worktree> {
     out
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -253,7 +245,6 @@ mod tests {
         let repo = tmp.path().canonicalize().unwrap().join("repo");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
-        // No commit yet: the branch is known, the commit is not.
         let dirs = locate(&repo).unwrap();
         assert_eq!(repository(&repo).as_ref(), Some(&dirs), "an unborn branch still has a repository");
         assert_eq!(head(&dirs), Head { branch: Some("main".into()), commit: None });
@@ -264,11 +255,9 @@ mod tests {
         assert_eq!(dirs.toplevel, repo);
         assert_eq!(head(&dirs), Head { branch: Some("main".into()), commit: Some(sha[..7].to_string()) });
 
-        // A subdirectory finds the worktree above it.
         fs::create_dir_all(repo.join("svc/deep")).unwrap();
         assert_eq!(locate(&repo.join("svc/deep")).unwrap(), dirs);
 
-        // A linked worktree on its own branch: HEAD in its Git directory, the branch shared.
         let wt = repo.parent().unwrap().join("wt");
         git(&repo, &["worktree", "add", "-q", "-b", "feature/x", wt.to_str().unwrap()]);
         let wdirs = locate(&wt).unwrap();
@@ -277,7 +266,6 @@ mod tests {
         assert_ne!(wdirs.git_dir, dirs.git_dir);
         assert_eq!(head(&wdirs), Head { branch: Some("feature/x".into()), commit: Some(sha[..7].to_string()) });
 
-        // Packed refs: a branch whose loose file is gone is found in packed-refs.
         git(&wt, &["commit", "-q", "--allow-empty", "-m", "y"]);
         let wsha = git(&wt, &["rev-parse", "HEAD"]);
         git(&repo, &["pack-refs", "--all"]);
@@ -285,24 +273,19 @@ mod tests {
         assert_eq!(head(&wdirs).commit.as_deref(), Some(&wsha[..7]));
         assert_eq!(head(&dirs).commit.as_deref(), Some(&sha[..7]));
 
-        // Detached: no branch, the commit from HEAD itself.
         git(&wt, &["checkout", "-q", "--detach", &sha]);
         assert_eq!(repository(&wt).as_ref(), Some(&wdirs), "a detached worktree shares the repository");
         assert_eq!(head(&wdirs), Head { branch: None, commit: Some(sha[..7].to_string()) });
 
-        // The porcelain listing names both worktrees.
         let listed: Vec<PathBuf> = worktrees(&repo).into_iter().map(|w| w.path.canonicalize().unwrap()).collect();
         assert_eq!(listed, vec![repo.clone(), wt.clone()]);
 
-        // Outside Git: nothing.
         let lone = tmp.path().canonicalize().unwrap().join("lone");
         fs::create_dir(&lone).unwrap();
-        // (A temporary directory may itself sit inside a repository; only assert when it does not.)
         if locate(tmp.path()).is_none() {
             assert_eq!(locate(&lone), None);
             assert!(worktrees(&lone).is_empty());
         }
-        // A copied worktree pointer does not grant another checkout the same identity.
         fs::copy(wt.join(".git"), lone.join(".git")).unwrap();
         assert_eq!(repository(&lone), None);
     }
@@ -321,12 +304,9 @@ mod tests {
             assert_eq!(repository(&inner), None, "{text:?}");
         }
         fs::remove_file(&dot).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(inner.join("missing"), &dot).unwrap();
-            assert_eq!(repository(&inner), None);
-            fs::remove_file(&dot).unwrap();
-        }
+        std::os::unix::fs::symlink(inner.join("missing"), &dot).unwrap();
+        assert_eq!(repository(&inner), None);
+        fs::remove_file(&dot).unwrap();
         fs::create_dir(&dot).unwrap();
         fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert_eq!(repository(&inner), None, "HEAD alone is not a repository");
@@ -355,18 +335,14 @@ mod tests {
         assert_eq!(head(&dirs), Head { branch: Some("main".into()), commit: None });
         fs::write(git_dir.join("refs/heads/main"), "not-a-sha\n").unwrap();
         assert_eq!(head(&dirs).commit, None);
-        // A ref chain that loops ends.
         fs::write(git_dir.join("refs/heads/main"), "ref: refs/heads/main\n").unwrap();
         assert_eq!(head(&dirs).commit, None);
-        // A ref escaping the Git directory is not followed.
         fs::write(git_dir.join("HEAD"), "ref: ../../etc/passwd\n").unwrap();
         assert_eq!(head(&dirs).commit, None);
-        // A packed ref with a peeled tag line after it.
         let sha = "0123456789abcdef0123456789abcdef01234567";
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/dev\n").unwrap();
         fs::write(git_dir.join("packed-refs"), format!("# pack-refs with: peeled\n{sha} refs/heads/dev\n^{}\n", "f".repeat(40))).unwrap();
         assert_eq!(head(&dirs), Head { branch: Some("dev".into()), commit: Some("0123456".into()) });
-        // A `.git` file that says nothing usable.
         let other = root.join("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join(".git"), "nonsense").unwrap();

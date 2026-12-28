@@ -81,7 +81,8 @@ differs.
   keeps those values afterwards.
 - **Configuration changes need a fresh start.** A session records a fingerprint of the
   compiled configuration services see (everything but `[tasks]`) and ports. After a change,
-  services count as unverified until `stack up` restarts them. Adding or editing a task needs
+  services count as unverified until `stack up`, `exec --up` or `run --up` restarts those the
+  session was running, all together. Adding or editing a task needs
   no restart. A session started by Stack 0.1.22 or earlier, whose fingerprint included tasks,
   needs one restart after its first task edit.
 - **Lifetimes are owned.** A session can be leased for a TTL or to a process. The owner is the
@@ -93,7 +94,7 @@ the lease is kept and `owner_unknown` says
   why; a lease Stack 0.1.24 or earlier recorded is checked by PID alone (see
   [leases](commands.md#leases)). Expired sessions
   are reclaimed by `stack gc` and by every `stack up`, but never while a command is running in
-  them. The pass in `up` never waits for, or fails because of, another checkout. A checkout counts as
+  them, whether a TTL ran out or the owner exited. The pass in `up` never waits for, or fails because of, another checkout. A checkout counts as
   deleted only once its path is gone and the mount it was on is there to show it: a lookup
   refused or failing, a volume that is not mounted, or a bind mount that is not mounted (even
   one of the same filesystem), leaves everything of it as it is, and so does a record that
@@ -251,8 +252,9 @@ the lease is kept and `owner_unknown` says
   outside its primary group, as before.
 - **`down` confirms only what is gone.** `down` reports a checkout confirmed only once its
   services' processes are gone, their TCP listeners closed, and no command Stack started for it
-  (`exec`, `run`, an MCP call) still runs, or could be shown to. `down` itself signals no such
-  command, and no process the registry shows to be another checkout's command, whatever its
+  (`exec`, `run`, an MCP call, a service's `setup`) still runs, or could be
+  shown to. `down` itself signals no such command, and no process the registry shows to be
+  another checkout's command, whatever its
   environment holds: it stops the services and reports `stop_unconfirmed`, and so does every
   later `down` while one runs, and `--purge` removes nothing. Every command is registered, by
   its own PID, start time and boot, before it starts, under the checkout directory's identity
@@ -285,7 +287,8 @@ the lease is kept and `owner_unknown` says
   and every error has a stable, [registered](errors.md) `code` and a `message`, a `hint`
   (the site's own, or the code's default), `retryable`, `details` with the specifics where
   there are any and, where the fix is unambiguous, a machine-readable `next` step.
-  Argument errors are `usage` and exit 2. `stack mcp` returns the same object as each tool call's `structuredContent`. Git never prompts.
+  Argument errors are `usage` and exit 2. Text for people shows a control character other than newline and tab escaped;
+  JSON, printed documents and scripts, and what `exec`, `run` and `logs` pass through are not changed (the name before a log line is escaped). `stack mcp` returns the same object as each tool call's `structuredContent`. Git never prompts.
 
 ## Security model
 

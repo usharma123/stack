@@ -1,6 +1,3 @@
-# A project consuming two bundles. Bundles both set LOG_LEVEL, so the
-# project must resolve it explicitly; stack refuses to pick a winner.
-
 [[use]]
 bundle = "path:../bundles/pybase"
 

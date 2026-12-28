@@ -1,4 +1,4 @@
-//! `stack init`: a starting `stack.toml`, so a new project need not be written from the docs.
+//! `stack init`: a starting `stack.toml`.
 
 mod compose;
 mod package;
@@ -7,7 +7,9 @@ pub use compose::Image;
 
 use crate::error::{io_error, shown_archive_text, Result, StackError};
 use crate::manifest::PROJECT_FILE;
+use crate::project::Options;
 use crate::runtime::preset::Preset;
+use crate::source::Mode;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -50,35 +52,32 @@ pub struct DetectedItem {
 /// another `init` published meanwhile. Any of those is `project_exists`, and is left as it was.
 /// An interrupted write leaves at most a hidden temporary file, never a partial `stack.toml`.
 ///
-/// With `detect`, the tools and preset services the project's own files suggest are added (see
-/// [`detect`]); an explicit tool or service of the same name replaces a detected one.
+/// With `detect`, the tools and preset services the project's own files suggest are added; an
+/// explicit tool or service of the same name replaces a detected one.
 pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) -> Result<InitReport> {
     let path = root.join(PROJECT_FILE);
     let exists = || {
         StackError::new("project_exists", format!("{} already exists", path.display()))
             .hint("edit it, or run `stack init` in a directory without one")
     };
-    // Settles nothing (another `init` may publish next); spares the work when one is there.
     if path.symlink_metadata().is_ok() {
         return Err(exists());
     }
     let mut found = if detect { scan(root) } else { Found::default() };
     if detect {
         let named_tools: Vec<&str> = tools.iter().map(|t| t.split_once('=').map_or(t.as_str(), |(n, _)| n).trim()).collect();
-        let named_services: Vec<&str> = services.iter().map(|s| service_name(s)).collect();
-        let named_presets: Vec<&str> = services.iter().map(|s| service_preset(s)).collect();
+        let named_services: Vec<(&str, &str, Option<&str>)> = services.iter().map(|s| service_spec(s)).collect();
         found.items.retain(|d| {
             if d.kind == "tool" {
                 !named_tools.contains(&d.name.as_str())
             } else {
-                !named_services.contains(&d.name.as_str()) && !named_presets.contains(&d.name.as_str())
+                !named_services.iter().any(|(name, preset, _)| d.name == *name || d.name == *preset)
             }
         });
     }
     let detected = found.items;
     let detected_tools = detected.iter().filter(|d| d.kind == "tool").map(|d| format!("{}={}", d.name, d.value));
     let tools: Vec<String> = tools.iter().cloned().chain(detected_tools).collect();
-    // A detected service is named after its preset, so its value is already a `--service` spec.
     let detected_services = detected.iter().filter(|d| d.kind == "service").map(|d| d.value.clone());
     let services: Vec<String> = services.iter().cloned().chain(detected_services).collect();
     let usage = |what: &str, value: &str, why: String| {
@@ -94,12 +93,7 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     }
     let mut service_table = Table::new();
     for spec in &services {
-        let (named, version) = match spec.split_once('@') {
-            Some((named, version)) => (named, Some(version.trim())),
-            None => (spec.as_str(), None),
-        };
-        let (name, preset) = named.split_once('=').unwrap_or((named, named));
-        let (name, preset) = (name.trim(), preset.trim());
+        let (name, preset, version) = service_spec(spec);
         if preset == "pgvector" {
             return Err(usage("--service", spec, crate::runtime::preset::PGVECTOR_HINT.into()));
         }
@@ -138,14 +132,16 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
          # run = \"pytest -q\"\n",
         task_services.join(", ")
     );
-    // Whatever was asked for must make a project Stack reads.
     let check = tempfile::tempdir().map_err(|e| io_error("temporary directory", e))?;
-    std::fs::write(check.path().join(PROJECT_FILE), &text).map_err(|e| io_error("temporary directory", e))?;
-    crate::manifest::read_project(check.path())?;
+    let dir = check.path().to_path_buf();
+    std::fs::write(dir.join(PROJECT_FILE), &text).map_err(|e| io_error("temporary directory", e))?;
+    crate::manifest::read_project(&dir)?;
+    let preview = Options { root: dir.clone(), mode: Mode::UseLock, write: false, cache: dir.clone(), state: dir.clone(), reassign_ports: false };
+    if let Err(e) = crate::project::compile_in(&preview, &dir) {
+        found.warnings.push(format!("`stack compile` will refuse this stack.toml: {}; {}", e.message, e.effective_hint().unwrap_or_default()));
+    }
     let mut staged = tempfile::Builder::new();
     staged.prefix(".stack.toml.");
-    // Readable as a file `fs::write` creates: 0666 less the umask, not a temporary file's 0600.
-    #[cfg(unix)]
     staged.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     let mut staged = staged
         .tempfile_in(root)
@@ -153,7 +149,6 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     std::io::Write::write_all(&mut staged, text.as_bytes())
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|e| io_error(staged.path().display(), e))?;
-    // Dropping the staged file on failure removes it.
     staged.persist_noclobber(&path).map_err(|e| match e.error.kind() {
         std::io::ErrorKind::AlreadyExists => exists(),
         _ => io_error(path.display(), e.error),
@@ -169,19 +164,16 @@ pub fn init(root: &Path, tools: &[String], services: &[String], detect: bool) ->
     })
 }
 
-/// The name a `--service` spec gives its service: before `@` and `=`.
-fn service_name(spec: &str) -> &str {
-    let named = spec.split_once('@').map_or(spec, |(n, _)| n);
-    named.split_once('=').map_or(named, |(n, _)| n).trim()
+/// The service name, preset (the name when none is given) and version of a `--service` spec,
+/// `NAME[=PRESET][@VERSION]`.
+fn service_spec(spec: &str) -> (&str, &str, Option<&str>) {
+    let (named, version) = match spec.split_once('@') {
+        Some((named, version)) => (named, Some(version.trim())),
+        None => (spec, None),
+    };
+    let (name, preset) = named.split_once('=').unwrap_or((named, named));
+    (name.trim(), preset.trim(), version)
 }
-
-/// The preset a `--service` spec asks for: after `=` when present, else the service name.
-fn service_preset(spec: &str) -> &str {
-    let named = spec.split_once('@').map_or(spec, |(n, _)| n);
-    named.split_once('=').map_or(named, |(_, p)| p).trim()
-}
-
-// ---- detection -----------------------------------------------------------------------------
 
 /// The most of one file detection reads. A larger file counts as present, but its contents are
 /// not examined.
@@ -217,25 +209,7 @@ impl Tree {
     /// of UTF-8. Opens non-blocking (and `O_NOFOLLOW` on the resolved target) so a swapped FIFO
     /// or symlink cannot block or escape the checkout.
     fn read(&self, name: &str) -> Option<String> {
-        use std::io::Read;
-        let path = self.file(name)?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        }
-        let file = opts.open(&path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(READ_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > READ_LIMIT {
-            return None;
-        }
-        String::from_utf8(bytes).ok()
+        crate::gitdir::read_bounded_file(&self.file(name)?, READ_LIMIT, libc::O_NOFOLLOW)
     }
 
     fn toml(&self, name: &str) -> Option<Table> {
@@ -309,16 +283,7 @@ fn existing_versioned(d: &DetectedItem) -> bool {
     if d.kind == "tool" { d.value != "latest" } else { d.value.contains('@') }
 }
 
-/// The tools and preset services the files at the top of `root` suggest, without running
-/// anything: language version files and manifests, `.mise.toml` and `.tool-versions` pins, the
-/// images of a Compose file, and the URLs of an example `.env`. Each file is read at most
-/// [`READ_LIMIT`] bytes, and only when it is inside `root` (a link out of it is ignored).
-pub fn detect(root: &Path) -> Vec<DetectedItem> {
-    scan(root).items
-}
-
-/// Compare project requirements with resolved pins only on explicit diagnostic
-/// commands. A frozen lifecycle command doesn't need to read adoption inputs.
+/// Compare project requirements with resolved pins only on explicit diagnostic commands.
 pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<String> {
     let mut issues = Vec::new();
     if let Some(tree) = Tree::new(root) {
@@ -328,11 +293,14 @@ pub(crate) fn conflicts(root: &Path, report: &crate::project::Report) -> Vec<Str
     issues
 }
 
+/// The tools and preset services the files at the top of `root` suggest, without running
+/// anything: language version files and manifests, `.mise.toml` and `.tool-versions` pins, the
+/// images of a Compose file, and the URLs of an example `.env`. Each file is read at most
+/// [`READ_LIMIT`] bytes, and only when it is inside `root` (a link out of it is ignored).
 fn scan(root: &Path) -> Found {
     let mut found = Found::default();
     let Some(tree) = Tree::new(root) else { return found };
 
-    // Dedicated version files first: they say exactly what the project runs.
     if let Some(v) = tree.read(".python-version").and_then(|t| first_line(&t).and_then(clean_version)) {
         found.tool("python", Some(v), ".python-version");
     }
@@ -355,7 +323,6 @@ fn scan(root: &Path) -> Found {
         found.tool("go", Some(v), "go.mod");
     }
 
-    // Pins of other version managers. A preset's server is a service in Stack, not a tool.
     if let Some(file) = [".mise.toml", "mise.toml"].into_iter().find(|f| tree.has(f)) {
         match tree.toml(file) {
             Some(doc) => found.mise(&doc, file),
@@ -374,7 +341,6 @@ fn scan(root: &Path) -> Found {
         }
     }
 
-    // Manifests: the language, at the version they require when it is a clean one.
     if let Some(pyproject) = tree.read("pyproject.toml") {
         let parsed = pyproject.parse::<Table>().ok();
         let requires = parsed.as_ref().and_then(|t| t.get("project")?.get("requires-python")?.as_str().and_then(requires_python));
@@ -404,11 +370,10 @@ fn scan(root: &Path) -> Found {
         found.tool("rust", None, "Cargo.toml");
     }
 
-    // Services: images under top-level `services:` in Compose files, then URLs in .env examples.
     for image in compose::images(&tree) {
         if let Some(spec) = &image.proposed {
-            let preset = service_preset(spec);
-            found.service(preset, spec.split_once('@').map(|(_, version)| version.to_string()), image.source);
+            let (_, preset, version) = service_spec(spec);
+            found.service(preset, version.map(String::from), image.source);
         }
         found.images.push(image);
     }
@@ -493,8 +458,7 @@ fn env_url_preset(line: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// The bytes `stack init` writes are pinned, so a change of TOML library that changes
-    /// them must be deliberate.
+    /// The bytes `stack init` writes are pinned.
     #[test]
     fn written_bytes_are_pinned() {
         let dir = tempfile::tempdir().unwrap();
@@ -563,7 +527,7 @@ mod tests {
 
     /// What detection found, as (kind, name, value, source).
     fn found(dir: &Path) -> Vec<(String, String, String, String)> {
-        detect(dir).into_iter().map(|d| (d.kind.to_string(), d.name, d.value, d.source)).collect()
+        scan(dir).items.into_iter().map(|d| (d.kind.to_string(), d.name, d.value, d.source)).collect()
     }
 
     fn item(kind: &str, name: &str, value: &str, source: &str) -> (String, String, String, String) {
@@ -577,14 +541,12 @@ mod tests {
             ("requirements.txt", "flask\n"),
         ]);
         assert_eq!(found(dir.path()), [item("tool", "python", "3.12", "pyproject.toml"), item("tool", "uv", "latest", "pyproject.toml")]);
-        // .python-version says exactly; uv.lock alone means uv.
         let dir = project(&[("pyproject.toml", "[project]\nrequires-python = '>=3.11'\n"), (".python-version", "# pinned\n3.13.1\n"), ("uv.lock", "")]);
         assert_eq!(found(dir.path()), [item("tool", "python", "3.13.1", ".python-version"), item("tool", "uv", "latest", "uv.lock")]);
         for (requires, version) in [("~=3.13", "3.13"), ("==3.12.*", "3.12"), ("3.11", "3.11"), (">=3.12.1", "3.12"), ("<3.13", "latest"), ("!=3.9", "latest"), (">=3", "latest")] {
             let dir = project(&[("pyproject.toml", &format!("[project]\nrequires-python = '{requires}'\n"))]);
             assert_eq!(found(dir.path()), [item("tool", "python", version, "pyproject.toml")], "{requires}");
         }
-        // Not a clean version, or not TOML: still Python, at latest.
         let dir = project(&[(".python-version", "pypy3.10\n"), ("requirements.txt", "")]);
         assert_eq!(found(dir.path()), [item("tool", "python", "latest", "requirements.txt")]);
         let dir = project(&[("pyproject.toml", "[project\n")]);
@@ -748,12 +710,27 @@ run = "secret-command"
     }
 
     #[test]
+    fn a_request_the_first_compile_would_refuse_is_written_with_a_warning() {
+        let init = |tools: &[&str], services: &[&str]| {
+            let dir = project(&[]);
+            let list = |specs: &[&str]| specs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let report = init(dir.path(), &list(tools), &list(services), false).unwrap();
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            report.warnings
+        };
+        assert_eq!(init(&["python=3.13", "mine=path:bin"], &["postgres@17", "redis"]), Vec::<String>::new());
+        let warned = init(&["pyhton=3.13"], &[]);
+        assert!(warned.len() == 1 && warned[0].contains("`stack compile` will refuse") && warned[0].contains("did you mean `python`?"), "{warned:?}");
+        let warned = init(&[], &["postgres", "db=postgres"]);
+        assert!(warned.len() == 1 && warned[0].contains("2 services use preset 'postgres'"), "{warned:?}");
+    }
+
+    #[test]
     fn detect_writes_only_redis_majors_the_redis_preset_accepts() {
         for (image, value) in [("redis:7", "redis@7"), ("redis:8.0.2-alpine", "redis@8"), ("redis-stack:7.2.0-v0", "redis@7"), ("redis:6", "redis"), ("redis:6.2.14", "redis"), ("redis:9", "redis"), ("bitnami/redis:5.0", "redis")] {
             let dir = project(&[("compose.yaml", &format!("services:\n  cache:\n    image: {image}\n"))]);
             assert_eq!(found(dir.path()), [item("service", "redis", value, "compose.yaml")], "{image}");
         }
-        // Other presets keep their major.
         let dir = project(&[("compose.yaml", "services:\n  db:\n    image: postgres:16\n")]);
         assert_eq!(found(dir.path()), [item("service", "postgres", "postgres@16", "compose.yaml")]);
     }
@@ -810,7 +787,6 @@ run = "secret-command"
             found(dir.path()),
             [item("service", "postgres", "postgres", ".env.example"), item("service", "redis", "redis", ".env.example"), item("service", "nats", "nats", ".env.example")]
         );
-        // A versioned image wins over an unversioned mention, whichever file came first.
         let dir = project(&[(".env.sample", "DATABASE_URL=postgres://x\n"), ("compose.yml", "services:\n  db:\n    image: postgres:15\n")]);
         assert_eq!(found(dir.path()), [item("service", "postgres", "postgres@15", "compose.yml")]);
         let dir = project(&[("docker-compose.yaml", "services:\n  db:\n    image: mysql:8\n"), (".env.example", "DATABASE_URL=mysql://x\n")]);
@@ -835,46 +811,37 @@ run = "secret-command"
         assert_eq!(written.services["postgres"].preset.as_deref(), Some("postgres"));
         assert_eq!(report.tools, ["python", "uv", "node"]);
         assert_eq!(report.services, ["redis", "postgres"]);
-        // What detection contributed; the replaced entries are not listed.
         let listed: Vec<(&str, &str, &str)> = report.detected.iter().map(|d| (d.kind, d.name.as_str(), d.value.as_str())).collect();
         assert_eq!(listed, [("tool", "uv", "latest"), ("tool", "node", "latest"), ("service", "postgres", "postgres@16")]);
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["detected"][2], serde_json::json!({ "kind": "service", "name": "postgres", "value": "postgres@16", "source": "compose.yml" }));
 
-        // Without --detect nothing is read, and the result has no `detected` key at all.
         let plain = project(&[("package.json", "{}"), ("compose.yml", "services:\n  db:\n    image: postgres:16\n")]);
         let report = init(plain.path(), &[], &[], false).unwrap();
         assert!(report.tools.is_empty() && report.services.is_empty() && report.detected.is_empty());
         assert!(serde_json::to_value(&report).unwrap().get("detected").is_none());
-        // Nothing to detect: the plain starting file.
         let empty = tempfile::tempdir().unwrap();
         let report = init(empty.path(), &[], &[], true).unwrap();
         assert!(report.detected.is_empty() && report.tools.is_empty());
-        // An existing project is refused before anything is read.
         assert_eq!(init(dir.path(), &[], &[], true).unwrap_err().code, "project_exists");
     }
 
     #[test]
     fn detect_reads_nothing_large_or_outside_the_project() {
-        // Larger than the limit: present (so the language counts), contents unread.
         let big = format!("[project]\nrequires-python = '>=3.12'\n#{}\n", "x".repeat(READ_LIMIT as usize));
         let dir = project(&[("pyproject.toml", &big), (".nvmrc", &format!("20\n{}", " ".repeat(READ_LIMIT as usize)))]);
         assert_eq!(found(dir.path()), [item("tool", "python", "latest", "pyproject.toml")]);
-        // Exactly at the limit is read.
         let at = format!("20\n{}", " ".repeat(READ_LIMIT as usize - 3));
         let dir = project(&[(".nvmrc", &at)]);
         assert_eq!(found(dir.path()), [item("tool", "node", "20", ".nvmrc")]);
-        // Not UTF-8: unread.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".python-version"), b"3.12\xff\n").unwrap();
         assert!(found(dir.path()).is_empty());
-        // A directory where a file is expected is no file.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("package.json")).unwrap();
         assert!(found(dir.path()).is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn detect_never_follows_a_link_out_of_the_project() {
         use std::os::unix::fs::symlink;
@@ -885,10 +852,8 @@ run = "secret-command"
         }
         symlink(outside.path().join(".python-version"), dir.path().join(".nvmrc")).unwrap();
         symlink(dir.path().join("nowhere"), dir.path().join("go.mod")).unwrap();
-        // A link inside the project is followed.
         symlink("versions", dir.path().join(".python-version")).unwrap();
         assert_eq!(found(dir.path()), [item("tool", "python", "3.13", ".python-version")]);
-        // A project reached through a link is still the project.
         let via = tempfile::tempdir().unwrap();
         symlink(dir.path(), via.path().join("p")).unwrap();
         assert_eq!(found(&via.path().join("p")), [item("tool", "python", "3.13", ".python-version")]);
@@ -903,6 +868,7 @@ run = "secret-command"
 
     #[test]
     fn concurrent_inits_leave_exactly_one_whole_manifest() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let writers = 12;
         let barrier = std::sync::Barrier::new(writers);
@@ -926,34 +892,25 @@ run = "secret-command"
                 assert_eq!(e.code, "project_exists", "{e}");
             }
         }
-        // The file is the winner's, whole, and nothing else was left beside it.
         let project = crate::manifest::read_project(dir.path()).unwrap();
         assert_eq!(project.tools.len(), 250);
         assert_eq!(project.tools["probe249"].as_str(), Some(format!("1.{}", won[0]).as_str()));
         assert_eq!(names(dir.path()), [PROJECT_FILE]);
-        // Created like any file the user writes there, not private like a temporary file.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let plain = dir.path().join("plain");
-            std::fs::write(&plain, "").unwrap();
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&dir.path().join(PROJECT_FILE)), mode(&plain));
-        }
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.path().join(PROJECT_FILE)), mode(&plain));
     }
 
-    #[cfg(unix)]
     #[test]
     fn init_never_writes_through_a_link_in_the_projects_place() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        // A dangling link: `exists()` says no file is there.
         let target = outside.path().join("elsewhere.toml");
         std::os::unix::fs::symlink(&target, dir.path().join(PROJECT_FILE)).unwrap();
         assert_eq!(init(dir.path(), &[], &[], false).unwrap_err().code, "project_exists");
         assert!(!target.exists(), "written through the link");
         assert_eq!(std::fs::read_link(dir.path().join(PROJECT_FILE)).unwrap(), target);
-        // A link to a file someone has not saved elsewhere: kept as it is.
         std::fs::write(&target, "unsaved = true\n").unwrap();
         assert_eq!(init(dir.path(), &["uv".into()], &[], false).unwrap_err().code, "project_exists");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "unsaved = true\n");

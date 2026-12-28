@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# What field use of 0.1.21 found: a custom service's URL, data a recreated checkout inherited,
-# a service process the supervisor lost, and results too long for agents.
 mkdir -p "$W/appR"
 cd "$W/appR" || exit 1
 git init -q
@@ -64,7 +61,7 @@ stack down >/dev/null
 
 echo 'A checkout recreated at the same path starts empty; the old data is moved aside, not deleted'
 cd "$W" || exit 1
-mv appR appR-old   # held, so the new directory cannot reuse its inode
+mv appR appR-old
 cp -R appR-old appR
 rm -rf appR/.stack
 cd "$W/appR" || exit 1
@@ -73,7 +70,6 @@ assert_json '.ok and (.data.warnings | length == 2) and all(.data.warnings[]; te
 if stack exec --require postgres -- sh -c 'psql "$DATABASE_URL" -Atc "select v from note"' 2>/dev/null; then fail 'the recreated checkout inherited the old data'; fi
 moved=$(jq -r '.data.warnings[] | select(startswith("postgres:")) | capture("moved to (?<p>.*); ").p' "$T/up-recreated.json")
 [[ -f "$moved/PG_VERSION" ]] || fail "old Postgres data not kept at $moved"
-# Capture the recreated checkout's token and pinned python before stopping its supervisor.
 sup_dir=$(jq -r '.provider.state_dir' .stack/session.json)
 token=$(jq -r '.token' "$sup_dir/state.json")
 [[ ${#token} -eq 32 ]] || fail "no token for recreated checkout: $token"
@@ -81,7 +77,6 @@ py_bin=$(stack exec -- which python3)
 stack down >/dev/null
 
 echo "A service process of this checkout that nothing recorded is stopped by up, not called foreign"
-# Launch directly (not via `stack exec`, whose command mark intentionally exempts commands).
 STACK_CHECKOUT_TOKEN="$token" "$py_bin" loopback_http.py "$port" >/dev/null 2>&1 &
 stray=$!
 trap 'kill -9 "$stray" 2>/dev/null || true' EXIT

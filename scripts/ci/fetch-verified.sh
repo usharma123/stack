@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Download a pinned file and keep it only if its SHA-256 is the pinned one:
-#   scripts/ci/fetch-verified.sh URL SHA256 OUTPUT
-# The download is bounded (connect 10s, 300s each try, three retries) and HTTPS only. An OUTPUT
-# already there is checked the same way on every use; one that does not match stops the run
-# (delete it to download it again). Needs curl and sha256sum or shasum.
 set -euo pipefail
 [ $# -eq 3 ] || { echo "usage: $0 URL SHA256 OUTPUT" >&2; exit 2; }
 url=$1 want=$2 out=$3

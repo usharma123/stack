@@ -117,7 +117,6 @@ def benchmark(tool):
                'nix':'true'}[tool]
         if tool!='nix':
             run('start',cmd('appA',start))
-            # Probe inside the environment, with shell expansion occurring there.
             probe='bash /repo/eval/configs/readiness.sh'
             readiness_code,_=run('readiness',cmd('appA',enter(probe)),timeout=120)
             run('tests',cmd('appA',enter('set -e; uv sync -q; uv run pytest -q')))
@@ -130,12 +129,9 @@ def benchmark(tool):
         if tool!='nix':
             start_b=start.replace('/tmp/hold-A.log','/tmp/hold-B.log')
             run('start-B',cmd('appB',start_b))
-            # Allow service managers to settle; this delay is not a latency metric.
             run('settle-B','sleep 3')
             run('identity-B',cmd('appB',enter('printf "DATABASE_URL=%s REDIS_URL=%s\n" "$DATABASE_URL" "$REDIS_URL"; psql "$DATABASE_URL" -Atc "show data_directory"')))
             run('tests-B',cmd('appB',enter('set -e; uv sync -q; uv run pytest -q')))
-            # `stack status` exits 0 for a checkout with nothing started too, so its exit code
-            # is no readiness check: assert started and healthy from its JSON.
             stack_status=('out=$(stack status --json); printf "%s\\n" "$out"; '
                           'grep -q \'"started":true\' <<<"$out" && grep -q \'"healthy":true\' <<<"$out"')
             status={'stack':stack_status,'flox':'flox services status --json',

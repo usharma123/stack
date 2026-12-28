@@ -37,7 +37,6 @@ fn native_each_simulated_machine_names_bun_by_its_build_variant_and_other_tools_
 
 #[test]
 fn current_names_the_simulated_machine_by_its_platform() {
-    // The compile takes this machine as it is, so the simulated one is given to the policy alone.
     let settings = stack::manifest::LockSettings { platforms: Some(vec!["current".into()]), artifacts: Some("required".into()) };
     let policy = Policy::from_settings_on(&settings, &alpine(true)).unwrap();
     assert_eq!(policy.platforms, ["linux-x64-musl"]);
@@ -48,7 +47,7 @@ fn current_names_the_simulated_machine_by_its_platform() {
 fn required_policies_list_machines_by_the_keys_they_need() {
     use stack::manifest::LockSettings;
     let policy = |platforms: &[&str]| {
-        Policy::from_settings(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }).unwrap()
+        Policy::from_settings_on(&LockSettings { platforms: Some(platforms.iter().map(|p| p.to_string()).collect()), artifacts: Some("required".into()) }, &Host::current()).unwrap()
     };
     let listed = |p: &Policy, machine: &Host| p.check_host(machine).is_ok();
     assert!(listed(&policy(&["linux-x64"]), &alpine(true)));
@@ -60,7 +59,6 @@ fn required_policies_list_machines_by_the_keys_they_need() {
     assert!(!listed(&policy(&["linux-x64-baseline"]), &alpine(true)));
     assert!(!listed(&policy(&["linux-arm64"]), &alpine(true)));
     assert!(!listed(&policy(&["macos-x64"]), &host("macos", "arm64", None, false)));
-    // A Linux of unknown C library is listed by its OS and architecture; coverage decides.
     assert!(listed(&policy(&["linux-x64-musl"]), &host("linux", "x64", Some(Libc::Undetected), true)));
     let e = policy(&["linux-x64-musl"]).check_host(&glibc(true)).unwrap_err();
     assert!(e.message.contains("linux-x64 is not in [lock] platforms (linux-x64-musl)"), "{e:?}");

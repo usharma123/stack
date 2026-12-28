@@ -7,14 +7,10 @@
 //! files and indexes the upstreams publish, and only where none exists from
 //! hashing the download itself (`checksum = "computed"`).
 //!
-//! Recipes are pure functions of what [`Session`] fetched; every request goes through it, so
-//! tests replay recorded upstream responses (see `resolve`).
+//! Recipes are pure functions of what [`Session`] fetched; every request goes through it.
 //!
 //! PostgreSQL and Valkey (which the `redis` preset runs) are Stack's own builds, released from
-//! `usharma123/stack-binaries` (see `binaries`). fnox's skills are not here yet: its release
-//! archives hold only the binary, and GitHub's generated source archives can be recompressed
-//! (changing their digest), so the skills are to come from an archive the publisher uploads to
-//! `usharma123/stack-binaries`, wired in a later change.
+//! `usharma123/stack-binaries` (see `binaries`).
 
 pub(crate) mod binaries;
 mod checksum;
@@ -29,6 +25,8 @@ pub(crate) use checksum::{find as find_checksum, ChecksumError};
 use crate::runtime::lock::{Checksum, Format, Role};
 use crate::runtime::platform::Host;
 use crate::runtime::resolve::{Error, Session};
+use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
+use base64::{alphabet, Engine};
 use std::collections::BTreeMap;
 use version::Spec;
 
@@ -36,13 +34,13 @@ use version::Spec;
 #[cfg(test)]
 pub(crate) const DEFAULT_PLATFORMS: [&str; 3] = ["macos-arm64", "linux-x64", "linux-arm64"];
 
-/// Every catalog name, tools then services.
+/// Every catalog name, tools then services, in the order of [`Recipe`].
 pub(crate) const NAMES: [&str; 18] = [
     "bun", "fnox", "go", "jq", "node", "pnpm", "python", "rust", "uv",
     "cockroach", "mailpit", "meilisearch", "nats-server", "postgres", "qdrant", "spicedb", "temporal", "valkey",
 ];
 
-/// A tool Stack knows how to resolve.
+/// A tool Stack knows how to resolve, in the order of [`NAMES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recipe {
     Bun,
@@ -286,26 +284,7 @@ impl Release {
 
 impl Recipe {
     pub(crate) fn name(self) -> &'static str {
-        match self {
-            Recipe::Bun => "bun",
-            Recipe::Fnox => "fnox",
-            Recipe::Go => "go",
-            Recipe::Jq => "jq",
-            Recipe::Node => "node",
-            Recipe::Pnpm => "pnpm",
-            Recipe::Python => "python",
-            Recipe::Rust => "rust",
-            Recipe::Uv => "uv",
-            Recipe::Cockroach => "cockroach",
-            Recipe::Mailpit => "mailpit",
-            Recipe::Meilisearch => "meilisearch",
-            Recipe::Nats => "nats-server",
-            Recipe::Postgres => "postgres",
-            Recipe::Qdrant => "qdrant",
-            Recipe::Spicedb => "spicedb",
-            Recipe::Temporal => "temporal",
-            Recipe::Valkey => "valkey",
-        }
+        NAMES[self as usize]
     }
 
     /// Whether a `[[service]]` may run it.
@@ -336,8 +315,6 @@ impl Recipe {
         }
     }
 
-    // The launchers depend on flags and health routes present in these releases.
-    // In particular both Mailpit invocations must disable its online version check.
     fn service_minimum(self) -> Option<[u64; 3]> {
         match self {
             Self::Mailpit => Some([1, 27, 6]),
@@ -456,30 +433,11 @@ pub(crate) fn check_pin(pin: &crate::runtime::lock::Pin) -> Result<(), String> {
     }
 }
 
-/// Decodes standard base64 (with or without padding); `None` for anything else.
+/// Decodes standard base64, with any amount of `=` at its end and any trailing bits; `None` for
+/// anything else.
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for b in text.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    (bits < 6).then_some(out)
+    let lenient = GeneralPurpose::new(&alphabet::STANDARD, NO_PAD.with_decode_allow_trailing_bits(true));
+    lenient.decode(text.trim_end_matches('=')).ok()
 }
 
 #[cfg(test)]

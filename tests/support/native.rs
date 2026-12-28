@@ -297,27 +297,27 @@ pub fn zip(files: &[(&str, &str)]) -> Vec<u8> {
         let body = script.as_bytes();
         let offset = out.len() as u32;
         let common = |v: &mut Vec<u8>| {
-            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            v.extend_from_slice(&0u16.to_le_bytes()); // flags
-            v.extend_from_slice(&0u16.to_le_bytes()); // stored
-            v.extend_from_slice(&0u16.to_le_bytes()); // time
-            v.extend_from_slice(&0x21u16.to_le_bytes()); // date
+            v.extend_from_slice(&20u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0x21u16.to_le_bytes());
             v.extend_from_slice(&crc32(body).to_le_bytes());
             v.extend_from_slice(&(body.len() as u32).to_le_bytes());
             v.extend_from_slice(&(body.len() as u32).to_le_bytes());
             v.extend_from_slice(&(path.len() as u16).to_le_bytes());
-            v.extend_from_slice(&0u16.to_le_bytes()); // extra
+            v.extend_from_slice(&0u16.to_le_bytes());
         };
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         common(&mut out);
         out.extend_from_slice(path.as_bytes());
         out.extend_from_slice(body);
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by Unix
+        central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
         common(&mut central);
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&((0o100_755u32) << 16).to_le_bytes());
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(path.as_bytes());
@@ -367,7 +367,6 @@ impl ArtifactServer {
         let count = served.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
-        // The listener lives in the thread: it closes when the thread ends.
         let thread = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 if stopping.load(Ordering::SeqCst) {
@@ -395,7 +394,6 @@ impl Drop for ArtifactServer {
     /// Stops the thread and closes the listener: the port refuses connections afterwards.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocked `accept`; the thread sees `stop` and returns.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -422,9 +420,8 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
     }
 }
 
-/// Separate state directories share one host. Test binaries in the same Cargo
-/// output directory share lock files, even when nextest starts a process per
-/// test. Keep the guards through the last restart, including secondary ports.
+/// Separate state directories share one host. All test binaries of a user share
+/// lock files, whatever worktree or Cargo output directory they come from. Keep the guards through the last restart, including secondary ports.
 #[derive(Default)]
 pub struct FixturePorts(std::sync::Mutex<BTreeMap<u16, stack::state::FileLock>>);
 
@@ -437,7 +434,7 @@ impl FixturePorts {
             if held.contains_key(&port) {
                 continue;
             }
-            let path = std::env::current_exe().unwrap().with_file_name("stack-fixture-ports").join(port.to_string());
+            let path = PathBuf::from(format!("/tmp/stack-fixture-ports-{}/{port}", unsafe { libc::getuid() }));
             let Some(lock) = stack::state::FileLock::try_acquire(&path).unwrap() else { return Err(port) };
             pending.insert(port, lock);
         }
@@ -468,9 +465,8 @@ impl FixturePorts {
                 assert_ne!(fixed, Some(port), "fixture pins {name} to port {value} held by another fixture");
                 Request { service: name.clone(), fixed }
             }).collect();
-            // A slash cannot occur in a real service name.
             requests.extend(blocked.iter().map(|&p| Request { service: format!("blocked/{p}"), fixed: Some(p) }));
-            assign(state, project, &requests, false).unwrap();
+            assign(state, project, &requests, false, |_| false).unwrap();
         }
     }
 }
@@ -706,7 +702,6 @@ impl Default for Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        // Stop every checkout's session, then make the sealed store entries removable.
         let mut sessions = Vec::new();
         tree::walk(&self.work, &mut |path, _| {
             if path.ends_with(".stack/session.json") {

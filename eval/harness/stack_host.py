@@ -33,7 +33,7 @@ def host_lock(parser):
 
 
 def remove_workdir(path):
-    """Unseal only directories inside this run. Files can share inodes with external caches."""
+    """Unseal only directories inside this run."""
     for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
         if not os.fstat(fd).st_mode & 0o200:
             os.fchmod(fd, 0o700)

@@ -63,7 +63,6 @@ impl Source {
             let mut dir = None;
             for pair in query.split('&').filter(|p| !p.is_empty()) {
                 let (key, raw) = pair.split_once('=').unwrap_or((pair, ""));
-                // Decoded once, after splitting, so `%26` and `%3D` can name a literal `&` or `=`.
                 let value = percent_encoding::percent_decode_str(raw).decode_utf8().map_err(|_| {
                     StackError::new("source_invalid", format!("'{spec}': {key} is not valid UTF-8 once decoded"))
                 })?;
@@ -151,7 +150,6 @@ fn fetch_git(
     let locked_commit = locked.and_then(|l| l.commit.clone());
     let (commit, moved_from) = match (mode, locked_commit) {
         (Mode::UseLock | Mode::Frozen, Some(commit)) => {
-            // It names a cache directory and is handed to git: only a commit id may.
             if !is_commit(&commit) {
                 let shown: String = commit.chars().take(80).collect();
                 return Err(StackError::new("lock_invalid", format!("{spec}: the commit stack.lock records is not a commit id: \"{}\"", shown.escape_debug()))
@@ -194,7 +192,6 @@ fn fetch_git(
     let dir = match subdir {
         None => checkout,
         Some(sub) => {
-            // Symlinks in the repository must not move the bundle outside its checkout.
             let base = checkout.canonicalize().map_err(|e| io_error(checkout.display(), e))?;
             let real = checkout.join(sub).canonicalize().ok();
             real.filter(|d| d.starts_with(&base) && d.is_dir()).ok_or_else(|| {
@@ -257,21 +254,13 @@ fn fetch_oci(
         }
     };
 
-    // Only a digest may name the cache directory (the registry's answer is hashed here, so it
-    // is one; a reference's and the lock's are checked above).
     oci::digest(&digest, "oci_failed", &format!("{spec}: the manifest digest"))?;
     let dir = cache.join("bundles").join(format!("oci-{}", digest.trim_start_matches("sha256:")));
     client.pull(r, &digest, &dir)?;
-    // A layer with any of these is refused when expanded; a cached tree with one was filled
-    // otherwise (an earlier Stack compared names exactly), with content no hash covers.
     if let Some(found) = crate::hash::first_excluded(&dir)? {
         return Err(cached_exclusion(spec, &dir, &found));
     }
     let (content_hash, manifest) = hash_keeping(&dir, BUNDLE_FILE)?;
-    // The cached tree is reused only with evidence that it is what `digest` holds: stack.lock
-    // pinning this digest with this content hash, or what this Stack recorded when it installed
-    // it (both checked offline); otherwise the registry is asked again (see
-    // `oci::Client::verify_cached`).
     match locked.filter(|l| l.digest.as_deref() == Some(digest.as_str())) {
         Some(locked) if locked.content_hash != content_hash => {
             return Err(StackError::new("content_hash_mismatch", format!("{spec}: contents of {digest} do not match stack.lock"))

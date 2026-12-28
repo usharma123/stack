@@ -1,8 +1,8 @@
 //! Resolution: a tool or service request and a set of platforms in, version 4 lock rows out.
 //!
-//! Every network access goes through [`Fetch`], so tests replay recorded upstream responses and
-//! production uses [`Live`] (built on `runtime::fetch`). A [`Session`] in front of it fetches
-//! each URL at most once per resolution and counts what it asked for.
+//! Every network access goes through [`Fetch`]; production uses [`Live`] (built on
+//! `runtime::fetch`). A [`Session`] in front of it fetches each URL at most once per resolution and
+//! counts what it asked for.
 //!
 //! [`refresh`] is `stack compile` over an existing lock: a pin whose request is unchanged keeps
 //! its row as it is, byte for byte, and only an update ([`Update`]) may move it to a newer
@@ -97,8 +97,24 @@ pub(crate) struct Session<'a> {
     texts: HashMap<String, Option<Rc<str>>>,
     sizes: HashMap<String, Option<u64>>,
     digests: HashMap<String, Option<(String, u64)>>,
-    locations: HashMap<String, String>,
+    locations: HashMap<String, Option<String>>,
     requests: usize,
+}
+
+/// What `known` says of `url`, asking `fetch` and counting a request the first time. `None` is a
+/// `url` that does not exist, and is remembered like any other answer.
+fn once<T: Clone>(known: &mut HashMap<String, Option<T>>, requests: &mut usize, url: &str, fetch: impl FnOnce() -> Result<T, FetchError>) -> Result<Option<T>, Error> {
+    if let Some(found) = known.get(url) {
+        return Ok(found.clone());
+    }
+    *requests += 1;
+    let found = match fetch() {
+        Ok(found) => Some(found),
+        Err(FetchError::NotFound) => None,
+        Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
+    };
+    known.insert(url.to_string(), found.clone());
+    Ok(found)
 }
 
 impl<'a> Session<'a> {
@@ -114,17 +130,10 @@ impl<'a> Session<'a> {
 
     /// `url`'s body as text (bytes that are not UTF-8 replaced), `None` if it does not exist.
     pub(crate) fn text_opt(&mut self, url: &str) -> Result<Option<Rc<str>>, Error> {
-        if let Some(found) = self.texts.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.get(url, MAX_INDEX) {
-            Ok(bytes) => Some(Rc::from(String::from_utf8_lossy(&bytes).as_ref())),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.texts.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.texts, &mut self.requests, url, || {
+            let bytes = self.fetch.get(url, MAX_INDEX)?;
+            Ok(Rc::from(String::from_utf8_lossy(&bytes).as_ref()))
+        })
     }
 
     pub(crate) fn text(&mut self, url: &str) -> Result<Rc<str>, Error> {
@@ -138,46 +147,16 @@ impl<'a> Session<'a> {
 
     /// `None` if it does not exist.
     pub(crate) fn size(&mut self, url: &str) -> Result<Option<u64>, Error> {
-        if let Some(found) = self.sizes.get(url) {
-            return Ok(*found);
-        }
-        self.requests += 1;
-        let found = match self.fetch.size(url) {
-            Ok(n) => Some(n),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.sizes.insert(url.to_string(), found);
-        Ok(found)
+        once(&mut self.sizes, &mut self.requests, url, || self.fetch.size(url))
     }
 
     /// `None` if it does not exist.
     pub(crate) fn digest(&mut self, url: &str) -> Result<Option<(String, u64)>, Error> {
-        if let Some(found) = self.digests.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.digest(url) {
-            Ok(d) => Some(d),
-            Err(FetchError::NotFound) => None,
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.digests.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.digests, &mut self.requests, url, || self.fetch.digest(url))
     }
 
     pub(crate) fn location(&mut self, url: &str) -> Result<String, Error> {
-        if let Some(found) = self.locations.get(url) {
-            return Ok(found.clone());
-        }
-        self.requests += 1;
-        let found = match self.fetch.location(url) {
-            Ok(l) => l,
-            Err(FetchError::NotFound) => return Err(Error::NotFound { url: url.to_string() }),
-            Err(FetchError::Failed(why)) => return Err(Error::Fetch { url: url.to_string(), why }),
-        };
-        self.locations.insert(url.to_string(), found.clone());
-        Ok(found)
+        once(&mut self.locations, &mut self.requests, url, || self.fetch.location(url))?.ok_or_else(|| Error::NotFound { url: url.to_string() })
     }
 }
 
@@ -327,7 +306,6 @@ pub(crate) fn resolve(s: &mut Session, wanted: &Wanted, platforms: &[String]) ->
 /// Adds `missing` platforms to `pin`, at its resolved version (and tag).
 fn extend(s: &mut Session, wanted: &Wanted, pin: Pin, missing: &[String]) -> Result<Resolved, Error> {
     let source = match wanted.recipe()? {
-        // A pinned version is exact whatever its component count, and keeps its build.
         Some(recipe) => Source::Catalog(recipe, recipe.pinned(&pin.resolved, pin.tag.as_deref(), s)?),
         None => Source::Generic { version: pin.resolved.clone(), tag: pin.tag.clone() },
     };
@@ -400,7 +378,6 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
                 None => return gone(&d.url),
             },
             Digest::Listed { url, file } => {
-                // A checksum file that does not exist is a missing line, as below.
                 let found = match s.text_opt(&url)? {
                     Some(text) => catalog::find_checksum(&text, &file),
                     None => Err(ChecksumError::Missing),
@@ -410,8 +387,6 @@ fn materialize(s: &mut Session, platform: &str, plan: Plan) -> Result<Result<Tar
                         Some(size) => (sha256, size),
                         None => return gone(&d.url),
                     },
-                    // No line for it: a build the upstream does not publish is a miss, but one it
-                    // serves without a digest fails closed.
                     Err(ChecksumError::Missing) => {
                         return match s.size(&d.url)? {
                             None => gone(&d.url),
@@ -490,7 +465,6 @@ pub(crate) fn steps<'a>(existing: Option<&'a Lock>, wanted: &[Wanted], platforms
         let step = match pin {
             Some(pin) if !update.includes(&w.name) && w.answered_by(pin) => {
                 let needed = w.lock_platforms(platforms)?;
-                // Frozen plans borrow the artifact rows unless the policy drops a platform.
                 let mut kept = Cow::Borrowed(pin);
                 if pin.platforms.iter().any(|p| !needed.contains(p)) {
                     let trimmed = kept.to_mut();
@@ -544,8 +518,6 @@ pub(crate) fn refresh(s: &mut Session, existing: Option<&Lock>, wanted: &[Wanted
                 rows.push(row.pin);
             }
             Err(error) => {
-                // A bad version says nothing about the next request. Stop on transport,
-                // integrity or upstream errors instead of making more calls to a failing host.
                 let independent = matches!(error, Error::Version { .. } | Error::Invalid(_) | Error::NotFound { .. });
                 failures.push((w, error));
                 if !independent || crate::process::expired() {
@@ -563,8 +535,6 @@ pub(crate) fn refresh(s: &mut Session, existing: Option<&Lock>, wanted: &[Wanted
     crate::runtime::lock::validate(&lock).map_err(|e| Error::Invalid(e.0))?;
     Ok(Refreshed { lock, unsupported })
 }
-
-// ---- the network ----
 
 /// [`Fetch`] over HTTPS, through `runtime::fetch`'s rules: HTTPS for every hop, redirects
 /// checked by `fetch::redirect_target`, bodies bounded.
@@ -594,33 +564,12 @@ impl Live {
         ureq::Agent::with_parts(config, crate::oci::bounded_connector(), ureq::unversioned::resolver::DefaultResolver::default())
     }
 
-    /// A HEAD request, following up to `follow` checked redirects, all within one overall
-    /// timeout (as `fetch::stream_via` does for GET); the final response's status and headers.
-    fn head(&self, url: &str, follow: u32) -> Result<(u16, ureq::http::HeaderMap, url::Url), FetchError> {
-        use crate::runtime::fetch::{download_err, hop_timeout, redirect_target, BAD_REDIRECT, MAX_REDIRECTS};
+    /// The final response to a HEAD request, following up to `max` checked redirects, all within
+    /// one overall timeout, and the URL that gave it.
+    fn head(&self, url: &str, max: u32) -> Result<(ureq::http::Response<ureq::Body>, url::Url), FetchError> {
         let deadline = std::time::Instant::now() + self.timeout;
         let agent = self.agent();
-        let mut target = url::Url::parse(url).map_err(|_| FetchError::Failed(BAD_REDIRECT.into()))?;
-        for hop in 0..=MAX_REDIRECTS {
-            let remaining = hop_timeout(Some(deadline)).map_err(FetchError::Failed)?;
-            let resp = agent
-                .head(target.as_str())
-                .config()
-                .max_redirects(0)
-                .http_status_as_error(false)
-                .timeout_global(remaining)
-                .build()
-                .call()
-                .map_err(|e| FetchError::Failed(download_err(e)))?;
-            let status = resp.status();
-            if status.is_redirection() && status != 304 && hop < follow {
-                let location = resp.headers().get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
-                target = redirect_target(&target, location.as_bytes()).ok_or_else(|| FetchError::Failed(BAD_REDIRECT.into()))?;
-                continue;
-            }
-            return Ok((status.as_u16(), resp.headers().clone(), target));
-        }
-        Err(FetchError::Failed(ureq::Error::TooManyRedirects.to_string()))
+        crate::runtime::fetch::follow(|url| agent.head(url), url, Some(deadline), max, "redirect has no location").map_err(FetchError::Failed)
     }
 }
 
@@ -633,9 +582,10 @@ impl Fetch for Live {
     }
 
     fn size(&self, url: &str) -> Result<u64, FetchError> {
-        let (status, headers, _) = self.head(url, crate::runtime::fetch::MAX_REDIRECTS)?;
-        match status {
-            200 => headers
+        let (resp, _) = self.head(url, crate::runtime::fetch::MAX_REDIRECTS)?;
+        match resp.status().as_u16() {
+            200 => resp
+                .headers()
                 .get("Content-Length")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse().ok())
@@ -646,10 +596,10 @@ impl Fetch for Live {
     }
 
     fn location(&self, url: &str) -> Result<String, FetchError> {
-        let (status, headers, from) = self.head(url, 0)?;
-        match status {
+        let (resp, from) = self.head(url, 0)?;
+        match resp.status().as_u16() {
             301 | 302 | 303 | 307 | 308 => {
-                let location = headers.get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
+                let location = resp.headers().get("Location").ok_or_else(|| FetchError::Failed("redirect has no location".into()))?;
                 crate::runtime::fetch::redirect_target(&from, location.as_bytes())
                     .map(|u| u.to_string())
                     .ok_or_else(|| FetchError::Failed(crate::runtime::fetch::BAD_REDIRECT.into()))

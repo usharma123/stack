@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# `stack run` forwarding every argument after the task's name, `logs --json --cursor` (each line
-# once, repeats included, with stamps, `more` and a truncation's gap), `logs --follow`, and
-# `--project` spelling, against a service that writes what it is asked to. Every client call is
-# bounded: one that stalls is stopped and fails the scenario with the log and reads so far.
-# STACK_E2E_CALL_SECONDS (default 30) bounds each call, STACK_E2E_WAIT_SECONDS (default 15) each
-# wait for lines to arrive, and STACK_E2E_SETUP_SECONDS (default 600) each compile, up and down,
-# which may install tools.
 calls=${STACK_E2E_CALL_SECONDS:-30} waits=${STACK_E2E_WAIT_SECONDS:-15} setup=${STACK_E2E_SETUP_SECONDS:-600}
 diagnose() {
   local file
@@ -27,7 +19,6 @@ mkdir -p "$W/appQ"
 cd "$W/appQ" || exit 1
 git init -q
 cp "$E2E_HTTP" .
-# GET /say/<word>/<n> prints <word> n times on stdout; GET / answers readiness.
 cat >emit.py <<'PY'
 import http.server, os
 from loopback_http import HTTPServer
@@ -76,9 +67,6 @@ logs --json --cursor "" >"$T/logs-begin.json"
 assert_json '.ok and (.data.cursor | startswith("v2;"))' "$T/logs-begin.json"
 cursor=$(jq -r '.data.cursor' "$T/logs-begin.json")
 say same 3
-# read_on WANT: read on from $cursor until WANT lines came (the supervisor writes them a moment
-# later), failing if they have not within $waits seconds; sets $got (every line, in order),
-# $gaps (every gap reported) and $cursor.
 read_on() {
   local want=$1 stamps='[]' deadline=$(($(date +%s) + waits))
   got='[]' gaps='[]'

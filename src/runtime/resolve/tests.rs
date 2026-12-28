@@ -134,7 +134,6 @@ fn a_whole_project_resolves_from_the_recordings_and_matches_the_golden_lock() {
     let mut lock = out.lock;
     lock.written_by = Some("stack 0.2.0".into());
     let text = lock::render(&lock).unwrap();
-    // `STACK_BLESS=1` rewrites the golden file after a deliberate change to the recipes.
     if std::env::var_os("STACK_BLESS").is_some_and(|v| v == "1") {
         std::fs::write(fixtures().join("lock-v4.toml"), &text).unwrap();
     }
@@ -204,7 +203,6 @@ fn a_changed_request_is_resolved_again() {
     let mut s = Session::new(&fetch);
     let old = refresh(&mut s, None, &[Wanted::tool("python", "3.13.16")], &defaults(), &Update::None).unwrap().lock;
     assert_eq!(old.tools[0].resolved, "3.13.16");
-    // An exact version in the release map needs no lookup of the latest release.
     assert!(!fetch.asked("latest-release.json"));
     let mut s = Session::new(&fetch);
     let new = refresh(&mut s, Some(&old), &[Wanted::tool("python", "3.13")], &defaults(), &Update::None).unwrap().lock;
@@ -222,11 +220,9 @@ fn steps_keep_extend_or_resolve_from_the_lock_alone() {
     assert!(matches!(&plan[0], Step::Extend(pin, missing) if pin.name == "uv" && missing == &["macos-x64".to_string()]));
     assert_eq!(plan[1], Step::Resolve, "a changed version request");
     assert_eq!(plan[2], Step::Resolve, "nothing locked yet");
-    // Fewer platforms: kept, with the dropped platform's target removed.
     let plan = steps(Some(&lock), &wanted[..1], &defaults()[..2], &Update::None).unwrap();
     let Step::Keep(pin) = &plan[0] else { panic!("{plan:?}") };
     assert_eq!(pin.targets.iter().map(|t| t.platform.as_str()).collect::<Vec<_>>(), ["linux-x64", "macos-arm64"]);
-    // A request now spelled as a service, or an artifact, is not the same request.
     let as_service = [Wanted::service("uv", "uv", "latest")];
     assert_eq!(steps(Some(&lock), &as_service, &defaults(), &Update::None).unwrap(), vec![Step::Resolve]);
     assert!(steps(None, &[Wanted::tool("jq", "1"), Wanted::tool("jq", "1")], &defaults(), &Update::None).is_err());
@@ -259,7 +255,6 @@ fn a_platform_without_a_build_is_reported_for_that_target_only() {
     assert_eq!(missing, ["linux-arm64-musl", "windows-x64"]);
     assert_eq!(r.pin.platforms, ["linux-arm64-musl", "linux-x64", "macos-arm64", "windows-x64"]);
     assert!(r.unsupported[0].reason.contains("musl"), "{:?}", r.unsupported);
-    // An asset the upstream does not serve is the same: pnpm has no checksum file to consult.
     let gone = "https://github.com/pnpm/pnpm/releases/download/v12.26.0/pnpm-linux-arm64.tar.gz";
     let fetch = Recorded::load().missing(gone);
     let mut s = Session::new(&fetch);
@@ -292,7 +287,6 @@ fn a_recorded_miss_survives_an_identical_offline_compile_and_another_tools_updat
     let second = refresh(&mut s, Some(&first.lock), &wanted, &defaults(), &Update::None).unwrap();
     assert_eq!(lock::render(&second.lock).unwrap(), lock::render(&first.lock).unwrap());
     assert_eq!(s.requests(), 0);
-    // Updating uv leaves pnpm's row, miss included, alone, even if pnpm has published since.
     let fetch = Recorded::load();
     let mut s = Session::new(&fetch);
     let third = refresh(&mut s, Some(&first.lock), &wanted, &defaults(), &Update::Only(["uv".to_string()].into())).unwrap();
@@ -344,7 +338,6 @@ fn a_pinned_two_component_version_stays_exact_when_a_platform_is_added() {
     let mut s = Session::new(&fetch);
     let lock = refresh(&mut s, None, &[Wanted::tool("jq", "1.7")], &["macos-arm64".to_string()], &Update::None).unwrap().lock;
     assert_eq!(lock.tools[0].resolved, "1.7");
-    // Upstream has since released 1.7.1; the pin is still 1.7.
     let fetch = jq_17(&["jq-1.7", "jq-1.7.1"]);
     let mut s = Session::new(&fetch);
     let two = vec!["macos-arm64".to_string(), "linux-x64".to_string()];
@@ -363,7 +356,6 @@ fn a_missing_checksum_file_is_a_miss_only_if_the_asset_does_not_exist() {
     let pin = &out.lock.services[0];
     assert_eq!(pin.targets.iter().map(|t| t.platform.as_str()).collect::<Vec<_>>(), ["linux-x64", "macos-arm64"]);
     assert_eq!(pin.coverage("linux-arm64"), lock::Coverage::Missing);
-    // The asset exists, but its checksum file does not: fails closed.
     let fetch = Recorded::load().missing(&format!("{arm}.sha256sum"));
     let mut s = Session::new(&fetch);
     let e = refresh(&mut s, None, &[Wanted::service("crdb", "cockroach", "25.4")], &defaults(), &Update::None).unwrap_err();
@@ -380,7 +372,6 @@ fn a_query_in_a_generic_url_does_not_change_the_format() {
     let a = &r.pin.targets[0].artifacts[0];
     assert_eq!((a.format, a.name.as_deref(), a.url.as_str()), (lock::Format::TarGz, None, "https://example.com/tool-2.0.0.tar.gz?download=1"));
 
-    // A URL with no path has no file name: its host is never read as one.
     let spec = ArtifactSpec { url: Some("https://download.example.zip?version={version}".into()), ..Default::default() };
     let mut fetch = Recorded::offline();
     fetch.digest.insert("https://download.example.zip?version=2.0.0".into(), (format!("{:064x}", 4), 10));
@@ -394,8 +385,6 @@ fn an_added_platform_keeps_the_pinned_python_build_or_records_a_miss() {
     let fetch = Recorded::load();
     let mut s = Session::new(&fetch);
     let mut lock = refresh(&mut s, None, &[Wanted::tool("python", "3.13")], &["macos-arm64".to_string()], &Update::None).unwrap().lock;
-    // As if it had been resolved from a later build that python-build-standalone has since
-    // superseded as its latest release.
     let pin = &mut lock.tools[0];
     assert_eq!(pin.tag.as_deref(), Some("20261201"));
     pin.tag = Some("20261207".into());
@@ -430,7 +419,6 @@ fn system_and_path_tools_are_pinned_without_targets_or_requests() {
     assert_eq!(lock::render(&lock::parse(&text).unwrap()).unwrap(), text);
     let plan = steps(Some(&out.lock), &wanted, &defaults(), &Update::None).unwrap();
     assert!(plan.iter().all(|p| matches!(p, Step::Keep(_))), "{plan:?}");
-    // A changed path is a changed request.
     let moved = [Wanted::tool("java", "path:../jdk21")];
     assert_eq!(steps(Some(&out.lock), &moved, &defaults(), &Update::None).unwrap(), vec![Step::Resolve]);
     assert!(resolve(&mut s, &Wanted::tool("java", "path:"), &defaults()).is_err());
@@ -512,15 +500,12 @@ fn a_generic_artifact_resolves_through_the_same_path() {
     assert_eq!(t.artifacts[0].checksum, lock::Checksum::Computed);
     assert_eq!(t.artifacts[0].format, lock::Format::TarGz);
     assert_eq!(t.bin, ["."]);
-    // One tag, v1.22.3, for every platform, recorded; linux-arm64 has no asset under it.
     assert_eq!(r.pin.tag.as_deref(), Some("v1.22.3"));
     assert_eq!(r.unsupported.len(), 1);
     assert!(!fetch.asked("download/1.22.3/"));
-    // A tag the repository does not have fails the request.
     let fetch2 = Recorded::offline().body(tags, "003f0000000000000000000000000000000000000000 refs/tags/v1.0.0\n");
     let mut s2 = Session::new(&fetch2);
     assert!(matches!(resolve(&mut s2, &Wanted::artifact("mailpit", "1.22.3", spec.clone()), &defaults()), Err(Error::Version { .. })));
-    // An asset name is one encoded path segment.
     let hashy = ArtifactSpec { asset: Some("mailpit %{os}.tar.gz".into()), ..spec.clone() };
     let url = "https://github.com/axllent/mailpit/releases/download/v1.22.3/mailpit%20%25darwin.tar.gz";
     let mut fetch3 = Recorded::offline().body(tags, "003f0000000000000000000000000000000000000000 refs/tags/v1.22.3\n");
@@ -528,9 +513,7 @@ fn a_generic_artifact_resolves_through_the_same_path() {
     let mut s3 = Session::new(&fetch3);
     let r = resolve(&mut s3, &Wanted::artifact("mailpit", "1.22.3", hashy), &["macos-arm64".to_string()]).unwrap();
     assert_eq!(r.pin.targets[0].artifacts[0].url, url);
-    // latest is not an exact version.
     assert!(matches!(resolve(&mut s, &Wanted::artifact("mailpit", "latest", spec), &defaults()), Err(Error::Invalid(_))));
-    // A raw executable takes its name from bin.
     let raw = ArtifactSpec { url: Some("https://example.com/tool-{version}-{triple}".into()), bin: vec!["tool".into()], ..Default::default() };
     let mut fetch = Recorded::offline();
     fetch.digest.insert("https://example.com/tool-2.0.0-aarch64-apple-darwin".into(), (format!("{:064x}", 7), 10));
@@ -594,7 +577,6 @@ fn updating_everything_resolves_every_row_again() {
     let mut s = Session::new(&fetch);
     let again = refresh(&mut s, Some(&lock), &wanted, &defaults(), &Update::All).unwrap().lock;
     assert_eq!(again.tools[0].resolved, "0.13.13");
-    // jq's request names one release, so resolving it again gives the same row.
     assert_eq!(again.tools[1], lock.tools[1]);
 }
 
@@ -602,8 +584,6 @@ fn updating_everything_resolves_every_row_again() {
 fn live_metadata_probes_share_the_callers_deadline_with_downloads() {
     use crate::runtime::testutil::{ok, serve};
 
-    // With time left every operation reaches the HTTPS check. Once expired,
-    // even building a plain HTTP request would give the wrong error.
     let live = Live::default();
     let fixture = serve(ok(b"artifact"));
     let url = format!("http://{}/artifact", fixture.addr);
@@ -628,7 +608,6 @@ fn only_a_typed_404_status_is_not_found() {
         FetchError::Failed(why) => assert_eq!(why, "http status: 500"),
         other => panic!("{other:?}"),
     }
-    // Text that reads like a 404 is not one: the status is typed, never matched as a string.
     match from_fetch(Fetch::Download("http status: 404".into())) {
         FetchError::Failed(why) => assert_eq!(why, "http status: 404"),
         other => panic!("{other:?}"),

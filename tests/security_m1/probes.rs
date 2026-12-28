@@ -16,7 +16,6 @@ fn wait_for(child: &mut Child, path: &Path) -> bool {
 /// Only signal our own child, still unreaped. Bound even the failing path.
 fn terminate(mut child: Child, arrived: bool) -> std::process::Output {
     if child.try_wait().unwrap().is_none() {
-        // SAFETY: the child handle retains the PID until we reap it.
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -93,7 +92,6 @@ fn saturated() {
     let ownership = fs::read(path.with_file_name("socket.json")).unwrap();
     let dir: serde_json::Value = serde_json::from_slice(&ownership).unwrap();
     let socket = Path::new(dir["path"].as_str().unwrap()).join("valkey.sock");
-    // The supervisor will not try this socket until its mode is 0700.
     let listener = UnixListener::bind(&socket).unwrap();
     rustix::net::listen(&listener, 0).unwrap();
     let _full = UnixStream::connect(&socket).unwrap();
@@ -119,8 +117,6 @@ fn a_full_unix_queue_does_not_block_supervisor_shutdown() {
         }}
     });
     fs::write(dir.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
-    // The packaged launcher forks the supervisor and returns immediately.
-    // It must not leave an output pipe open that our test is waiting for.
     let launcher = f.command().arg("__supervise").arg(&dir).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
     assert!(launcher.success());
     let full = f.app.join("full");
@@ -128,7 +124,6 @@ fn a_full_unix_queue_does_not_block_supervisor_shutdown() {
     while !full.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Allow multiple supervisor readiness ticks with the queue saturated.
     std::thread::sleep(Duration::from_millis(500));
     let before = fs::read(dir.join("state.json"));
     let started = Instant::now();

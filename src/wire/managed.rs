@@ -35,7 +35,7 @@ fn query(creds: &Credentials, process: &Proc, query: &str) -> Result<String, Str
             let target = PostgresTarget { addr, user: "postgres".into(), database: "postgres".into() };
             let keys = creds.scram.as_ref().ok_or("missing Postgres SCRAM keys")?;
             match postgres_conversation(&mut conn, &target, query, Some(keys)) {
-                Ok(Asked::Answer(text)) => {
+                Ok((Asked::Answer(text), _)) => {
                     text.strip_suffix('\n').filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0'])).map(str::to_owned)
                 }
                 _ => None,

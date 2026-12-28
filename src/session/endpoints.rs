@@ -11,8 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Recognize addresses of the local listener without doing DNS lookups.
 fn local_host(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
-    // URL schemes such as smtp leave their host opaque. Normalize those addresses
-    // too, including abbreviated IPv4 and IPv4-mapped loopback literals.
     if matches!(host, "127.0.0.1" | "::1") {
         return true;
     }
@@ -56,8 +54,7 @@ fn socket_port(value: &str) -> Option<u16> {
     port_number(port).filter(|_| local_host(host))
 }
 
-/// libpq accepts several hosts and a query that can override the authority, even
-/// after a literal '#' in the database name. Collect fields in application order.
+/// Collect fields in application order.
 fn libpq_uri_fields(rest: &str) -> Vec<(String, String)> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
     let (_, rest) = libpq_userinfo(rest);
@@ -86,7 +83,6 @@ fn libpq_ports(pairs: &[(String, String)]) -> Vec<u16> {
         let host = addrs.get(i).filter(|s| !s.is_empty()).or_else(|| hosts.get(i))?;
         let port = ports.get(if ports.len() == 1 { 0 } else { i })?;
         if port.is_empty() {
-            // Some clients take host=127.0.0.1:port instead of separate fields.
             return socket_port(host);
         }
         port_number(port).filter(|_| host.is_empty() || local_host(host))
@@ -143,9 +139,6 @@ impl<'a> Bindings<'a> {
     ) -> Vec<String> {
         let preset = service.preset.as_deref();
         let mut vars = indexmap::IndexSet::new();
-        // The two built-in instance probes must fail closed even if the
-        // project's own URL reaches a different host. Unsetting PGHOST alone
-        // would let libpq fall back to a default socket.
         let strict: &[&str] = match preset {
             Some("postgres") => &["DATABASE_URL", "PGHOST", "PGHOSTADDR", "PGSERVICE", "PGPORT", "PGUSER", "PGDATABASE", "PGPASSWORD"],
             Some("redis") => &["REDIS_URL"],
@@ -154,7 +147,6 @@ impl<'a> Bindings<'a> {
         vars.extend(strict.iter().map(|s| s.to_string()));
         let empty = IndexMap::new();
         vars.extend(service_urls(name, preset, 0, &empty).into_iter().map(|(k, _)| k));
-        // Both spellings matter for non-ASCII names such as straße.
         for (key, _) in service_urls(name, None, 0, &empty) {
             if let Some(base) = key.strip_suffix("_URL") {
                 vars.insert(format!("{base}_HOST"));
@@ -178,8 +170,6 @@ impl<'a> Bindings<'a> {
                 None => !self.shared.contains(key.as_str()),
             }
         });
-        // Project variables under other names can be aliases for any of the
-        // service's listeners. Do not sweep unrelated caller variables.
         vars.extend(env.iter().filter(|(k, v)| owners(k, v).any(|s| s == name)).map(|(k, _)| k.clone()));
         vars.into_iter().collect()
     }
@@ -199,8 +189,6 @@ pub(super) fn verified(
         .filter(|(key, _)| !is_sensitive_key(key))
         .filter_map(|(key, expected)| {
             let actual = env.get(&key)?;
-            // Generated addresses already identify their own listener. A host or
-            // port can still be overridden independently of its companion.
             let postgres = matches!(key.as_str(), "PGHOST" | "PGPORT" | "PGUSER" | "PGDATABASE");
             let smtp = matches!(key.as_str(), "SMTP_HOST" | "SMTP_PORT");
             if postgres && (port_number(env.get("PGPORT")?)? != port || !local_host(env.get("PGHOST")?)) {
@@ -209,15 +197,11 @@ pub(super) fn verified(
             if smtp && binding_ports(&key, actual, env) != [port] {
                 return None;
             }
-            // The renderer only emits local addresses, port numbers and fixed postgres
-            // defaults. Only overrides need parsing and credential redaction.
             if actual == &expected {
                 return Some((key, expected));
             }
             let masked = sanitize_endpoint(&key, actual)?;
             if !postgres && !smtp {
-                // libpq and URL parsers disagree about e.g. '#' in userinfo.
-                // Never display a redacted URL that changed the destination.
                 let reserved = local_ports(&expected);
                 if reserved.len() != 1 || local_ports(actual) != reserved || local_ports(&masked) != reserved {
                     return None;
@@ -237,7 +221,7 @@ fn is_sensitive_key(key: &str) -> bool {
 
 /// Sanitize an endpoint value for structured reports. Parses URLs via `url::Url` (masking
 /// passwords, query credentials, and username-only tokens on non-SQL schemes) and libpq keyword
-/// DSNs; omits values that cannot be safely parsed so credentials never leak.
+/// DSNs; omits values that cannot be safely parsed.
 fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.chars().any(char::is_control) {
@@ -246,8 +230,6 @@ fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
     if key.ends_with("_PORT") || key == "PGPORT" {
         return port_number(value).map(|_| value.to_string());
     }
-    // JDBC and Go MySQL aliases can select a reservation, but neither has a
-    // userinfo field that the URL or libpq sanitizer can reliably mask.
     if value.starts_with("jdbc:") || value.contains("@tcp(") {
         return None;
     }
@@ -257,24 +239,20 @@ fn sanitize_endpoint(key: &str, value: &str) -> Option<String> {
     if value.contains('=') {
         return sanitize_kv_dsn(value);
     }
-    // Plain host, host:port, user, or database name: never accept whitespace or `@`.
     (!value.contains(char::is_whitespace) && !value.contains('@')).then(|| value.to_string())
 }
 
 fn sanitize_url(value: &str) -> Option<String> {
     let mut parsed = url::Url::parse(value).ok()?;
-    // These parameters can redirect libpq after the authority has been parsed.
     if matches!(parsed.scheme(), "postgres" | "postgresql") && (parsed.host_str()?.contains(',')
         || parsed.query_pairs().any(|(k, _)| matches!(k.as_ref(), "host" | "hostaddr" | "service" | "port"))) {
         return None;
     }
-    // Fragments can contain bearer tokens and never select a service.
     parsed.set_fragment(None);
     let keep_bare_user = matches!(parsed.scheme(), "postgres" | "postgresql" | "cockroachdb" | "mysql");
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
     } else if !parsed.username().is_empty() && !keep_bare_user {
-        // Schemes like nats://token@host:4222 carry a bearer token in the username slot.
         let _ = parsed.set_username("***");
     }
     if parsed.query().is_some() {
@@ -320,13 +298,12 @@ fn sanitize_kv_dsn(value: &str) -> Option<String> {
     Some(out.join(" "))
 }
 
-/// Host that can never resolve (RFC 2606), so a poisoned endpoint fails loudly and says why.
+/// Host that can never resolve (RFC 2606).
 pub const UNVERIFIED_HOST: &str = "unverified.stack.invalid";
 
-/// Withheld value for a connection variable of a service with `preset`. `None` only for
-/// bindings that name no host (ports, users, databases, passwords), which are removed. Anything
-/// that may select a host keeps a value that cannot resolve, whatever host it named: removing it
-/// would let the app fall back to a default such as localhost.
+/// Withheld value for a connection variable of a service with `preset`. `None` only for bindings
+/// that name no host (ports, users, databases, passwords), which are removed. Anything that may
+/// select a host keeps a value that cannot resolve, whatever host it named.
 pub(super) fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<String> {
     let upper = var.to_ascii_uppercase();
     if ["PGHOST", "PGHOSTADDR", "PGSERVICE"].contains(&upper.as_str())
@@ -343,9 +320,6 @@ pub(super) fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<Str
     {
         return None;
     }
-    // A value no format below recognises becomes this, which names only the invalid host. A
-    // bare host name would not do for Postgres: libpq clients such as psql read it as a
-    // database name and connect to the default host.
     let fallback = |port: Option<&str>| {
         let port = port.map(|p| format!(":{p}")).unwrap_or_default();
         match preset {
@@ -395,7 +369,6 @@ pub(super) fn poison(preset: Option<&str>, var: &str, value: &str) -> Option<Str
             });
         }
     }
-    // Unrecognised shape: the whole value is replaced rather than guessing where the host is.
     Some(fallback(None))
 }
 
@@ -428,12 +401,11 @@ fn poison_url(value: &str) -> Option<String> {
     Some(url.into())
 }
 
-/// Rewrite a PostgreSQL URI as libpq reads it, which is not as a WHATWG URL: `#` has no
-/// meaning, the user ends at the first `@` before a `/`, several comma-separated hosts may be
-/// named, and `?host=`, `?hostaddr=` and `?service=` override them. The result names only the
-/// invalid host, with every kept component percent-encoded so that libpq and URL parsers agree
-/// on where each one ends. Credentials, the first port, the database and other parameters are
-/// kept; anything libpq would reject is dropped.
+/// Rewrite a PostgreSQL URI as libpq reads it, which is not as a WHATWG URL: `#` has no meaning,
+/// the user ends at the first `@` before a `/`, several comma-separated hosts may be named, and
+/// `?host=`, `?hostaddr=` and `?service=` override them. The result names only the invalid host,
+/// with every kept component percent-encoded. Credentials, the first port, the database and other
+/// parameters are kept; anything libpq would reject is dropped.
 fn poison_libpq_uri(scheme: &str, rest: &str) -> String {
     let mut out = format!("{scheme}://");
     let (userinfo, mut rest) = libpq_userinfo(rest);
@@ -451,7 +423,6 @@ fn poison_libpq_uri(scheme: &str, rest: &str) -> String {
     }
     out.push_str(UNVERIFIED_HOST);
 
-    // Hosts and ports, up to the database (`/`) or parameters (`?`).
     let mut port = None;
     let terminator = loop {
         if let Some(inner) = rest.strip_prefix('[') {
@@ -574,7 +545,6 @@ fn libpq_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-// Only RFC 3986 unreserved characters may survive a component rewrite.
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 fn component(value: &str) -> String {

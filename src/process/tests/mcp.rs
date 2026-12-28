@@ -40,7 +40,6 @@ fn cold_server() {
 #[ignore = "run by idle_mcp_installs_signal_handling_before_the_first_call_and_preserves_ignored_term"]
 fn ignored_term() {
     let Some(dir) = std::env::var_os(ALONE).map(PathBuf::from) else { return };
-    // SAFETY: this isolated child runs only this test.
     unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     idle_server(&dir, true);
 }
@@ -55,7 +54,6 @@ pub(super) fn idle_server(dir: &Path, ignored: bool) {
         ping(&mut feed);
         assert_eq!(read_message(&mut replies)["id"], 71);
         std::fs::write(marker, b"").unwrap();
-        // SAFETY: signal this isolated process only, while input is still open.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         if ignored {
             ping(&mut feed);
@@ -125,8 +123,6 @@ fn signalled_mcp_bounds_a_blocked_worker_or_server_loop_and_allows_replies_to_re
         } else {
             assert_eq!(status.code(), Some(143), "{case}: {status:?} {stderr}");
             assert_eq!(stderr.matches("abandoning pending MCP work or replies").count(), 1, "{stderr}");
-            // The worker case sends another signal 800 ms in. Renewing the
-            // deadline would be observable even with this scheduling margin.
             let drain = LIMIT - shutdown_diagnostic_budget(LIMIT);
             assert!(elapsed >= drain && elapsed < drain + Duration::from_millis(600), "{case}: {elapsed:?}");
         }
@@ -173,7 +169,6 @@ fn blocked_output() {
             }
         }
     }
-    // SAFETY: the test owns the pipe, which had no other mutable status flags.
     assert_eq!(unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, 0) }, 0);
     let (entered, writing) = mpsc::channel();
     let client = std::thread::spawn(move || {
@@ -197,8 +192,6 @@ fn blocked_output() {
             ping(&mut feed);
             writing.recv_timeout(Duration::from_secs(5)).expect("loop writing the ping");
         } else if case == "worker" {
-            // EOF has already sent the server into its drain path. A later
-            // signal must still bound the worker's blocked reply.
             drop(feed);
         }
         std::fs::write(dir.join("ready"), b"").unwrap();

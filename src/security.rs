@@ -7,8 +7,6 @@ pub(crate) mod socket;
 use std::ffi::OsStr;
 use std::process::Command;
 
-// PATH is composed by the native runtime from project tools and the caller's
-// search path. It is always supplied by the plan, never inherited implicitly.
 const CLEAN_KEYS: &[&str] = &[
     "HOME",
     "TMPDIR",
@@ -44,8 +42,6 @@ pub(crate) fn base(command: &mut Command, clean: bool) {
         command.env_clear();
     }
     for (key, value) in std::env::vars_os() {
-        // An earlier shell export is never an implicit grant, including
-        // in a checkout with legacy endpoints. Keep raw Unix bytes.
         if auth::contains_password(&value.to_string_lossy()) {
             command.env_remove(&key);
         } else if clean && inherit(&key, true) {
@@ -58,6 +54,7 @@ use crate::compose::Composed;
 use crate::error::{Result, StackError};
 use crate::manifest::{LocalEndpoints, Security, Service};
 use crate::project::VersionReport;
+use crate::runtime::preset::Preset;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -126,8 +123,6 @@ impl Kind {
     }
 
     fn version(self, name: &str, v: &str, resolved: bool) -> Result<()> {
-        // The native "7" request also resolves to Valkey 8.1. Check
-        // the actual pin independently, including on frozen operations.
         let ok = !resolved && v == "latest"
             || match self {
                 Self::Postgres => v.split('.').next().is_some_and(|n| matches!(n, "17" | "18")),
@@ -144,9 +139,10 @@ impl Kind {
     }
 }
 
-/// Reject incompatible definitions before resolving pins or changing a session.
+/// Except for an unknown preset, which the requests refuse, reject incompatible definitions before resolving pins or changing a session.
 pub(crate) fn validate(policy: Security, stack: &Composed) -> Result<()> {
-    if policy.local_endpoints == LocalEndpoints::Legacy {
+    let mut presets = stack.services.values().filter_map(|e| e.value.preset.as_deref());
+    if policy.local_endpoints == LocalEndpoints::Legacy || presets.any(|preset| Preset::find(preset).is_none()) {
         return Ok(());
     }
     let mut managed = false;
@@ -169,7 +165,8 @@ pub(crate) fn validate(policy: Security, stack: &Composed) -> Result<()> {
             return Err(StackError::new(
                 "invalid_service",
                 format!("services.{name}.ready_port requires TCP, disabled by security.local_endpoints = \"uds\""),
-            ));
+            )
+            .about("service", name, &e.origin));
         }
         for (other, _) in stack.services.iter().filter(|(_, e)| e.value.run.is_some()) {
             let vars = crate::runtime::env::service_urls(other, None, 0, &Default::default());

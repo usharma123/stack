@@ -5,9 +5,9 @@
 //! Templates may use `{version}`, `{os}` (`darwin`, `linux`), `{arch}` (`amd64`, `arm64`) and
 //! `{triple}` (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `...-musl`). The format comes
 //! from the file name: `.tar.gz` or `.tgz`, `.zip`, and anything else is a raw executable written
-//! as the first `bin` entry (or the tool's name). Nothing upstream publishes a checksum Stack
-//! knows how to find, so every artifact is downloaded and hashed (`checksum = "computed"`), and a
-//! download that does not exist means the platform is not supported.
+//! as the first `bin` entry (or the tool's name). Every artifact is downloaded and hashed
+//! (`checksum = "computed"`), and a download that does not exist means the platform is not
+//! supported.
 //!
 //! A `github` release's tag is found once, from the repository's tags: `v<version>` if it
 //! exists, else `<version>`. Every platform's asset is under that one tag, and the pin records
@@ -51,7 +51,6 @@ pub(crate) fn validate(name: &str, spec: &ArtifactSpec) -> Result<(), Error> {
                     return bad(format!("asset = {a:?} is not a file name (no /, ?, # or control characters)"));
                 }
             }
-            // With every placeholder filled, it must be an https URL with a host and no user.
             let probe = url.replace("{version}", "1.0.0").replace("{os}", "linux").replace("{arch}", "amd64").replace("{triple}", "x86_64-unknown-linux-gnu");
             match url::Url::parse(&probe) {
                 Ok(u) if u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() => {}
@@ -133,7 +132,6 @@ fn artifact_url(spec: &ArtifactSpec, version: &str, tag: Option<&str>, p: Platfo
         (None, Some(url), None) => {
             let filled = fill(url, version, p);
             match &spec.asset {
-                // The URL names a directory; the asset is its file, encoded as one segment.
                 Some(_) => {
                     let mut u = url::Url::parse(&filled).map_err(|e| e.to_string())?;
                     u.path_segments_mut().map_err(|_| "url has no path".to_string())?.pop_if_empty().push(&file);

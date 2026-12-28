@@ -10,9 +10,6 @@ use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Timed exec inherits stdout. Use a socket there so the worker can report its identity,
-// receive the group to join and wait for EOF. The leader waits for the worker or SIGTERM.
-// An EOF sent before either read is still there when the worker reaches it.
 const COMMAND: &str = r#"
 import os, signal
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -75,8 +72,6 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // Also releases a worker still waiting for its target group, e.g. if helper
-        // discovery failed. Keep the read half open until all writers have gone away.
         let _ = self.control.shutdown(Shutdown::Write);
         if self.exit_within(Duration::from_secs(10)).is_none() {
             let _ = self.stack.kill();
@@ -99,7 +94,6 @@ fn deny_pidfd_open(command: &mut std::process::Command) {
         instruction(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, 0),
         instruction(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
     ];
-    // SAFETY: the pre-exec hook only uses prctl with the filter it owns, with no allocation.
     unsafe {
         command.pre_exec(move || {
             let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
@@ -138,8 +132,6 @@ fn an_interrupted_plain_timed_exec_warns_when_cleanup_is_unconfirmed_and_keeps_i
         };
         let mut run = Run::start(&fixture, writer.into());
         let (leader, worker) = (run.number(), run.number());
-        // On macOS the in-session helper must not signal its own group. On Linux the
-        // worker creates a group of its own and the pidfd refusal prevents signalling it.
         #[cfg(target_os = "macos")]
         let target = {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -161,7 +153,6 @@ fn an_interrupted_plain_timed_exec_warns_when_cleanup_is_unconfirmed_and_keeps_i
         assert_ne!(group, leader);
         assert_eq!(stack::procinfo::session(worker), Some(leader));
 
-        // SAFETY: the only signal this test sends goes to its own unreaped child.
         assert_eq!(unsafe { libc::kill(run.stack.id() as libc::pid_t, libc::SIGTERM) }, 0);
         let status = run.exit_within(Duration::from_secs(25)).expect("Stack did not exit after SIGTERM");
         assert_eq!(status.code(), Some(143), "{mode}: {status}");

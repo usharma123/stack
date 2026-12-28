@@ -1,4 +1,4 @@
-# EXTERNAL-COMPETITOR-ARM: mise - baseline comparison only; not used by Stack
+# EXTERNAL-COMPETITOR-ARM: mise
 #!/usr/bin/env python3
 """Development helper for this project: pinned tools from mise.toml, services run natively.
 
@@ -49,7 +49,6 @@ def alive(pid):
 
 
 def fingerprint(pid):
-    # Start time survives the exec from `mise x` into the app; the command line does not.
     return subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True).stdout.strip()
 
 
@@ -112,7 +111,7 @@ def up():
         user = os.environ.get('USER') or 'postgres'
         record['endpoints'] = {'DATABASE_URL': f'postgresql://{user}@127.0.0.1:{pg}/postgres',
                                'REDIS_URL': f'redis://127.0.0.1:{redis}/0'}
-        STATE.write_text(json.dumps(record))  # Saved first so `down` can stop a partial start.
+        STATE.write_text(json.dumps(record))
         pgdata = STATE_DIR / 'postgres'
         if not pgdata.exists():
             run(['initdb', '-D', str(pgdata), '-A', 'trust', '-E', 'UTF8'], stdout=subprocess.DEVNULL)

@@ -7,10 +7,10 @@
 | `stack inspect` | Show the composed stack without writing anything |
 | `stack skill <tool> [--name N]` | Print a pinned tool's [agent skill](skills.md) |
 | `stack install` | Install the locked tools and service binaries; start nothing |
-| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
+| `stack up [--ttl 30m] [--owner-pid N \| ancestor:NAME] [--timeout D] [--reassign-ports] [--no-init \| --reinit S] [--from-snapshot NAME \| --prepared [--replace-stale]] [--label K=V]...` | Start services, verify them, run pending [init tasks](data.md), record a session |
 | `stack status [--project[=PATH] \| --all] [--label K=V]...` | Verify every service now (exit 1 if any fails in a started checkout) and renew the lease; with a [fleet selection](#fleet-selections), of every matching checkout |
-| `stack restart [service... \| --changed] [--timeout D]` | Restart services (all when none named) and verify again |
-| `stack run [--clean-env] [--timeout D] [--up [--ttl D]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
+| `stack restart [service... \| --changed] [--timeout D]` | Restart services (those the session launched when none named) and verify again |
+| `stack run [--clean-env] [--timeout D] [--up [--ttl D] [--prepared [--replace-stale]]] <task> [args]` | Run a `[tasks.<name>]` once the services it declares verify |
 | `stack exec [--clean-env] [--require S \| --require-all] [--timeout D] [--secret KEY]... [--up [--ttl D]] [--install] -- <cmd>` | Run a command with the stack's tools and env |
 | `stack secrets import <PATH\|->` | [Import a dotenv file](secrets.md#store-values) from disk or stdin |
 | `stack secrets set NAME` | Read one value from a pipe or redirected stdin |
@@ -112,8 +112,8 @@ outright (`>&-`) is, by the time Stack runs, `/dev/null`: the write succeeds, as
 | `compile` | New or changed requests (`--update`: all; `--locked`: none). Writes `stack.lock` and ports | No | No | No | `stack.toml` |
 | `install` | No: uses `stack.lock` (`lock_outdated` if stale) | Pinned tools and service binaries | No | No | Current `stack.lock` |
 | `up` | No, like `install` | Whatever is missing | Every service (keeps unchanged ones running) | Every service, waiting until ready | Current `stack.lock` |
-| `restart` | No | No | Named services (all when none named) | Every service | A session from `up` with unchanged configuration |
-| `run` | No | The task's missing pins | Only with `--up` | Every service; all must pass | Current `stack.lock` |
+| `restart` | No | No | Named services (those the session launched when none named) | Those and the others still running | A session from `up` with unchanged configuration |
+| `run` | No | The task's missing pins | Only with `--up`: the services the task needs | Every service; those the task requires must pass | Current `stack.lock` |
 | `exec` | No | Only with `--install` (else `tools_not_installed`) | Only with `--up` | Every service; unverified ones withheld, required ones refused | `install` or `up`, or `--install`/`--up` |
 | `env` | No | No | No | Like `exec` | `install` or `up` |
 | `status` | No | No | No | Every service, now | Nothing (reports `not started`, exit 0) |
@@ -130,7 +130,8 @@ commented examples of a service of your own and a task. It never replaces an exi
 one pointing nowhere, counts as an existing file and is never followed. The file appears whole
 or not at all, and of several `init`s at once exactly one writes it; the others get
 `project_exists`. A tool without a version is `latest`, pinned to an exact release at the first
-compile.
+compile. A request `compile` is certain to refuse, such as a misspelled tool, is written with a
+warning that says why.
 
 ```sh
 stack init --tool python=3.13 --tool uv --service postgres@17 --service cache=redis
@@ -189,9 +190,10 @@ checksums](#artifact-checksums) in `stack.lock`, and assigns this checkout's por
 nothing if resolution fails (`resolve_failed`).
 
 Stack checks the composed tools and preset versions before fetching releases. If several
-requests fail that check, the CLI lists them together. JSON and MCP return the first error
-code and one entry per problem in `error.details`. After validation, Stack reports independent
-version lookup failures together. A transport or integrity failure stops further lookups.
+requests fail that check, the CLI lists them together. JSON and MCP return one entry per
+problem in `error.details`, under the code of the first that is not retryable, or of the
+first when all are. After validation, Stack reports independent version lookup failures
+together. A transport or integrity failure stops further lookups.
 
 - A plain `compile` resolves only new or changed requests. `--update` re-resolves everything
   and reports what moved. `--locked` resolves nothing and fails with `lock_outdated` if
@@ -264,8 +266,9 @@ the template helper. Linux keeps the helper for wrapper scripts and servers usin
 ## up
 
 Installs what is missing, starts every service, checks each one and records a session.
-Running it again is safe: a service whose configuration has not changed keeps running, so to
-load code you edited use `restart`. When every pinned release is already installed, the
+Running it again is safe: while the compiled configuration is unchanged, running services keep
+running, so to load code you edited use `restart`. When it changed (anything but `[tasks]`),
+the session's running services all [restart](guarantees.md). When every pinned release is already installed, the
 install step is skipped and says so (`skipped` in its detail); a pin that is missing installs
 as usual.
 
@@ -324,13 +327,20 @@ as usual.
 - **Failures** after the steps begin end with a progress record, `{steps, retry_safe,
   changed}`, saying what was done and whether a retry is safe. Service output in an error is
   cut to each service's last lines; `stack logs <service>` has the rest.
-- **Init tasks.** Once every service verifies, `up` runs the `init` tasks of each service whose
-  data directory has not completed them, and reports them in its steps and under `init`. A
-  failing one is `init_failed`, with services left running; the next `up` resumes from it.
-  `--no-init` skips them; `--reinit <service>` runs a service's list again. See
+- **Init tasks.** Ordinary `up` verifies every service, runs pending `init` tasks and reports
+  them in its steps and under `init`. If a task fails, `up` returns `init_failed` and leaves
+  services running. The next `up` resumes from the failure.
+  `--no-init` skips these tasks. `--reinit <service>` runs a service's list again. See
   [service data](data.md).
 - **Snapshots.** `--from-snapshot <name>` fills each data directory that does not exist yet from
   a snapshot before the first start. See [service data](data.md#snapshots).
+- **Prepared databases.** `--prepared` automatically reuses or builds a snapshot in fresh
+  checkouts. On a build it starts applications after copying the databases.
+  It requires declared init inputs and conflicts with `--from-snapshot`,
+  `--no-init` and `--reinit`. Stale covered init gives `init_stale`. To keep local data,
+  run `stack up --reinit <service>`. Adding `--replace-stale` to `--prepared` discards
+  local rows in **all prepared databases of this checkout** only if a covered init is stale.
+  See [prepared databases](data.md#prepared-databases).
 - **Data from Stack 0.1.** Preset data an older Stack kept in the state directory of the tool it
   used to run services with is never written, moved or removed. When a service has no data where
   Stack keeps it now but has some there, `up` refuses to start it (`start_failed`), naming both
@@ -473,17 +483,19 @@ repository. See [service data](data.md#snapshots).
 
 ## restart
 
-Stops the named services (all when none are named), waits until they are gone, starts them
-again and verifies the whole stack. Other services keep running. The [startup deadline](#up)
+Stops the named services (all the session launched when none are named), waits until they are
+gone, starts them again and verifies them and the others still running, which keep running. The [startup deadline](#up)
 applies here too, including time spent stopping services. Fails with `no_session`
-before `up`, `session_stale` when the configuration changed since `up` (run `up`), and
+before `up`, `session_stale` when the configuration changed since `up` or a service it would
+restart has not verified since it was launched (run `up`), and
 `session_busy` while commands are running in the session. `session_busy` (from `up` too)
-lists each Stack process running a command (`details[].pid` and `command`). `down` is not
-refused while commands run: it is how you stop everything, and those commands lose their
-services.
+lists each Stack process running a command (`details[].pid` and `command`), or a `setup` whose
+Stack process was killed (`pid`, `null` when it was not recorded yet, and `started_by`; see
+[commands still running](#commands-still-running)). `down` is not refused while commands run: it is
+how you stop everything, and those commands lose their services.
 
-`restart` also restarts every service that `depends_on` one it restarts, and starts nothing
-else. A service it would restart that depends on one outside that set needs that service
+`restart` also restarts every launched service that `depends_on` one it restarts, and starts
+nothing else. A service it would restart that depends on one outside that set needs that service
 running, verified and passing its readiness first: otherwise `restart` fails with
 `dependency_not_ready`, naming it and why, before anything is stopped, set up or started. A
 `ready_cmd` that cannot be run (no `sh` on the stack's `PATH`, say) has not passed: the error
@@ -493,8 +505,9 @@ service that is not running.
 
 A service can list `watch = ["app.py", "src"]`. When one of those files changes after the
 service started, `status`, `exec` and `run` report it with a `stack restart` hint. Nothing
-restarts automatically: `stack restart --changed` restarts exactly the services whose watched
-files changed (none, when nothing did), so an agent need not pick the names out itself.
+restarts automatically: `stack restart --changed` restarts the services whose watched files
+changed and the launched ones that depend on them (none, when nothing changed), so an agent need
+not pick the names out itself.
 
 ## exec
 
@@ -580,9 +593,11 @@ Programs that check for a terminal may disable prompts or buffer their output.
   process only, as is the kill after the grace or a second SIGTERM. `run` behaves the same. A SIGKILL cannot be passed on.
 - `--secret KEY` (repeatable) grants one key from the built-in store or pinned fnox. See [secrets](secrets.md).
 - `--up` runs `stack up` first when there is no session, or it is stale (the configuration
-  changed), expired, incomplete or has a service that does not verify. It also runs pending
+  changed), expired, incomplete or has a service that does not verify. ([`run --up`](#run)
+  starts and checks only what its task needs.) It also runs pending
   init tasks and resumes failed ones. After `stack up --no-init`, omit `--up` to leave init
-  pending. Stale init tasks still require `stack up --reinit <service>`.
+  pending. With or without `--up`, a required service with stale init produces a warning
+  on stderr and in JSON `data.warnings`. Use `stack up --reinit <service>` to rerun init.
   The session keeps its lease (a TTL, or an owner still alive) unless `--ttl` gives
   it a new one. A session it starts without a lease to keep gets the project's `[session]
   default_ttl`, else 30 minutes, so a one-shot call never leaves services running forever. `up` gets what is left of `--timeout`, at most its usual 10 minutes. What it
@@ -630,9 +645,23 @@ not added). When a required service does not verify, the task is refused with
 is installed or run. Any other service that does not verify is withheld as `exec` withholds it:
 its endpoints carry `unverified.stack.invalid`, it is listed in `STACK_UNVERIFIED` and under
 `unverified`, and a warning names it on stderr. A service that verifies keeps its endpoints,
-listed or not. `--up` still starts the whole stack when it needs it. A task gets the secrets it
-declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
-work as for [`exec`](#exec).
+listed or not.
+
+`--up` starts the services the task lists, those they depend on and those their init tasks list,
+and runs only their init tasks. An init task with no `services` list requires every service, so
+list the ones it uses to let `run --up` start fewer. It starts none for `services = []`, and all when the list is
+omitted or with `--prepared`. A broken service or a taken port the task does not need does not
+stop it. A later `run --up` or `up` adds the services it needs. While the configuration is
+unchanged, services already running keep running, except those that depend on one it starts
+again; when it changed, they restart too. Until everything runs, `status` reports the others as
+`not_launched`, so `healthy` is false.
+
+A task gets the secrets it declares, and installs any missing pinned tool before it starts. `unknown_task` lists the tasks the project defines. `--up` and `--ttl`
+work as for [`exec`](#exec). With `--up`, add `--prepared` before the task name to
+[reuse prepared data](data.md#prepared-databases) on startup. Ordinary runs warn about
+stale init for required services. Prepared runs fail with `init_stale` before the task.
+If init is stale, add `--replace-stale` only to discard local rows in
+all prepared databases of this checkout.
 
 A body whose first characters are `#!` is a script: Stack writes it to a private file under its
 cache directory (`$STACK_CACHE_DIR`, else `$XDG_CACHE_HOME/stack`, else `~/.cache/stack`), runs it
@@ -739,7 +768,8 @@ values](secrets.md#redaction-in-captured-output) before writing its output to di
   use `--cursor` there.
 - `--cursor CURSOR` (with `--json`; MCP `stack_logs` takes `cursor`) reads only what was written
   after the position a previous result gave. Every result carries `cursor` (one per service, and
-  one for all of them in a several-service result); pass it back, or `""` to begin. A cursor read
+  one for all of them in a several-service result); pass it back, or `""` to begin with the
+  oldest output kept (the last lines are what a read without a cursor returns). A cursor read
   returns each line once, repeated lines included, adds `timestamps` (when the supervisor read
   each line, Unix milliseconds, 0 for a line it did not stamp), caps the lines per read at
   `--tail` (`more: true` says to read again), and reports `gap: "rotated"` or `gap: "truncated"`
@@ -847,16 +877,16 @@ usual.
 ### Commands still running
 
 A command Stack started for this checkout (`exec`, `run`, an MCP `stack_exec` or `stack_run`
-call) holds its environment: `DATABASE_URL`, the ports, and so on. `down` stops the services
-whatever runs, but it does not report the checkout confirmed gone while such a command still
-runs, and it never signals one. It fails `stop_unconfirmed` (exit 70, as when a service did not
+call, or a service's `setup` that `up` or `restart` was running) holds its environment:
+`DATABASE_URL`, the ports, and so on. `down` stops the services whatever runs, but it
+does not report the checkout confirmed gone while such a command still runs, and it never signals one. It fails `stop_unconfirmed` (exit 70, as when a service did not
 stop), with the services stopped and the session removed. Each command is a detail with
 `"kind": "command"`, so you can tell "wait for your command" from a service process that would
 not stop (those details have no `kind`): its `pid`, `program` (the executable's name, never its
-arguments), `started_by` (`exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`, or
-what Stack could tell of a process found by its environment), `running_secs` (that process's
-own age) and `found_by` (`registry`, `mark`, `token` or `session`, below). A process of another
-checkout holding this checkout's service token has `"another_checkout": true`. The hint names
+arguments), `started_by` (`exec`, `run <task>`, `mcp stack_exec`, `mcp stack_run <task>`,
+`setup <service>`, or what Stack could tell of a process found by its environment),
+`running_secs` (that process's own age) and `found_by` (`registry`, `mark`, `token` or `session`, below).
+A process of another checkout holding this checkout's service token has `"another_checkout": true`. The hint names
 the PIDs to wait for or stop, never an MCP server's or another checkout's (for those it says to
 look at that checkout); then run `down` again. Every later `down` says the same
 until they have exited, and `--purge` removes nothing meanwhile.
@@ -876,6 +906,12 @@ warning naming the marker's path in `warnings`: `status` keeps reporting the las
 unconfirmed until the file is deleted. `up` reads it only to warn that what that `down` reported
 may still run beside the services it starts; it does not clear it: a session then exists, which
 `status` goes by, and the next `down` decides.
+
+A `setup` that outlived the `up` or `restart` that ran it may still change the services' data. Until
+it has ended, `up`, `restart`, `snapshot save` and `snapshot restore` fail `session_busy`, with its
+`pid` and `started_by` in the details (after a `down`, `restart` fails `no_session` first). Only the
+setup's own process is looked at: wait for what it started too before you run the command again.
+`down` lists both, what the setup started only where it can be seen (see the command mark below).
 
 How Stack knows:
 
@@ -958,8 +994,13 @@ only the data directories `up` recorded for this very checkout, and only as [`gc
 link on the way, its `.stack-checkout` marker naming this checkout, the recorded supervisor
 confirming the service is not running and no process carrying the checkout's token. Anything
 else is kept, `purge.data[].kept` is true with the reason in `outcome`, and `purge.complete` is
-false; `down` itself still succeeds. Data Stack never recorded, and data of an earlier
-directory at the same path (moved aside by `up` as `.replaced-<time>`), is never removed.
+false; `down` itself still succeeds. That includes something other than the recorded directory
+found in its place (a copy, say). What is kept stays recorded, so the next `down --purge`
+reports it again. `down --purge` first finishes an interrupted [snapshot
+restore](data.md#snapshots). Old data that restore replaced and Stack cannot remove is also
+listed as kept, with its path in `dir`, but only this once: delete it by hand. Data Stack
+never recorded, and data of an earlier directory at the same path (moved aside by `up` as
+`.replaced-<time>`), is never removed.
 
 ## renew
 
@@ -1018,7 +1059,10 @@ zero, makes every command that reads `stack.toml` fail with `manifest_invalid`.
 
 ## gc
 
-Stops sessions whose lease expired. For a checkout that was deleted, it drops the session
+Stops sessions whose lease expired, by TTL or because the owner process exited. While a command
+Stack started in the session still runs (`exec`, `run`, an MCP call), or cannot be shown to have
+ended (see [commands still running](#commands-still-running)), no pass reclaims it, `up`'s in
+another checkout included; one after the command ended does. For a checkout that was deleted, it drops the session
 once its services are confirmed stopped. `--watch` repeats every `--interval` until stopped.
 After `--max-passes`, the exit code is 70 if the last pass failed. Collection continues
 even if a text summary cannot be printed. With `--json`, each pass produces one object
@@ -1128,7 +1172,7 @@ reported with its size and kept; `--reclaim-data` removes it. Data is removed on
   (aliases such as macOS's `/tmp` and `/var` resolved), with no link on the way and the same
   device and inode. A directory above it replaced by a link, even to the same place, or a copy
   put in its place marker and all, is left alone; it is removed through the directory checked,
-  never by looking its path up again. Data recorded before its directory existed is kept until
+  never by looking its path up again. Data recorded before its directory existed, if anything is there, is kept until
   an `up` sees it,
 - the data directory and everything in it are on its parent's mount. Stack checks the whole
   tree before deleting anything. It keeps the data if a directory cannot be opened or listed,
@@ -1223,7 +1267,8 @@ with a `/`, or `.` or `..`, is taken for a misplaced path.
 
 When a checkout was moved or renamed (`git worktree move`, `mv`), its records still name the
 old path, and Stack reports `session_conflict` in it. `stack mv <old> <new>` carries them over:
-the session record, port reservations and identity tokens, so the checkout keeps its ports.
+the session record, port reservations, identity tokens and the record of finished
+[init](data.md#init-tasks), so the checkout keeps its ports and no database is initialised twice.
 Relative paths resolve against the working directory. Service data is kept per checkout path,
 so `mv` also moves each data directory `up` recorded for the checkout to where Stack keeps data
 for the new path (`$STACK_STATE_DIR/data/<key of the new path>/<service>`). The
@@ -1242,7 +1287,8 @@ reports it); data that is already gone is dropped from the record.
 
 | Code | When |
 |---|---|
-| `mv_services_running` | Something recorded for the old path may still run: a live pid, an open port, a supervisor that does not report a service stopped, an interrupted start, or a process carrying the checkout's token. Running services were started with the old path in their configuration, so only that path can stop them: move the directory back, run `stack -C <old> down`, move it again and rerun `stack mv` |
+| `mv_services_running` | Something recorded for the old path may still run: a live pid, an open port, a supervisor that still holds its lock or does not report a service stopped, an interrupted start, or a process carrying the checkout's token. Running services were started with the old path in their configuration, so only that path can stop them: move the directory back, run `stack -C <old> down`, move it again and rerun `stack mv` |
+| `session_busy` | A service's `setup` still runs, or may, though its `up` is gone: wait until it and everything it started have ended, then rerun `stack mv`. If no process is named, check that it is gone, move the directory back and run `stack -C <old> down --forget-unrecorded` first |
 | `mv_target_has_state` | The new path has a session of its own: run `stack -C <new> down`, or move elsewhere |
 | `mv_source_exists` | The old path still exists, so nothing was moved. A copy needs no `mv`; it gets its own ports on `up` |
 | `mv_nothing_recorded` | Nothing is recorded for the old path; `stack ps` lists what is |
@@ -1267,10 +1313,11 @@ stack completions fish > ~/.config/fish/completions/stack.fish
 
 ## doctor and setup
 
-`doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside a
-project, that it compiles against `stack.lock` without writing anything (a lock that needs
+`doctor` checks that `git` and `tar` run, that the state directory is writable, and, inside
+a project, that it compiles against `stack.lock` without writing anything (a lock that needs
 `stack compile` is said in the `project` check, and an older lock version fails it with
-`lock_outdated`).
+`lock_outdated`). Each failing check has a `hint`, and without `--json` the failing ones are
+listed first.
 
 For tools and presets pinned for this machine, `doctor` compares each installed entry with
 its manifest, including each file's SHA-256. An available release that hasn't been installed
@@ -1347,12 +1394,17 @@ gui/$(id -u)/dev.stack.gc`, or `systemctl --user disable --now stack-gc.service`
 
 Every code, with its meaning, default hint and whether a retry can succeed, is in [error
 codes](errors.md). `stack errors` prints the same list. For syntax errors in `stack.toml` or
-`bundle.toml`, Stack names the file, line and column and shows the line with a caret. For a
+`bundle.toml`, Stack names the file, line and column and shows the line with a caret, unless
+the line could hold a secret (an inline table, or a name such as `secrets` or `API_KEY`). It
+reports up to eight unknown keys at once, and suggests the key, preset or catalog tool a
+misspelled one resembles. An error about a service, tool, task or variable of `stack.toml`
+has its `file`, `line` and `column` in `details`. For a
 [name that breaks the bundle rules](bundles.md#names-in-a-bundle), Stack identifies the
 source, file and field.
 
-Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`). If Stack 0.1 wrote
-the lock (version 1 to 3), run `stack compile` to update it (`lock_outdated`).
+Upgrade Stack if a newer version wrote `stack.lock` (`lock_invalid`, without a `next` step).
+If Stack 0.1 wrote the lock (version 1 to 3), run `stack compile` to update it
+(`lock_outdated`).
 
 ## Artifact checksums
 

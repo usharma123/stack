@@ -13,8 +13,8 @@ pub fn walk(path: &Path, visit: &mut impl FnMut(&Path, &fs::Metadata)) {
     }
 }
 
-/// TempDir cannot unlink files in sealed store entries. Files may be hard links
-/// into another cache, so only change the directories we need to empty.
+/// Make every directory under `root` writable, so a TempDir holding sealed store entries can be
+/// emptied. Files keep their modes.
 pub fn unseal(root: &Path) {
     walk(root, &mut |path, meta| {
         if meta.is_dir() && meta.permissions().mode() & 0o700 != 0o700 {

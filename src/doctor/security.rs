@@ -136,13 +136,12 @@ impl Security {
             fields.push("no host probes on this platform".into());
         }
         let detail = format!("{} {}{release}, report only (no Stack containment active), {}", self.platform, self.arch, fields.join(", "));
-        Check { name: "security", ok: true, detail, hint: None, storage: None, security: Some(self) }
+        Check { security: Some(self), ..Check::new("security", true, detail, None) }
     }
 }
 
 pub(super) fn probe() -> Security {
     let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
-    // SAFETY: uname fills the output on success, including a NUL-terminated release.
     let release = (unsafe { libc::uname(name.as_mut_ptr()) } == 0)
         .then(|| unsafe { std::ffi::CStr::from_ptr((*name.as_ptr()).release.as_ptr()).to_bytes() });
     let mut security = Security::empty(std::env::consts::OS, release);

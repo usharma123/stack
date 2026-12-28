@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-# Service and session scenarios on this machine (macOS or Linux) against Stack's own runtime: the
-# tools and service releases each scenario's stack.lock pins, installed into an isolated store,
-# and Stack's own service supervisor.
-#
-#   tests/e2e/native.sh <path-to-stack-binary> [scenario ...]
-#
-# Needs jq, git, perl and network access (the releases are downloaded), and port 5432 free. HOME and XDG directories are isolated in a short
-# /tmp directory: Postgres' sockets must fit sun_path (104 bytes on macOS).
-# Scenario 5 needs an OCI registry: set STACK_E2E_REGISTRY=host:port, otherwise it is skipped
-# and reported as skipped. Results: one line per scenario on stdout and $STACK_E2E_RESULTS.
-# STACK_E2E_EVIDENCE can name an existing directory outside the fixture for JSON, JSONL, and .out files.
-# On exit every fixture checkout is brought down; STACK_E2E_CLEANUP_SECONDS (default 60) bounds
-# each command that does so. One that stalls is stopped, its output shown and kept in the work
-# directory, and the run fails.
-#
-# tests/e2e/native-shards.sh runs two of these at once, one Stack state between them, and sets:
-#   STACK_E2E_STATE_DIR  the shared Stack state directory, instead of one in the work directory;
-#   STACK_E2E_WORK_DIR   an existing work directory to use instead of a new one, left in place
-#                        (the caller removes it once neither shard can need it);
-#   STACK_E2E_GATE       the directory where native-shards.sh marks the `follow` shard done.
-#   STACK_E2E_GATE_ROLE  the `lead` shard waits for that mark before STACK_E2E_EXCLUSIVE.
-#                        Only the shard running scenario 2 checks port 5432.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -55,9 +33,6 @@ fi
 work=$(cd "$work" && pwd -P)
 mkdir -p "$work/bin" "$work/h" "$work/srv" "$work/w" "$work/t"
 ln -s "$binary" "$work/bin/stack"
-# Nothing the caller exports reaches Stack but what is named here: a state or data override, or a
-# variable another tool reads, would outrank the isolated HOME and XDG directories. That includes
-# EXIT cleanup.
 for variable in $(compgen -e); do
   case "$variable" in
     PATH|TERM|LANG|LC_*|USER|LOGNAME|SHELL|TZ|TMPDIR|STACK_E2E_*) ;;
@@ -73,11 +48,7 @@ export STACK_E2E_EXAMPLES="$root/examples" STACK_E2E_SRV="$work/srv" STACK_E2E_W
   STACK_E2E_TMP="$work/t" STACK_E2E_BIN="$work/bin" STACK_E2E_ASSERT="$root/tests/e2e/assert.sh"
 results=${STACK_E2E_RESULTS:-$work/results.jsonl}
 cleanup_seconds=${STACK_E2E_CLEANUP_SECONDS:-60}
-# bounded OUTPUT COMMAND...: run COMMAND with its output in the file OUTPUT and return its
-# status. If it is still running after $cleanup_seconds, stop it (TERM, then KILL two seconds
-# later), print the end of OUTPUT and return 124. It signals COMMAND only while this shell has
-# not collected its exit, so never a process that took the PID after COMMAND ended.
-# shellcheck disable=SC2329 # Invoked by cleanup, below.
+# shellcheck disable=SC2329
 running() { jobs -r -p | grep -qx "$1"; }
 # shellcheck disable=SC2329
 bounded() {
@@ -104,12 +75,10 @@ bounded() {
   done
   wait "$pid"
 }
-# shellcheck disable=SC2329 # Invoked by the EXIT trap below.
+# shellcheck disable=SC2329
 cleanup() {
   status=$?
   local app
-  # From here this shard starts no scenario.
-  # A command that fails is ignored, as before; one that stalls fails the run.
   for app in "$work"/w/*/; do
     [ -f "$app/stack.toml" ] || continue
     bounded "$work/cleanup-down-$(basename "$app").out" "$binary" -C "$app" down --json \

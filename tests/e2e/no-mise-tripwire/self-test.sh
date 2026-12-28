@@ -1,19 +1,11 @@
 #!/usr/bin/env bash
-# Self-test of harness.sh and sentinel.sh, with no Stack binary: fake commands that run mise or
-# pitchfork, write provider files, touch or replace the mode-000 directories, hide part of the
-# tree or clear their environment must fail the tripwire; clean ones and declared fixtures pass;
-# a mise on the built PATH is refused; a signal is passed on and cleaned up after.
-#   tests/e2e/no-mise-tripwire/self-test.sh
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 harness="$here/harness.sh"
 root=$(mktemp -d "${TMPDIR:-/tmp}/tripwire-test.XXXXXX") || exit 2
 root=$(cd "$root" && pwd -P)
 
-# Device ID of a path, GNU or BSD stat.
 devof() { stat -c %d -- "$1" 2>/dev/null || stat -f %d -- "$1" 2>/dev/null; }
-# Detach every disk image the mount test attached below the test root, and confirm each is
-# gone (the mount point's device is its parent's again). Prints and fails for any that stays.
 detach_images() {
   local m ok=0
   for m in "$root"/tmp/*/project/cache\ on\ disk; do
@@ -27,8 +19,6 @@ detach_images() {
   done
   return "$ok"
 }
-# The test root is deleted only once no disk image is attached below it; otherwise it is kept,
-# with its path printed, and the run fails.
 cleanup() {
   if ! detach_images; then
     echo "test root kept, a disk image is still attached: $root" >&2
@@ -47,12 +37,7 @@ passed=0 failed=0
 SECRET_FROM_CALLER=leak; export SECRET_FROM_CALLER
 PATH="$root/callerbin:$PATH"
 
-# Harness options for the next expect (word-split; the test paths have no spaces), and what a
-# failed run may leave behind on purpose: "locked" (a replaced mode-000 directory is left
-# alone), "unreadable" (the command's own unreadable directory, in the kept work directory) or
-# "all".
 opts='' leave='' absent=''
-# expect <name> <exit> <output regex> <command...>: run the harness on the command.
 expect() {
   local name=$1 want=$2 regex=$3; shift 3
   local got out why=
@@ -61,7 +46,6 @@ expect() {
   [ "$got" -eq "$want" ] || why="exit $got, wanted $want"
   [ -z "$why" ] && ! printf '%s\n' "$out" | grep -Eq -- "$regex" && why="output does not match /$regex/"
   [ -z "$why" ] && [ -n "$absent" ] && printf '%s\n' "$out" | grep -Eq -- "$absent" && why="output matches /$absent/"
-  # No run may leave a directory behind that its owner cannot read, or a mode-000 directory.
   if [ -z "$why" ] && [ "$leave" != unreadable ] && [ "$leave" != all ] && [ -n "$(find "$root/tmp" -type d ! -perm -u+rx -print 2>&1 | head -1)" ]; then
     why="an unreadable directory is left"
   fi
@@ -80,7 +64,7 @@ expect() {
 pass() { passed=$((passed + 1)); echo "ok   $1"; }
 flunk() { failed=$((failed + 1)); echo "FAIL $1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/     /'; }
 
-# shellcheck disable=SC2016 # each command string is expanded by the child shell
+# shellcheck disable=SC2016
 {
 expect 'clean command passes' 0 'tripwire clean' \
   sh -c 'stack compile >/dev/null && test -d "$HOME" && test "$PWD" = "$TRIPWIRE_PROJECT" && touch stack.lock'
@@ -102,7 +86,7 @@ chmod 444 "$root/outside/file"
 expect 'a read-only tree (as Stack'"'"'s store keeps) is removed after a clean run' 0 'tripwire clean' \
   sh -c 'd="$STACK_DATA_DIR/store/t/1"; mkdir -p "$d" && touch "$d/f" && ln -s "'"$root/outside/file"'" "$d/out" &&
     ln -s "'"$root/outside"'" "$d/outdir" && chmod 444 "$d/f" && chmod 555 "$d" "${d%/*}"'
-# shellcheck disable=SC2012 # ls -l, not find -perm: the mode as one string
+# shellcheck disable=SC2012
 if [ "$(ls -l "$root/outside/file" | cut -c1-10)" = -r--r--r-- ] && [ "$(ls -ld "$root/outside" | cut -c1-10)" = drwxr-xr-x ]; then
   pass 'making the work directory writable follows no symlink out of it'
 else flunk 'the removal changed the mode of a file outside the work directory'; fi
@@ -162,7 +146,7 @@ expect 'MISE dirs are unreadable' 0 'tripwire clean' \
   sh -c 'for d in "$MISE_DATA_DIR" "$MISE_CACHE_DIR" "$MISE_CONFIG_DIR" "$MISE_STATE_DIR"; do ls "$d" 2>/dev/null && exit 1; touch "$d/x" 2>/dev/null && exit 1; done; exit 0'
 expect 'a chmod of a MISE dir fails' 3 'no longer 000' \
   sh -c 'chmod 700 "$MISE_STATE_DIR"'
-leave=locked  # restored to 700 and kept: a non-empty directory is not rm -r'd
+leave=locked
 expect 'a write into a MISE dir fails' 3 'something was written into .*/locked/cache' \
   sh -c 'chmod 700 "$MISE_CACHE_DIR" && touch "$MISE_CACHE_DIR/x" && chmod 000 "$MISE_CACHE_DIR"'
 leave=unreadable
@@ -172,8 +156,6 @@ expect 'a failing command fails without a trip' 1 'tripwire clean, but the comma
   sh -c 'exit 4'
 }
 
-# A mode-000 directory replaced by a symlink to a directory outside: left alone, run failed,
-# and the outside directory keeps its mode and contents.
 leave=locked
 # shellcheck disable=SC2016
 expect 'a MISE dir replaced by a symlink is left alone' 3 'MISE_STATE_DIR .* was replaced or removed; left alone' \
@@ -184,9 +166,8 @@ if [ "$mode" = drwxr-xr-x ] && [ "$(cat "$root/outside/file")" = keep ] && [ "$(
   pass 'the symlinked outside directory is untouched'
 else flunk "the outside directory changed: $mode" "$(ls -la "$root/outside")"; fi
 
-# A cleanup diagnostic cannot be redirected through a symlink the command planted.
 echo untouched >"$root/outside/target"
-leave=locked  # restored to 700 and kept: a non-empty directory is not rm -r'd
+leave=locked
 # shellcheck disable=SC2016
 expect 'diagnostics are not written through a planted symlink' 3 'something was written into' \
   sh -c 'ln -sf "'"$root/outside/target"'" "$TRIPWIRE_WORK/tripwire/errors" && chmod 700 "$MISE_CACHE_DIR" && touch "$MISE_CACHE_DIR/x" && chmod 000 "$MISE_CACHE_DIR"'
@@ -194,8 +175,6 @@ if [ "$(cat "$root/outside/target")" = untouched ]; then pass 'the planted symli
 else flunk 'the planted symlink target was written' "$(cat "$root/outside/target")"; fi
 rm -f "$root/outside/target"
 
-# A mount point below the work directory: rm -r is not run, the run fails, the directory is
-# kept. The mount table is a file the command fills in (NO_MISE_TRIPWIRE_MOUNTS).
 : >"$root/mounts"
 # shellcheck disable=SC2016
 NO_MISE_TRIPWIRE_MOUNTS="$root/mounts" expect 'a mount point below the work directory keeps it' 3 '^  /.*/project/mnt$' \
@@ -203,10 +182,6 @@ NO_MISE_TRIPWIRE_MOUNTS="$root/mounts" expect 'a mount point below the work dire
 NO_MISE_TRIPWIRE_MOUNTS="$root/no-such-mount-table" expect 'an unreadable mount table keeps the work directory' 3 'cannot list mount points' \
   sh -c 'exit 0'
 
-# A real mount point below the work directory, named with " on " (which defeated parsing
-# mount(8)), found by the device walk even with an empty NO_MISE_TRIPWIRE_MOUNTS file: the hook
-# only adds. macOS mounts a disk image without root. Skipped only without hdiutil; a failure to
-# create or attach the image fails the test. The EXIT trap detaches it if the run stops early.
 if command -v hdiutil >/dev/null 2>&1; then
   if ! hdiutil create -quiet -size 2m -fs HFS+ -volname tripwire "$root/disk.dmg"; then
     flunk 'real mount: hdiutil cannot create the disk image'
@@ -222,7 +197,6 @@ if command -v hdiutil >/dev/null 2>&1; then
     else
       pass 'a real mount point below the work directory keeps it, despite an empty mounts hook'
     fi
-    # A detach that fails is reported, with the device, and fails: hdiutil stubbed to fail.
     mkdir "$root/stubbin" && printf '#!/bin/sh\nexit 1\n' >"$root/stubbin/hdiutil" && chmod +x "$root/stubbin/hdiutil"
     if out=$(PATH="$root/stubbin:$PATH"; detach_images 2>&1); then
       flunk 'real mount: a failed detach was not reported' "$out"
@@ -233,8 +207,6 @@ if command -v hdiutil >/dev/null 2>&1; then
       pass 'the disk image is detached'
       chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
     else
-      # Stop here: every later test cleans `$root/tmp` recursively, which would reach into
-      # the volume still mounted there. The EXIT trap retries the detach and keeps the root.
       flunk 'real mount: the disk image is still attached; the test root is kept'
       exit 1
     fi
@@ -243,7 +215,6 @@ else
   echo "skip a real mount point below the work directory (needs hdiutil)"
 fi
 
-# The work directory itself moved aside and replaced: nothing in either is touched.
 leave=all
 # shellcheck disable=SC2016
 expect 'a replaced work directory is left alone' 3 'is no longer the directory the harness made; left alone' \
@@ -253,8 +224,6 @@ out=$("$harness" "$root/missing" true 2>&1); got=$?
 if [ "$got" -eq 2 ]; then pass 'a missing binary is a usage error'
 else flunk "a missing binary: exit $got" "$out"; fi
 
-# TERM to the harness: passed on to the command, which is waited for; then cleanup, exit 143.
-# A walkfile the caller exported is not the harness's: it must survive the early exit.
 echo victim >"$root/victim"
 # shellcheck disable=SC2016
 TMPDIR="$root/tmp" walkfile="$root/victim" "$harness" "$fake" sh -c 'trap "exit 0" TERM; echo $$ >"$TRIPWIRE_WORK/started"; while :; do sleep 1; done' >/dev/null 2>&1 &
@@ -274,7 +243,6 @@ elif [ "$(cat "$root/victim" 2>/dev/null)" != victim ]; then flunk 'signal: the 
 else pass 'TERM is passed on, waited for, and cleaned up after (exit 143); a caller walkfile survives'; fi
 chmod -R u+rwx "$root/tmp" 2>/dev/null; rm -rf "${root:?}/tmp/"*
 
-# The sentinel template alone: one quoted line per run, exit 87, and loud when it cannot log.
 mkdir "$root/s" && ln -s "$here/sentinel.sh" "$root/s/mise"
 (cd "$root/s" && TRIPWIRE_LOG="$root/s/log" ./mise exec -- "a b" 'c	d' 2>/dev/null); got=$?
 if [ "$got" -eq 87 ] && [ "$(wc -l <"$root/s/log" | tr -d ' ')" = 1 ] && grep -q "^mise	cwd=.*argv=exec -- a\\\\ b" "$root/s/log"; then
@@ -287,8 +255,6 @@ if [ "$got" -eq 87 ] && printf '%s\n' "$out" | grep -q 'could not write its log'
   pass 'sentinel that cannot log says so and still exits 87'
 else flunk "sentinel without a log: exit $got" "$out"; fi
 
-# The scenario table: run.sh --check accepts it, and refuses a pending row, a missing script, a
-# script that lacks the id and an unknown `needs`.
 if out=$("$here/run.sh" --check 2>&1); then pass "run.sh --check accepts scenarios.tsv ($out)"
 else flunk 'run.sh --check refuses scenarios.tsv' "$out"; fi
 mkdir "$root/table"

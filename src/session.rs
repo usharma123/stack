@@ -12,10 +12,12 @@ use crate::manifest::{Service, Task};
 use crate::ports;
 use crate::runtime::preset::Preset;
 use crate::project::{self, Ctx, Report};
-use crate::supervisor::{self, DaemonStatus, WARM_OUTPUT};
+use crate::supervisor::{self, now_ms, DaemonStatus, WARM_OUTPUT};
 use crate::secrets::{self, Grant};
+use crate::shell::sh_quote;
 use crate::state::{now, pid_alive, project_key, project_lock, read_json, write_json};
 use crate::timing::Timings;
+use crate::wire::Asked;
 use crate::lease::LeaseSummary;
 
 mod endpoints;
@@ -30,7 +32,7 @@ pub use endpoints::UNVERIFIED_HOST;
 pub use prepare::{up_with, Prepare, ReassignedPort, UpOptions};
 pub(crate) use gc_pass::readable_session;
 pub use native::StoreGc;
-pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcOptions, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
+pub use gc_pass::{gc_plan, gc_with, DeletedPlan, GcDryRun, GcPass, GcPlanned, GcSkipped, PlannedData, PlannedPort, PlannedService};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,11 +57,6 @@ const RECORD_GRACE: Duration = Duration::from_secs(10);
 const RELEASE_GRACE: Duration = Duration::from_secs(1);
 
 impl Ctx {
-    /// The locked, writing compile of `install` and `up`; its failure is the `compile` step's.
-    fn compile_to_install(&self) -> std::result::Result<Report, (&'static str, StackError)> {
-        self.compile_locked(true).map_err(|e| ("compile", e))
-    }
-
     fn session_file(&self) -> PathBuf {
         self.root.join(".stack").join("session.json")
     }
@@ -73,6 +70,29 @@ pub(crate) fn index_path(state: &Path, root: &Path) -> PathBuf {
     state
         .join("sessions")
         .join(format!("{}.json", project_key(root)))
+}
+
+/// The session index files under `state`, in a stable order (none when there is no `sessions`
+/// directory), and why some could not be listed.
+pub(crate) fn session_indexes(state: &Path) -> (Vec<PathBuf>, Option<String>) {
+    let dir = state.join("sessions");
+    let mut paths = Vec::new();
+    let mut unread = None;
+    match fs::read_dir(&dir) {
+        Ok(listed) => {
+            for entry in listed {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => unread = Some(io_error(dir.display(), e).message),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => unread = Some(io_error(dir.display(), e).message),
+    }
+    paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("json"));
+    paths.sort();
+    (paths, unread)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,9 +112,13 @@ pub struct Session {
     /// forgets those that have exited.
     #[serde(default)]
     pub active_executions: IndexMap<String, u32>,
+    /// Which process each of them is, by the same token, so that a later process given its PID is
+    /// not taken for it. An execution an older Stack recorded has none and is known by PID alone.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub coordinators: IndexMap<String, commands::Observed>,
     pub started_at: u64,
     /// Written before services start, so a failed or interrupted `up` still records what it may
-    /// have launched. Cleared once every service verifies.
+    /// have launched. Cleared once every service it started or kept for its task verifies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launching: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,9 +136,8 @@ pub struct Session {
     /// Older records and filesystems without birth times retain device/inode checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_dir_created: Option<std::time::SystemTime>,
-    /// The mount the project directory was on at launch (see [`crate::checkout::Location`]), so
-    /// a missing or replaced directory is told from that mount not being there right now.
-    /// Absent in records an earlier Stack kept, and where it could not be learned.
+    /// The mount the project directory was on at launch (see [`crate::checkout::Location`]). Absent
+    /// in records an earlier Stack kept, and where it could not be learned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_location: Option<crate::checkout::Location>,
     /// `stack up --label KEY=VALUE`: what the caller said this session is for, which `ps`,
@@ -126,12 +149,11 @@ pub struct Session {
 
 /// The supervisor that runs a session's services: Stack's own (`supervisor: "stack"`, its
 /// directory in `state_dir`). A session Stack 0.1.23 or earlier started names the binary of a
-/// supervisor Stack no longer runs; it is still read, and refused (see [`retired_supervisor`]).
+/// supervisor Stack no longer runs; it is still read, and refused (see [`require_current`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRecord {
-    // TEMPORARY: read-only, removed in 0.3.0 with the refusal of records this old.
     /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
-    /// own supervisor, and still written empty because 0.1.24 to 0.1.28 require the field.
+    /// own supervisor. Always written, as Stack 0.1.24 to 0.1.28 require the field.
     #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
     pub retired_binary: Option<PathBuf>,
     /// Stack's supervisor directory, or the retired supervisor's state directory.
@@ -152,39 +174,33 @@ impl ProviderRecord {
     }
 }
 
-/// The session's services run under the retired supervisor, started by Stack 0.1.23 or earlier.
-fn legacy_provider(session: Option<&Session>) -> Option<&ProviderRecord> {
-    session.and_then(|s| s.provider.as_ref()).filter(|p| p.legacy().is_some())
-}
-
-// TEMPORARY: removed in 0.3.0, when a session record this old is no longer read at all.
-/// The refusal for a session Stack 0.1.23 or earlier started under a supervisor this Stack no
-/// longer runs: control of those processes ended at 0.2.0, so nothing is asked of that
-/// supervisor and no program is run. The details name each recorded process, and the hint the
-/// records to remove once they are stopped.
-pub(crate) fn retired_supervisor(ctx: &Ctx, session: &Session) -> StackError {
-    retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)
-}
-
-/// [`retired_supervisor`] when this checkout's session (one that can be read) is one an older
-/// Stack started under its retired supervisor: for a command that reads the lock before it
-/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
-pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
-    let _guard = project_lock(&ctx.state, &ctx.root)?;
-    match load(ctx) {
-        Ok(Some(session)) if legacy_provider(Some(&session)).is_some() => Err(retired_supervisor(ctx, &session)),
-        _ => Ok(()),
+/// Refuse a session Stack 0.1.23 or earlier started, whose services run under a supervisor this
+/// Stack no longer runs. The details name each recorded process, and the hint the records to
+/// remove once they are stopped.
+fn require_current(ctx: &Ctx, session: Option<&Session>) -> Result<()> {
+    let legacy = |s: &&Session| s.provider.as_ref().is_some_and(|p| p.legacy().is_some());
+    match session.filter(legacy) {
+        Some(session) => Err(retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)),
+        None => Ok(()),
     }
 }
 
-/// [`retired_supervisor`] for the records at `records`.
+/// [`require_current`] of this checkout's session (one that can be read), which an older
+/// Stack may have started under its retired supervisor: for a command that reads the lock before it
+/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
+pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    require_current(ctx, load(ctx).ok().flatten().as_ref())
+}
+
+/// The refusal of [`require_current`], naming the records at `records`.
 pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> StackError {
     let processes: Vec<Value> = session
         .services
         .iter()
         .filter_map(|(name, r)| r.pid.map(|pid| json!({ "service": name, "pid": pid, "alive": pid_alive(pid) })))
         .collect();
-    let records: Vec<String> = records.iter().map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))).collect();
+    let records: Vec<String> = records.iter().map(|p| sh_quote(&p.to_string_lossy())).collect();
     StackError::new(
         "session_stale",
         format!("the session of {} was started by an older Stack under a retired supervisor, which this Stack does not control", session.project.display()),
@@ -204,12 +220,53 @@ pub struct Lease {
     /// A long-lived runner process; the session expires when it exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_pid: Option<u32>,
-    /// Which process `owner_pid` was when the lease named it (start time, boot, PID namespace),
-    /// so a later process reusing the PID does not keep the session. Absent in a lease an
-    /// earlier Stack recorded, whose owner is a bare PID (see [`crate::lease::owner_state`]).
+    /// Which process `owner_pid` was when the lease named it (start time, boot, PID namespace).
+    /// Absent in a lease an earlier Stack recorded, whose owner is a bare PID (see
+    /// [`crate::lease::owner_state`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<crate::lease::OwnerIdentity>,
     pub renewed_at: u64,
+}
+
+impl Session {
+    /// The tokens of the recorded executions whose coordinator is shown to have ended.
+    fn exited(&self) -> Vec<String> {
+        let runs = |token: &str, pid: u32| self.coordinators.get(token).map_or_else(|| crate::procinfo::liveness(pid) != crate::procinfo::Liveness::Gone, |c| c.running().is_some());
+        self.active_executions.iter().filter(|(token, pid)| !runs(token, **pid)).map(|(token, _)| token.clone()).collect()
+    }
+
+    fn forget_execution(&mut self, token: &str) {
+        self.active_executions.shift_remove(token);
+        self.coordinators.shift_remove(token);
+    }
+
+    /// Whether `name` passed its check since it was last launched.
+    fn verified(&self, name: &str) -> bool {
+        self.services.get(name).is_some_and(|r| r.verified_at != 0)
+    }
+
+    /// `names` were stopped: nothing is recorded of their processes or that they verified.
+    fn forget_processes(&mut self, names: &[String]) {
+        for (_, record) in self.services.iter_mut().filter(|(name, _)| names.contains(name)) {
+            record.pid = None;
+            record.started_at_ms = None;
+            record.verified_at = 0;
+        }
+    }
+
+    /// Record that `names`, which were stopped, are about to start again.
+    fn relaunch(&mut self, ctx: &Ctx, names: &[String]) -> Result<()> {
+        self.forget_processes(names);
+        self.launching = true;
+        self.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
+        save(ctx, self)
+    }
+
+    /// `names`, and the services which verified and whose process still runs.
+    fn with_running(&self, names: &[String]) -> Vec<String> {
+        let runs = |r: &ServiceRecord| r.verified_at != 0 && r.pid.is_some_and(pid_alive);
+        self.services.iter().filter(|(name, r)| names.contains(name) || runs(r)).map(|(name, _)| name.clone()).collect()
+    }
 }
 
 impl Lease {
@@ -248,6 +305,7 @@ pub struct ServiceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
     pub identity: Identity,
+    /// 0 until the service passes its check.
     pub verified_at: u64,
     /// When stack last started this process, in Unix milliseconds (taken before the
     /// supervisor's start call). Records from before 0.1.18, and processes they describe, lack
@@ -257,6 +315,16 @@ pub struct ServiceRecord {
     /// The supervisor's qualified id for this daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+}
+
+impl ServiceRecord {
+    /// `name` as `report` configures it, not launched yet.
+    fn unlaunched(report: &Report, name: &str) -> Self {
+        Self {
+            uds: report.security.uds(&report.stack.services[name].value), port: report.ports[name],
+            pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 0, started_at_ms: None, provider_id: None,
+        }
+    }
 }
 
 /// How strongly a service was verified.
@@ -305,11 +373,35 @@ pub struct Check {
     pub checked_at: u64,
     #[serde(skip)]
     data_dir: Option<String>,
+    /// `server_encoding` reported by Postgres during wire verification, avoiding a second
+    /// connection in [`encoding_warnings`].
     #[serde(skip)]
-    provider_id: Option<String>,
+    server_encoding: Option<String>,
 }
 
 impl Check {
+    /// The check of `service` before anything is known of it but its port: not ready.
+    fn unverified(report: &Report, service: &str) -> Self {
+        Self {
+            binding: None,
+            uds: report.security.uds(&report.stack.services[service].value),
+            service: service.to_string(),
+            ready: false,
+            port: report.ports.get(service).copied(),
+            pid: None,
+            identity: None,
+            reason: None,
+            reason_code: None,
+            withheld: Vec::new(),
+            endpoints: BTreeMap::new(),
+            changed_since_start: Vec::new(),
+            watch_incomplete: false,
+            checked_at: now(),
+            data_dir: None,
+            server_encoding: None,
+        }
+    }
+
     /// The port for people: `-` when the service has none assigned (never a made-up `0`).
     pub fn port_label(&self) -> String {
         if self.uds { "unix".to_string() } else { self.port.map_or_else(|| "-".to_string(), |p| p.to_string()) }
@@ -366,36 +458,13 @@ pub enum ReasonCode {
     WrongInstance,
 }
 
-// ---- verification --------------------------------------------------------------------------
-
-/// Services verified at once. A check mostly waits on a socket or a client process, so a few
-/// threads hide that latency; the bound keeps a large stack from spawning every client at once.
+/// Services verified at once.
 const VERIFY_CONCURRENCY: usize = 8;
 
-/// Check every service now. Services are independent, so they are checked concurrently; the
-/// result keeps manifest order.
-/// `supervisor`: on the native runtime, the checkout's supervisor directory, whose spec says
-/// which store entry each preset service runs (see [`own_program`]).
-fn verify_all(
-    root: &Path,
-    supervisor: Option<&Path>,
-    report: &Report,
-    env: &IndexMap<String, String>,
-    statuses: &[DaemonStatus],
-    timings: &Timings,
-) -> Vec<Check> {
-    verify_some(root, supervisor, report, env, statuses, timings, None)
-}
-
-/// The supervisor directory [`verify_all`] is given: the checkout's, on the native runtime.
-fn native_supervisor(ctx: &Ctx) -> Option<PathBuf> {
-    Some(supervisor_dir(ctx))
-}
-
-/// [`verify_all`] for `only` those services (all when `None`), in manifest order.
+/// Check `only` those services now (all when `None`). They are checked concurrently; the result
+/// keeps manifest order.
 fn verify_some(
-    root: &Path,
-    supervisor: Option<&Path>,
+    ctx: &Ctx,
     report: &Report,
     env: &IndexMap<String, String>,
     statuses: &[DaemonStatus],
@@ -409,32 +478,20 @@ fn verify_some(
         let port = report.ports.get(name).copied();
         let status = statuses.iter().find(|d| d.name == *name);
         let mut check = Check {
-            binding: None,
-            uds: report.security.uds(service),
-            service: name.clone(),
-            ready: false,
-            port,
             pid: status.and_then(|s| s.pid),
-            identity: None,
-            reason: None,
-            reason_code: None,
-            withheld: Vec::new(),
-            endpoints: BTreeMap::new(),
-            changed_since_start: Vec::new(),
-            watch_incomplete: false,
-            checked_at: now(),
             data_dir: status.and_then(|s| s.data_dir.clone()),
-            provider_id: status.and_then(|s| s.id.clone()),
+            ..Check::unverified(report, name)
         };
         let started = Instant::now();
-        let verified = verify_service(root, supervisor, report, name, status, env, &declared);
+        let verified = verify_service(ctx, report, name, status, env, &declared);
         if timings.enabled() {
             timings.record(&format!("verify.{name}"), started.elapsed());
         }
         match verified {
-            Ok((identity, binding)) => {
+            Ok(VerifiedService { identity, binding, server_encoding }) => {
                 check.ready = true;
                 check.identity = Some(identity);
+                check.server_encoding = server_encoding;
                 check.endpoints = match &binding {
                     Some(b) => b.creds.bindings(false).into_iter().collect(),
                     None => port.map(|port| endpoints::verified(name, service, port, &report.secondary_ports, env)).unwrap_or_default(),
@@ -495,19 +552,23 @@ fn concurrently<T: Sync, R: Send>(items: &[T], limit: usize, f: impl Fn(&T) -> R
     done.into_iter().map(|(_, r)| r).collect()
 }
 
-/// A live SMTP socket alone cannot tell us whether the inbox is reachable. Check each
-/// additional listener before advertising the service to commands or its dependents.
+struct VerifiedService {
+    identity: Identity,
+    binding: Option<managed::Binding>,
+    server_encoding: Option<String>,
+}
+
+/// Check each additional listener before advertising the service to commands or its dependents.
 fn verify_service(
-    root: &Path,
-    supervisor: Option<&Path>,
+    ctx: &Ctx,
     report: &Report,
     name: &str,
     status: Option<&DaemonStatus>,
     env: &IndexMap<String, String>,
     declared: &IndexSet<&str>,
-) -> std::result::Result<(Identity, Option<managed::Binding>), (ReasonCode, String)> {
+) -> std::result::Result<VerifiedService, (ReasonCode, String)> {
     let service = &report.stack.services[name].value;
-    let identity = managed::verify(root, supervisor, report, name, status, env, declared)?;
+    let identity = managed::verify(ctx, report, name, status, env, declared)?;
     if let Some(preset) = service.preset.as_deref().and_then(Preset::find).filter(|p| p.requires_secondary_ports()) {
         for (role, _) in preset.roles() {
             let key = format!("{name}.{role}");
@@ -530,7 +591,7 @@ fn verify_one(
     env: &IndexMap<String, String>,
     token: Option<&str>,
 ) -> std::result::Result<Identity, (ReasonCode, String)> {
-    verify_one_in(root, None, service, port, status, env, token, &IndexSet::new(), false, None)
+    verify_one_in(root, None, service, port, status, env, token, &IndexSet::new(), false, None).map(|(id, _)| id)
 }
 
 fn running(port: Option<u16>, status: Option<&DaemonStatus>) -> std::result::Result<&DaemonStatus, (ReasonCode, String)> {
@@ -567,47 +628,59 @@ fn verify_one_in(
     declared: &IndexSet<&str>,
     clean: bool,
     access: Option<&managed::Access>,
-) -> std::result::Result<Identity, (ReasonCode, String)> {
+) -> std::result::Result<(Identity, Option<String>), (ReasonCode, String)> {
     use ReasonCode as R;
     let status = running(port, status)?;
     let port = port.expect("checked above");
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|_| (R::PortClosed, format!("port {port} is not accepting connections")))?;
+    let closed = || (R::PortClosed, format!("port {port} is not accepting connections"));
+    let check_port = || {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let budget = crate::process::bounded(crate::wire::PORT_TIMEOUT);
+        if budget.is_zero() {
+            return Err(closed());
+        }
+        TcpStream::connect_timeout(&addr, budget).map_err(|_| closed())
+    };
 
     let (var, bin) = match service.preset.as_deref() {
         Some("postgres") => ("DATABASE_URL", "psql"),
         Some("redis") => ("REDIS_URL", "redis-cli"),
         _ => {
+            check_port()?;
             return match &service.identity {
                 Some(probe) => {
                     let token = token.ok_or((R::NoToken, "no instance token assigned; run `stack compile`".to_string()))?;
                     let context = ProbeEnvironment { env, declared, clean, access };
-                    run_identity_probe(root, probe, token, context, !service.secrets.is_empty()).map(|()| Identity::Instance).map_err(|why| {
-                        // The one answer that is not a failure to probe.
+                    run_identity_probe(root, probe, token, context, !service.secrets.is_empty()).map(|()| (Identity::Instance, None)).map_err(|why| {
                         let code = if why.starts_with("identity probe reached a different instance") { R::WrongInstance } else { R::ProbeFailed };
                         (code, why)
                     })
                 }
-                None => Ok(Identity::Liveness),
-            }
+                None => Ok((Identity::Liveness, None)),
+            };
         }
     };
-    let url = env.get(var).ok_or_else(|| (R::EnvMissing, format!("{var} is not set")))?;
-    let expected = status
-        .data_dir
-        .as_deref()
-        .ok_or((R::ProbeFailed, "supervisor did not report a data directory".to_string()))?;
+    let Some(url) = env.get(var) else {
+        check_port()?;
+        return Err((R::EnvMissing, format!("{var} is not set")));
+    };
+    let Some(expected) = status.data_dir.as_deref() else {
+        check_port()?;
+        return Err((R::ProbeFailed, "supervisor did not report a data directory".to_string()));
+    };
     let query = "select current_setting('data_directory')";
     let args: Vec<&str> = match bin {
-        // `-X`: no ~/.psqlrc, whose settings (`\timing`, say) would change what it prints.
         "psql" => vec!["-X", url, "-Atc", query],
         _ => vec!["-u", url, "--no-auth-warning", "config", "get", "dir"],
     };
-    // Asked over the wire when that is exactly the client's question; the client otherwise.
-    let asked = match bin {
-        "psql" => crate::wire::postgres_in(url, env, query, clean),
-        _ => crate::wire::redis_dir_in(url, env, clean),
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], port));
+    let direct = bin == "psql" && crate::wire::probes_endpoint(url, endpoint);
+    if !direct {
+        check_port()?;
+    }
+    let (asked, server_encoding) = match bin {
+        "psql" => crate::wire::postgres(url, env, query, clean, direct),
+        _ => (crate::wire::redis_dir(url, env, clean), None),
     };
     let probe_error = |why: String| {
         if service.secrets.is_empty() {
@@ -617,15 +690,17 @@ fn verify_one_in(
         }
     };
     let out = match asked {
-        crate::wire::Asked::Answer(out) => out,
-        crate::wire::Asked::Fallback(_) => {
+        Asked::Answer(output) => output,
+        Asked::Fallback(_) => {
+            if direct { check_port()?; }
             let program = match own {
                 Some((dir, name)) => own_program(dir, name, bin).map_err(|why| (R::ProbeFailed, why))?.to_string_lossy().into_owned(),
                 None => bin.to_string(),
             };
             run_probe(env, &program, &args, declared, clean).map_err(probe_error)?
         }
-        crate::wire::Asked::Failed(why) => return Err(probe_error(why)),
+        Asked::ConnectFailed(_) if direct => return Err(closed()),
+        Asked::ConnectFailed(why) | Asked::Failed(why) => return Err(probe_error(why)),
     };
     let reported = out
         .lines()
@@ -633,7 +708,7 @@ fn verify_one_in(
         .rfind(|l| !l.is_empty())
         .unwrap_or_default();
     if same_path(reported, expected) {
-        Ok(Identity::Instance)
+        Ok((Identity::Instance, server_encoding))
     } else if !service.secrets.is_empty() {
         Err((R::WrongInstance, format!("{var} reaches a different server (output withheld)")))
     } else {
@@ -653,10 +728,9 @@ struct ProbeEnvironment<'a> {
     access: Option<&'a managed::Access>,
 }
 
-/// Run a bundle's identity probe and require it to print exactly this instance's token.
-/// The probe gets the app's environment without any instance token, so it can only learn the
-/// token from the service. Its process group is killed at the deadline or on completion, and
-/// its output is bounded.
+/// Run a bundle's identity probe and require it to print exactly this instance's token. The probe
+/// gets the app's environment without any instance token. Its process group is killed at the
+/// deadline or on completion, and its output is bounded.
 fn run_identity_probe(
     root: &Path,
     probe: &crate::manifest::IdentityProbe,
@@ -686,8 +760,6 @@ fn run_identity_probe(
     if out.exit_code != Some(0) {
         let err = out.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
         let code = out.exit_code.map_or("a signal".to_string(), |c| c.to_string());
-        // An endpoint can return its own credentials. Probes do not receive the grant
-        // or its redactor, and the running service may still have an older value.
         if withhold_output {
             return Err(format!("identity probe exited with {code} (output withheld)"));
         }
@@ -792,19 +864,15 @@ pub fn which_in(path: Option<&str>, bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The caller's environment, which commands inherit beneath the provider's. Used only to find
-/// and poison connection variables; commands inherit the raw values of everything else. Unix
-/// allows any bytes, so this must not panic like `std::env::vars`: a key that is not Unicode
-/// cannot name a connection variable, and a value that is not is read lossily so it is still
-/// withheld rather than passed through.
+/// The caller's environment, which commands inherit beneath the provider's. Used only to find and
+/// poison connection variables; commands inherit the raw values of everything else. Never panics on
+/// bytes that are not Unicode: a value that is not is read lossily and still withheld.
 fn inherited_env(clean: bool) -> IndexMap<String, String> {
     std::env::vars_os()
         .filter(|(k, _)| crate::security::inherit(k, clean))
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
         .collect()
 }
-
-// ---- supervision ---------------------------------------------------------------------------
 
 /// Whether a listed service may be running: a process with its recorded start time runs
 /// (whatever the status says: `orphaned` and `stopping` ones run too), or the supervisor says
@@ -818,18 +886,15 @@ fn supervisor_dir(ctx: &Ctx) -> PathBuf {
     supervisor::dir(&ctx.state, &ctx.root)
 }
 
-/// Each configured service with its port and, for a known preset, its data directory.
-fn configured(ctx: &Ctx, report: &Report) -> Vec<(String, u16, Option<PathBuf>)> {
-    report
-        .stack
-        .services
-        .iter()
-        .filter_map(|(name, e)| {
-            let port = *report.ports.get(name)?;
-            let data = e.value.preset.as_deref().and_then(Preset::find).map(|_| data_dir_for(ctx, name));
-            Some((name.clone(), port, data))
-        })
-        .collect()
+/// Each configured service with its port.
+fn configured(report: &Report) -> Vec<(String, u16)> {
+    report.stack.services.keys().filter_map(|name| Some((name.clone(), *report.ports.get(name)?))).collect()
+}
+
+/// The data directory of a configured service of a known preset.
+fn preset_data_dir(ctx: &Ctx, report: &Report, name: &str) -> Option<PathBuf> {
+    report.ports.get(name)?;
+    report.stack.services.get(name)?.value.preset.as_deref().and_then(Preset::find).map(|_| data_dir_for(ctx, name))
 }
 
 /// Where `service`'s data is: the directory its supervisor last ran it with, else the one `up`
@@ -846,10 +911,11 @@ fn data_dir_for(ctx: &Ctx, service: &str) -> PathBuf {
 /// The data directory a record of this checkout names for `service` (see [`data_dir_for`]).
 fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
     let dir = supervisor_dir(ctx);
-    if let Some(d) = supervisor::state_lossy(&dir).services.get(service).and_then(|i| i.data_dir.clone()) {
+    let permanent = |d: &PathBuf| !crate::snapshot::prepared::staged(ctx, d);
+    if let Some(d) = supervisor::state_lossy(&dir).services.get(service).and_then(|i| i.data_dir.clone()).filter(permanent) {
         return Some(d);
     }
-    if let Some(d) = supervisor::read_spec(&dir).ok().flatten().and_then(|s| s.services.get(service).and_then(|i| i.data_dir.clone())) {
+    if let Some(d) = supervisor::read_spec(&dir).ok().flatten().and_then(|s| s.services.get(service).and_then(|i| i.data_dir.clone())).filter(permanent) {
         return Some(d);
     }
     if let Ok(entries) = crate::datadirs::entries(&ctx.state) {
@@ -857,12 +923,12 @@ fn recorded_data_dir(ctx: &Ctx, service: &str) -> Option<PathBuf> {
             return Some(e.dir.clone());
         }
     }
-    read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from)
+    read_json::<Session>(&ctx.index_file()).ok().and_then(|s| s.services.get(service).and_then(|r| r.data_dir.clone())).map(PathBuf::from).filter(permanent)
 }
 
 /// Whether `dir`, wherever its links lead, is inside 0.1.x's preset state directory: both
 /// are compared as their canonical paths (see [`canonical`]), never as spelled.
-fn in_legacy_state(dir: &Path) -> bool {
+pub(crate) fn in_legacy_state(dir: &Path) -> bool {
     supervisor::mise_state_dir().is_some_and(|state| canonical(dir).starts_with(canonical(&state)))
 }
 
@@ -920,7 +986,7 @@ fn legacy_kept(dir: &Path) -> Option<String> {
 /// (into an empty directory there, never under it); when `expected` resolves into the old
 /// state directory too, it says so instead.
 fn legacy_refusal(code: &'static str, service: &str, old: &Path, expected: &Path, outcome: &str) -> StackError {
-    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let quote = |p: &Path| sh_quote(&p.to_string_lossy());
     let error = StackError::new(
         code,
         format!("{service}: its existing data is in {}, the old provider's state directory, which Stack does not write to, so {outcome}", old.display()),
@@ -954,15 +1020,15 @@ fn holds_data(dir: &Path) -> bool {
 }
 
 /// Native `up`, before anything is claimed or started: `start_failed` for the first preset
-/// service whose data is only in the old provider's state directory (recorded there, or the
-/// preset's own), naming where it is and where Stack looks. Nothing is read there but whether
+/// service of `names` whose data is only in the old provider's state directory (recorded there,
+/// or the preset's own), naming where it is and where Stack looks. Nothing is read there but whether
 /// the directory holds anything, and nothing is written anywhere.
-fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
-    for (name, _, dir) in configured(ctx, report) {
-        let Some(dir) = dir.filter(|d| !holds_data(d)) else { continue };
-        let old = recorded_data_dir(ctx, &name).filter(|d| in_legacy_state(d)).into_iter().chain(supervisor::legacy_data_dir(&ctx.root, &name)).find(|d| holds_data(d));
+fn legacy_data(ctx: &Ctx, report: &Report, names: &[String]) -> Result<()> {
+    for name in names {
+        let Some(dir) = preset_data_dir(ctx, report, name).filter(|d| !holds_data(d)) else { continue };
+        let old = recorded_data_dir(ctx, name).filter(|d| in_legacy_state(d)).into_iter().chain(supervisor::legacy_data_dir(&ctx.root, name)).find(|d| holds_data(d));
         if let Some(old) = old {
-            return Err(legacy_refusal("start_failed", &name, &old, &dir, &format!("{name} was not started")));
+            return Err(legacy_refusal("start_failed", name, &old, &dir, &format!("{name} was not started")));
         }
     }
     Ok(())
@@ -971,18 +1037,26 @@ fn legacy_data(ctx: &Ctx, report: &Report) -> Result<()> {
 /// What Stack's supervisor runs for this checkout, and every other configured service as
 /// `available`. Files only: no process is started.
 fn listing(ctx: &Ctx, report: &Report) -> Vec<DaemonStatus> {
-    supervisor::daemons(&supervisor_dir(ctx), &configured(ctx, report))
+    listing_in(ctx, report, &supervisor::state_lossy(&supervisor_dir(ctx)))
 }
 
-/// [`listing`]. A session an older Stack started under its retired supervisor is not asked
-/// about: none of its services is seen running, so none is verified.
-fn observed(ctx: &Ctx, report: &Report, _session: Option<&Session>) -> Vec<DaemonStatus> {
-    listing(ctx, report)
+/// [`listing`], as `state` records them.
+fn listing_in(ctx: &Ctx, report: &Report, state: &supervisor::State) -> Vec<DaemonStatus> {
+    let mut services = supervisor::daemons_in(state, &configured(report));
+    for d in &mut services {
+        if d.data_dir.is_none() {
+            d.data_dir = preset_data_dir(ctx, report, &d.name).map(|dir| dir.to_string_lossy().into_owned());
+        }
+        if !may_run(d) && d.data_dir.as_ref().is_some_and(|dir| crate::snapshot::prepared::staged(ctx, Path::new(dir)))
+            && matches!(crate::snapshot::prepared::Pending::read(ctx), Ok(None)) {
+            d.data_dir = Some(data_dir_for(ctx, &d.name).to_string_lossy().into_owned());
+        }
+    }
+    services
 }
 
-/// `start_failed` once one of `names` exited on its own since it was started: no wait for it
-/// to verify can end otherwise. Carries the last lines it wrote, and how it ended once its
-/// supervisor recorded that ([`recorded_exits`]).
+/// `start_failed` once one of `names` exited on its own since it was started. Carries the last
+/// lines it wrote, and how it ended once its supervisor recorded that ([`recorded_exits`]).
 fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
     let failed: Vec<&DaemonStatus> = statuses.iter().filter(|d| d.status == "failed" && names.contains(&d.name)).collect();
     let Some(first) = failed.first() else { return Ok(()) };
@@ -1005,10 +1079,10 @@ fn exited_on_start(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Re
 /// ended.
 const EXIT_RECORD_WAIT: Duration = Duration::from_secs(2);
 
-/// The supervisor's state in `dir` once it records how each of `services` ended. A service
-/// reported failed because its process is gone may still be recorded `starting` or `running`,
-/// with no exit: its supervisor reaps it and then writes the state. Waited for at most
-/// [`EXIT_RECORD_WAIT`] (within the call's deadline); the state then is returned as it is.
+/// The supervisor's state in `dir` once it records how each of `services` ended. A service reported
+/// failed because its process is gone may still be recorded `starting` or `running`, with no exit.
+/// Waited for at most [`EXIT_RECORD_WAIT`] (within the call's deadline); the state then is returned
+/// as it is.
 fn recorded_exits(dir: &Path, services: &[&str]) -> supervisor::State {
     let deadline = Instant::now() + crate::process::bounded(EXIT_RECORD_WAIT);
     loop {
@@ -1026,11 +1100,10 @@ fn service_pin<'a>(report: &'a Report, name: &str) -> Option<&'a str> {
 }
 
 /// Each preset runs its own release first on PATH. The supervisor leases every
-/// store entry left on a service's final PATH, including tools from the project.
-fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
+/// store entry left on a service's final PATH, including tools from the project. The services of
+/// `build` start only on data they make themselves.
+fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv, build: Option<&crate::snapshot::prepared::Build>) -> Result<IndexMap<String, supervisor::ServiceSpec>> {
     let token = crate::checkout::token(&ctx.root);
-    // The base environment is recorded in spec.json. Even if the invoking shell exported
-    // a declared key, never persist it here or pass it on to a different service or probe.
     let declared = secrets::declared(&report.stack);
     let base: IndexMap<String, String> = inherited_env(report.clean_env).into_iter()
         .filter(|(k, _)| !k.starts_with("STACK_") && !declared.contains(k.as_str())).collect();
@@ -1047,8 +1120,6 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
         }
         service_env.insert("PORT".into(), port.to_string());
         service_env.extend(tools.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-        // Never a command's mark, whatever the provider's environment holds: a service carrying
-        // one would be taken for a command and never stopped (see `crate::commands`).
         service_env.shift_remove(crate::checkout::COMMAND_VAR);
         managed::strip_spec(report, &mut service_env);
         let declared = match (&service.ready_cmd, service.ready_port) {
@@ -1062,11 +1133,12 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                     StackError::new("start_failed", format!("services.{name} uses preset {name_of:?}, which Stack does not run"))
                         .hint(format!("use one of {}, or give the service a `run` command", Preset::names()))
                 })?;
-                let dir = data_dir_for(ctx, name);
-                writable_natively(ctx, "start_failed", name, &dir, &format!("{name} was not started"))?;
+                let build = build.filter(|b| b.services.contains(name));
+                let dir = match build.and_then(|b| b.stage.as_ref()).filter(|s| s.targets.iter().any(|d| d.name == *name)) {
+                    Some(stage) => stage.directory(name),
+                    None => data_dir_for(ctx, name),
+                };
                 let pinned = service_pin(report, name);
-                // Its own pin's server first on its PATH, whatever other releases of the preset
-                // the stack installs.
                 let path = tools.preset_path(name, service_env.get("PATH").map_or("", String::as_str))?;
                 service_env.insert("PATH".into(), path);
                 let secondary = preset.ports(name, &report.secondary_ports);
@@ -1076,7 +1148,9 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
                     None => supervisor::preset_ready(preset, port, &secondary)?,
                 };
                 let bin = tools.own_bin(name);
-                (supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?, ready, preset.stop_signal(), Some(dir))
+                let mut argv = supervisor::preset_argv(preset.name(), &dir, port, pinned, &secondary, Some(&crate::pgtemplate::root(&ctx.state)), bin.as_deref())?;
+                argv.extend(build.map(|b| format!("{}{}", supervisor::ORIGIN_ARG, b.origin)));
+                (argv, ready, preset.stop_signal(), Some(dir))
             }
             None => {
                 let run = service.run.clone().ok_or_else(|| StackError::new("start_failed", format!("services.{name} has neither a preset nor a run command")))?;
@@ -1096,9 +1170,9 @@ fn service_specs(ctx: &Ctx, report: &Report, tools: &native::ServiceEnv) -> Resu
     Ok(specs)
 }
 
-/// Whether the service a data record names is confirmed not running by the supervisor recorded
-/// with it: Stack's own (its state). Data an older Stack recorded under its retired supervisor
-/// is never confirmed stopped: that supervisor is not asked, and no program is run.
+/// Whether the service a data record names is confirmed not running by the supervisor recorded with
+/// it: Stack's own (its state). Data an older Stack recorded under its retired supervisor is never
+/// confirmed stopped.
 pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::result::Result<(), String> {
     match &supervisor.retired_binary {
         None => {
@@ -1112,7 +1186,6 @@ pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::
             }
             Ok(())
         }
-        // TEMPORARY: removed in 0.3.0 with the field of data records this old.
         Some(_) => Err(format!(
             "{} was recorded by an older Stack under a retired supervisor, which this Stack does not ask; stop its processes yourself and run `stack up` from that checkout",
             supervisor.id
@@ -1120,28 +1193,51 @@ pub(crate) fn service_stopped(supervisor: &crate::datadirs::Supervisor) -> std::
     }
 }
 
-// ---- lifecycle -----------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, Serialize)]
-struct Steps(Vec<Value>);
+/// The steps a command completed, and the one it is at: an error [`Steps::run`] sees is that step's.
+#[derive(Debug, Default)]
+struct Steps {
+    done: Vec<Value>,
+    /// `None` between steps: an error is then returned as it is.
+    at: Option<&'static str>,
+    changed: bool,
+    /// Whether the command stopped a service, or may have: every later error then says `changed`.
+    stopped: bool,
+}
 
 impl Steps {
+    /// What `work` returns, its error with the steps that ran (see [`Steps::fail`]).
+    fn run<T>(work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut steps = Self::default();
+        work(&mut steps).map_err(|e| steps.fail(e))
+    }
+
+    /// The command is at `step` from here on; `changed` is whether services may have changed when it fails.
+    fn at(&mut self, step: &'static str, changed: bool) {
+        (self.at, self.changed) = (Some(step), changed);
+    }
+
     fn ok(&mut self, step: &str, detail: Value) {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Ok, code: None, detail: Some(&detail) });
-        self.0
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Ok, code: None });
+        self.done
             .push(json!({ "step": step, "status": "ok", "detail": detail }));
     }
 
     /// A step that completed with warnings: the command still succeeds.
     fn warn(&mut self, step: &str, detail: Value) {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Warning, code: None, detail: Some(&detail) });
-        self.0
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Warning, code: None });
+        self.done
             .push(json!({ "step": step, "status": "warning", "detail": detail }));
     }
 
-    /// A step is starting: only observers hear of it (see `progress`); the record is unchanged.
-    fn begin(&self, step: &str) {
+    /// [`Steps::at`] a step observers hear is starting (see `progress`); the record is unchanged.
+    fn begin(&mut self, step: &'static str, changed: bool) {
+        self.at(step, changed);
         crate::progress::started(step);
+    }
+
+    /// The `verify` step passed: how strongly each service of `checks` was identified.
+    fn verified(&mut self, checks: &[Check]) {
+        self.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
     }
 
     /// `[skills] dir`: link the stack's skills after install. Every outcome is a warning at
@@ -1154,20 +1250,21 @@ impl Steps {
             .iter()
             .map(|w| format!("skills: {}: {}", w["code"].as_str().unwrap_or_default(), w["message"].as_str().unwrap_or_default()))
             .collect();
-        // The links just made or removed.
         warnings.extend(crate::ignore::update(&ctx.root, Some(dir)).map(|w| format!("skills: {w}")));
         let detail = serde_json::to_value(&sync).expect("sync report serializes");
         if warnings.is_empty() { self.ok("skills", detail) } else { self.warn("skills", detail) }
         warnings
     }
 
-    /// Attach the steps that already ran, and whether repeating the command is safe.
-    fn fail(mut self, step: &str, err: StackError, changed: bool) -> StackError {
-        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code), detail: None });
-        self.0
+    /// Attach the steps that already ran, and whether repeating the command is safe, to an error of the current step.
+    fn fail(&mut self, err: StackError) -> StackError {
+        let Some(step) = self.at else { return err };
+        let changed = self.changed || self.stopped;
+        crate::progress::notify(crate::progress::Event { step, phase: crate::progress::Phase::Failed, code: Some(err.code) });
+        self.done
             .push(json!({ "step": step, "status": "failed", "code": err.code }));
         let mut err =
-            err.with_detail(json!({ "steps": self.0, "retry_safe": true, "changed": changed }));
+            err.with_detail(json!({ "steps": self.done, "retry_safe": true, "changed": changed }));
         if changed && err.hint.is_none() {
             err.hint = Some(
                 "services may be running; `stack status` shows them, `stack down` stops them"
@@ -1182,10 +1279,9 @@ impl Steps {
 pub struct LeaseOptions {
     pub ttl_secs: Option<u64>,
     pub owner_pid: Option<u32>,
-    /// The TTL when neither field above is set and the project's `[session] default_ttl` is
-    /// not either: `None` gives a session that lives until `stack down` (`stack up`), `exec
-    /// --up` and `run --up` give [`DEFAULT_PREPARED_TTL`] so a one-shot call never leaves a
-    /// session behind forever.
+    /// The TTL when neither field above is set and the project's `[session] default_ttl` is not
+    /// either: `None` gives a session that lives until `stack down` (`stack up`), `exec --up` and
+    /// `run --up` give [`DEFAULT_PREPARED_TTL`].
     pub fallback_ttl_secs: Option<u64>,
     /// When true and neither `ttl_secs` nor `owner_pid` is given, preserve the current
     /// session's lease (TTL, or a still-alive owner PID) read under the project lock before
@@ -1243,9 +1339,8 @@ fn bind_owner(
     }
 }
 
-/// Largest owner PID a lease accepts. `pid_t` is a signed 32-bit integer on supported
-/// platforms; 0 and larger values name a process group, every process, or nothing, so a
-/// lease on them would never expire or would expire immediately depending on the platform.
+/// Largest owner PID a lease accepts. `pid_t` is a signed 32-bit integer on supported platforms; 0
+/// and larger values name a process group, every process, or nothing.
 pub const MAX_OWNER_PID: u32 = i32::MAX as u32;
 
 /// Validate an owner PID from an untyped source (MCP) without truncation.
@@ -1275,6 +1370,12 @@ pub struct UpReport {
     pub reassigned_ports: Vec<ReassignedPort>,
     /// What happened to each service's init tasks (see `init_tasks`).
     pub init: IndexMap<String, crate::init_tasks::Outcome>,
+}
+
+impl UpReport {
+    pub fn prepared(&self) -> Option<&Value> {
+        self.steps.iter().find(|s| s["step"] == "prepared").and_then(|s| s.get("detail"))
+    }
 }
 
 impl Serialize for UpReport {
@@ -1326,7 +1427,7 @@ struct SessionView<'a> {
     started_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     lease: Option<&'a Lease>,
-    /// The labels `up --label` recorded, so the caller sees what the session now carries.
+    /// The labels `up --label` recorded.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     labels: &'a BTreeMap<String, String>,
 }
@@ -1360,103 +1461,110 @@ fn record_launch_observations(ctx: &Ctx, statuses: &[DaemonStatus]) -> Result<()
     let Some(mut launch) = load(ctx)?.filter(|session| session.launching) else { return Ok(()) };
     let before = launch.clone();
     observe(&mut launch, statuses);
-    // A launch record written with these observations already (see `up`) is not written again.
     if serde_json::to_value(&launch).ok() == serde_json::to_value(&before).ok() {
         return Ok(());
     }
     save(ctx, &launch)
 }
 
-/// What `statuses` show of `launch`'s services: the supervisor's id, pid and data directory of
-/// each one on its recorded port.
+/// What `statuses` show of `launch`'s services: the pid and data directory of each one on its
+/// recorded port.
 fn observe(launch: &mut Session, statuses: &[DaemonStatus]) {
     for daemon in statuses {
         if let Some(record) = launch.services.get_mut(&daemon.name) {
             if daemon.port != Some(record.port) { continue; }
-            record.provider_id = daemon.id.clone().or(record.provider_id.take());
             record.pid = daemon.pid.filter(|pid| (1..=MAX_OWNER_PID).contains(pid)).or(record.pid);
             record.data_dir = daemon.data_dir.clone().or(record.data_dir.take());
         }
     }
 }
 
-/// Start and verify every service, all within `timeout`: GC, waiting for the project lock,
-/// compiling, installing, starting and verifying. When time runs out the current step is cut
+/// Start and verify every service, or those [`UpOptions::task`] needs, all within `timeout`: GC,
+/// waiting for the project lock, compiling, installing, starting and verifying. When time runs out the current step is cut
 /// short (its subprocesses killed with their process groups) and the result is `timed_out`;
 /// ownership of anything launched stays recorded, as for any failed launch.
 pub fn up(ctx: &Ctx, lease: LeaseOptions, timeout: Duration) -> Result<UpReport> {
     up_with(ctx, lease, timeout, UpOptions::default())
 }
 
-fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpReport> {
+/// `stopped`: whether the command stopped a service, before or during this call.
+fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions, stopped: &mut bool) -> Result<UpReport> {
+    loop {
+        let up = Steps::run(|steps| {
+            (steps.at, steps.stopped) = (stopped.then_some("prepared"), *stopped);
+            let up = up_attempt(ctx, &lease, opts, steps);
+            *stopped = steps.stopped;
+            let up = up?;
+            if up.is_none() && crate::process::expired() {
+                steps.at = stopped.then_some("prepared");
+                return Err(StackError::new("timed_out", "the project changed while waiting for prepared data"));
+            }
+            Ok(up)
+        })?;
+        if let Some(up) = up {
+            return Ok(up);
+        }
+    }
+}
+
+/// A changed prepared checkout must start again from compilation, with the
+/// same absolute deadline and without holding the old project's locks.
+fn up_attempt(ctx: &Ctx, lease: &LeaseOptions, opts: &UpOptions, steps: &mut Steps) -> Result<Option<UpReport>> {
+    crate::snapshot::prepared::require_idle(ctx)?;
     if let Some(pid) = lease.owner_pid {
         owner_pid(pid.into())?;
     }
-    let mut steps = Steps::default();
     let mut timings = Timings::new("up");
     let (reaped, gc_warnings) = if opts.checkout_only {
         (Vec::new(), Vec::new())
     } else {
-        gc_pass::before_up(&ctx.state, &mut steps)
+        gc_pass::before_up(&ctx.state, steps)
     };
     timings.mark("gc");
 
-    let _guard = project_lock(&ctx.state, &ctx.root).map_err(|e| steps.clone().fail("lock", e, false))?;
+    steps.at = steps.stopped.then_some("lock");
+    let _run = opts.prepared.then(|| crate::init_tasks::run_lock(&ctx.state, &ctx.root)).transpose()?;
+    steps.at("lock", false);
+    let _guard = project_lock(&ctx.state, &ctx.root)?;
+    steps.at = steps.stopped.then_some("session");
+    crate::snapshot::prepared::require_idle(ctx)?;
     timings.mark("lock");
     let mut previous = load(ctx)?;
+    steps.at("session", false);
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     if let Some(session) = previous.as_mut() {
-        settle_executions(ctx, session).map_err(|e| steps.clone().fail("session", e, false))?;
+        settle_executions(ctx, session, "up")?;
     }
     let previous = previous;
-    if let Some(session) = previous.as_ref().filter(|s| has_active_executions(s)) {
-        return Err(steps.fail("session", busy(session, "up"), false));
-    }
-    // A session an older Stack started under its retired supervisor is refused before anything
-    // is compiled, installed, claimed or started.
-    if let Some(session) = previous.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(steps.fail("session", retired_supervisor(ctx, session), false));
-    }
-    // The artifact policy is checked against stack.lock before any install.
-    steps.begin("compile");
-    let mut report = match ctx.compile_to_install() {
-        Ok(r) => r,
-        Err((step, e)) => return Err(steps.fail(step, e, false)),
-    };
+    steps.at("recover_prepared", false);
+    recover_preparation(ctx, previous.as_ref(), steps)?;
+    steps.begin("compile", false);
+    let mut report = ctx.compile_locked(true)?;
     report.clean_env |= opts.clean_env;
     steps.ok("compile", json!({ "ports": report.ports }));
     timings.mark("compile");
-    if let Err(e) = refuse_root(&report) {
-        return Err(steps.fail("install", e, false));
-    }
-    if let Err(e) = crate::init_tasks::check_options(&report.stack, opts).and_then(|()| crate::snapshot::check_up(ctx, &report, opts)) {
-        return Err(steps.fail("compile", e, false));
-    }
+    steps.at("install", false);
+    refuse_root(&report)?;
+    steps.at("compile", false);
+    crate::init_tasks::check_options(&report.stack, opts)?;
+    crate::snapshot::check_up(ctx, &report, opts)?;
+    let mut names = needed(&report.stack, opts.task.as_deref());
+    let mut digests = crate::init_tasks::Digests::read(&ctx.root, &report.stack, &names)?;
 
-    steps.begin("install");
-    // Warm entries are used as sealed; `stack install` checks them in full.
-    // Held until the services are started, and the supervisor holds its own.
-    let releases = match native::install(ctx, &report, native::Trust::Lookup) {
-        Ok((detail, releases)) => {
-            steps.ok("install", detail);
-            releases
-        }
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
+    steps.begin("install", false);
+    let (detail, releases) = native::install(ctx, &report, native::Trust::Lookup)?;
+    steps.ok("install", detail);
     timings.mark("install");
-    // Compose before stopping a previous generation. A missing local tool or
-    // unusable PATH must leave a running checkout intact.
+    steps.at("start", false);
     let services = if report.stack.services.is_empty() {
         None
     } else {
-        Some(releases.service_env().map_err(|e| steps.clone().fail("start", e, false))?)
+        Some(releases.service_env()?)
     };
     let mut warnings = steps.skills(ctx, &report);
-    // Recorded before anything starts, so a deleted project's services can still be found.
     let provider = (!report.stack.services.is_empty()).then(|| ProviderRecord::native(supervisor_dir(ctx)));
     let project_dir_id = dir_id(&ctx.root);
     let project_dir_created = dir_created(&ctx.root);
-    // Where nothing can be learned now, the mount the previous session recorded is kept when it
-    // was this very directory (inode and birth time): evidence is never dropped for want of it.
     let project_location = crate::checkout::location(&ctx.root).or_else(|| {
         previous
             .as_ref()
@@ -1464,112 +1572,131 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
             .and_then(|p| p.project_location.clone())
     });
 
-    let digest = config_digest(&report).to_owned();
-    // What the supervisor's records say decides what is stopped below (the port check takes a
-    // service it does not list for a stray): records that cannot be read (damaged, or a newer
-    // Stack's) stop `up` before anything is.
     if !report.stack.services.is_empty() {
-        if let Err(e) = supervisor::readable(&supervisor_dir(ctx)) {
-            return Err(steps.fail("stop_previous", e, false));
-        }
+        steps.at("stop_previous", false);
+        supervisor::readable(&supervisor_dir(ctx))?;
     }
-    // `start` can reuse a daemon with an old definition. A change only to preset ports
-    // of services still to start leaves running prerequisites in place, but still needs
-    // a new launch record before starting anything.
-    let changed_ports = previous.as_ref().filter(|s| s.secondary_ports != report.secondary_ports);
-    let restart = previous.as_ref().is_some_and(|s| !same_digest(s, &report))
-        || changed_ports.is_some_and(|s| running_ports_changed(ctx, s, &report));
-    let changed = restart || changed_ports.is_some();
+    let restart = previous.as_ref().is_some_and(|s| !same_config(s, &report));
     let unrecorded = previous.is_none() && !report.stack.services.is_empty();
-    // Installation may have taken long enough for another checkout to replace
-    // the snapshot. Verify the generation we will use before stopping or claiming.
-    let seed = match opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose() {
-        Ok(seed) => seed,
-        Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
-    };
-    // Resolve the replacement before stopping the previous generation or touching its
-    // data. For a repeat of the same generation only services that need a start get a
-    // fresh grant, below. A kept process continues with its original environment.
+    let mut builder = None;
+    steps.at("restore_snapshot", false);
+    let mut seed = opts.from_snapshot.as_deref().map(|name| crate::snapshot::prepare_seed(ctx, &report, name)).transpose()?;
     let mut replacement = None;
     if restart || unrecorded {
         if let Some(tools) = &services {
-            replacement = Some(service_grants(ctx, &report, report.stack.services.keys(), tools)
-                .map_err(|e| steps.clone().fail("start", e, false))?);
+            names = with_affected(&report.stack.services, previous.as_ref().map_or_else(|| names.clone(), |p| [&names[..], &p.with_running(&[])].concat()), |_| true);
+            steps.at("start", false);
+            replacement = Some(service_grants(ctx, &report, &names, tools)?);
         }
-        match down_locked(ctx) {
-            Err(e) => return Err(steps.fail("stop_previous", e, true)),
-            // A fresh checkout still needs the stray check, but nothing was stopped.
-            Ok(down) if !restart && down.stopped.is_empty() => {}
-            // Processes no record accounted for are worth saying; the rest is routine.
-            Ok(down) => {
-                let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
-                let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
-                steps.ok("stop_previous", detail);
-            }
+        steps.at("stop_previous", true);
+        steps.stopped |= restart || supervisor::read_spec(&supervisor_dir(ctx))?.is_some_and(|spec| !spec.shutdown);
+        let down = down_locked(ctx)?;
+        steps.stopped |= !down.stopped.is_empty();
+        if restart || !down.stopped.is_empty() {
+            let unrecorded: Vec<&Value> = down.stopped.iter().filter(|s| s["unrecorded"] == true).collect();
+            let detail = if unrecorded.is_empty() { json!(null) } else { json!({ "stopped": unrecorded }) };
+            steps.ok("stop_previous", detail);
         }
         timings.mark("stop_previous");
     }
-    // Nothing can start on a port a foreign program holds, and the supervisor's own error
-    // would come after the attempt. Stack's own daemons still running (an unchanged
-    // generation) are not conflicts.
-    // The supervisor's listing, asked once for the port check and the launch record: nothing
-    // between them starts or stops a daemon it tracks.
     let mut listed = None;
     if !report.stack.services.is_empty() {
-        let statuses = listing(ctx, &report);
-        // This checkout's own service processes that no record accounts for are stopped, not
-        // refused as another program's (see `Stray`).
+        steps.at("ports", false);
         let token = crate::checkout::token(&ctx.root);
         let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
-        let (mine, conflicts): (Vec<Stray>, Vec<PortConflict>) = port_conflicts(&report, &statuses).into_iter().fold(
-            (Vec::new(), Vec::new()),
-            |(mut mine, mut others), c| {
+        let dir = supervisor_dir(ctx);
+        let until = Instant::now() + supervisor::APPLY_TIMEOUT;
+        let mut state = supervisor::read_state(&dir)?.unwrap_or_default();
+        let (mut seen, mut unsupervised) = (Vec::<Stray>::new(), None);
+        let (mut statuses, mine, conflicts) = loop {
+            let statuses = listing_in(ctx, &report, &state);
+            names = with_affected(&report.stack.services, names, |n| runs(&statuses, n));
+            let (mut mine, mut conflicts): (Vec<Stray>, Vec<PortConflict>) = Default::default();
+            for c in port_conflicts(&report, &statuses, &names) {
                 match token.as_deref().and_then(|t| stray(&c.service, c.port, t, &exempt)) {
-                    Some(s) => mine.push(s),
-                    None => others.push(c),
+                    Some(s) if !recorded(&state, &s) => mine.push(s),
+                    _ => conflicts.push(c),
                 }
-                (mine, others)
-            },
-        );
+            }
+            if mine.iter().all(|s| seen.iter().any(|t| t.chain[0].same(&s.chain[0]))) {
+                break (statuses, mine, conflicts);
+            }
+            seen = mine;
+            state = settled_state(&dir, &mut unsupervised, until)?;
+        };
         let survivors = stop_strays(&mine, &[], None);
+        steps.stopped |= !mine.is_empty();
         if !survivors.is_empty() {
-            let e = StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
+            return Err(StackError::new("stop_unconfirmed", "a service process the supervisor no longer tracks did not stop")
                 .hint("run `stack down`, then `stack up`")
-                .details(survivors);
-            return Err(steps.fail("ports", e, false));
+                .details(survivors));
         }
+        drop(unsupervised);
         if !conflicts.is_empty() {
-            return Err(steps.fail("ports", port_conflict_error(conflicts), false));
+            return Err(port_conflict_error(conflicts));
         }
         steps.ok("ports", if mine.is_empty() { json!(null) } else { json!({ "stopped": mine.iter().map(Stray::json).collect::<Vec<_>>() }) });
         timings.mark("ports");
-        if let Err(e) = legacy_data(ctx, &report) {
-            return Err(steps.fail("data", e, false));
+        steps.at("data", false);
+        legacy_data(ctx, &report, &names)?;
+        steps.at("recover_restore", false);
+        if let Some(detail) = crate::snapshot::recover_before_start(ctx, &statuses)? {
+            steps.ok("recover_restore", detail);
         }
-        // A snapshot restore interrupted here is finished before anything claims or starts on
-        // its data.
-        match crate::snapshot::recover_before_start(ctx, &statuses) {
-            Ok(Some(detail)) => steps.ok("recover_restore", detail),
-            Ok(None) => {}
-            Err(e) => return Err(steps.fail("recover_restore", e, false)),
-        }
-        match claim_data(ctx, &report, &statuses, provider.as_ref()) {
-            Ok(moved) => warnings.extend(moved),
-            Err(e) => return Err(steps.fail("data", e, false)),
-        }
-        timings.mark("data");
-        // After the claim: each data directory is recorded for this checkout and marked as its.
-        if let Some(seed) = seed {
-            match crate::snapshot::restore_seed(ctx, &statuses, seed) {
-                Ok((detail, copied_in_full)) => {
-                    warnings.extend(copied_in_full);
-                    steps.ok("restore_snapshot", detail);
+        let mut replace = false;
+        if opts.prepared {
+            use crate::snapshot::prepared::{begin, Decision};
+            steps.begin("prepared", false);
+            let decision = begin(ctx, &report, &mut digests, &statuses, opts.replace_stale)?;
+            steps.at("stop", true);
+            match decision {
+                Decision::Restart => return Ok(None),
+                Decision::Existing => steps.ok("prepared", json!({ "outcome": "existing" })),
+                Decision::Build(build) => {
+                    steps.stopped |= stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
+                    builder = Some(build);
                 }
-                Err(e) => return Err(steps.fail("restore_snapshot", e, false)),
+                Decision::Hit { seed: found, replace: replacing } => {
+                    replace = replacing;
+                    if replace {
+                        steps.stopped |= stop_for_preparation(ctx, &report, previous.as_ref(), &mut statuses)?;
+                    }
+                    seed = Some(*found);
+                }
             }
         }
-        // Stopping this checkout's untracked processes can change what the supervisor says
-        // about the daemons they belonged to: asked again then.
+        let replacing = replace || builder.as_ref().is_some_and(|b| b.stage.is_some());
+        let claiming: Vec<_> = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
+        steps.at("data", replacing);
+        warnings.extend(claim_data(ctx, &report, &claiming, provider.as_ref())?);
+        steps.at("prepared", true);
+        if replacing && crate::snapshot::prepared::stale(ctx, &digests, &statuses)?.is_none() {
+            return Ok(None);
+        }
+        if let Some((names, stage)) = builder.as_mut().and_then(|b| b.stage.as_mut().map(|stage| (&b.services, stage))) {
+            stage.targets = statuses.iter().filter(|d| names.contains(&d.name)).cloned().collect();
+            let mut scratch = stage.targets.clone();
+            for d in &mut scratch {
+                d.data_dir = Some(stage.directory(&d.name).to_string_lossy().into_owned());
+            }
+            steps.at("data", false);
+            claim_data(&stage.data, &report, &scratch, provider.as_ref())?;
+        }
+        timings.mark("data");
+        if let Some(seed) = seed {
+            steps.at("prepared", false);
+            if opts.prepared && !crate::snapshot::prepared::still_matches(ctx, &report, &digests)? {
+                return Ok(None);
+            }
+            let mode = opts.prepared.then_some(crate::snapshot::PreparedRestore { replace, clean_env: report.clean_env });
+            steps.at("restore_snapshot", replace);
+            let (detail, copied_in_full) = crate::snapshot::restore_seed(ctx, &statuses, seed, mode)?;
+            warnings.extend(copied_in_full);
+            if opts.prepared {
+                steps.ok("prepared", json!({ "outcome": "hit", "snapshot": detail["snapshot"], "replaced_stale": replace }));
+            }
+            steps.ok("restore_snapshot", detail);
+        }
         if mine.is_empty() {
             listed = Some(statuses);
         }
@@ -1577,172 +1704,119 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
 
     let stamp = now();
     let launched_at = now_ms();
-    // The labels this checkout's session had, with those given now added or replacing them.
     let mut labels = previous.as_ref().map(|p| p.labels.clone()).unwrap_or_default();
     labels.extend(opts.labels.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let previous_lease = previous.as_ref().and_then(|p| p.lease.as_ref());
-    // A previous owner is kept unless it is shown to have exited (one whose state cannot be told
-    // is kept, as the lease it is part of would be).
-    let (ttl_secs, owner_pid) = lease.resolve_with_previous(report.default_ttl_secs, previous_lease, |_| previous_lease.is_some_and(|l| !l.owner_exited()));
-    let owner = bind_owner(lease.owner_pid, owner_pid, previous_lease, crate::lease::OwnerIdentity::observe);
-    let lease = (ttl_secs.is_some() || owner_pid.is_some()).then_some(Lease { ttl_secs, owner_pid, owner, renewed_at: stamp });
-    let mut checks = Vec::new();
-    if let Some(mut tools) = services {
-        // Ownership is recorded before anything starts. If start or verification fails, or the
-        // service is later removed from the configuration, `down` still knows what to reconcile.
-        let unverified = changed || previous.as_ref().is_none_or(|p| p.launching);
-        // Retrying an incomplete launch without stopping its services means whatever it
-        // recorded (a process an interrupted `up` or `restart` observed) may still run. Those
-        // identifiers are kept until observations replace them or `down` confirms them gone.
-        let carried = previous.as_ref().filter(|p| p.launching && !restart);
-        // Capture what runs before launch, including interrupted starts.
-        let before = listed.take().unwrap_or_else(|| listing(ctx, &report));
-        if unverified {
-            let mut launch = Session {
-                id: new_session_id(ctx),
-                project: ctx.root.clone(),
-                lock_digest: report.lock_digest.clone(),
-                config_digest: digest.clone(),
-                secondary_ports: report.secondary_ports.clone(),
-                active_executions: IndexMap::new(),
-                started_at: stamp,
-                launching: true,
-                lease: lease.clone(),
-                services: report
-                    .ports
-                    .iter()
-                    .map(|(name, port)| {
-                        let record = carried
-                            .and_then(|p| p.services.get(name))
-                            .filter(|r| r.port == *port)
-                            .map(|r| ServiceRecord { identity: Identity::Liveness, verified_at: 0, ..r.clone() })
-                            .unwrap_or(ServiceRecord { uds: report.security.uds(&report.stack.services[name].value), port: *port, pid: None, data_dir: None, identity: Identity::Liveness, verified_at: 0, started_at_ms: None, provider_id: None });
-                        (name.clone(), record)
-                    })
-                    .collect(),
-                provider: provider.clone(),
-                project_dir_id,
-                project_dir_created,
-                project_location: project_location.clone(),
-                labels: labels.clone(),
-            };
-            // Written once, with what the supervisor already shows (one synced write fewer).
-            observe(&mut launch, &before);
-            save(ctx, &launch).map_err(|e| steps.clone().fail("record_launch", e, false))?;
-        } else if let Some(previous) = previous.as_ref().filter(|p| p.provider != provider) {
-            // The same generation, started again through the supervisor this environment
-            // reaches now: the record names it before anything starts there.
-            let moved = Session { provider: provider.clone(), ..previous.clone() };
-            save(ctx, &moved).map_err(|e| steps.clone().fail("record_launch", e, false))?;
-        }
-        record_launch_observations(ctx, &before).map_err(|e| steps.clone().fail("record_launch", e, false))?;
-        timings.mark("record_launch");
-        let names: Vec<String> = report.stack.services.keys().cloned().collect();
-        // A service still running whose dependency is about to start again (it died, or never
-        // ran) would keep its connections to the old one: stopped first, so it starts after it.
-        let running = |name: &String| before.iter().any(|d| d.name == *name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive));
-        let starting: Vec<String> = names.iter().filter(|n| !running(n)).cloned().collect();
-        let stale: Vec<String> = dependents_of(&report.stack.services, &starting).into_iter().filter(|n| running(n)).collect();
-        let grants = match replacement {
-            Some(grants) => grants,
-            None => service_grants(ctx, &report, starting.iter().chain(&stale), &tools)
-                .map_err(|e| steps.clone().fail("start", e, false))?,
-        };
-        if !stale.is_empty() {
-            match stop_and_wait(ctx, &stale, previous.as_ref()) {
-                Ok(()) => steps.ok("stop_dependents", json!(stale)),
-                Err(e) => return Err(steps.fail("stop_dependents", e, true)),
-            }
-        }
-        // A verified session of this same generation, reached through the supervisor it
-        // recorded, whose services that supervisor all reports running, each with a live
-        // process, has nothing to start: a request would return without doing anything, after
-        // a round trip to the provider for every service. A start of no services still does
-        // what comes before the first request (the supervisor is started if it is not running,
-        // watched as any start is, so one that hangs holds nothing back). Whether each service
-        // is still this checkout's instance is for the verification below, as after a start.
-        // Anything else (a service that died, is still starting, or was never verified, or a
-        // session moving to another supervisor) is requested as before, and so is every stack
-        // whose services depend on one another: starting those in order checks that each
-        // dependency still passes its declared readiness, which nothing here does.
-        let settled = !unverified
-            && dependency_waves(&report.stack.services, &names).len() <= 1
-            && previous.as_ref().is_some_and(|p| p.provider == provider)
-            && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
-        steps.begin("start");
-        let started = if settled { Ok(()) } else { start_in_order(ctx, &report, &names, &mut tools, grants) };
-        if let Err(start_error) = started {
-            let observed = record_after_failed_start(ctx, &report);
-            if let Err(error) = observed {
-                return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
-            }
-            return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
-        }
-        steps.ok("start", json!(null));
-        timings.mark("start");
-
-        steps.begin("verify");
-        checks = verify_launch(ctx, &report, &tools.env, "up_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
-        steps.ok(
-            "verify",
-            json!(checks
-                .iter()
-                .map(|c| (c.service.clone(), c.identity))
-                .collect::<IndexMap<_, _>>()),
-        );
-        timings.mark("verify");
-        warnings.extend(encoding_warnings(&report, &tools.env, &checks));
-        bind_data(ctx, &checks);
-        timings.mark("encoding_bind");
-    }
-
-    // Startup and verification are not idle time: the lease starts once services are verified.
-    let stamp = now();
-    let lease = lease.map(|l| Lease { renewed_at: stamp, ..l });
-    // The same verified generation, still running: keep its identity so earlier callers'
-    // records stay valid.
-    let reused = previous
-        .as_ref()
-        .filter(|p| !p.launching && !changed && checks_match(p, &checks))
-        .map(|p| (p.id.clone(), p.started_at));
-    let session = Session {
-        id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
+    let identified = Session {
         project: ctx.root.clone(),
         lock_digest: report.lock_digest.clone(),
-        config_digest: digest,
         secondary_ports: report.secondary_ports.clone(),
-        active_executions: IndexMap::new(),
-        started_at: reused.map_or(stamp, |(_, started)| started),
-        launching: false,
-        lease,
-        services: checks
-            .iter()
-            .map(|c| {
-                // A process the previous record already knew keeps its start time, unknown for
-                // records older than start times; anything else was started by this call.
-                let started = match previous.as_ref().and_then(|p| p.services.get(&c.service)) {
-                    Some(r) if r.pid.is_some() && r.pid == c.pid => r.started_at_ms,
-                    _ => Some(launched_at),
-                };
-                (c.service.clone(), record_of(c, started))
-            })
-            .collect(),
-        provider: if report.stack.services.is_empty() { None } else { provider },
         project_dir_id,
         project_dir_created,
         project_location,
         labels,
+        ..Session::default()
     };
-    // The same verified instance found running again changes only when it was last verified
-    // and renewed: the durable record before this one describes it as well, so this one is not
-    // waited for on disk (as `exec` and `status` renew). Anything else is.
+    let previous_lease = previous.as_ref().and_then(|p| p.lease.as_ref());
+    let (ttl_secs, owner_pid) = lease.resolve_with_previous(report.default_ttl_secs, previous_lease, |_| previous_lease.is_some_and(|l| !l.owner_exited()));
+    let owner = bind_owner(lease.owner_pid, owner_pid, previous_lease, crate::lease::OwnerIdentity::observe);
+    let lease = (ttl_secs.is_some() || owner_pid.is_some()).then_some(Lease { ttl_secs, owner_pid, owner, renewed_at: stamp });
+    let stage = builder.as_ref().and_then(|b| b.stage.as_ref());
+    let data = stage.map_or(ctx, |stage| &stage.data);
+    let mut checks = Vec::new();
+    if let Some(builder) = &builder {
+        names.clone_from(&builder.services);
+    }
+    let unverified = restart || previous.as_ref().is_none_or(|p| p.launching || !names.iter().all(|n| p.verified(n)));
+    let mut records = previous.as_ref().filter(|_| !restart && builder.is_none()).map(|p| p.services.clone()).unwrap_or_default();
+    if let Some(mut tools) = services {
+        let before = listed.take().unwrap_or_else(|| listing(ctx, &report));
+        let running = |name: &String| runs(&before, name);
+        let starting: Vec<String> = names.iter().filter(|n| !running(n)).cloned().collect();
+        let stale: Vec<String> = dependents_of(&report.stack.services, &starting).into_iter().filter(|n| running(n)).collect();
+        for name in &names {
+            records.entry(name.clone()).or_insert_with(|| ServiceRecord::unlaunched(&report, name));
+        }
+        let interrupted = previous.as_ref().is_some_and(|p| p.launching);
+        for (name, record) in &mut records {
+            if starting.contains(name) || stale.contains(name) || (interrupted && record.started_at_ms.is_none()) {
+                record.verified_at = 0;
+            }
+        }
+        steps.at("record_launch", false);
+        if unverified {
+            let mut launch = Session {
+                id: new_session_id(ctx),
+                config_digest: recorded_digest(&report, &records),
+                started_at: stamp,
+                launching: true,
+                lease: lease.clone(),
+                services: records.clone(),
+                provider: provider.clone(),
+                ..identified.clone()
+            };
+            observe(&mut launch, &before);
+            save(ctx, &launch).inspect_err(|_| steps.changed = matches!(session_record(&ctx.index_file()), Ok(Some(s)) if s.id == launch.id))?;
+        } else if let Some(previous) = previous.as_ref().filter(|p| p.provider != provider || !starting.is_empty()) {
+            let moved = Session { provider: provider.clone(), config_digest: recorded_digest(&report, &records), services: records.clone(), ..previous.clone() };
+            save(ctx, &moved)?;
+        }
+        record_launch_observations(ctx, &before)?;
+        timings.mark("record_launch");
+        steps.at("start", false);
+        let grants = match replacement {
+            Some(grants) => grants,
+            None => service_grants(ctx, &report, starting.iter().chain(&stale), &tools)?,
+        };
+        if !stale.is_empty() {
+            steps.at("stop_dependents", true);
+            stop_and_wait(ctx, &stale, previous.as_ref())?;
+            steps.ok("stop_dependents", json!(stale));
+        }
+        let settled = !unverified
+            && dependency_waves(&report.stack.services, &names).len() <= 1
+            && previous.as_ref().is_some_and(|p| p.provider == provider)
+            && names.iter().all(|n| before.iter().any(|d| d.name == *n && d.status == "running" && d.pid.is_some_and(pid_alive)));
+        steps.begin("start", true);
+        if !settled {
+            start_or_explain(ctx, &report, &names, &mut tools, grants, builder.as_deref(), steps)?;
+        }
+        steps.ok("start", json!(null));
+        timings.mark("start");
+
+        steps.begin("verify", true);
+        checks = verify_launch(ctx, &report, &tools.env, &names, "up_verify", steps).map_err(|e| with_readiness(ctx, &report, &names, e))?;
+        steps.verified(&checks);
+        timings.mark("verify");
+        warnings.extend(encoding_warnings(&report, &tools.env, &checks));
+        bind_data(data, &checks);
+        timings.mark("encoding_bind");
+    }
+
+    let stamp = now();
+    let lease = lease.map(|l| Lease { renewed_at: stamp, ..l });
+    let reused = previous
+        .as_ref()
+        .filter(|p| !unverified && checks_match(p, &checks))
+        .map(|p| (p.id.clone(), p.started_at));
+    record_checks(&mut records, &checks, launched_at);
+    let session = Session {
+        id: reused.as_ref().map_or_else(|| new_session_id(ctx), |(id, _)| id.clone()),
+        config_digest: recorded_digest(&report, &records),
+        started_at: reused.map_or(stamp, |(_, started)| started),
+        lease,
+        services: records,
+        provider: if report.stack.services.is_empty() { None } else { provider },
+        ..identified
+    };
     let durable = !previous.as_ref().is_some_and(|p| same_instance(p, &session));
-    save_with(ctx, &session, durable).map_err(|e| steps.clone().fail("record_session", e, true))?;
+    steps.at("record_session", true);
+    save_with(ctx, &session, durable)?;
+    steps.at = None;
     timings.mark("record_session");
     let mut up = UpReport {
         session,
         checks,
-        steps: steps.0,
+        steps: std::mem::take(&mut steps.done),
         reaped,
         warnings: gc_warnings.into_iter().chain(warnings).chain(unconfirmed_down(ctx).map(|_| {
             "the last `stack down` here was not confirmed: what it reported may still run beside these services, holding their ports or data; `stack down` checks again".to_string()
@@ -1750,10 +1824,32 @@ fn up_within(ctx: &Ctx, lease: LeaseOptions, opts: &UpOptions) -> Result<UpRepor
         reassigned_ports: Vec::new(),
         init: IndexMap::new(),
     };
-    // Init tasks run like `stack run`, which takes the project lock itself.
     drop(_guard);
-    crate::init_tasks::run(ctx, &mut up, &report.stack, opts)?;
-    Ok(up)
+    let explain = |error| digests.explain_changes(&ctx.root, &report.stack, error);
+    let init = crate::init_tasks::run(ctx, &mut up, &report.stack, opts, &digests, &data.state, builder.as_deref());
+    if let Some(build) = builder {
+        if let Err(error) = init {
+            let error = explain(error);
+            return Err(if build.stage.is_some() {
+                error.hint("the original data is intact. Run `stack up` to recover it, or retry `stack up --prepared --replace-stale` to build from empty")
+            } else {
+                error
+            });
+        }
+        let result = build.finish(ctx, &mut up).map_err(explain);
+        steps.done = std::mem::take(&mut up.steps);
+        steps.at("prepared", true);
+        steps.ok("prepared", result?);
+        up.steps = std::mem::take(&mut steps.done);
+    } else {
+        init?;
+        if let Some((service, _)) = up.init.iter().find(|(_, outcome)| opts.prepared && outcome.status == crate::init_tasks::InitState::Stale) {
+            steps.done = up.steps;
+            steps.at("prepared", true);
+            return Err(crate::init_tasks::stale_error(service));
+        }
+    }
+    Ok(Some(up))
 }
 
 /// Whether `new` records the same finished launch as `previous`, apart from when its services
@@ -1796,15 +1892,17 @@ fn encoding_warning(env: &IndexMap<String, String>, check: &Check, declared: &In
     let query = "show server_encoding";
     let encoding = if let Some(b) = &check.binding {
         let value = crate::wire::managed::encoding(&b.creds, &b.process).ok()?;
-        if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if !crate::wire::is_encoding(&value) {
             return None;
         }
         value
+    } else if let Some(enc) = &check.server_encoding {
+        enc.clone()
     } else {
-        match crate::wire::postgres_in(url, env, query, clean) {
-            crate::wire::Asked::Answer(out) => out,
-            crate::wire::Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query], declared, clean).ok()?,
-            crate::wire::Asked::Failed(_) => return None,
+        match crate::wire::postgres(url, env, query, clean, false).0 {
+            Asked::Answer(out) => out,
+            Asked::Fallback(_) => run_probe(env, "psql", &["-X", url, "-Atc", query], declared, clean).ok()?,
+            Asked::ConnectFailed(_) | Asked::Failed(_) => return None,
         }
     };
     let encoding = encoding.lines().map(str::trim).rfind(|l| !l.is_empty())?;
@@ -1839,23 +1937,23 @@ pub(crate) fn data_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(name)
 }
 
-/// Make the data directories of the services about to start this checkout's. A preset's data
-/// directory is keyed by the project's path alone, so a checkout deleted
-/// and recreated at the same path would find its predecessor's databases. Data marked for
-/// another checkout is moved aside, never deleted, to `<dir>.replaced-<unix time>` with its
-/// marker, and reported; this checkout then starts with empty data. Data of this checkout stays.
-/// Data from before markers existed (or with an unreadable marker) cannot be told apart and is
-/// adopted. Running services are
-/// left alone: their data is in use.
+/// Make the data directories of the services about to start this checkout's. Data marked for
+/// another checkout is moved aside, never deleted, to `<dir>.replaced-<unix time>` with its marker,
+/// and reported; this checkout then starts with empty data. Data of this checkout stays. Data from
+/// before markers existed (or with an unreadable marker) cannot be told apart and is adopted.
+/// Running services are left alone: their data is in use.
 fn claim_data(ctx: &Ctx, report: &Report, statuses: &[DaemonStatus], provider: Option<&ProviderRecord>) -> Result<Vec<String>> {
     let Some(token) = crate::checkout::token(&ctx.root) else { return Ok(Vec::new()) };
     let mut moved = Vec::new();
-    // Recorded together, with one write of the machine-wide record; what was claimed before a
-    // failure is recorded all the same.
     let mut claimed = Vec::new();
     let result = claim_each(ctx, report, statuses, provider, &token, &mut moved, &mut claimed);
     let recorded = crate::datadirs::record_all(&ctx.state, claimed);
     result.and(recorded).map(|()| moved)
+}
+
+/// Whether `daemon` may be using its port and data: it runs, is starting, or its process lives.
+pub(crate) fn data_in_use(daemon: &DaemonStatus) -> bool {
+    matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive)
 }
 
 /// [`claim_data`] for each daemon, collecting the entries to record in `claimed`.
@@ -1875,15 +1973,12 @@ fn claim_each(
         if !report.stack.services.contains_key(&daemon.name) {
             continue;
         }
-        // A record naming the old provider's state directory is not this checkout's data
-        // directory: the one its service runs with is (see [`data_dir_for`]).
         let dir = if in_legacy_state(&dir) { data_dir_for(ctx, &daemon.name) } else { dir };
         writable_natively(ctx, "start_failed", &daemon.name, &dir, &format!("{} was not started", daemon.name))?;
-        let running = matches!(daemon.status.as_str(), "running" | "starting") || daemon.pid.is_some_and(pid_alive);
+        let running = data_in_use(daemon);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
-        // Where this checkout's data is, so `gc` can find it once the checkout is deleted.
-        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.id.clone().unwrap_or_else(|| daemon.name.clone()) });
+        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.name.clone() });
         let (location, identity) = crate::datadirs::locate(&dir);
         if !running && supervisor::fresh_data_dir(&dir).unwrap_or(false) {
             if let Some(location) = &location {
@@ -1944,7 +2039,7 @@ pub(crate) fn marker_owner(bytes: &[u8]) -> Option<String> {
 
 /// Bind the data directories of verified services, which a first start may only now have
 /// created, to where they resolve and which directories they are (see
-/// [`crate::datadirs::bind`]), when their markers name this checkout. Best effort: data whose
+/// [`crate::datadirs::bind_all`]), when their markers name this checkout. Best effort: data whose
 /// directory was never bound is kept by `gc`, never removed.
 fn bind_data(ctx: &Ctx, checks: &[Check]) {
     let Some(token) = crate::checkout::token(&ctx.root) else { return };
@@ -1994,19 +2089,17 @@ fn service_grants<'a>(
 fn start_in_order(
     ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv,
     mut grants: IndexMap<String, secrets::Resolved>,
+    build: Option<&crate::snapshot::prepared::Build>,
 ) -> Result<()> {
     let waves = dependency_waves(&report.stack.services, names);
     let last = waves.len().saturating_sub(1);
     for (i, wave) in waves.iter().enumerate() {
-        // Once the spec is published this wave may run, even if the supervisor never
-        // acknowledges it. Before publication this wave belongs in not_started too.
         let skipped = |from: usize| json!({ "not_started": waves[from..].iter().flatten().collect::<Vec<_>>() });
         let unpublished = |e: StackError| e.with_detail(skipped(i));
         let later = |e: StackError| if i < last { e.with_detail(skipped(i + 1)) } else { e };
         if crate::process::expired() {
             return Err(unpublished(StackError::new("timed_out", format!("the deadline passed before starting {}", wave.join(", ")))));
         }
-        // Dependency and signal errors already name the current wave in not_started.
         prerequisites_ready(ctx, report, &tools.env, wave, names).map_err(later)?;
         let ran_setup = run_setups(ctx, report, &tools.env, wave)
             .and_then(|ran| cancelled(wave).map(|()| ran))
@@ -2014,9 +2107,12 @@ fn start_in_order(
         if ran_setup {
             tools.refresh_local().map_err(unpublished)?;
         }
-        let mut specs = service_specs(ctx, report, tools).map_err(unpublished)?;
+        let mut specs = service_specs(ctx, report, tools, build).map_err(unpublished)?;
+        for (name, dir) in names.iter().filter_map(|name| Some((name, specs[name].data_dir.as_ref()?))) {
+            writable_natively(ctx, "start_failed", name, dir, &format!("{name} was not started")).map_err(unpublished)?;
+        }
         for name in wave {
-            let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
+            let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, false)
                 .map_err(|(_, why)| unpublished(StackError::new("dependency_not_ready", format!("{name}: {why}"))))?;
             specs[name].endpoint_grants = access.generations();
         }
@@ -2026,8 +2122,6 @@ fn start_in_order(
         let request = supervisor::publish_start(&dir, &ctx.root, specs, wave, starting).map_err(unpublished)?;
         supervisor::apply_published(request).map_err(later)?;
         timings.mark("spawn");
-        // What depends on this wave starts only once Stack verified it and its declared
-        // readiness passes.
         if i < last {
             await_readiness(ctx, report, &tools.env, wave).map_err(later)?;
             tools.refresh_local().map_err(later)?;
@@ -2110,7 +2204,6 @@ fn setup_outcome(
     expired: bool,
     is_cancelled: bool,
 ) -> Result<()> {
-    // Before its exit status: a setup that handled the signal and exited 0 did not succeed.
     if let Some(signal) = passed_on {
         let mut detail = json!({ "exit_code": out.exit_code, "signal_ended_setup": out.signal });
         attach_setup_cleanup(&mut detail, out);
@@ -2147,15 +2240,16 @@ fn setup_outcome(
     });
     attach_setup_cleanup(&mut detail, out);
     Err(StackError::new("setup_failed", format!("{name}'s setup {how}, so {name} was not started"))
-        .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", shell_quote(setup)))
+        .hint(format!("fix it and run `stack up` again; `stack exec -- sh -c {}` runs it by hand", crate::runtime::task::quote(setup)))
         .with_detail(detail))
 }
 
 /// Run the `setup` of each of `names` that is about to start (the supervisor does not report it
 /// running): through `sh -c` in the project, with the stack's tools and environment and the
 /// service's `$PORT`, as `stack exec` would, bounded by the startup deadline. The services
-/// it depends on were started and verified before it. A failing setup is `setup_failed`
-/// with its exit status and last lines. Returns whether any setup ran.
+/// it depends on were started and verified before it. Each is registered as a command while it
+/// runs (see [`commands`]). A failing setup is `setup_failed` with its exit status and last lines.
+/// Returns whether any setup ran.
 fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String]) -> Result<bool> {
     let wanted: Vec<(&String, &String)> = names
         .iter()
@@ -2165,24 +2259,19 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
         return Ok(false);
     }
     let statuses = listing(ctx, report);
-    let running = |name: &String| statuses.iter().any(|d| d.name == *name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive));
-    let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !running(n)).collect();
+    let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !runs(&statuses, n)).collect();
     if wanted.is_empty() {
         return Ok(false);
     }
     for (name, setup) in wanted {
-        let mut sh = Command::new("sh");
-        sh.args(["-c", setup]).current_dir(&ctx.root);
-        crate::security::base(&mut sh, report.clean_env);
-        omit_declared(&mut sh, &secrets::declared(&report.stack));
-        sh.envs(env);
-        if let Some(port) = report.ports.get(name) {
-            sh.env("PORT", port.to_string());
-        }
         cancelled(names)?;
-        let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, false)
-            .map_err(|(_, why)| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
-        access.apply(&mut sh);
+        let (mut sh, access) =
+            service_shell(ctx, report, env, name, setup, false).map_err(|why| StackError::new("dependency_not_ready", format!("{name}: {why}")))?;
+        if let Some(mark) = crate::checkout::command_mark(&ctx.root) {
+            sh.env(crate::checkout::COMMAND_VAR, mark);
+        }
+        let registration = commands::register(&ctx.state, &ctx.root, commands::StartedBy::Setup(name), Path::new("sh"))?;
+        let _recorded = registration.record_next_spawn();
         let timeout = crate::process::bounded(SETUP_TIMEOUT);
         if timeout.is_zero() {
             return Err(StackError::new("timed_out", format!("the deadline passed before {name}'s setup")));
@@ -2194,12 +2283,36 @@ fn run_setups(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names:
     Ok(true)
 }
 
+/// `sh -c script` for `name`, in the project with the stack's environment, `$PORT` and the
+/// endpoints the service may use, or with `ready` those its readiness check may. An error says
+/// which of them cannot be used.
+fn service_shell(
+    ctx: &Ctx,
+    report: &Report,
+    env: &IndexMap<String, String>,
+    name: &str,
+    script: &str,
+    ready: bool,
+) -> std::result::Result<(Command, managed::Access), String> {
+    let mut sh = Command::new("sh");
+    sh.args(["-c", script]).current_dir(&ctx.root);
+    crate::security::base(&mut sh, report.clean_env);
+    omit_declared(&mut sh, &secrets::declared(&report.stack));
+    sh.envs(env);
+    if let Some(port) = report.ports.get(name) {
+        sh.env("PORT", port.to_string());
+    }
+    let access = managed::Access::for_service(&supervisor_dir(ctx), report, name, ready).map_err(|(_, why)| why)?;
+    access.apply(&mut sh);
+    Ok((sh, access))
+}
+
 /// `names` grouped by dependency depth among themselves (no dependency on another of `names`
 /// first), each group in declaration order.
 fn dependency_waves(services: &IndexMap<String, Entry<Service>>, names: &[String]) -> Vec<Vec<String>> {
     fn depth(services: &IndexMap<String, Entry<Service>>, names: &[String], name: &str, seen: &mut Vec<String>) -> usize {
         if seen.iter().any(|s| s == name) {
-            return 0; // compile refuses cycles; never loop
+            return 0;
         }
         seen.push(name.to_string());
         let deps = services.get(name).map(|e| e.value.depends_on.clone()).unwrap_or_default();
@@ -2234,28 +2347,65 @@ fn prerequisites_of(services: &IndexMap<String, Entry<Service>>, names: &[String
     services.keys().filter(|n| found.contains(n)).cloned().collect()
 }
 
-/// Fail, before anything of `starting` is set up or started, unless every service it depends
-/// on that is not among `names` (whose own starts come first, in waves) runs, verifies and
-/// passes its declared readiness. Such a service is never started here: `restart` starts only
-/// the services it was given and their dependents, so a prerequisite it was not given must
-/// already be up. `stack restart <it>` (which restarts its dependents too) or `stack up`
-/// recovers it. Nothing is asked of the supervisor when there is no such service.
+/// Every service, or the ones `task` uses: those its `services` list names, what they depend on
+/// and what their init tasks require. In the order the manifest declares them.
+fn needed(stack: &Composed, task: Option<&str>) -> Vec<String> {
+    let Some(declared) = task.and_then(|task| stack.tasks.get(task)?.value.services.as_ref()) else {
+        return stack.services.keys().cloned().collect();
+    };
+    let mut names: IndexSet<&String> = declared.iter().collect();
+    let mut next = 0;
+    while let Some(name) = names.get_index(next).copied() {
+        next += 1;
+        names.extend(stack.services.get(name).into_iter().flat_map(|s| &s.value.depends_on));
+        for task in crate::init_tasks::declared(stack, name).into_iter().flatten() {
+            match &stack.tasks[task].value.services {
+                Some(services) => names.extend(services),
+                None => names.extend(stack.services.keys()),
+            }
+        }
+    }
+    stack.services.keys().filter(|n| names.contains(n)).cloned().collect()
+}
+
+/// `names` with the services they depend on and the `running` ones that depend on any that is not.
+fn with_affected(services: &IndexMap<String, Entry<Service>>, names: Vec<String>, running: impl Fn(&String) -> bool) -> Vec<String> {
+    let mut names: IndexSet<String> = names.into_iter().collect();
+    let mut next = 0;
+    while let Some(name) = names.get_index(next).cloned() {
+        next += 1;
+        names.extend(services.get(&name).into_iter().flat_map(|s| s.value.depends_on.clone()));
+        if !running(&name) {
+            names.extend(dependents_of(services, &[name]).into_iter().filter(&running));
+        }
+    }
+    services.keys().filter(|n| names.contains(*n)).cloned().collect()
+}
+
+/// Whether the supervisor has a live process for `name`.
+fn runs(statuses: &[DaemonStatus], name: &str) -> bool {
+    statuses.iter().any(|d| d.name == name && matches!(d.status.as_str(), "running" | "starting") && d.pid.is_some_and(pid_alive))
+}
+
+/// Fail, before anything of `starting` is set up or started, unless every service it depends on
+/// that is not among `names` (whose own starts come first, in waves) verified since its launch,
+/// runs, verifies now and passes its declared readiness. Such a service is never started here.
+/// `stack restart <it>` (which restarts its dependents too) or `stack up` recovers it. Nothing is asked of the supervisor when there is
+/// no such service.
 fn prerequisites_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, starting: &[String], names: &[String]) -> Result<()> {
     let outside: Vec<String> = prerequisites_of(&report.stack.services, starting).into_iter().filter(|p| !names.contains(p)).collect();
     if outside.is_empty() {
         return Ok(());
     }
-    let statuses = listing(ctx, report);
+    let (statuses, session) = (listing(ctx, report), load(ctx)?);
     let mut unready = Vec::new();
     let declared = secrets::declared(&report.stack);
     for name in &outside {
         let Some(entry) = report.stack.services.get(name) else { continue };
         let status = statuses.iter().find(|d| d.name == *name);
-        let own = native_supervisor(ctx);
-        let reason = match (verify_service(&ctx.root, own.as_deref(), report, name, status, env, &declared), &entry.value.ready_cmd) {
+        let reason = match (verify_service(ctx, report, name, status, env, &declared), &entry.value.ready_cmd) {
+            (Ok(_), _) if !session.as_ref().is_some_and(|s| s.verified(name)) => Some((LAUNCH_INCOMPLETE.to_string(), None)),
             (Err((_, reason)), _) => Some((reason, None)),
-            // A declared ready_cmd runs once, kept with what it answered when it fails. One that
-            // cannot be run says nothing of readiness, so it does not pass either.
             (Ok(_), Some(command)) => match check_ready_cmd(ctx, report, env, name, command) {
                 Ok(()) => None,
                 Err(failure) => {
@@ -2300,6 +2450,45 @@ fn dependents_of(services: &IndexMap<String, Entry<Service>>, names: &[String]) 
     }
 }
 
+/// A prepared replacement swaps all covered databases. Quiesce the entire
+/// launch, including applications which could reconnect to the builder: whether anything ran.
+fn stop_for_preparation(ctx: &Ctx, report: &Report, session: Option<&Session>, statuses: &mut Vec<DaemonStatus>) -> Result<bool> {
+    let stopping: Vec<_> = statuses.iter().filter(|d| may_run(d)).map(|d| d.name.clone()).collect();
+    if stopping.is_empty() {
+        return Ok(false);
+    }
+    if let Some(mut session) = session.cloned() {
+        for (_, record) in session.services.iter_mut().filter(|(name, _)| stopping.contains(name)) {
+            record.verified_at = 0;
+        }
+        session.config_digest = recorded_digest(report, &session.services);
+        save(ctx, &session)?;
+    }
+    stop_and_wait(ctx, &stopping, session)?;
+    *statuses = listing(ctx, report);
+    confirm_preparation_stopped(ctx, statuses, &stopping).map(|()| true)
+}
+
+fn confirm_preparation_stopped(ctx: &Ctx, statuses: &[DaemonStatus], names: &[String]) -> Result<()> {
+    let unresolved = supervisor::unresolved(&supervisor_dir(ctx));
+    if !unresolved.is_empty() || statuses.iter().any(|d| names.contains(&d.name) && may_run(d)) {
+        return Err(StackError::new("stop_unconfirmed", "a service may still be using prepared data")
+            .hint("run `stack down`, then retry").details(unresolved));
+    }
+    Ok(())
+}
+
+/// The checkout lock is free, so this builder died or failed before the
+/// stopped copy. Its supervisor may still be serving the temporary data.
+fn recover_preparation(ctx: &Ctx, session: Option<&Session>, steps: &mut Steps) -> Result<()> {
+    let Some(pending) = crate::snapshot::prepared::Pending::read(ctx)? else { return Ok(()) };
+    steps.stopped = true;
+    stop_and_wait(ctx, &pending.services, session)?;
+    let statuses = supervisor::daemons(&supervisor_dir(ctx), &[]);
+    confirm_preparation_stopped(ctx, &statuses, &pending.services)?;
+    pending.clear(ctx)
+}
+
 /// Stop `names` through the supervisor and wait until the processes `session` recorded for them
 /// are gone and their ports closed (`stop_unconfirmed` otherwise).
 fn stop_and_wait(ctx: &Ctx, names: &[String], session: Option<&Session>) -> Result<()> {
@@ -2330,6 +2519,7 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
     let timings = Timings::new("start_watch");
     let mut seen: Option<Vec<DaemonStatus>> = None;
     let mut pause = Pause::new();
+    let mut last_pending = None;
     loop {
         let statuses = listing(ctx, report);
         if seen.as_ref() != Some(&statuses) {
@@ -2338,19 +2528,24 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
         }
         exited_on_start(ctx, &statuses, names)?;
         let starting = statuses.iter().any(|d| names.contains(&d.name) && d.status == "starting");
-        let out_of_time = Instant::now() >= window || crate::process::expired();
-        let pending: Vec<String> = if starting && !out_of_time {
+        let expired = crate::process::expired();
+        let out_of_time = Instant::now() >= window || expired;
+        let pending: Vec<String> = if expired {
+            match last_pending.take() {
+                Some(pending) => pending,
+                None if starting => names.to_vec(),
+                None => return Err(StackError::new("start_failed", format!("{} not verified before the deadline", names.join(", ")))),
+            }
+        } else if starting && !out_of_time {
             names.to_vec()
         } else {
-            let checks = verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(names));
+            let checks = verify_some(ctx, report, env, &statuses, &timings, Some(names));
             names
                 .iter()
                 .filter(|n| {
                     !checks.iter().any(|c| c.service == **n && c.ready)
                         || match declared_ready(ctx, report, env, n) {
                             Some(ready) => !ready,
-                            // The preset's own check, which the supervisor runs: it reports the
-                            // service starting until that check passes.
                             None => statuses.iter().any(|d| d.name == **n && d.status == "starting"),
                         }
                 })
@@ -2358,7 +2553,6 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
                 .collect()
         };
         if pending.is_empty() {
-            // The last listing or readiness check can itself run past the caller's deadline.
             if crate::process::expired() {
                 return Err(StackError::new("start_failed", format!("{} verified ready only after the deadline", names.join(", "))));
             }
@@ -2368,25 +2562,16 @@ fn await_readiness(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
             return Err(StackError::new("start_failed", format!("{} did not become ready", pending.join(", ")))
                 .hint("`stack logs <service>` shows why; services may be running, `stack down` stops them"));
         }
+        last_pending = Some(pending);
         sleep(crate::process::bounded(pause.next(starting)));
     }
 }
 
 /// `name`'s `ready_cmd` once, as the supervisor runs it: through `sh` in the project, with the
-/// stack's environment and `$PORT`, bounded at 5 seconds and 4 KiB of output. An error is a
-/// check that could not be run or read: it answered nothing, so it never counts as passing.
+/// stack's environment and `$PORT`, bounded at 5 seconds and 4 KiB of output. An error is a check
+/// that could not be run or read, and never counts as passing.
 fn run_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, name: &str, command: &str) -> std::io::Result<crate::process::Captured> {
-    let mut sh = Command::new("sh");
-    sh.args(["-c", command]).current_dir(&ctx.root);
-    crate::security::base(&mut sh, report.clean_env);
-    omit_declared(&mut sh, &secrets::declared(&report.stack));
-    sh.envs(env);
-    if let Some(port) = report.ports.get(name) {
-        sh.env("PORT", port.to_string());
-    }
-    let access = managed::Access::for_service(Some(&supervisor_dir(ctx)), report, name, true)
-        .map_err(|(_, why)| std::io::Error::other(why))?;
-    access.apply(&mut sh);
+    let (mut sh, access) = service_shell(ctx, report, env, name, command, true).map_err(std::io::Error::other)?;
     crate::process::capture_filtered(&mut sh, crate::process::bounded(Duration::from_secs(5)), 4096, Some(&access.redactor))
 }
 
@@ -2408,18 +2593,27 @@ fn declared_ready(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, na
     }
 }
 
-/// Every service's passing check with the environment they were verified with, or the step
-/// that failed and its error.
-type Verified = std::result::Result<Vec<Check>, (&'static str, StackError)>;
-
 /// Verify what a start launched, recording each supervisor listing as it is seen. Should the
 /// deadline end verification before any listing was seen, what launched is recorded anyway.
-fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, timings: &'static str) -> Verified {
-    verify_until_ready(ctx, report, env, timings, |statuses| record_launch_observations(ctx, statuses)).inspect_err(|_| {
+fn verify_launch(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, names: &[String], timings: &'static str, steps: &mut Steps) -> Result<Vec<Check>> {
+    verify_until_ready(ctx, report, env, names, timings, steps).inspect_err(|_| {
         if crate::process::expired() {
-            // Best effort: the launch record already names the provider that can stop them.
             let _ = record_after_failed_start(ctx, report);
         }
+    })
+}
+
+/// [`start_in_order`]; when it fails, what it launched is recorded and the error says which requested services are not ready.
+fn start_or_explain(
+    ctx: &Ctx, report: &Report, names: &[String], tools: &mut native::ServiceEnv, grants: IndexMap<String, secrets::Resolved>,
+    build: Option<&crate::snapshot::prepared::Build>, steps: &mut Steps,
+) -> Result<()> {
+    start_in_order(ctx, report, names, tools, grants, build).map_err(|start_error| {
+        if let Err(error) = record_after_failed_start(ctx, report) {
+            steps.at("record_partial_start", true);
+            return error.with_detail(json!({ "start_error": start_error }));
+        }
+        with_readiness_unless_cancelled(ctx, report, names, start_error)
     })
 }
 
@@ -2430,8 +2624,8 @@ fn record_after_failed_start(ctx: &Ctx, report: &Report) -> Result<()> {
     record_launch_observations(ctx, &listing(ctx, report))
 }
 
-/// When a startup given `timeout` must end. A timeout too long to fix as a point in time is
-/// refused before any work, rather than leaving the startup unbounded.
+/// When a startup given `timeout` must end. A timeout too long to fix as a point in time is refused
+/// before any work.
 fn startup_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout).ok_or_else(|| {
         StackError::new("usage", format!("a startup timeout of {}s is too long", timeout.as_secs()))
@@ -2484,8 +2678,7 @@ fn with_readiness(ctx: &Ctx, report: &Report, names: &[String], error: StackErro
     error.with_detail(json!({ "readiness": failing }))
 }
 
-/// Diagnose only the services this start requested. A skipped dependent's ready_cmd
-/// could run before its setup and report a failure unrelated to the timeout.
+/// Diagnose only the services this start requested.
 fn with_readiness_unless_cancelled(ctx: &Ctx, report: &Report, names: &[String], error: StackError) -> StackError {
     if error.code == "cancelled" || crate::process::cancelled() {
         return error;
@@ -2524,7 +2717,6 @@ fn check_ready_cmd(ctx: &Ctx, report: &Report, env: &IndexMap<String, String>, n
         return Ok(());
     }
     if !report.stack.services[name].value.secrets.is_empty() {
-        // The response could contain the service's original (since rotated) credentials.
         return Err(json!({
             "service": name, "ready_cmd": command, "exit_code": out.exit_code,
             "timed_out": out.timed_out, "output_withheld": true,
@@ -2570,38 +2762,36 @@ fn unready_hint(error: &StackError) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
-/// Verify every service until all pass, or fail with `not_ready` after READY_TIMEOUT (or
-/// earlier, at the caller's deadline). `observe` sees each supervisor listing before it is
-/// checked. Errors name their step.
+/// Verify `names` until all pass, or fail with `not_ready` after READY_TIMEOUT (or
+/// earlier, at the caller's deadline). Each supervisor listing is recorded before it is checked;
+/// one that cannot be fails the `record_observed` step.
 fn verify_until_ready(
     ctx: &Ctx,
     report: &Report,
     env: &IndexMap<String, String>,
+    names: &[String],
     timings: &'static str,
-    mut observe: impl FnMut(&[DaemonStatus]) -> Result<()>,
-) -> Verified {
+    steps: &mut Steps,
+) -> Result<Vec<Check>> {
     let window = Instant::now() + READY_TIMEOUT;
     let deadline = crate::process::deadline().map_or(window, |d| d.min(window));
     let timings = Timings::new(timings);
-    let names: Vec<String> = report.stack.services.keys().cloned().collect();
     let mut seen: Option<Vec<DaemonStatus>> = None;
-    // Each service's last real check: a service the supervisor still reports starting is not
-    // checked (it cannot pass), one that passed is kept (a service that exits after is caught
-    // by `exited_on_start`), the others are checked every pass, and at the deadline each is
-    // reported as last seen rather than checked again with no time left.
     let mut last: IndexMap<String, Check> = IndexMap::new();
     let mut pause = Pause::new();
     loop {
         let statuses = listing(ctx, report);
         if seen.as_ref() != Some(&statuses) {
-            observe(&statuses).map_err(|e| ("record_observed", e))?;
+            steps.at("record_observed", true);
+            record_launch_observations(ctx, &statuses)?;
             seen = Some(statuses.clone());
         }
-        exited_on_start(ctx, &statuses, &names).map_err(|e| ("verify", e))?;
-        let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting").map(|d| d.name.clone()).collect();
+        steps.at("verify", true);
+        exited_on_start(ctx, &statuses, names)?;
+        let starting: Vec<String> = statuses.iter().filter(|d| d.status == "starting" && names.contains(&d.name)).map(|d| d.name.clone()).collect();
         let due: Vec<String> = names.iter().filter(|n| !starting.contains(n) && !last.get(*n).is_some_and(|c| c.ready)).cloned().collect();
         if !due.is_empty() && !crate::process::expired() {
-            for check in verify_some(&ctx.root, native_supervisor(ctx).as_deref(), report, env, &statuses, &timings, Some(&due)) {
+            for check in verify_some(ctx, report, env, &statuses, &timings, Some(&due)) {
                 last.insert(check.service.clone(), check);
             }
         }
@@ -2615,14 +2805,14 @@ fn verify_until_ready(
         let now = Instant::now();
         if now >= deadline || crate::process::expired() {
             let checks: Vec<Check> = names.iter().map(|n| last.shift_remove(n).unwrap_or_else(|| not_verified_in_time(report, n))).collect();
-            return Err(("verify", not_ready(&checks)));
+            return Err(not_ready(&checks));
         }
         sleep(pause.next(!starting.is_empty()).min(deadline - now));
     }
 }
 
-/// How long a wait for services sleeps between looks: briefly while they just started, longer
-/// once the wait drags on, so a quick start stays quick and a slow one costs little.
+/// How long a wait for services sleeps between looks: briefly while they just started, longer once
+/// the wait drags on.
 struct Pause {
     since: Instant,
     slow: Duration,
@@ -2633,10 +2823,14 @@ impl Pause {
         Self { since: Instant::now(), slow: Duration::from_millis(25) }
     }
 
-    /// The next pause: 5 ms (while the supervisor reports a service starting) or 25 ms for the
-    /// first two seconds, then growing by half each time up to half a second.
+    /// Poll closely during a fast local start. Slow services back off to a
+    /// half second between checks after the first two seconds.
     fn next(&mut self, starting: bool) -> Duration {
-        if self.since.elapsed() < Duration::from_secs(2) {
+        let elapsed = self.since.elapsed();
+        if elapsed < Duration::from_millis(80) {
+            return Duration::from_millis(if starting { 1 } else { 4 });
+        }
+        if elapsed < Duration::from_secs(2) {
             return Duration::from_millis(if starting { 5 } else { 25 });
         }
         self.slow = (self.slow * 3 / 2).min(Duration::from_millis(500));
@@ -2648,22 +2842,9 @@ impl Pause {
 /// reported it starting.
 fn not_verified_in_time(report: &Report, name: &str) -> Check {
     Check {
-        binding: None,
-        uds: report.security.uds(&report.stack.services[name].value),
-        service: name.to_string(),
-        ready: false,
-        port: report.ports.get(name).copied(),
-        pid: None,
-        identity: None,
         reason: Some("not verified before the deadline: the supervisor still reported it starting".into()),
         reason_code: Some(ReasonCode::NotRunning),
-        withheld: Vec::new(),
-        endpoints: BTreeMap::new(),
-        changed_since_start: Vec::new(),
-        watch_incomplete: false,
-        checked_at: now(),
-        data_dir: None,
-        provider_id: None,
+        ..Check::unverified(report, name)
     }
 }
 
@@ -2702,42 +2883,35 @@ impl Serialize for RestartReport {
     }
 }
 
-/// Stop and start the named services (every service when none are named) of the running,
-/// current session, then verify the whole stack again. Other services keep running. The
-/// session keeps its id: the configuration is unchanged, only processes are new.
+/// Stop and start the named services and those that depend on them (every one it launched when none
+/// are named) of the running, current session, then verify them and the others, which keep running.
+/// The session keeps its id: the configuration is unchanged, only processes are new.
 ///
 /// Everything happens within `timeout`, as for [`up`]. When it passes, services not named keep
 /// running and the session is left incomplete (unverified) with what was launched recorded.
 pub fn restart(ctx: &Ctx, services: &[String], timeout: Duration) -> Result<RestartReport> {
     let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
-    restart_within(ctx, services, false).map_err(|e| startup_timed_out(e, "restart", timeout))
+    Steps::run(|steps| restart_within(ctx, services, false, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))
 }
 
-/// [`restart`] of exactly the services whose `watch` paths changed after they started (what
-/// `status`, `exec` and `run` report as `changed_since_start`). With none changed nothing is
-/// restarted, and the result is the stack verified as it runs.
+/// [`restart`] of the services whose `watch` paths changed after they started (what `status`,
+/// `exec` and `run` report as `changed_since_start`) and those that depend on them. With none
+/// changed nothing is restarted, and the result is the stack verified as it runs.
 pub fn restart_changed(ctx: &Ctx, timeout: Duration) -> Result<RestartReport> {
     let _deadline = crate::process::deadline_scope(Some(startup_deadline(timeout)?));
-    restart_within(ctx, &[], true).map_err(|e| startup_timed_out(e, "restart", timeout))
+    Steps::run(|steps| restart_within(ctx, &[], true, steps)).map_err(|e| startup_timed_out(e, "restart", timeout))
 }
 
-fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<RestartReport> {
-    let mut steps = Steps::default();
+fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool, steps: &mut Steps) -> Result<RestartReport> {
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    crate::snapshot::prepared::require_idle(ctx)?;
     let mut session = load(ctx)?.ok_or_else(|| {
         StackError::new("no_session", "no session for this project").hint("run `stack up`")
     })?;
-    settle_executions(ctx, &mut session)?;
-    if has_active_executions(&session) {
-        return Err(busy(&session, "restart"));
-    }
-    // A session an older Stack started under its retired supervisor is refused first, before
-    // the lock is read, as `up` and `status` refuse it.
-    if legacy_provider(Some(&session)).is_some() {
-        return Err(retired_supervisor(ctx, &session));
-    }
-    // Data a snapshot restore left to finish or undo is never started on or rebound here: that
-    // is for `up` or the snapshot command, which confirm every service it touched stopped.
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
+    settle_executions(ctx, &mut session, "restart")?;
+    crate::snapshot::prepared::refuse_pending(ctx)?;
     crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart")?;
     let report = ctx.compile_locked(true)?;
     refuse_root(&report)?;
@@ -2754,9 +2928,7 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
     }
     let mut names: Vec<String> = Vec::new();
     for name in services {
-        if !report.stack.services.contains_key(name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
         if !names.contains(name) {
             names.push(name.clone());
         }
@@ -2776,82 +2948,59 @@ fn restart_within(ctx: &Ctx, services: &[String], changed_only: bool) -> Result<
             let (env, statuses) = (native::environment(ctx, &report)?, listing(ctx, &report));
             let checks = verify_session(ctx, &report, &env, &statuses, Some(&session), &Timings::new("restart"));
             steps.ok("changed", json!([]));
-            return Ok(RestartReport { session, restarted: Vec::new(), checks, steps: steps.0 });
+            return Ok(RestartReport { session, restarted: Vec::new(), checks, steps: std::mem::take(&mut steps.done) });
         }
         steps.ok("changed", json!(names));
     }
     if names.is_empty() {
-        names = report.stack.services.keys().cloned().collect();
+        names = session.services.keys().cloned().collect();
     }
     if names.is_empty() {
         return Err(StackError::new("unknown_service", "this project defines no services"));
     }
-    // Services that depend on one being restarted restart after it, so they reconnect.
-    let dependents = dependents_of(&report.stack.services, &names);
+    let mut dependents = dependents_of(&report.stack.services, &names);
+    let statuses = listing(ctx, &report);
+    dependents.retain(|n| session.verified(n) || runs(&statuses, n));
+    if let Some(name) = names.iter().chain(&dependents).find(|n| !session.verified(n)) {
+        return Err(StackError::new("session_stale", format!("this session has not started and verified {name}"))
+            .hint("run `stack up`; it starts and verifies every service"));
+    }
     if !dependents.is_empty() {
         steps.ok("dependents", json!(dependents));
         names.extend(dependents);
     }
 
-    // Check the entire release set and hold its leases across the stop. A missing
-    // executable must not cost the checkout its healthy service.
-    let preflight = |e| steps.clone().fail("stop", e, false);
-    let releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
-    let mut tools = releases.service_env().map_err(preflight)?;
-    if let Err(e) = prerequisites_ready(ctx, &report, &tools.env, &names, &names) {
-        return Err(steps.fail("dependencies", e, false));
-    }
-    let grants = service_grants(ctx, &report, &names, &tools).map_err(preflight)?;
-    // Confirm the old processes are gone before starting new ones on the same ports.
-    steps.begin("stop");
-    if let Err(e) = stop_and_wait(ctx, &names, Some(&session)) {
-        return Err(steps.fail("stop", e, true));
-    }
+    steps.at("stop", false);
+    let releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup)?;
+    let mut tools = releases.service_env()?;
+    steps.at("dependencies", false);
+    prerequisites_ready(ctx, &report, &tools.env, &names, &names)?;
+    steps.at("stop", false);
+    let grants = service_grants(ctx, &report, &names, &tools)?;
+    steps.begin("stop", true);
+    stop_and_wait(ctx, &names, Some(&session))?;
     steps.ok("stop", json!(names));
-    // The supervisor stamps output with milliseconds, so `logs --since-start` keeps only what
-    // the new processes wrote.
     let started_at = now_ms();
 
-    // Like `up`, an incomplete launch is recorded before anything starts, and every replacement
-    // the supervisor reports is recorded as it is observed: if starting or verification fails,
-    // `down`, `up` and GC still know what this restart may have launched.
-    for name in &names {
-        if let Some(record) = session.services.get_mut(name) {
-            record.pid = None;
-            record.started_at_ms = None;
-        }
-    }
-    session.launching = true;
-    session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
-    save(ctx, &session).map_err(|e| steps.clone().fail("record_launch", e, true))?;
-    steps.begin("start");
-    if let Err(start_error) = start_in_order(ctx, &report, &names, &mut tools, grants) {
-        let observed = record_after_failed_start(ctx, &report);
-        if let Err(error) = observed {
-            return Err(steps.fail("record_partial_start", error.with_detail(json!({ "start_error": start_error })), true));
-        }
-        return Err(steps.fail("start", with_readiness_unless_cancelled(ctx, &report, &names, start_error), true));
-    }
+    steps.at("record_launch", true);
+    session.relaunch(ctx, &names)?;
+    steps.begin("start", true);
+    start_or_explain(ctx, &report, &names, &mut tools, grants, None, steps)?;
     steps.ok("start", json!(names));
-    steps.begin("verify");
-    let checks = verify_launch(ctx, &report, &tools.env, "restart_verify").map_err(|(step, e)| steps.clone().fail(step, with_readiness(ctx, &report, &names, e), true))?;
-    steps.ok("verify", json!(checks.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
+    steps.begin("verify", true);
+    let checks = verify_launch(ctx, &report, &tools.env, &session.with_running(&names), "restart_verify", steps)
+        .map_err(|e| with_readiness(ctx, &report, &names, e))?;
+    steps.verified(&checks);
     bind_data(ctx, &checks);
 
-    for check in &checks {
-        // Untouched services keep their start time while they are the same process.
-        let started = match session.services.get(&check.service) {
-            Some(r) if !names.contains(&check.service) && r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
-            _ => Some(started_at),
-        };
-        session.services.insert(check.service.clone(), record_of(check, started));
-    }
+    record_checks(&mut session.services, &checks, started_at);
     session.launching = false;
     if let Some(lease) = session.lease.as_mut() {
         lease.renewed_at = now();
     }
-    save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
-    Ok(RestartReport { session, restarted: names, checks, steps: steps.0 })
+    steps.at("record_session", true);
+    save(ctx, &session)?;
+    Ok(RestartReport { session, restarted: names, checks, steps: std::mem::take(&mut steps.done) })
 }
 
 /// What [`with_stopped`] did around its operation.
@@ -2884,27 +3033,44 @@ pub fn with_stopped(
     names: &[String],
     operation: impl FnOnce(&Report, &[DaemonStatus], &[String]) -> Result<Value>,
 ) -> Result<StoppedReport> {
-    let _deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
+    with_stopped_for(ctx, names, None, operation)
+}
+
+/// A prepared save is still part of the original up. Respect its absolute
+/// deadline and environment and return the PIDs verified after the copy.
+pub(crate) fn with_stopped_for(
+    ctx: &Ctx,
+    names: &[String],
+    startup: Option<(&mut UpReport, &crate::snapshot::prepared::Build)>,
+    operation: impl FnOnce(&Report, &[DaemonStatus], &[String]) -> Result<Value>,
+) -> Result<StoppedReport> {
+    let outer = startup.as_ref().and_then(|_| crate::process::deadline());
+    let deadline = || outer.map_or_else(|| startup_deadline(DEFAULT_STARTUP_TIMEOUT), Ok);
+    let _deadline = crate::process::deadline_scope(Some(deadline()?));
     let mut steps = Steps::default();
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    if startup.is_none() {
+        crate::snapshot::prepared::require_idle(ctx)?;
+    }
     let mut session = load(ctx)?;
+    commands::refuse_setup(&ctx.state, &ctx.root)?;
     if let Some(s) = session.as_mut() {
-        settle_executions(ctx, s)?;
-        if has_active_executions(s) {
-            return Err(busy(s, "snapshot"));
+        settle_executions(ctx, s, "snapshot")?;
+    }
+    if startup.is_none() {
+        crate::snapshot::prepared::refuse_pending(ctx)?;
+    }
+    let mut report = ctx.compile_locked(true)?;
+    if let Some((up, build)) = &startup {
+        if session.as_ref().is_none_or(|s| s.id != up.session.id || s.launching) {
+            return Err(StackError::new("session_stale", "the session changed while preparing data"));
         }
+        report.clean_env |= build.clean_env;
     }
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
-    let report = ctx.compile_locked(true)?;
     for name in names {
-        if !report.stack.services.contains_key(name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
     }
     refuse_root(&report)?;
-    // Read under the project lock, which every restore holds while it writes its journal.
     let mut confirm: Vec<String> = names.to_vec();
     for service in crate::snapshot::journaled(&ctx.state, &ctx.root)?.unwrap_or_default() {
         if !confirm.contains(&service) {
@@ -2916,6 +3082,9 @@ pub fn with_stopped(
         statuses.iter().any(|d| d.name == *n && may_run(d))
             || session.as_ref().and_then(|s| s.services.get(n)).is_some_and(|r| r.pid.is_some_and(pid_alive))
     };
+    if startup.is_some() && !names.iter().all(live) {
+        return Err(StackError::new("session_stale", "a service stopped while preparing data"));
+    }
     let undefined: Vec<&str> = confirm.iter().filter(|n| !report.stack.services.contains_key(*n) && live(n)).map(String::as_str).collect();
     if !undefined.is_empty() {
         return Err(StackError::new(
@@ -2928,7 +3097,9 @@ pub fn with_stopped(
     let mut resume = None;
     let mut stopping: Vec<String> = confirm.iter().filter(|n| report.stack.services.contains_key(*n) && live(n)).cloned().collect();
     if !stopping.is_empty() {
-        let current = session.as_ref().is_some_and(|s| !s.launching && same_config(s, &report));
+        let dependents: Vec<String> = dependents_of(&report.stack.services, &stopping).into_iter().filter(|n| live(n)).collect();
+        stopping.extend(dependents);
+        let current = session.as_ref().is_some_and(|s| !s.launching && same_config(s, &report) && stopping.iter().all(|n| s.verified(n)));
         if !current {
             return Err(StackError::new(
                 "session_stale",
@@ -2936,21 +3107,17 @@ pub fn with_stopped(
             )
             .hint("run `stack up` (or `stack down`) first, then retry"));
         }
-        // What holds connections to a stopped service is stopped with it and started after it.
-        let dependents: Vec<String> = dependents_of(&report.stack.services, &stopping).into_iter().filter(|n| live(n)).collect();
-        stopping.extend(dependents);
-        let preflight = |e| steps.clone().fail("stop", e, false);
-        releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(preflight)?;
-        let tools = releases.service_env().map_err(preflight)?;
-        let grants = service_grants(ctx, &report, &stopping, &tools).map_err(preflight)?;
+        steps.at("stop", false);
+        releases = native::Releases::lookup(ctx, &report, native::Trust::Lookup).map_err(|e| steps.fail(e))?;
+        let tools = releases.service_env().map_err(|e| steps.fail(e))?;
+        prerequisites_ready(ctx, &report, &tools.env, &stopping, &stopping).map_err(|e| steps.fail(e))?;
+        let grants = service_grants(ctx, &report, &stopping, &tools).map_err(|e| steps.fail(e))?;
         resume = Some((tools, grants));
-        steps.begin("stop");
-        if let Err(e) = stop_and_wait(ctx, &stopping, session.as_ref()) {
-            return Err(steps.fail("stop", e, true));
-        }
+        steps.begin("stop", true);
+        stop_and_wait(ctx, &stopping, session.as_ref()).map_err(|e| steps.fail(e))?;
         steps.ok("stop", json!(stopping));
     }
-    // The supervisor must agree that nothing named still runs before any data is touched.
+    steps.at("confirm_stopped", !stopping.is_empty());
     let stopped = listing(ctx, &report);
     let still: Vec<&str> = confirm
         .iter()
@@ -2960,16 +3127,14 @@ pub fn with_stopped(
     if !still.is_empty() {
         let err = StackError::new("stop_unconfirmed", format!("the supervisor still reports {} running; no data was touched", still.join(", ")))
             .hint("run `stack down`, then retry");
-        return Err(steps.fail("confirm_stopped", err, !stopping.is_empty()));
+        return Err(steps.fail(err));
     }
-    // What a dead supervisor left that may still run, or cannot be shown not to, keeps the data
-    // as it is.
     let unresolved = supervisor::unresolved(&supervisor_dir(ctx));
     if !unresolved.is_empty() {
         let err = StackError::new("stop_unconfirmed", "processes of this checkout's services may still run; no data was touched")
             .hint("run `stack down`, which stops what it can show is this checkout's and names the rest, then retry")
             .details(unresolved);
-        return Err(steps.fail("confirm_stopped", err, !stopping.is_empty()));
+        return Err(steps.fail(err));
     }
     let outcome = operation(&report, &stopped, &confirm);
     let result = match &outcome {
@@ -2978,80 +3143,71 @@ pub fn with_stopped(
             v.clone()
         }
         Err(e) => {
-            steps.0.push(json!({ "step": "copy", "status": "failed", "code": e.code }));
+            steps.done.push(json!({ "step": "copy", "status": "failed", "code": e.code }));
             Value::Null
         }
     };
     let mut checks = Vec::new();
-    // Data a restore could not finish (or put back) is not started on: the services stay
-    // stopped until the restore is finished or undone (see `snapshot::recover_restore`).
-    // The final snapshot check can also fail before an earlier journal was recovered.
-    let left_stopped = matches!(&outcome, Err(e) if e.code == "restore_incomplete"
-        || crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart").is_err());
+    let left_stopped = matches!(&outcome, Err(e) if startup.is_some() || e.code == "restore_incomplete"
+        || crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "restart").is_err()
+        || crate::snapshot::prepared::refuse_pending(ctx).is_err());
     if left_stopped {
         if let Some(mut session) = session.take().filter(|_| !stopping.is_empty()) {
-            for name in &stopping {
-                if let Some(record) = session.services.get_mut(name) {
-                    record.pid = None;
-                    record.started_at_ms = None;
-                }
-            }
+            session.forget_processes(&stopping);
+            session.config_digest = recorded_digest(&report, &session.services);
             let _ = save(ctx, &session);
         }
     }
     if let (Some(mut session), Some((mut tools, grants))) = (session, resume) {
-    // A large copy (including a failed one) can spend the whole snapshot budget.
-        // Restart and verify what we stopped on a fresh budget, still subject to cancellation.
-        let _restart_deadline = crate::process::deadline_scope(Some(startup_deadline(DEFAULT_STARTUP_TIMEOUT)?));
-        let started_at = now_ms();
-        for name in &stopping {
-            if let Some(record) = session.services.get_mut(name) {
-                record.pid = None;
-                record.started_at_ms = None;
+        if startup.is_some() && outcome.is_ok() {
+            for name in report.stack.services.keys() {
+                if !stopping.contains(name) && !stopped.iter().any(|d| d.name == *name && may_run(d)) {
+                    stopping.push(name.clone());
+                    session.services.entry(name.clone()).or_insert_with(|| ServiceRecord::unlaunched(&report, name));
+                }
             }
         }
-        session.launching = true;
-        session.provider = Some(ProviderRecord::native(supervisor_dir(ctx)));
-        let restarted = save(ctx, &session)
-            .map_err(|e| ("record_launch", e))
+        let _restart_deadline = crate::process::deadline_scope(Some(deadline()?));
+        let started_at = now_ms();
+        steps.at("record_launch", true);
+        let restarted = session.relaunch(ctx, &stopping)
             .and_then(|()| {
-                start_in_order(ctx, &report, &stopping, &mut tools, grants).map_err(|e| {
+                steps.at("start", true);
+                start_in_order(ctx, &report, &stopping, &mut tools, grants, None).map_err(|e| {
                     let _ = record_after_failed_start(ctx, &report);
-                    ("start", with_readiness_unless_cancelled(ctx, &report, &stopping, e))
+                    with_readiness_unless_cancelled(ctx, &report, &stopping, e)
                 })
             })
-            .and_then(|()| verify_launch(ctx, &report, &tools.env, "snapshot_verify"));
+            .and_then(|()| verify_launch(ctx, &report, &tools.env, &session.with_running(&stopping), "snapshot_verify", &mut steps));
         match restarted {
             Ok(verified) => {
                 steps.ok("start", json!(stopping));
-                steps.ok("verify", json!(verified.iter().map(|c| (c.service.clone(), c.identity)).collect::<IndexMap<_, _>>()));
+                steps.verified(&verified);
                 bind_data(ctx, &verified);
-                for check in &verified {
-                    let started = match session.services.get(&check.service) {
-                        Some(r) if !stopping.contains(&check.service) && r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
-                        _ => Some(started_at),
-                    };
-                    session.services.insert(check.service.clone(), record_of(check, started));
-                }
+                record_checks(&mut session.services, &verified, started_at);
+                session.config_digest = recorded_digest(&report, &session.services);
                 session.launching = false;
-                save(ctx, &session).map_err(|e| steps.clone().fail("record_session", e, true))?;
+                steps.at("record_session", true);
+                save(ctx, &session).map_err(|e| steps.fail(e))?;
+                if let Some((up, _)) = startup {
+                    up.session = session;
+                    up.checks = verified.clone();
+                }
                 checks = verified;
             }
-            Err((step, e)) => {
-                let e = match outcome {
+            Err(e) => {
+                return Err(steps.fail(match outcome {
                     Err(first) => first.with_detail(json!({ "restart_error": e })),
                     Ok(_) => e,
-                };
-                return Err(steps.fail(step, e, true));
+                }));
             }
         }
     }
     match outcome {
-        Ok(_) => Ok(StoppedReport { steps: steps.0, restarted: stopping, checks, result }),
+        Ok(_) => Ok(StoppedReport { steps: steps.done, restarted: stopping, checks, result }),
         Err(e) => {
             let changed = !stopping.is_empty();
-            // The failed copy step is already recorded; attach the progress record.
-            let mut progress = json!({ "steps": steps.0, "retry_safe": true, "changed": changed });
+            let mut progress = json!({ "steps": steps.done, "retry_safe": true, "changed": changed });
             if left_stopped {
                 progress["left_stopped"] = json!(stopping);
             }
@@ -3082,43 +3238,38 @@ pub fn install(ctx: &Ctx) -> Result<InstallReport> {
 /// start would use. A plain install honors the project setting alone.
 fn install_for(ctx: &Ctx, clean_env: bool) -> Result<InstallReport> {
     let mut steps = Steps::default();
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
-    steps.begin("compile");
-    let mut report = match ctx.compile_to_install() {
-        Ok(r) => r,
-        Err((step, e)) => return Err(steps.fail(step, e, false)),
-    };
+    crate::snapshot::prepared::require_idle(ctx)?;
+    steps.begin("compile", false);
+    let mut report = ctx.compile_locked(true).map_err(|e| steps.fail(e))?;
     report.clean_env |= clean_env;
     steps.ok("compile", json!({ "ports": report.ports }));
-    steps.begin("install");
-    // Hold the entries through template warming and skill discovery.
-    let (mut detail, releases) = match native::install(ctx, &report, native::Trust::Verify) {
-        Ok(installed) => installed,
-        Err(e) => return Err(steps.fail("install", e, false)),
-    };
+    steps.begin("install", false);
+    let (mut detail, releases) = native::install(ctx, &report, native::Trust::Verify).map_err(|e| steps.fail(e))?;
     let (templates, mut warnings) = warm_templates(ctx, &report, &releases);
     if !templates.is_empty() {
         detail["postgres_template"] = json!(templates);
     }
     steps.ok("install", detail);
-    warm_interrupted(steps.clone(), crate::process::passed_on(), &warnings)?;
+    warm_interrupted(&mut steps, crate::process::passed_on(), &warnings)?;
     warnings.extend(steps.skills(ctx, &report));
-    Ok(InstallReport { steps: steps.0, ports: report.ports, versions: report.versions, warnings })
+    Ok(InstallReport { steps: steps.done, ports: report.ports, versions: report.versions, warnings })
 }
 
 /// `cancelled` when stack passed `signal` on to a Postgres template warm: the install step,
 /// recorded in `steps` with what it installed, completed; the warm (its own failed
 /// `postgres_template` step) was interrupted, and nothing after it runs. The warm's `warnings`
 /// (a cleanup it could not confirm among them) go with it.
-fn warm_interrupted(steps: Steps, signal: Option<i32>, warnings: &[String]) -> Result<()> {
+fn warm_interrupted(steps: &mut Steps, signal: Option<i32>, warnings: &[String]) -> Result<()> {
     let Some(signal) = signal else { return Ok(()) };
     let mut e = StackError::new("cancelled", format!("stack received signal {signal} while building the Postgres template, so install stopped there; the install step completed"))
         .hint("`stack install` again builds the template, or the first `stack up` does");
-    // What the interrupted warm left unconfirmed, among others.
     if !warnings.is_empty() {
         e = e.with_detail(json!({ "warnings": warnings }));
     }
-    Err(steps.fail("postgres_template", e, false))
+    steps.at("postgres_template", false);
+    Err(steps.fail(e))
 }
 
 /// How long `stack install` gives the lookup and build of one Postgres template.
@@ -3154,8 +3305,6 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
         return (out, warnings);
     }
     let _timings = Timings::new("postgres_template");
-    // `up` refuses to start Postgres as root (`refuse_root`), and initdb refuses to run.
-    // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         for name in wanted {
             out.insert(name.clone(), json!({ "status": "skipped", "reason": "Stack is running as root, and PostgreSQL refuses to" }));
@@ -3163,26 +3312,24 @@ fn warm_templates(ctx: &Ctx, report: &Report, releases: &native::Releases<'_>) -
         return (out, warnings);
     }
     let templates = crate::pgtemplate::root(&ctx.state);
-    // A cold install needs only the helper's probe. The template path must be
-    // representable exactly as the supervisor passes it in the preset's argv.
     let lookup = templates.is_absolute() && templates.to_str().is_some() && templates.is_dir();
     let environment = releases.service_env();
     let specs = match &environment {
-        Ok(tools) => service_specs(ctx, report, tools).map(|specs| (tools, specs)).map_err(|e| e.message),
+        Ok(tools) => service_specs(ctx, report, tools, None).map(|specs| (tools, specs)).map_err(|e| e.message),
         Err(e) => Err(e.message.clone()),
     };
     for name in wanted {
-        // Stack was signalled while an earlier one ran: nothing more is started.
         if crate::process::passed_on().is_some() {
             break;
         }
-        let (warmed, cleanup) = match &specs {
-            Err(why) => (Err(Unwarmed::Failed(why.clone())), None),
+        let mut cleanup = None;
+        let warmed = match &specs {
+            Err(why) => Err(Unwarmed::Failed(why.clone())),
             Ok((tools, specs)) => match specs.get(name) {
-                None => (Err(Unwarmed::Failed("it has no port".to_string())), None),
+                None => Err(Unwarmed::Failed("it has no port".to_string())),
                 Some(spec) => {
                     let probe_bin = tools.own_bin(name).filter(|bin| lookup && can_probe_directly(spec, bin));
-                    warm_template(spec, &templates, probe_bin.as_deref(), service_pin(report, name))
+                    warm_template(spec, &templates, probe_bin.as_deref(), service_pin(report, name), &mut cleanup)
                 }
             },
         };
@@ -3247,12 +3394,9 @@ struct WarmCleanup {
 enum Unwarmed {
     /// The helper ended without building the template, and why.
     Failed(String),
-    /// The helper was stopped, or its report could not be read: it may have published the
-    /// template (a build is published by one rename, which may come just before the stop).
+    /// The helper was stopped, or its report could not be read: it may have published the template.
     Unknown(String),
 }
-
-type WarmResult<T> = (std::result::Result<T, Unwarmed>, Option<WarmCleanup>);
 
 /// On Linux the kernel's parent-death signal stops the native server, whose
 /// --version runs in one process. It does not reach a script's workers. Keep
@@ -3271,102 +3415,100 @@ fn can_probe_directly(spec: &supervisor::ServiceSpec, bin: &Path) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn can_probe_directly(_spec: &supervisor::ServiceSpec, _bin: &Path) -> bool {
-    cfg!(target_os = "macos")
+    true
 }
 
 /// Probe the service's own server before keying, just as the preset does. Only a
 /// complete hit can bypass the helper. A miss gives the helper the remaining budget
 /// to recheck in its own process, settle, take the lock and build if still needed.
+/// `cleanup` is set to how the last process started was stopped, whatever the outcome.
 fn warm_template(
-    spec: &supervisor::ServiceSpec, templates: &Path, probe_bin: Option<&Path>, pinned: Option<&str>,
-) -> WarmResult<crate::pgtemplate::Warmed> {
-    let Some((program, args)) = spec.argv.split_first() else { return (Err(Unwarmed::Failed("the service has no command".into())), None) };
+    spec: &supervisor::ServiceSpec, templates: &Path, probe_bin: Option<&Path>, pinned: Option<&str>, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
+    let Some((program, args)) = spec.argv.split_first() else { return Err(Unwarmed::Failed("the service has no command".into())) };
     let limit = Instant::now() + WARM_TIMEOUT;
     let deadline = crate::process::deadline().map_or(limit, |at| at.min(limit));
     if let Some(bin) = probe_bin {
         let _deadline = crate::process::deadline_scope(Some(deadline));
         let mut lookup = Timings::new("postgres_template.lookup");
-        let (marker, cleanup) = probe_postgres(spec, bin, pinned);
-        let marker = match marker {
-            Ok(marker) => marker,
-            Err(why) => return (Err(why), cleanup),
-        };
+        let marker = probe_postgres(spec, bin, pinned, cleanup)?;
         let env = spec.env.iter().map(|(k, v)| (k.into(), v.into())).collect();
         let cached = crate::pgtemplate::cached(templates, &marker, &env);
         if let Some(why) = crate::pgtemplate::stopped() {
-            return (Err(Unwarmed::Failed(why)), cleanup);
+            return Err(Unwarmed::Failed(why));
         }
         if let Some(hit) = cached {
             lookup.mark("hit");
-            return (Ok(hit), cleanup);
+            return Ok(hit);
         }
         if cleanup.as_ref().is_some_and(|c| !c.cleanup.confirmed() || c.reap_error.is_some()) {
-            return (Err(Unwarmed::Failed("could not confirm cleanup of the Postgres version probe".into())), cleanup);
+            return Err(Unwarmed::Failed("could not confirm cleanup of the Postgres version probe".into()));
         }
     }
     let budget = crate::process::bounded(deadline.saturating_duration_since(Instant::now()));
     if budget.as_millis() == 0 || crate::process::cancelled() || crate::process::passed_on().is_some() {
-        return (Err(Unwarmed::Failed("stopped before the template helper could start".into())), None);
+        return Err(Unwarmed::Failed("stopped before the template helper could start".into()));
     }
     let mut helper = spec.command(Path::new(program));
     helper.args(args).arg(format!("{}{},{}", supervisor::WARM_ARG, budget.as_millis(), std::process::id()));
-    capture_warm(WarmJob::Helper, &mut helper, budget + WARM_GRACE, warm_outcome)
+    warm_outcome(&capture_warm(WarmJob::Helper, &mut helper, budget + WARM_GRACE, cleanup)?)
 }
 
 /// Check the same release directory and PATH as `__preset ... bin=<dir>`. A
 /// version printed before the probe failed or stalled cannot authorize a hit.
-fn probe_postgres(spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&str>) -> WarmResult<String> {
+fn probe_postgres(
+    spec: &supervisor::ServiceSpec, bin: &Path, pinned: Option<&str>, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<String, Unwarmed> {
     let path = spec.env.get("PATH").map(std::ffi::OsStr::new);
-    let binary = match supervisor::from_entry(Preset::Postgres, bin, path) {
-        Ok(binary) => binary,
-        Err(why) => return (Err(Unwarmed::Failed(warm_stderr(&why))), None),
-    };
+    let binary = supervisor::from_entry(Preset::Postgres, bin, path).map_err(|why| Unwarmed::Failed(warm_stderr(&why)))?;
     if let Some(why) = crate::pgtemplate::stopped() {
-        return (Err(Unwarmed::Failed(why)), None);
+        return Err(Unwarmed::Failed(why));
     }
     let server = supervisor::Server { preset: Preset::Postgres, binary };
-    let mut probe = spec.command(&server.binary);
-    capture_warm(WarmJob::Probe, probe.args(server.version_args()), WARM_TIMEOUT, |ran| {
-        let failed = |why: String| {
-            let said = warm_stderr(&ran.stderr);
-            let how = format!("the Postgres version probe {why}");
-            Unwarmed::Failed(if said.is_empty() { how } else { format!("{how}: {said}") })
-        };
-        if ran.timed_out || crate::pgtemplate::stopped().is_some() || crate::process::passed_on().is_some() {
-            return Err(failed("was stopped by the deadline or a cancellation".into()));
-        }
-        match (ran.exit_code, ran.signal) {
-            (Some(0), _) if ran.stdout_truncated || ran.stderr_truncated => Err(failed(format!("wrote more than {WARM_OUTPUT} bytes"))),
-            (Some(0), _) => supervisor::marker_from_output(&server, pinned, &format!("{}{}", ran.stdout, ran.stderr)).map_err(|e| Unwarmed::Failed(warm_stderr(&e))),
-            (Some(code), _) => Err(failed(format!("exited with status {code}"))),
-            (None, Some(signal)) => Err(failed(format!("ended by signal {signal}"))),
-            (None, None) => Err(failed("returned no exit status".into())),
-        }
-    })
+    let ran = capture_warm(WarmJob::Probe, spec.command(&server.binary).args(server.version_args()), WARM_TIMEOUT, cleanup)?;
+    let failed = |why: String| Err(Unwarmed::Failed(with_stderr(format!("the Postgres version probe {why}"), &ran)));
+    if ran.timed_out || crate::pgtemplate::stopped().is_some() || crate::process::passed_on().is_some() {
+        return failed("was stopped by the deadline or a cancellation".into());
+    }
+    match (ran.exit_code, ran.signal) {
+        (Some(0), _) if ran.stdout_truncated || ran.stderr_truncated => failed(format!("wrote more than {WARM_OUTPUT} bytes")),
+        (Some(0), _) => supervisor::marker_from_output(&server, pinned, &format!("{}{}", ran.stdout, ran.stderr)).map_err(|e| Unwarmed::Failed(warm_stderr(&e))),
+        (Some(code), _) => failed(format!("exited with status {code}")),
+        (None, Some(signal)) => failed(format!("ended by signal {signal}")),
+        (None, None) => failed("returned no exit status".into()),
+    }
 }
 
-/// A signal is passed on to the command, as to a setup. Sweep its session however it
-/// ends, including a probe or initdb in a process group of its own.
-fn capture_warm<T>(
-    job: WarmJob, command: &mut Command, timeout: Duration, read: impl FnOnce(&crate::process::Captured) -> std::result::Result<T, Unwarmed>,
-) -> WarmResult<T> {
+/// Run one of the warm's commands, setting `cleanup` to how it was stopped. A signal is passed on
+/// to it, as to a setup. Sweep its session however it ends, including a probe or initdb in a
+/// process group of its own.
+fn capture_warm(
+    job: WarmJob, command: &mut Command, timeout: Duration, cleanup: &mut Option<WarmCleanup>,
+) -> std::result::Result<crate::process::Captured, Unwarmed> {
     let capture = match job {
         WarmJob::Probe => crate::process::capture_probe,
         WarmJob::Helper => crate::process::capture_swept,
     };
-    match capture(command, timeout, WARM_OUTPUT) {
-        Ok(ran) => (read(&ran), Some(WarmCleanup { job, cleanup: ran.cleanup, reap_error: ran.reap_error })),
-        Err(e) => {
-            // It ran, and its wait failed: what its teardown confirmed, as for a setup.
-            let cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { job, cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
-            let outcome = match (job, &cleanup) {
-                (_, None) => Unwarmed::Failed(format!("cannot run {}: {e}", command.get_program().to_string_lossy())),
-                (WarmJob::Helper, _) => Unwarmed::Unknown(format!("waiting for it failed: {e}")),
-                (WarmJob::Probe, _) => Unwarmed::Failed(format!("waiting for the version probe failed: {e}")),
-            };
-            (Err(outcome), cleanup)
+    let e = match capture(command, timeout, WARM_OUTPUT) {
+        Ok(ran) => {
+            *cleanup = Some(WarmCleanup { job, cleanup: ran.cleanup.clone(), reap_error: ran.reap_error.clone() });
+            return Ok(ran);
         }
-    }
+        Err(e) => e,
+    };
+    *cleanup = crate::process::wait_error_detail(&e).map(|d| WarmCleanup { job, cleanup: d.cleanup.clone().unwrap_or_default(), reap_error: d.reap_error.clone() });
+    Err(match (job, &cleanup) {
+        (_, None) => Unwarmed::Failed(format!("cannot run {}: {e}", command.get_program().to_string_lossy())),
+        (WarmJob::Helper, _) => Unwarmed::Unknown(format!("waiting for it failed: {e}")),
+        (WarmJob::Probe, _) => Unwarmed::Failed(format!("waiting for the version probe failed: {e}")),
+    })
+}
+
+/// `how` a warm's command ended, with the end of its standard error (at most [`WARM_STDERR`]
+/// bytes, escaped).
+fn with_stderr(how: String, ran: &crate::process::Captured) -> String {
+    let said = warm_stderr(&ran.stderr);
+    if said.is_empty() { how } else { format!("{how}: {said}") }
 }
 
 fn warm_stderr(text: &str) -> String {
@@ -3377,24 +3519,21 @@ fn warm_stderr(text: &str) -> String {
     text.trim_end()[start..].trim_start().escape_debug().collect()
 }
 
-/// What the helper's run says: its report, or why there is none, with the end of its standard
-/// error (at most [`WARM_STDERR`] bytes, escaped).
+/// What the helper's run says: its report, or why there is none (see [`with_stderr`]).
 fn warm_outcome(ran: &crate::process::Captured) -> std::result::Result<crate::pgtemplate::Warmed, Unwarmed> {
-    let said = warm_stderr(&ran.stderr);
-    let with = |how: String| if said.is_empty() { how } else { format!("{how}: {said}") };
+    let unknown = |how: String| Err(Unwarmed::Unknown(with_stderr(how, ran)));
     if ran.timed_out {
-        return Err(Unwarmed::Unknown(with("stopped by install's deadline or a cancellation before it reported".into())));
+        return unknown("stopped by install's deadline or a cancellation before it reported".into());
     }
     match (ran.exit_code, ran.signal) {
-        (Some(0), _) if ran.stdout_truncated => Err(Unwarmed::Unknown(with(format!("its report was longer than {WARM_OUTPUT} bytes")))),
+        (Some(0), _) if ran.stdout_truncated => unknown(format!("its report was longer than {WARM_OUTPUT} bytes")),
         (Some(0), _) => {
             let line = ran.stdout.lines().rfind(|l| !l.trim().is_empty()).unwrap_or_default();
-            serde_json::from_str(line).map_err(|e| Unwarmed::Unknown(with(format!("its report could not be read ({e})"))))
+            serde_json::from_str(line).or_else(|e| unknown(format!("its report could not be read ({e})")))
         }
-        (Some(code), _) => Err(Unwarmed::Failed(with(format!("exit status {code}")))),
-        // Killed by someone else: its build may have been renamed into place first.
-        (None, Some(signal)) => Err(Unwarmed::Unknown(with(format!("ended by signal {signal}")))),
-        (None, None) => Err(Unwarmed::Unknown(with("no exit status".into()))),
+        (Some(code), _) => Err(Unwarmed::Failed(with_stderr(format!("exit status {code}"), ran))),
+        (None, Some(signal)) => unknown(format!("ended by signal {signal}")),
+        (None, None) => unknown("no exit status".into()),
     }
 }
 
@@ -3426,9 +3565,7 @@ pub struct LogsReport {
     /// A read from a cursor stopped at its limit: read again from `cursor` for the rest.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
-    /// Each line's stamp, and the position in the log after the last line, for the caller.
-    #[serde(skip)]
-    pub stamps: Vec<u64>,
+    /// The position in the log after the last line, for the caller.
     #[serde(skip)]
     pub pos: Option<supervisor::LogPos>,
 }
@@ -3446,8 +3583,7 @@ pub fn logs_since(ctx: &Ctx, service: &str, tail: usize, since_start: bool, sinc
     logs_since_with_project(ctx, service, tail, since_start, since).map(|(logs, _)| logs)
 }
 
-/// The same read with its compiled project, so a follower can finish validating a
-/// selection without another compile or log read if the reader goes away.
+/// The same read with its compiled project.
 pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, since_start: bool, since: Option<u64>) -> Result<(LogsReport, Report)> {
     let (session, started_ms) = {
         let _guard = project_lock(&ctx.state, &ctx.root)?;
@@ -3455,10 +3591,7 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         let started_ms = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms);
         (session, started_ms)
     };
-    // A session under the retired supervisor is refused first, before the lock is read.
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false)?;
     check_service(&report, service)?;
     let started_at = started_ms.map(|ms| ms / 1000);
@@ -3471,17 +3604,14 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         return Err(StackError::new("logs_failed", format!("no recorded start time for {service}"))
             .hint("sessions started before stack 0.1.18 lack one; `stack restart` records it"));
     }
-    // Stack's supervisor stamps each line in milliseconds: since the start is exact.
     let since_ms = match (since_start, started_ms) {
         (true, Some(at)) => Some(since.map_or(at, |s| (s * 1000).max(at))),
         _ => since.map(|s| s * 1000),
     };
     let (records, truncated, pos) = supervisor::tail(&dir, service, tail, since_ms).map_err(|e| StackError::new("logs_failed", format!("cannot read {service}'s output: {e}")))?;
-    let (stamps, lines): (Vec<u64>, Vec<String>) = records.into_iter().map(|r| (r.at_ms, r.line)).unzip();
-    let skip = lines.len().saturating_sub(tail);
     let logs = LogsReport {
         service: service.to_string(),
-        lines: lines[skip..].to_vec(),
+        lines: records.into_iter().map(|r| r.line).collect(),
         truncated,
         started_at,
         since_start,
@@ -3489,7 +3619,6 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         timestamps: None,
         gap: None,
         more: false,
-        stamps: stamps[skip..].to_vec(),
         pos,
     };
     Ok((logs, report))
@@ -3516,11 +3645,10 @@ fn unknown_service(report: &Report, name: &str) -> StackError {
     StackError::new("unknown_service", format!("no service named '{name}'")).hint(if known.is_empty() {
         "this project defines no services".to_string()
     } else if listed {
-        // `--require postgres,redis`: one name per flag.
         let flags: Vec<String> = name.split(',').map(|n| format!("--require {}", n.trim())).collect();
         format!("name one service per flag: {} (services: {})", flags.join(" "), known.join(", "))
     } else {
-        format!("services: {}", known.join(", "))
+        format!("{}services: {}", crate::error::did_you_mean(name, &known), known.join(", "))
     })
 }
 
@@ -3535,20 +3663,17 @@ pub(crate) fn dir_created(path: &Path) -> Option<std::time::SystemTime> {
 }
 
 /// Whether the directory at `path` is not shown to be the one `session` recorded, so `up` there
-/// must not adopt (or stop) its services: another inode, or (once recorded) another birth time
-/// or none. A device number alone is not compared: a reboot can renumber a filesystem
-/// (removable and network volumes, btrfs subvolumes), and the same inode with the same birth
-/// time is the same directory. Under another device, though, only a birth time recorded and
-/// matching shows that: every volume's root has the same few inodes, so the same inode alone
-/// may be another volume mounted where the checkout was. (Whether the old checkout is gone is
-/// [`checkout_state`]'s to say.)
+/// must not adopt (or stop) its services: another inode, or (once recorded) another birth time or
+/// none. A device number alone is not compared: a reboot can renumber a filesystem (removable and
+/// network volumes, btrfs subvolumes), and the same inode with the same birth time is the same
+/// directory. Under another device, though, only a birth time recorded and matching shows that.
+/// (Whether the old checkout is gone is [`checkout_state`]'s to say.)
 fn project_replaced(session: &Session, path: &Path) -> bool {
     if let (Some((dev, recorded)), Some((now_dev, current))) = (session.project_dir_id, dir_id(path)) {
         if recorded != current || (dev != now_dev && session.project_dir_created.is_none()) {
             return true;
         }
     }
-    // Once recorded, losing the birth time also prevents adoption of the old session.
     session.project_dir_created.is_some_and(|recorded| Some(recorded) != dir_created(path))
 }
 
@@ -3557,15 +3682,20 @@ fn new_session_id(ctx: &Ctx) -> String {
         .to_string()
 }
 
-/// Every service is the same process the previous record verified.
+/// Every service checked is the same process the previous record verified.
 fn checks_match(previous: &Session, checks: &[Check]) -> bool {
-    previous.services.len() == checks.len()
-        && checks.iter().all(|c| {
-            previous
-                .services
-                .get(&c.service)
-                .is_some_and(|r| r.pid == c.pid && Some(r.port) == c.port)
-        })
+    checks.iter().all(|c| previous.services.get(&c.service).is_some_and(|r| r.pid == c.pid && Some(r.port) == c.port))
+}
+
+/// Record verified `checks`: a service whose recorded process still runs keeps its start time, any other started at `launched_at`.
+fn record_checks(records: &mut IndexMap<String, ServiceRecord>, checks: &[Check], launched_at: u64) {
+    for check in checks {
+        let started = match records.get(&check.service) {
+            Some(r) if r.pid.is_some() && r.pid == check.pid => r.started_at_ms,
+            _ => Some(launched_at),
+        };
+        records.insert(check.service.clone(), record_of(check, started));
+    }
 }
 
 /// The session record of a verified check.
@@ -3578,11 +3708,11 @@ fn record_of(check: &Check, started_at_ms: Option<u64>) -> ServiceRecord {
         identity: check.identity.unwrap_or(Identity::Liveness),
         verified_at: check.checked_at,
         started_at_ms,
-        provider_id: check.provider_id.clone(),
+        provider_id: None,
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct DownReport {
     pub stopped: Vec<Value>,
     pub confirmed: bool,
@@ -3622,10 +3752,11 @@ fn is_zero(n: &usize) -> bool {
 /// What `down --purge` did with this checkout's recorded data, ports and identity tokens.
 #[derive(Debug, Serialize)]
 pub struct PurgeReport {
-    /// Each data directory `up` recorded for this checkout, and what became of it.
+    /// Each data directory `up` recorded at this checkout's path, and what became of it; then
+    /// what finishing an interrupted restore left beside one.
     pub data: Vec<PurgedData>,
-    /// Every recorded data directory was removed, or found no longer to be this checkout's.
-    /// When false, `data` says what was kept and why.
+    /// Nothing is left of any recorded data directory or interrupted restore. When false,
+    /// `data` says what was kept and why.
     pub complete: bool,
     pub released_ports: Vec<Value>,
     pub released_identities: usize,
@@ -3636,7 +3767,7 @@ pub struct PurgedData {
     pub service: String,
     pub dir: PathBuf,
     pub outcome: String,
-    /// Kept because Stack could not confirm it is safe to remove; `outcome` says why.
+    /// Something is left at its place, not shown to be safe to remove; `outcome` says why.
     pub kept: bool,
 }
 
@@ -3652,84 +3783,64 @@ pub struct PortConflict {
     pub holder: Option<ports::Holder>,
 }
 
-/// Stop this checkout's services and wait for the supervisor to exit.
-/// With `purge`, once every service is confirmed stopped, also remove the data
-/// directories `up` recorded for this checkout and release its ports and identity tokens (see
-/// [`purge_locked`]), under the same project lock.
-pub fn down_purging(ctx: &Ctx, stop_supervisor: bool, purge: bool) -> Result<DownReport> {
-    down_forgetting(ctx, stop_supervisor, purge, false)
+/// What `down` does besides stopping, and what it must find to stop anything.
+#[derive(Default)]
+pub struct DownOptions<'a> {
+    /// Once every service is confirmed stopped, also remove the data directories `up` recorded
+    /// for this checkout and release its ports and identity tokens (see [`purge_locked`]),
+    /// under the same project lock.
+    pub purge: bool,
+    /// First remove the checkout's command registry entries whose process was never recorded
+    /// and whose Stack process is gone (see `crate::commands`), which otherwise keep every
+    /// `down` unconfirmed. Nothing else in the registry is touched.
+    pub forget_unrecorded: bool,
+    /// Labels the checkout's current session (or unconfirmed-down marker) must still have. This
+    /// and `session_id` are checked under the project lock before anything is stopped, so a
+    /// concurrent `up --label` is not stopped under a stale fleet selection.
+    pub labels: Option<&'a crate::labels::Labels>,
+    /// The id a session recorded here must still have.
+    pub session_id: Option<&'a str>,
 }
 
-/// [`down_purging`]; with `forget_unrecorded`, first remove the checkout's command registry
-/// entries whose process was never recorded and whose Stack process is gone (see
-/// `crate::commands`), which otherwise keep every `down` unconfirmed. Nothing else in the
-/// registry is touched.
+/// Stop this checkout's services and wait for the supervisor to exit.
 ///
 /// A `down` that ends without confirming (for any reason, once it holds the lock) leaves a
 /// marker for the checkout (see [`unconfirmed_marker`]), which only `status` reads: without a
 /// session it keeps the checkout started until a `down` confirms, which removes it.
-pub fn down_forgetting(ctx: &Ctx, stop_supervisor: bool, purge: bool, forget_unrecorded: bool) -> Result<DownReport> {
-    down_inner(ctx, stop_supervisor, purge, forget_unrecorded, None, None)
-}
-
-/// Like [`down_purging`], but re-verifies under the project lock that the checkout's current
-/// session (or unconfirmed-down marker) still matches `required_labels` and `expected_session_id`
-/// before stopping or purging anything, preventing a concurrent `up --label` from being stopped
-/// under a stale fleet selection.
-pub(crate) fn down_matching(
-    ctx: &Ctx,
-    stop_supervisor: bool,
-    purge: bool,
-    required_labels: &crate::labels::Labels,
-    expected_session_id: Option<&str>,
-) -> Result<DownReport> {
-    down_inner(ctx, stop_supervisor, purge, false, Some(required_labels), expected_session_id)
-}
-
-fn down_inner(
-    ctx: &Ctx,
-    _stop_supervisor: bool,
-    purge: bool,
-    forget_unrecorded: bool,
-    required_labels: Option<&crate::labels::Labels>,
-    expected_session_id: Option<&str>,
-) -> Result<DownReport> {
+pub fn down(ctx: &Ctx, options: &DownOptions) -> Result<DownReport> {
+    crate::snapshot::prepared::require_idle(ctx)?;
     let _guard = project_lock(&ctx.state, &ctx.root)?;
+    crate::snapshot::prepared::require_idle(ctx)?;
     let existing = load(ctx).ok().flatten();
     let existing_labels = existing
         .as_ref()
         .map(|s| s.labels.clone())
         .or_else(|| unconfirmed_labels(&ctx.state, &ctx.root))
         .unwrap_or_default();
-    if let Some(expected) = expected_session_id {
-        if let Some(current) = existing.as_ref() {
-            if current.id != expected {
-                return Err(StackError::new(
-                    "session_conflict",
-                    format!("checkout session changed from {expected} to {} while waiting to stop", current.id),
-                )
-                .hint("re-run the fleet `stack down` command so selection reflects the current session"));
-            }
-        }
-    }
-    if let Some(required) = required_labels.filter(|l| !l.is_empty()) {
-        if !crate::labels::matches(&existing_labels, required) {
+    if let (Some(expected), Some(current)) = (options.session_id, &existing) {
+        if current.id != expected {
             return Err(StackError::new(
                 "session_conflict",
-                "checkout labels changed while waiting to stop; refusing to stop a non-matching session",
+                format!("checkout session changed from {expected} to {} while waiting to stop", current.id),
             )
-            .hint("re-run `stack down` with the labels you want to stop"));
+            .hint("re-run the fleet `stack down` command so selection reflects the current session"));
         }
     }
+    if options.labels.is_some_and(|required| !crate::labels::matches(&existing_labels, required)) {
+        return Err(StackError::new(
+            "session_conflict",
+            "checkout labels changed while waiting to stop; refusing to stop a non-matching session",
+        )
+        .hint("re-run `stack down` with the labels you want to stop"));
+    }
     let result = (|| {
-        let forgotten = if forget_unrecorded { commands::forget_unrecorded(&ctx.state, &ctx.root)? } else { 0 };
-        let mut report = down_unforgetting(ctx, purge)?;
+        let forgotten = if options.forget_unrecorded { commands::forget_unrecorded(&ctx.state, &ctx.root)? } else { 0 };
+        let mut report = down_unforgetting(ctx, options.purge)?;
         report.forgotten_unrecorded = forgotten;
         Ok(report)
     })();
     match result {
         Ok(mut report) => {
-            // The stop is confirmed (and any purge done) whatever becomes of the marker.
             if let Err(e) = clear_unconfirmed(ctx) {
                 let path = unconfirmed_marker(ctx).map_or_else(String::new, |p| format!(" {}", p.display()));
                 report.warnings.push(format!(
@@ -3760,7 +3871,7 @@ fn unconfirmed_marker_at(state: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 /// The marker a `down` that did not confirm leaves: when, its error, and the labels the session
-/// carried before services were stopped so a label-filtered retry still finds it.
+/// carried before services were stopped.
 #[derive(Debug, Serialize, Deserialize)]
 struct UnconfirmedDown {
     at_ms: u64,
@@ -3810,30 +3921,25 @@ fn unconfirmed_down(ctx: &Ctx) -> Option<String> {
     }
 }
 
-/// [`down_forgetting`] under the project lock, without forgetting anything.
+/// [`down`] under the project lock, without forgetting anything.
 fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
-    // Both copies are read once, under the lock: what decides that one is unreadable is also
-    // what any removal is compared with.
     let copies = [RecordCopy::capture(&ctx.index_file()), RecordCopy::capture(&ctx.session_file())];
     if copies.iter().any(RecordCopy::unreadable) {
         return recover_unreadable(ctx, &copies, purge);
     }
     let session = load(ctx)?;
-    // As in `down_locked`: a checkout with neither owns no services, and has no supervisor.
     let owns_services = !ports::lookup(&ctx.state, &ctx.root)?.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
     let recorded = session.as_ref().and_then(|s| s.provider.clone());
-    // Stack processes an older Stack recorded as running commands, known from the session only.
-    let executing: Vec<u32> = session.as_ref().map(|s| s.active_executions.values().copied().collect()).unwrap_or_default();
-    // One decision per process on what is a command, for stopping and for reporting alike.
+    let executing: Vec<u32> = session.as_ref().map(|s| {
+        let exited = s.exited();
+        s.active_executions.iter().filter(|(token, _)| !exited.contains(token)).map(|(_, pid)| *pid).collect()
+    }).unwrap_or_default();
     let exempt = commands::Exempt::load(&ctx.state, Some(&ctx.root));
     let mut report = down_stopping(ctx, session, None, &exempt)?;
-    // Not confirmed while a command Stack started for this checkout still runs, or that cannot
-    // be known (and nothing purged): the services are stopped all the same.
     let running = commands::after_down(&ctx.state, &ctx.root, &executing, &exempt);
     if purge && matches!(&running, Ok(r) if r.is_empty()) {
         report.purge = Some(purge_locked(ctx)?);
     }
-    // Stack's own supervisor exits with the last of its services.
     if owns_services || recorded.is_some() {
         report.supervisor = Some(json!({ "stopped": true, "state_dir": supervisor_dir(ctx) }));
     }
@@ -3843,7 +3949,7 @@ fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
 
 /// Stop this checkout's services: everything Stack's supervisor runs for it (and the
 /// supervisor). A session an older Stack started under its retired supervisor is refused (see
-/// [`retired_supervisor`]).
+/// [`require_current`]).
 fn down_locked(ctx: &Ctx) -> Result<DownReport> {
     let session = load(ctx)?;
     down_stopping(ctx, session, None, &commands::Exempt::load(&ctx.state, Some(&ctx.root)))
@@ -3867,13 +3973,8 @@ struct RecordRecovery<'a> {
 /// groups is stopped.
 fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRecovery>, exempt: &commands::Exempt) -> Result<DownReport> {
     let reservations: Vec<_> = ports::all(&ctx.state)?.into_iter().filter(|r| r.project == ctx.root).collect();
-    // Services always hold a port reservation from compile, and a launch record names any
-    // process stack started. With neither, stack owns nothing and the supervisor has nothing to
-    // report.
     let owns_services = !reservations.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let dir = supervisor_dir(ctx);
     let before = if owns_services { supervisor::daemons(&dir, &[]) } else { Vec::new() };
     let mut pids: Vec<(String, u32)> = before
@@ -3891,9 +3992,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     pids.sort_unstable();
     pids.dedup();
 
-    // These numbers identify Unix sockets, even when a different program
-    // happens to own the corresponding TCP port. Prefer launch state over
-    // the manifest, which may have changed or disappeared since startup.
     let spec = if session.is_none() && owns_services { supervisor::read_spec(&dir)? } else { None };
     let unix = |name: &str| {
         if let Some(record) = session.as_ref().and_then(|s| s.services.get(name)) {
@@ -3911,8 +4009,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     ports.dedup();
     ports.retain(|p| *p != 0);
 
-    // Everything Stack's supervisor runs for this checkout, and the supervisor; nothing when it
-    // never ran here.
     match recovery {
         Some(recovery) => {
             let token = crate::checkout::token(&ctx.root)
@@ -3921,10 +4017,8 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
         }
         None => supervisor::shutdown(&dir)?,
     }
+    crate::snapshot::prepared::Pending::clear_stopped(ctx)?;
 
-    // A port still open once every recorded process is gone is held by something else: when
-    // that is this checkout's own service process (see `Stray`), it is stopped here, before
-    // anything is confirmed.
     let mut candidates: IndexMap<String, u16> = reserved.clone();
     for port in &ports {
         if !candidates.values().any(|p| p == port) {
@@ -3935,11 +4029,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
     let mut others: Vec<crate::procinfo::Process> = Vec::new();
     let mut looked = false;
     let token = crate::checkout::token(&ctx.root);
-    // A command carrying the token (a service ran `stack exec`) is never stopped here: `down`
-    // reports it as a running command instead (see `crate::commands`).
-    // A process whose environment cannot be read is not seen: on macOS, a descendant that left
-    // its service's process group and runs one of the system's own binaries is missed (see
-    // `token_carriers`, which shares the limit).
     let carriers = || {
         if exempt.blind.is_some() {
             return Vec::new();
@@ -3953,16 +4042,10 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
         if !pids_alive && !looked && exempt.blind.is_none() {
             looked = true;
             strays = self::strays(&ctx.root, &candidates, exempt);
-            // With every recorded process gone, anything else still carrying this checkout's
-            // token is a service process left behind too, listening or not.
             others = carriers()
                 .into_iter()
                 .filter(|p| !strays.iter().any(|s| s.chain.iter().chain(&s.members).any(|q| q.same(p))))
                 .collect();
-            // A group not signalled as one (it holds a command) is looked at again while its
-            // members are stopped one by one: a worker a member started since is stopped too,
-            // only while it is still in the group, and only while a process identified in that
-            // group still holds its number (see `stopping::group_members`).
             let mixed: Vec<(u32, std::cell::RefCell<Vec<crate::procinfo::Process>>)> = strays
                 .iter()
                 .filter(|s| s.group.is_none())
@@ -3971,8 +4054,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
                     if top.group != top.pid {
                         return None;
                     }
-                    // Every process in the group now, commands included, is identified in it
-                    // while its leader is seen leading it before and after the look.
                     let leads = || top.current().is_some_and(|now| now.group == top.group);
                     let mut identified: Vec<crate::procinfo::Process> = s.chain.iter().chain(&s.members).filter(|p| p.group == top.group).cloned().collect();
                     if leads() {
@@ -4019,8 +4100,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
             .hint("retry `stack down`; stopping is safe to repeat")
             .details(leftovers));
     }
-    // Nothing is confirmed while a process of this checkout's services lives, including one
-    // started since the processes above were found.
     let late = carriers();
     if !late.is_empty() {
         let survivors = stop_strays(&[], &late, Some(&|| crate::stopping::independent(carriers())));
@@ -4040,7 +4119,6 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
         }
     }
     forget_project_completions(&ctx.state, &ctx.root);
-    // Everything stack owned is gone, so whatever still answers on a reserved port is foreign.
     let pinned = pinned_ports(ctx);
     let conflicts = reserved
         .iter()
@@ -4056,12 +4134,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
             .collect(),
         confirmed: true,
         conflicts,
-        supervisor: None,
-        purge: None,
-        removed_unreadable: Vec::new(),
-        recovery_checked: None,
-        forgotten_unrecorded: 0,
-        warnings: Vec::new(),
+        ..DownReport::default()
     })
 }
 
@@ -4075,7 +4148,7 @@ fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRe
 fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16> {
     let mut ports = Vec::new();
     for d in statuses {
-        if !supervised(d) || session.and_then(|s| s.services.get(&d.name)).is_some_and(|r| r.uds) {
+        if !data_in_use(d) || session.and_then(|s| s.services.get(&d.name)).is_some_and(|r| r.uds) {
             continue;
         }
         let recorded = session.and_then(|s| s.services.get(&d.name)).map(|r| r.port).filter(|p| *p != 0);
@@ -4085,10 +4158,6 @@ fn owned_ports(session: Option<&Session>, statuses: &[DaemonStatus]) -> Vec<u16>
         ports.extend(session.services.values().filter(|s| !s.uds && s.pid.is_some_and(pid_alive)).map(|s| s.port));
     }
     ports
-}
-
-fn supervised(d: &DaemonStatus) -> bool {
-    matches!(d.status.as_str(), "running" | "starting") || d.pid.is_some_and(pid_alive)
 }
 
 fn conflict(service: &str, port: u16, pinned: bool) -> PortConflict {
@@ -4104,10 +4173,10 @@ fn pinned_ports(ctx: &Ctx) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reserved ports with listeners outside the supervisor. `up` checks these after
+/// Ports reserved for `names` with listeners outside the supervisor. `up` checks these after
 /// `stop_previous`, before recording a launch or starting any service.
-fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflict> {
-    report.ports.keys().flat_map(|name| service_port_conflicts(report, statuses, name)).collect()
+fn port_conflicts(report: &Report, statuses: &[DaemonStatus], names: &[String]) -> Vec<PortConflict> {
+    names.iter().flat_map(|name| service_port_conflicts(report, statuses, name)).collect()
 }
 
 /// The supervisor tracks the service by its primary port. A kept daemon also owns
@@ -4116,7 +4185,7 @@ fn port_conflicts(report: &Report, statuses: &[DaemonStatus]) -> Vec<PortConflic
 fn service_port_conflicts(report: &Report, statuses: &[DaemonStatus], name: &str) -> Vec<PortConflict> {
     let mut conflicts = Vec::new();
     let Some(&port) = report.ports.get(name) else { return conflicts };
-    if statuses.iter().any(|d| d.name == name && d.port == Some(port) && supervised(d)) {
+    if statuses.iter().any(|d| d.name == name && d.port == Some(port) && data_in_use(d)) {
         return conflicts;
     }
     let service = &report.stack.services[name].value;
@@ -4182,9 +4251,8 @@ fn port_conflict_error(conflicts: Vec<PortConflict>) -> StackError {
 use crate::stopping::{accepting, Stray};
 
 /// This checkout's service listening on `port` though nothing recorded it, if that can be
-/// established. Anything else, including a listener whose environment cannot be read, is not.
-/// Each process is observed before and after its environment is read, so the token is never
-/// credited to a process that replaced it under the same PID.
+/// established. Anything else, including a listener whose environment cannot be read, is not. Each
+/// process is observed before and after its environment is read.
 ///
 /// A command (see [`commands::Exempt`]) is never part of a stray, whatever its environment
 /// holds: a listener that is one is no stray, and an ancestor that is one ends the chain. A
@@ -4204,8 +4272,6 @@ fn stray(service: &str, port: u16, token: &str, exempt: &commands::Exempt) -> Op
     }
     let top = chain.last()?;
     let leads = top.group == top.pid;
-    // The group is listed only while its leader is seen holding it before and after the look;
-    // what the number lists otherwise may be another group's: unproven, never signalled.
     let (in_group, unproven) = match leads.then(|| crate::stopping::bracketed(top, &crate::procinfo::in_group, &|p| p.current())) {
         Some(Ok(members)) => (members, Vec::new()),
         Some(Err(listed)) => (Vec::new(), listed.into_iter().filter(|p| !chain.iter().any(|c| c.same(p)) && !exempt.covers(p)).collect()),
@@ -4215,7 +4281,6 @@ fn stray(service: &str, port: u16, token: &str, exempt: &commands::Exempt) -> Op
     let mixed = in_group.iter().any(|p| exempt.covers(p));
     let group = (leads && !mixed).then_some(top.group);
     let members = if mixed {
-        // Every member but the commands, each signalled while still in the group.
         in_group.into_iter().filter(|p| !chain.iter().any(|c| c.same(p)) && !exempt.covers(p)).collect()
     } else if leads {
         crate::procinfo::carrying(crate::checkout::TOKEN_VAR, token).into_iter().filter(|p| p.group == top.group && !chain.iter().any(|c| c.same(p)) && !exempt.covers(p)).collect()
@@ -4229,6 +4294,44 @@ fn stray(service: &str, port: u16, token: &str, exempt: &commands::Exempt) -> Op
 fn strays(root: &Path, ports: &IndexMap<String, u16>, exempt: &commands::Exempt) -> Vec<Stray> {
     let Some(token) = crate::checkout::token(root) else { return Vec::new() };
     ports.iter().filter(|(_, port)| accepting(**port)).filter_map(|(service, port)| stray(service, *port, &token, exempt)).collect()
+}
+
+/// The record in `dir`, read once it names every service started before: a live supervisor has acted
+/// on the last request, with no wanted service still to start once its earlier process has stopped,
+/// or none runs and its lifetime lock is in `unsupervised`, so that none starts
+/// while it is held. Nothing is written, started or stopped. A record that cannot be read is an
+/// error, and so is none by `until` or the command's deadline.
+fn settled_state(dir: &Path, unsupervised: &mut Option<crate::state::FileLock>, until: Instant) -> Result<supervisor::State> {
+    loop {
+        if crate::process::expired() || Instant::now() >= until {
+            return Err(StackError::new("start_failed", format!("the service supervisor in {} did not record what it started in time", dir.display()))
+                .hint("run `stack down`, then `stack up`"));
+        }
+        if unsupervised.is_none() {
+            *unsupervised = crate::state::FileLock::try_acquire(&dir.join("lock"))?;
+        }
+        let spec = supervisor::read_spec(dir)?;
+        let state = supervisor::read_state(dir)?;
+        if unsupervised.is_some() {
+            return Ok(state.unwrap_or_default());
+        }
+        if let (Some(state), Some(spec)) = (state, spec) {
+            let deferred = state.services.iter().any(|(name, i)| i.status == "stopping" && spec.services.get(name).is_some_and(|s| s.want));
+            if supervisor::alive(&state) && state.applied >= spec.revision && !deferred {
+                return Ok(state);
+            }
+        }
+        sleep(crate::process::bounded(Duration::from_millis(20)));
+    }
+}
+
+/// Whether `stray` listens in, or below, a process or process group of a running service that
+/// `state` records.
+fn recorded(state: &supervisor::State, stray: &Stray) -> bool {
+    let services: Vec<u32> = state.services.values().filter_map(|i| Some(i.live()?.pid)).collect();
+    std::iter::successors(Some(stray.chain[0].clone()), |p| crate::procinfo::process(p.parent))
+        .take_while(|p| p.pid > 1)
+        .any(|p| services.contains(&p.pid) || services.contains(&p.group))
 }
 
 /// Stop strays and `others` (more processes of this checkout, observed): see
@@ -4284,7 +4387,7 @@ pub struct StatusReport {
     pub commands_error: Option<String>,
 }
 
-/// Always answers, even for a broken session: diagnosing that state is the point.
+/// Always answers, even for a broken session.
 pub fn status(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, true)
 }
@@ -4303,33 +4406,30 @@ fn older_lock_with_session(e: StackError, session: Option<&Session>) -> StackErr
     )
 }
 
-/// Like [`status`], without renewing TTL leases: used by fleet `status` so polling every
-/// checkout on the machine does not keep idle sessions alive indefinitely.
+/// Like [`status`], without renewing TTL leases: used by fleet `status`.
 pub(crate) fn status_readonly(ctx: &Ctx) -> Result<StatusReport> {
     status_with(ctx, false)
 }
 
-fn init_states(ctx: &Ctx, report: &Report, checks: &[Check]) -> IndexMap<String, crate::init_tasks::InitState> {
+fn init_states<'a>(ctx: &Ctx, report: &Report, checks: impl IntoIterator<Item = &'a Check>) -> Result<IndexMap<String, crate::init_tasks::InitState>> {
     if report.stack.init.is_empty() {
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
-    let dirs = checks.iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
+    let dirs = checks.into_iter().map(|c| (c.service.clone(), c.data_dir.clone())).collect();
     crate::init_tasks::statuses(&ctx.state, &ctx.root, &report.stack, &dirs)
 }
 
 fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
-    if let Some(session) = session.as_ref().filter(|s| legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, session));
-    }
+    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
     } else if !has_compiled_output(ctx, &report, session.is_some())? {
         not_launched(&report)
     } else {
-        let (env, statuses) = (native::environment(ctx, &report)?, observed(ctx, &report, session.as_ref()));
+        let (env, statuses) = (native::environment(ctx, &report)?, listing(ctx, &report));
         verify_session(
             ctx,
             &report,
@@ -4342,30 +4442,21 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let stale = session
         .as_ref()
         .is_some_and(|s| !same_config(s, &report));
-    // Services of an expired lease still answer, but the next `gc` or `up` stops them: not
-    // something to rely on, so not healthy.
     let lease_expired = session
         .as_ref()
         .and_then(|s| s.lease.as_ref())
         .and_then(|l| l.expired(now()))
         .map(|why| format!("{why}; the next `stack gc` or `stack up` stops these services; `stack renew` (or any `stack exec`) renews a TTL lease"));
-    // Checking on a session is using it, as `exec` is: a lease that has not run out is
-    // renewed. An expired one is left for GC rather than revived, and a session that is stale
-    // or did not finish starting is not one to keep alive.
     if renew {
         if let Some(session) = session.as_mut().filter(|s| !s.launching && !stale && lease_expired.is_none()) {
             renew_in_status(ctx, session)?;
         }
     }
-    let init = init_states(ctx, &report, &checks);
+    let init = init_states(ctx, &report, &checks)?;
     let (commands, commands_error) = match commands::listed(&ctx.state, &ctx.root) {
         Ok(listed) => listed,
         Err(e) => (Vec::new(), Some(e.message)),
     };
-    // The cheap evidence first; only when it says nothing runs is that proven, with the look
-    // `down` relies on, before the checkout is called not started.
-    // The supervisor's record at this path names the checkout it ran for (its token). One of
-    // another checkout (moved away, or here before this one) makes nothing of this one started.
     let record = if session.is_some() { Ok(None) } else { supervisor::read_state(&supervisor_dir(ctx)) };
     let mine = crate::checkout::token(&ctx.root);
     let foreign = match &record {
@@ -4373,8 +4464,6 @@ fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
         _ => false,
     };
     let cheap = session.is_some() || (!foreign && checks.iter().any(|c| c.pid.is_some())) || !commands.is_empty() || commands_error.is_some();
-    // Without a session, a `down` that did not confirm is always said (what it reported may
-    // still run, found by nothing else); the search runs only when nothing else says started.
     let mut found: Vec<String> = if session.is_none() { unconfirmed_down(ctx).into_iter().collect() } else { Vec::new() };
     if !cheap {
         found.extend(still_running(ctx, &record, foreign));
@@ -4411,7 +4500,6 @@ fn still_running(ctx: &Ctx, record: &Result<Option<supervisor::State>>, foreign:
     let mut seen: Vec<u32> = Vec::new();
     let dir = supervisor_dir(ctx);
     match record {
-        // Another checkout's (see `StatusReport::other_checkout`), not this one's.
         Ok(Some(_)) if foreign => {}
         Ok(Some(state)) => {
             if let Some(p) = state.supervisor.as_ref().filter(|p| p.alive()) {
@@ -4445,7 +4533,6 @@ fn still_running(ctx: &Ctx, record: &Result<Option<supervisor::State>>, foreign:
         if seen.contains(&p.pid) {
             continue;
         }
-        // The kernel's command name, never the process's own argv[0], which may carry anything.
         let what = crate::procinfo::named(p.pid).map_or_else(String::new, |n| format!(" `{}`", n.comm));
         found.push(format!("process {}{what} carries this checkout's environment (a service or a command it started); `stack down` stops or reports it", p.pid));
     }
@@ -4484,6 +4571,8 @@ fn has_compiled_output(ctx: &Ctx, report: &Report, launched: bool) -> Result<boo
     Ok(true)
 }
 
+/// The reason of a service that was launched and never passed its check.
+const LAUNCH_INCOMPLETE: &str = "`stack up` did not finish verifying this launch (its error says why); run `stack up` to keep waiting, or `stack down`";
 /// The reason of a service no session launched, with the provider asked about it.
 const NO_LAUNCH_RECORD: &str = "no launch record; run `stack up`";
 /// The same, for a checkout whose provider configuration was never generated.
@@ -4507,22 +4596,9 @@ fn not_launched(report: &Report) -> Vec<Check> {
         .services
         .keys()
         .map(|service| Check {
-            binding: None,
-            uds: report.security.uds(&report.stack.services[service].value),
-            service: service.clone(),
-            ready: false,
-            port: report.ports.get(service).copied(),
-            pid: None,
-            identity: None,
             reason: Some(NO_LAUNCH_RECORD_HERE.into()),
             reason_code: Some(ReasonCode::NotLaunched),
-            withheld: Vec::new(),
-            endpoints: BTreeMap::new(),
-            changed_since_start: Vec::new(),
-            watch_incomplete: false,
-            checked_at: now(),
-            data_dir: None,
-            provider_id: None,
+            ..Check::unverified(report, service)
         })
         .collect()
 }
@@ -4544,6 +4620,8 @@ pub struct ExecPlan {
     pub secrets: Vec<String>,
     /// Requests a grant made that stack declined, such as removing a protected variable.
     pub secret_warnings: Vec<String>,
+    /// Stale initialization of services the command needs.
+    pub init_warnings: Vec<String>,
     /// Replaces granted values in captured output; empty without grants.
     pub redactor: crate::process::Redactor,
     /// A task's shebang body, written to a private file the plan runs (see
@@ -4569,43 +4647,11 @@ pub enum Require {
     Only(Vec<String>),
 }
 
-/// Prepare a command: verify services, withhold unverified endpoints, renew the lease.
-pub fn plan_exec(ctx: &Ctx, cmd: &[String], require: &Require) -> Result<ExecPlan> {
-    plan_exec_with(ctx, cmd, require, &Grant::default())
-}
-
-/// [`plan_exec`], resolving `grant`'s secrets once services
-/// are verified and endpoints withheld. The names are checked before any provider call.
-pub fn plan_exec_with(ctx: &Ctx, cmd: &[String], require: &Require, grant: &Grant) -> Result<ExecPlan> {
-    Prepare::default().exec(ctx, cmd, require, grant)
-}
-
-/// The environment a command would get now (`stack env`), planned as [`plan_exec`] plans one
+/// The environment a command would get now (`stack env`), planned as [`Prepare::exec`] plans one
 /// but with no command to run: nothing is registered as running, and a lease is renewed as
 /// `status` renews it.
 pub fn plan_env(ctx: &Ctx) -> Result<ExecPlan> {
     Prepare::default().plan(ctx, Target::Command { cmd: &["sh".to_string()], require: &Require::Nothing, grant: &Grant::default(), register: false })
-}
-
-/// A declared task, planned with the services its `services` list requires: every service when
-/// the list is omitted, none when it is `[]`, exactly those listed otherwise (a listed service's
-/// `depends_on` is not added). A required service that does not verify refuses the task before
-/// anything is installed; any other unverified service has its endpoints withheld. Its body runs as Stack's task runner builds it (see [`crate::runtime::task`]): in `sh` or as a
-/// shebang script, never through the provider.
-///
-/// The task is granted exactly the secrets it declares, read from the same compile, under the
-/// same project lock, as the command and environment: a task edited while this invocation
-/// waits for the lock runs with its new definition's grant, never its old one.
-///
-/// The lock is released before the task runs, and an ordinary compile may then publish a new
-/// definition. Nothing the task runs is read after that: its body is in the plan's command (or
-/// its script file), its environment in the plan, and pins that were not installed are
-/// installed under the lock against the lockfile that compile validated, before any
-/// grant resolves. The plan runs the body, env, tool pins
-/// and grant it was planned with, whatever is compiled while it waits or runs. What the task
-/// itself reads is its own: a file of the project it opens is read as it is then.
-pub fn plan_task(ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-    Prepare::default().task(ctx, name, args, captured)
 }
 
 /// Start the budget for planning and running an exec or task here, after admission and
@@ -4621,7 +4667,6 @@ pub fn plan_within(
     raise: &str,
     plan: impl FnOnce() -> Result<ExecPlan>,
 ) -> Result<(ExecPlan, crate::process::DeadlineScope)> {
-    // A timeout too long to fix as a point in time cannot pass: no deadline, as without one.
     let at = timeout.and_then(|t| Instant::now().checked_add(t));
     let scope = crate::process::deadline_scope(at);
     let planned = plan();
@@ -4647,7 +4692,7 @@ pub fn not_started(timeout: Duration, raise: &str) -> StackError {
 enum Target<'a> {
     /// `register`: the command runs once planned, and is recorded as running until it ends.
     Command { cmd: &'a [String], require: &'a Require, grant: &'a Grant, register: bool },
-    Task { name: &'a str, args: &'a [String], captured: bool },
+    Task { name: &'a str, args: &'a [String], captured: bool, init: Option<crate::init_tasks::Invocation<'a>> },
 }
 
 fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>> {
@@ -4656,17 +4701,18 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
         StackError::new("unknown_task", format!("no task named '{name}'")).hint(if known.is_empty() {
             "this project defines no tasks; add one under [tasks.<name>] in stack.toml".to_string()
         } else {
-            format!("tasks: {}", known.join(", "))
+            format!("{}tasks: {}", crate::error::did_you_mean(name, &known), known.join(", "))
         })
     })
 }
 
-fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
+fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
-    // Planning a command writes only what it writes holding the project's write lock (the
-    // compiled configuration and its trust, then the session's record of this execution), so
-    // commands in one checkout plan side by side while nothing that changes the project runs.
-    // A task can install missing pins under this lock, so it plans alone.
+    const INIT_EXECUTION: &str = "STACK_PREPARED_INIT";
+    let internal = matches!(target, Target::Task { init: Some(_), .. });
+    if !internal && std::env::var_os(INIT_EXECUTION).is_none() {
+        crate::snapshot::prepared::require_idle(ctx)?;
+    }
     let shared = matches!(target, Target::Command { .. });
     let (_alone, _sharing) = if shared {
         (None, Some(crate::state::project_lock_shared(&ctx.state, &ctx.root, true)?))
@@ -4679,16 +4725,46 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
     let mut writing = write_lock()?;
     timings.mark("lock");
     let mut session = load(ctx)?;
-    if let Some(legacy) = session.as_ref().filter(|s| prepare.up && legacy_provider(Some(s)).is_some()) {
-        return Err(retired_supervisor(ctx, legacy));
+    let building = crate::snapshot::prepared::active(ctx)?;
+    let mut scope = None;
+    if !building {
+        if let Err(e) = crate::snapshot::prepared::refuse_pending(ctx) {
+            if prepare.up && e.code == "session_stale" {
+                return Ok(ControlFlow::Break(prepare::Step::Up("interrupted prepared startup".into())));
+            }
+            return Err(e);
+        }
+    } else if let Target::Task { name, init: Some(init), .. } = target {
+        scope = Some(init.build.ok_or_else(crate::snapshot::prepared::busy)?.scope(name));
+    } else {
+        let inherited = std::env::var(INIT_EXECUTION).map_err(|_| crate::snapshot::prepared::busy())?;
+        let nested = session.as_ref()
+            .and_then(|s| s.active_executions.get(&sha256_hex(inherited.as_bytes())))
+            .is_some_and(|pid| crate::procinfo::ancestors().iter().any(|p| p.pid == *pid));
+        if !nested {
+            return Err(crate::snapshot::prepared::busy());
+        }
+        let (_, parent) = serde_json::from_str::<(String, crate::snapshot::prepared::InitScope)>(&inherited)
+            .map_err(|_| crate::snapshot::prepared::busy())?;
+        scope = Some(parent);
+        prepare.up = false;
+    }
+    if prepare.up {
+        require_current(ctx, session.as_ref())?;
     }
     let mut report = match target {
         Target::Command { .. } => ctx.compile_locked(true),
-        // An unknown task is refused before the compile writes anything.
-        Target::Task { name, .. } => ctx.compile_locked_with(true, &|stack, _| declared_task(stack, name).map(drop)),
+        Target::Task { name, init, .. } => ctx.compile_locked_with(true, &|stack, _| {
+            declared_task(stack, name)?;
+            if let Some(init) = init {
+                init.check(name, stack)?;
+            }
+            Ok(())
+        }),
     }.map_err(|e| older_lock_with_session(e, session.as_ref()))?;
-    // A shell export cannot clear its caller. Always verify that surface
-    // with the caller's environment. A command flag may only tighten policy.
+    if let (Some(parent), Target::Task { name, init: None, .. }) = (&scope, target) {
+        parent.check(ctx, &mut report, name)?;
+    }
     report.clean_env = !matches!(target, Target::Command { register: false, .. })
         && (prepare.clean_env || report.clean_env);
     timings.mark("compile");
@@ -4699,17 +4775,15 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
     let mut task_script = None;
     let (cmd, require, grant, origin) = match target {
         Target::Command { cmd, require, grant, .. } => (cmd, require, grant, secrets::Origin::Command),
-        Target::Task { name, args, captured } => {
+        Target::Task { name, args, captured, init } => {
             let task = declared_task(&report.stack, name)?;
-            // Built from this compile's definition, under the lock: a shebang body is written
-            // to its private file now, and removed with the plan.
             let command = crate::runtime::task::command(&task.value.run, args, &ctx.cache)?;
             task_program = Some(command.program);
             task_args = command.args;
             task_script = command.script;
             task_grant = Grant { keys: task.value.secrets.clone(), captured, refuse_store: false };
             task_require = match &task.value.services {
-                None => Require::All,
+                None => init.map_or(Require::All, |init| Require::Only(init.services.to_vec())),
                 Some(services) if services.is_empty() => Require::Nothing,
                 Some(services) => Require::Only(services.clone()),
             };
@@ -4723,21 +4797,16 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         Require::Only(names) => names.iter().collect(),
     };
     for name in &required {
-        if !report.stack.services.contains_key(*name) {
-            return Err(unknown_service(&report, name));
-        }
+        check_service(&report, name)?;
     }
     drop(writing.take());
 
-    let prepare::Environment { mut env, checks, releases } = match prepare.environment(ctx, &report, session.as_ref(), target, &required, &mut timings)? {
+    let prepare::Environment { mut env, checks, releases, init_warnings } = match prepare.environment(ctx, &report, session.as_ref(), target, &required, &mut timings)? {
         ControlFlow::Break(step) => return Ok(ControlFlow::Break(step)),
         ControlFlow::Continue(ready) => ready,
     };
     let (store_leases, store_bins) = releases.into_command();
 
-    // Unsetting is not enough: apps often fall back to a default like localhost:5432, which may
-    // be some other server. Poison host-bearing values so connections fail loudly instead.
-    // A variable only the caller set is still inherited by the command, so it is withheld too.
     let inherited = inherited_env(report.clean_env);
     let mut removed = Vec::new();
     managed::plan(&report, &checks, &inherited, &mut env, &mut removed);
@@ -4775,8 +4844,6 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         .filter(|c| !c.ready)
         .map(|c| c.service.as_str())
         .collect();
-    // Stack's own list, never the caller's: a shell that loaded `stack env` while a service was
-    // unverified still carries the list it got, which no longer holds once every one verifies.
     if unverified.is_empty() {
         env.shift_remove("STACK_UNVERIFIED");
         removed.push("STACK_UNVERIFIED".into());
@@ -4799,15 +4866,12 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
             env.insert(key.clone(), value.clone());
         }
     }
-    // A value exported under another task or service's declared name must not
-    // circumvent the grant. Preserve the native environment and this command's grant.
     for key in secrets::declared(&report.stack) {
         if inherited.contains_key(key) && !env.contains_key(key) && !removed.iter().any(|k| k == key) {
             removed.push(key.to_owned());
         }
     }
     let (program, args) = match &task_program {
-        // A task runs in the project root: its shell is found from there.
         Some(task) => (task.resolve(env.get("PATH").map(String::as_str), &ctx.root)?, cmd),
         None => {
             let (head, args) = cmd
@@ -4823,13 +4887,9 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         }
     };
 
-    // Reserve execution before releasing the same lock used by GC. This closes the
-    // verify/start race without holding an exclusive lock throughout a long command.
     let mut execution = None;
     let _writing = write_lock()?;
     if shared {
-        // Other commands may have planned meanwhile: this one is recorded in the session as it
-        // is now. The shared lock kept it the generation verified above; nothing else is.
         let verified = session.as_ref().map(|s| s.id.clone());
         session = load(ctx)?.filter(|fresh| verified.as_ref() == Some(&fresh.id));
     }
@@ -4844,15 +4904,21 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         if let Some(lease) = session.lease.as_mut() {
             lease.renewed_at = now();
         }
-        let token = sha256_hex(format!("{:?}{}", Instant::now(), std::process::id()).as_bytes());
+        let mut token = sha256_hex(format!("{:?}{}", Instant::now(), std::process::id()).as_bytes());
+        if let Some(scope) = scope {
+            let inherited = json!([token, scope]).to_string();
+            token = sha256_hex(inherited.as_bytes());
+            env.insert(INIT_EXECUTION.into(), inherited);
+        }
         let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
         session
             .active_executions
             .insert(token.clone(), std::process::id());
+        if let Some(me) = crate::procinfo::process(std::process::id()) {
+            session.coordinators.insert(token.clone(), commands::Observed::of(&me));
+        }
         if let Err(e) = save_executions(ctx, session) {
-            // A failed project-mirror write must not leave a phantom execution attached
-            // to a long-lived MCP coordinator in the authoritative machine index.
-            session.active_executions.shift_remove(&token);
+            session.forget_execution(&token);
             let _ = write_json(&ctx.index_file(), session);
             return Err(e);
         }
@@ -4870,10 +4936,6 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         removed.push("STACK_SESSION".into());
     }
     env.insert("STACK_PROJECT".into(), ctx.root.to_string_lossy().into());
-    // Every command started for this checkout is registered, whatever its session, under the
-    // project lock `down` holds (see `crate::commands`), and carries the checkout's mark; `stack
-    // env` is no command, and a shell that loads it is neither.
-    // Whatever the provider's environment says: only Stack sets the mark.
     env.shift_remove(crate::checkout::COMMAND_VAR);
     let command = if register {
         if let Some(mark) = crate::checkout::command_mark(&ctx.root) {
@@ -4907,6 +4969,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, prepare: Prepare) -> Result<Contro
         execution,
         secrets,
         secret_warnings,
+        init_warnings,
         redactor,
         task_script,
         dir: None,
@@ -4932,7 +4995,6 @@ fn unavailable_error(checks: &[Check], required: &[&String]) -> Option<StackErro
 /// Refuse to start services that never run as root when Stack runs as root, before anything is
 /// downloaded: PostgreSQL's `initdb` and server exit at once for root, after every install.
 fn refuse_root(report: &Report) -> Result<()> {
-    // SAFETY: geteuid only reads the process's credentials.
     let euid = unsafe { libc::geteuid() };
     refused_as_root(euid, &report.stack.services)
 }
@@ -4995,12 +5057,8 @@ fn fnox_request<'a>(
                 .with_detail(json!({ "step": "locate", "kind": "not_locked", "timed_out": false }))
         })?;
     let spec = entry.value.at(&resolved);
-    // fnox is the executable in its leased store entry: run by that path, found without asking
-    // anything and without the command's PATH.
     let resolved = spec.version.clone();
     let exe = {
-        // Absolute: the data directory is (see `runtime::data_dir`), and fnox runs in the
-        // project root.
         let in_entry = bins.map(secrets::in_entry);
         match in_entry {
             Some(Some(exe)) => exe,
@@ -5045,7 +5103,7 @@ pub fn renew_with(ctx: &Ctx, ttl_secs: Option<u64>) -> Result<Session> {
 }
 
 /// `status`'s renewal, under its lock: completion records are applied first, as `exec` applies
-/// them, so the renewal is never older than one they hold.
+/// them.
 fn renew_in_status(ctx: &Ctx, session: &mut Session) -> Result<()> {
     if session.lease.is_none() {
         return Ok(());
@@ -5054,7 +5112,6 @@ fn renew_in_status(ctx: &Ctx, session: &mut Session) -> Result<()> {
     if let Some(lease) = session.lease.as_mut() {
         lease.renewed_at = lease.renewed_at.max(now());
     }
-    // Only the renewal and the executions in progress change, as when `exec` registers one.
     save_executions(ctx, session)?;
     forget_completions(&consumed);
     Ok(())
@@ -5095,10 +5152,6 @@ pub struct GcService {
 pub struct Recovery {
     /// Shows what runs now: under the recorded supervisor id, or as the recorded pid.
     pub inspect: String,
-    /// Offered only while the supervisor still reports the recorded pid and port. Run it only
-    /// after `inspect` shows the same pid: nothing makes the check and the stop atomic.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5119,13 +5172,12 @@ impl From<String> for Unconfirmed {
 
 /// Reclaim sessions whose lease expired or whose project directory is gone.
 pub fn gc(state: &Path) -> Result<Vec<GcEntry>> {
-    gc_pass::gc_with(state, &GcOptions::default()).map(|pass| pass.reclaimed)
+    gc_with(state, false).map(|pass| pass.reclaimed)
 }
 
 /// The locked part of GC for one indexed session at `path`: re-read it, settle executions,
 /// and reclaim it if it is still expired or its project gone. The caller holds the lock.
 fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
-    // Re-read after locking: another command may have renewed or replaced this generation.
     if !path.exists() {
         return Ok(None);
     }
@@ -5136,34 +5188,20 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
         state: state.to_path_buf(),
         data: crate::runtime::data_dir(),
     };
-    let consumed = reconcile_executions(state, &ctx.root, &mut session);
-    let checkout = checkout_state(&session);
-    // A checkout whose presence cannot be shown is neither reclaimed as gone nor stopped as
-    // expired: both would act on a directory that may only be out of reach for now.
-    if let CheckoutState::Unavailable(_) = checkout {
+    if crate::snapshot::prepared::active(&ctx)? {
         return Ok(None);
     }
-    // Saved only for a project still there: a save would recreate a deleted checkout's
-    // `.stack/`. A gone project's completion records go with its index.
+    let consumed = reconcile_executions(state, &ctx.root, &mut session);
+    let checkout = checkout_state(&session);
     if !consumed.is_empty() && checkout == CheckoutState::Present {
         save(&ctx, &session)?;
         forget_completions(&consumed);
     }
-    // TTL describes idle time; an executing command is not idle. Owner death still
-    // follows the explicit runner policy even if one of its commands has survived.
-    let owner_dead = session.lease.as_ref().is_some_and(Lease::owner_exited);
-    let busy = !owner_dead && has_active_executions(&session);
-    if let Some(reason) = checkout.gone() {
-        if busy {
-            return Ok(None);
-        }
-        return Ok(Some(reclaim_gone(state, path, session, reason)));
-    }
-    let Some(reason) = session.lease.as_ref().and_then(|l| l.expired(now())) else {
+    let Some(reason) = gc_pass::candidate(&session, &checkout, now()).filter(|_| !command_running(state, &session, &checkout)) else {
         return Ok(None);
     };
-    if busy {
-        return Ok(None);
+    if checkout.gone().is_some() {
+        return Ok(Some(reclaim_gone(&ctx, path, session, &reason)));
     }
     let result = down_locked(&ctx);
     Ok(Some(GcEntry {
@@ -5192,35 +5230,30 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
     for reservation in crate::ports::release_gone(state, recorded)? {
         note(&reservation.project, &reservation.service, format!("port {} released", reservation.port));
     }
-    // Data records of checkouts still there record where they are now (best effort: a record
-    // that cannot be completed now is judged as it is).
     let _ = crate::datadirs::refresh_checkouts(state);
     let mut settled = Vec::new();
     for entry in crate::datadirs::entries(state)? {
-        // Only a checkout shown to be gone: one out of reach for now (its volume not mounted, a
-        // lookup refused) keeps its data.
         if recorded(&entry.project) || !entry.checkout_gone() {
             continue;
         }
-        // A checkout created at the path meanwhile takes this lock for `up`; checked again under it.
         let _guard = project_lock(state, &entry.project)?;
         if !entry.checkout_gone() {
             continue;
         }
-        let (outcome, done) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, false),
-            None => reclaim_data(&entry, remove_data),
+        let undone = crate::snapshot::discard_copies(state, &entry.project);
+        if let Ok(Some(detail)) = &undone {
+            note(&entry.project, &entry.service, format!("interrupted restore undone: {detail}"));
+        }
+        let (outcome, left) = match undone {
+            Err(e) => (format!("data kept in {}: {} {}", entry.dir.display(), e.message, Value::Array(e.details)), Left::Kept),
+            Ok(_) => reclaim_data(&entry, (!remove_data).then_some("`stack gc --reclaim-data` removes it")),
         };
-        if done {
+        if left != Left::Kept {
             settled.push(entry.clone());
         }
         note(&entry.project, &entry.service, outcome);
     }
     crate::datadirs::forget(state, |e| settled.contains(e))?;
-    // A deleted checkout's supervisor directory (its logs), once nothing it recorded runs and
-    // no session of it is left.
-    // A supervisor still running for it (every service stopped one by one, then the checkout
-    // removed) is shut down first, under the checkout's lock, as `down` would.
     let mut failed: Vec<(PathBuf, String)> = Vec::new();
     for (dir, project, at) in supervisor::orphaned_dirs(state) {
         if recorded(&project) {
@@ -5236,7 +5269,6 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
             Err(e) => failed.push((project, format!("Stack's supervisor in {} was kept: {e}", dir.display()))),
         }
     }
-    // A deleted checkout's init markers go with its data; those of data still recorded stay.
     if !settled.is_empty() {
         let left = crate::datadirs::entries(state)?;
         let mut projects: Vec<&Path> = settled.iter().map(|e| e.project.as_path()).collect();
@@ -5264,29 +5296,34 @@ fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
 /// deleted checkout's (see [`reclaim_data`]: the recorded directory, reached with no link
 /// followed, its marker naming the checkout, the recorded supervisor confirming the service is
 /// not running and no process carrying the token), then release its port reservations and
-/// identity tokens. Data Stack never recorded is not touched.
+/// identity tokens. Data Stack never recorded is not touched. An interrupted restore is finished
+/// first, and what that could not remove is reported as kept.
 fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
+    let recovered = crate::snapshot::recover_before_start(ctx, &[])?.unwrap_or_default();
+    crate::snapshot::refuse_pending(&ctx.state, &ctx.root, "down --purge")?;
     let token = crate::checkout::token(&ctx.root);
     let mut data = Vec::new();
     let mut settled = Vec::new();
     for entry in crate::datadirs::entries(&ctx.state)? {
-        if entry.project != ctx.root || token.as_deref() != Some(entry.checkout.as_str()) {
+        if entry.project != ctx.root {
             continue;
         }
-        let (outcome, done) = match legacy_kept(&entry.dir) {
-            Some(kept) => (kept, false),
-            None => reclaim_data(&entry, true),
-        };
-        data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept: !done });
-        if done {
+        let own = token.as_deref() == Some(entry.checkout.as_str());
+        let (outcome, left) = reclaim_data(&entry, (!own).then_some("it was recorded for an earlier directory at this checkout's path"));
+        let kept = left != Left::Nothing;
+        data.push(PurgedData { service: entry.service.clone(), dir: entry.dir.clone(), outcome, kept });
+        if !kept {
             settled.push(entry);
         }
     }
     crate::datadirs::forget(&ctx.state, |e| settled.contains(e))?;
-    // Data removed was never initialised as far as the next `up` is concerned; kept data was.
     let kept: Vec<String> = data.iter().filter(|d| d.kept).map(|d| d.service.clone()).collect();
     crate::init_tasks::forget(&ctx.state, &ctx.root, &kept)?;
-    // The supervisor's own record and the services' logs go with the checkout's data.
+    for left in ["kept", "services"].into_iter().filter_map(|k| recovered[k].as_array()).flatten() {
+        let Some(dir) = left["old_data_kept"].as_str().or(left["left_in_place"].as_str()) else { continue };
+        let why = left["why"].as_str().unwrap_or("it is not the copy the interrupted restore made");
+        data.push(PurgedData { service: left["service"].as_str().unwrap_or_default().into(), dir: dir.into(), outcome: format!("data kept in {dir}: {why}; check it and remove it by hand if it is no longer needed"), kept: true });
+    }
     supervisor::forget(&supervisor_dir(ctx));
     let released_ports = ports::release(&ctx.state, &ctx.root)?
         .into_iter()
@@ -5300,52 +5337,72 @@ fn purge_locked(ctx: &Ctx) -> Result<PurgeReport> {
     })
 }
 
-/// One deleted checkout's recorded data directory: what happened to it, and whether its record
-/// is settled (removed now, gone already, or no longer that checkout's).
+/// What is left at a recorded data directory's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nothing: removed now, gone already, or never created.
+    Nothing,
+    /// Something no longer shown to be that checkout's, left alone.
+    Disowned,
+    /// The checkout's data.
+    Kept,
+}
+
+/// One recorded data directory: what happened to it, for a person, and what is left there.
 ///
 /// The directory is only ever the one `up` recorded, reached by its recorded location with no
 /// link followed (see [`crate::datadirs::hold`]); its marker is read, and it is removed, through
-/// the handles that check opened, never by looking a path up again.
+/// the handles that check opened, never by looking a path up again. What else is found at the
+/// path it was recorded by is left alone. With `keep`, data that could be removed is not, for
+/// that reason.
 ///
 /// Nothing on another mount is removed: a data directory that is a mount point, or holds one, is
 /// kept and reported (see [`crate::datadirs::Held::remove`]).
-fn reclaim_data(entry: &crate::datadirs::Entry, remove: bool) -> (String, bool) {
-    reclaim_data_with(entry, remove, |held| held.remove(MARKER_SUFFIX))
+fn reclaim_data(entry: &crate::datadirs::Entry, keep: Option<&str>) -> (String, Left) {
+    reclaim_data_with(entry, keep, |held| held.remove(MARKER_SUFFIX))
 }
 
-fn reclaim_data_with(entry: &crate::datadirs::Entry, remove: bool, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, bool) {
+fn reclaim_data_with(entry: &crate::datadirs::Entry, keep: Option<&str>, removal: impl FnOnce(crate::datadirs::Held) -> std::io::Result<u64>) -> (String, Left) {
     use crate::datadirs::Found;
     let dir = &entry.dir;
     let shown = dir.display();
+    let absent = |path: &Path| matches!(path.try_exists(), Ok(false));
+    let nothing = |outcome: String| match absent(dir) {
+        true => (outcome, Left::Nothing),
+        false => (format!("{outcome}; what is at that path now is not the directory Stack recorded, and is left alone"), Left::Disowned),
+    };
+    let places = [Some(dir), entry.location.as_ref()].into_iter().flatten();
+    if let Some(kept) = places.clone().filter(|p| !absent(p)).find_map(|p| legacy_kept(p)) {
+        return (kept, Left::Kept);
+    }
     let held = match crate::datadirs::hold(entry) {
         Found::Held(held) => held,
-        Found::Gone => return (format!("data directory {shown} is already gone"), true),
-        Found::Other(why) => return (format!("data in {shown} left alone: {why}"), true),
+        Found::Gone => return nothing(format!("data directory {shown} is already gone")),
+        Found::Unbound(_) if places.clone().all(|p| absent(p)) => return nothing(format!("data directory {shown} is not there")),
+        Found::Other(why) => return (format!("data in {shown} left alone: {why}"), Left::Disowned),
         Found::Unbound(why) => {
-            return (format!("data kept in {shown}: {why}; check it and remove it by hand if it is no longer needed"), false);
+            return (format!("data kept in {shown}: {why}; check it and remove it by hand if it is no longer needed"), Left::Kept);
         }
     };
     if held.beside(MARKER_SUFFIX).as_deref().and_then(marker_owner).as_deref() != Some(entry.checkout.as_str()) {
-        return (format!("data in {shown} no longer carries this checkout's marker; left alone"), true);
+        return (format!("data in {shown} no longer carries this checkout's marker; left alone"), Left::Disowned);
     }
-    // Whatever the supervisor says first: a process whose environment cannot be read (another
-    // user's, a macOS platform binary's) does not show up as carrying the token.
     let Some(supervisor) = &entry.supervisor else {
-        return (format!("data kept in {shown}: no supervisor identity was recorded to confirm its service stopped"), false);
+        return (format!("data kept in {shown}: no supervisor identity was recorded to confirm its service stopped"), Left::Kept);
     };
     if let Err(why) = service_stopped(supervisor) {
-        return (format!("data kept in {shown}: {why}"), false);
+        return (format!("data kept in {shown}: {why}"), Left::Kept);
     }
     let running: Vec<u32> = crate::procinfo::carrying(crate::checkout::TOKEN_VAR, &entry.checkout).iter().map(|p| p.pid).collect();
     if !running.is_empty() {
-        return (format!("data kept in {shown}: process {running:?} of the deleted checkout still runs; stop it, then run `stack gc` again"), false);
+        return (format!("data kept in {shown}: process {running:?} of the deleted checkout still runs; stop it, then run `stack gc` again"), Left::Kept);
     }
-    if !remove {
-        return (format!("data kept in {shown} ({} bytes); `stack gc --reclaim-data` removes it", held.size()), false);
+    if let Some(why) = keep {
+        return (format!("data kept in {shown} ({} bytes); {why}", held.size()), Left::Kept);
     }
     match removal(held) {
-        Ok(bytes) => (format!("data in {shown} removed ({bytes} bytes)"), true),
-        Err(e) => (format!("data in {shown} could not be removed: {e}"), false),
+        Ok(bytes) => nothing(format!("data in {shown} removed ({bytes} bytes)")),
+        Err(e) => (format!("data in {shown} could not be removed: {e}"), Left::Kept),
     }
 }
 
@@ -5410,7 +5467,6 @@ pub fn checkout_state(session: &Session) -> CheckoutState {
     if now_ino == ino {
         match (session.project_dir_created, dir_created(path)) {
             (Some(was), Some(now)) if was == now => return CheckoutState::Present,
-            // Recorded without a birth time: the device and inode are all there is to go by.
             (None, _) if now_dev == dev => return CheckoutState::Present,
             (Some(_), None) => {
                 return CheckoutState::Unavailable(format!(
@@ -5424,7 +5480,6 @@ pub fn checkout_state(session: &Session) -> CheckoutState {
                      birth time was recorded to tell that directory renumbered from another volume mounted there"
                 ));
             }
-            // Another birth time: another directory that was given the inode.
             (Some(_), Some(_)) => {}
         }
     }
@@ -5456,22 +5511,16 @@ pub fn checkout_state(session: &Session) -> CheckoutState {
 /// Reconcile a gone project without signalling a process whose identity can be replaced: live
 /// or uncertain services retain their ownership record, and only confirmed terminal state
 /// permits releasing it.
-fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> GcEntry {
+fn reclaim_gone(ctx: &Ctx, index: &Path, session: Session, reason: &str) -> GcEntry {
+    let state = &ctx.state;
     let mut services = Vec::new();
     let mut problems = Vec::new();
-    // Stack's own supervisor stops exactly the processes it recorded (pid and start time), so
-    // a gone checkout's services are stopped through it, not left running. What it recorded
-    // before stopping them is what shows a recorded pid to be another process now.
     let mut before = None;
     if let Some(provider) = session.provider.as_ref().filter(|p| p.legacy().is_none()) {
         before = Some(supervisor::state_lossy(&provider.state_dir));
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
         }
-        // What the supervisor stopped is what it recorded; a process a service started that
-        // left its group (a session of its own) outlives that record. As `down` does, anything
-        // still carrying the checkout's token, a command aside, is taken to be the services':
-        // never signalled here, and every record stays while it runs.
         if let Some(why) = token_carriers(state, &session.project, &provider.state_dir) {
             problems.push(why);
         }
@@ -5486,11 +5535,8 @@ fn reclaim_gone(state: &Path, index: &Path, session: Session, reason: &str) -> G
             }
         }
     }
-    // Recorded as reclaimed, durably, before its index goes: a copy of it the checkout's
-    // directory kept is then known to be a leftover (see [`reclaimed_leftover`]), however the
-    // evidence used here is gone later. Nothing inside the checkout's directory is touched.
     if problems.is_empty() {
-        if let Err(e) = record_reclaimed(state, &session) {
+        if let Err(e) = crate::snapshot::prepared::Pending::clear_stopped(ctx).and_then(|()| record_reclaimed(state, &session)) {
             problems.push(e.to_string());
         }
     }
@@ -5598,8 +5644,6 @@ fn token_carriers(state: &Path, project: &Path, dir: &Path) -> Option<String> {
 fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor::State>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
     let alive = record.pid.is_some_and(pid_alive);
     let listening = !record.uds && record.port != 0 && accepting(record.port);
-    // Stack's own supervisor records each process by pid and start time: what it says is
-    // proof, and what it left running is stopped through it (see [`reclaim_gone`]).
     if let Some(provider) = provider.filter(|p| p.legacy().is_none()) {
         let state = supervisor::state_lossy(&provider.state_dir);
         let live: Vec<u32> = state.services.values().filter_map(|i| i.live()).map(|p| p.pid).collect();
@@ -5610,9 +5654,6 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor:
         if !unresolved.is_empty() {
             return Err(format!("processes of this checkout's services may still run and could not be confirmed stopped ({}); record retained", Value::Array(unresolved)).into());
         }
-        // A recorded pid still alive is this service until the supervisor's record shows it is
-        // another process (the pid recorded with another start time, or in an earlier boot):
-        // without that, the record is kept, as `down` keeps it, and nothing is signalled.
         let shown_other = |pid: u32| {
             before.into_iter().chain([&state]).flat_map(|s| s.services.values()).filter_map(|i| i.process.as_ref()).any(|p| p.pid == pid && !p.alive())
         };
@@ -5626,9 +5667,6 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor:
             _ => Ok("not running".into()),
         };
     }
-    // TEMPORARY: removed in 0.3.0 with the field of session records this old.
-    // A session Stack 0.1.23 or earlier started under its retired supervisor: that supervisor is
-    // not asked and no program is run, so nothing about these processes is confirmed.
     if provider.is_some_and(|p| p.legacy().is_some()) {
         return Err(match record.pid {
             Some(pid) if alive => Unconfirmed {
@@ -5653,19 +5691,9 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor:
 fn process_recovery(pid: u32, record: &ServiceRecord) -> Recovery {
     Recovery {
         inspect: format!("ps -o pid,lstart,command -p {pid}"),
-        stop: None,
         recorded_pid: Some(pid),
         recorded_port: (record.port != 0).then_some(record.port),
     }
-}
-
-/// One POSIX shell word for `value`. Words that cannot be misread are left bare for legibility.
-fn shell_quote(value: &str) -> String {
-    let bare = |c: char| c.is_ascii_alphanumeric() || "_-./,:@+".contains(c);
-    if !value.is_empty() && value.chars().all(bare) {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// What a person runs to finish the cleanup GC refused, one service per paragraph.
@@ -5680,11 +5708,7 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
                 (Some(pid), None) => format!(" (recorded pid {pid})"),
                 _ => String::new(),
             };
-            let mut step = format!("  {}{recorded}:\n    {}", s.service, recovery.inspect);
-            if let Some(stop) = &recovery.stop {
-                step.push_str(&format!("\n    {stop}"));
-            }
-            Some(step)
+            Some(format!("  {}{recorded}:\n    {}", s.service, recovery.inspect))
         })
         .collect()
 }
@@ -5693,16 +5717,11 @@ fn recovery_steps(entries: &[GcEntry]) -> Vec<String> {
 /// be confirmed stopped. Ownership records are kept for a retry. Then what deleted checkouts
 /// with no session record left behind (see [`reclaim_deleted`]): their port reservations are
 /// released, and their data reported, or removed with `remove_data`.
-/// With `stop_orphans`, a deleted checkout's service is stopped when every recorded fact still
-/// matches it (see [`gc_pass::stop_orphan`]).
-pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result<Vec<GcEntry>> {
+pub fn gc_checked(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
     prune_reclaimed(state);
-    let pass = gc_with(state, &GcOptions { stop_orphans, ..GcOptions::default() })?;
+    let pass = gc_with(state, false)?;
     let mut entries = pass.reclaimed;
     entries.extend(pass.unreadable);
-    // A checkout whose presence cannot be shown is left alone: nothing of it was stopped, so
-    // `stopped` is false, and `left_alone` says that is not a failure (Stack 0.1.24 and earlier
-    // reported `stopped: true` for these).
     entries.extend(pass.skipped.into_iter().filter(|s| s.skipped == "unavailable").map(|s| GcEntry {
         project: s.project,
         reason: format!("checkout unavailable: {}", s.reason),
@@ -5711,8 +5730,6 @@ pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result
         ..GcEntry::default()
     }));
     entries.extend(reclaim_deleted(state, remove_data)?);
-    // Postgres templates nothing can use any more (see `pgtemplate`): a cache, removed quietly;
-    // `gc --dry-run` lists them.
     crate::pgtemplate::collect(state, false);
     let failed = entries.iter().filter(|e| !e.stopped && !e.left_alone).count();
     if failed == 0 {
@@ -5726,36 +5743,19 @@ pub fn gc_checked(state: &Path, remove_data: bool, stop_orphans: bool) -> Result
     .details(entries.iter().map(|e| serde_json::to_value(e).expect("gc entry serializes")).collect()))
 }
 
-/// What `stack gc` did: the sessions it reclaimed (or left alone), and on Stack's own runtime
-/// what it did with the store. Without a store pass it is the list of sessions alone, as it
-/// always was.
-#[derive(Debug)]
+/// What `stack gc` did: the sessions it reclaimed (or left alone), and what it did with the
+/// store.
+#[derive(Debug, Serialize)]
 pub struct GcReport {
+    #[serde(rename = "reclaimed")]
     pub entries: Vec<GcEntry>,
-    pub store: Option<StoreGc>,
-}
-
-impl Serialize for GcReport {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match &self.store {
-            None => self.entries.serialize(serializer),
-            Some(store) => json!({ "reclaimed": self.entries, "store": store }).serialize(serializer),
-        }
-    }
+    pub store: StoreGc,
 }
 
 /// [`gc_checked`], then a pass over the store in `data` (see `native::collect`).
-pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool, stop_orphans: bool) -> Result<GcReport> {
-    let entries = gc_checked(state, remove_data, stop_orphans)?;
-    let store = Some(native::collect(state, data, false)?);
-    Ok(GcReport { entries, store })
-}
-
-/// [`gc_plan`], with the store entries a pass would remove.
-pub fn gc_plan_in(state: &Path, data: &Path, reclaim_data: bool) -> Result<GcDryRun> {
-    let mut plan = gc_plan(state, reclaim_data)?;
-    plan.store = Some(native::collect(state, data, true)?);
-    Ok(plan)
+pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool) -> Result<GcReport> {
+    let entries = gc_checked(state, remove_data)?;
+    Ok(GcReport { entries, store: native::collect(state, data, false)? })
 }
 
 fn gc_hint(entries: &[GcEntry]) -> String {
@@ -5995,15 +5995,10 @@ fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Resul
             forget_project_completions(&ctx.state, &ctx.root);
             commands::confirm(0, commands::after_down(&ctx.state, &ctx.root, &[], &exempt))?;
             let mut report = DownReport {
-                stopped: Vec::new(),
                 confirmed: true,
-                conflicts: Vec::new(),
-                supervisor: None,
-                purge: None,
                 removed_unreadable: removed(),
                 recovery_checked: Some(TOOLS_ONLY_CHECKED.into()),
-                forgotten_unrecorded: 0,
-                warnings: Vec::new(),
+                ..DownReport::default()
             };
             if purge {
                 report.purge = Some(purge_locked(ctx)?);
@@ -6033,7 +6028,6 @@ fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Resul
         if e.code == "state_invalid" {
             return e;
         }
-        // Not confirmed: the records stay, as the recovery rule requires.
         StackError::new("state_invalid", format!("{} cannot be read, and stopping what its supervisor recorded was not confirmed: every record was kept", records.join(" and ")))
             .hint("retry `stack down`; stopping is safe to repeat")
             .with_detail(json!({ "cause": e }))
@@ -6048,10 +6042,6 @@ fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Resul
 }
 
 fn load(ctx: &Ctx) -> Result<Option<Session>> {
-    // The machine index is authoritative. A crash between the two atomic writes can
-    // leave the project copy behind; lifecycle operations always use the indexed generation.
-    // Either one unreadable is a state of its own, whatever the other says (see
-    // `session_record`).
     let index = session_record_of(&ctx.index_file(), Some(&ctx.root))?;
     let copy = session_record_of(&ctx.session_file(), Some(&ctx.root))?;
     let (indexed, session) = match (index, copy) {
@@ -6059,13 +6049,6 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
         (None, Some(session)) => (false, session),
         (None, None) => return Ok(None),
     };
-    // The project copy mirrors the record for this path only. One naming another directory
-    // was either copied in with the files (committed to Git, a cloned or duplicated checkout)
-    // or came along when this very directory was moved. A copy's services belong to the other
-    // directory, whose own record is in the machine index. A move's are this directory's, and
-    // that copy may be the last record of them. Either way the copy is discarded only when it
-    // cannot be the last record of anything running: it came from another directory, the
-    // index of its path still holds it, or the supervisor confirms nothing it names runs.
     if !indexed && session.project != ctx.root {
         let same_directory = session.project_dir_id.is_some() && session.project_dir_id == dir_id(&ctx.root);
         let copied = session.project_dir_id.is_some() && !same_directory;
@@ -6089,10 +6072,6 @@ fn load(ctx: &Ctx) -> Result<Option<Session>> {
             ctx.root.display()
         )));
     }
-    // A different directory now at this path must not adopt (or stop) the old one's services.
-    // A copy the index no longer holds is discarded on the same terms as a moved one: once the
-    // supervisor confirms nothing it names runs (GC reclaimed the indexed record), it records
-    // nothing, as GC then says.
     if project_replaced(&session, &ctx.root) {
         if !indexed && (confirmed_gone(&session) || reclaimed_leftover(ctx, &session)?) {
             return Ok(None);
@@ -6121,8 +6100,7 @@ fn owned_elsewhere(ctx: &Ctx, session: &Session) -> bool {
 }
 
 /// GC would reclaim this record without stopping anything: no launch is in progress and the
-/// supervisor confirms each service it names is gone. Otherwise discarding the record could
-/// leave a service nobody can stop.
+/// supervisor confirms each service it names is gone.
 fn confirmed_gone(session: &Session) -> bool {
     !session.launching
         && session.services.values().all(|r| reconcile_gone(session.provider.as_ref(), None, r, false).is_ok())
@@ -6139,9 +6117,7 @@ fn save(ctx: &Ctx, session: &Session) -> Result<()> {
 }
 
 /// [`save`] without waiting for the disk, for what changes only the executions in progress
-/// (registering one, forgetting it) and when the session was last renewed or verified: a
-/// machine crash ends those executions and the services too, and the record it may leave is the
-/// one before.
+/// (registering one, forgetting it) and when the session was last renewed or verified.
 fn save_executions(ctx: &Ctx, session: &Session) -> Result<()> {
     save_with(ctx, session, false)
 }
@@ -6150,8 +6126,6 @@ fn save_with(ctx: &Ctx, session: &Session, sync: bool) -> Result<()> {
     let write = if sync { write_json::<Session> } else { crate::state::write_json_unsynced::<Session> };
     write(&ctx.index_file(), session)?;
     write(&ctx.session_file(), session)?;
-    // The project copy describes this checkout only; keep it out of version control so clones
-    // and worktrees never carry it.
     let ignore = ctx.root.join(".stack").join(".gitignore");
     if !ignore.exists() {
         fs::write(&ignore, "*\n").map_err(|e| crate::error::io_error(ignore.display(), e))?;
@@ -6159,7 +6133,8 @@ fn save_with(ctx: &Ctx, session: &Session, sync: bool) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_exists(path: &Path) -> Result<()> {
+/// Remove the file at `path`, when there is one.
+pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -6167,8 +6142,7 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Remove a project's completion records with its session. Best effort: one left behind
-/// names a generation that is gone, so it never applies and the next reconcile removes it.
+/// Remove a project's completion records with its session. Best effort.
 fn forget_project_completions(state: &Path, root: &Path) {
     let _ = fs::remove_dir_all(completions_dir(state, root));
 }
@@ -6202,21 +6176,13 @@ fn is_token(name: &str) -> bool {
 /// a token no longer recorded) is removed; one stack did not write (another name, unreadable,
 /// naming another token) is left alone and never applied.
 ///
-/// Records are written without the lock, so the order matters. A coordinator writes its
-/// record before it exits: one seen exited before the read has left any record it ever will,
-/// and the read finds it. One seen running may write its record and exit after the read; it
-/// stays recorded, and the session busy, until the next reconcile applies that record. A
-/// liveness check after the read would forget it with its renewal unapplied.
+/// An execution seen running before the read stays recorded, and the session busy, until the next
+/// reconcile.
 fn reconcile_executions(state: &Path, root: &Path, session: &mut Session) -> Vec<PathBuf> {
-    let exited: Vec<String> = session
-        .active_executions
-        .iter()
-        .filter(|(_, pid)| !pid_alive(**pid))
-        .map(|(token, _)| token.clone())
-        .collect();
+    let exited = session.exited();
     let consumed = apply_completions(state, root, session);
     for token in &exited {
-        session.active_executions.shift_remove(token);
+        session.forget_execution(token);
     }
     consumed
 }
@@ -6239,7 +6205,7 @@ fn apply_completions(state: &Path, root: &Path, session: &mut Session) -> Vec<Pa
         }
         let recorded = session.active_executions.get(token).copied();
         if completion.session == session.id && recorded == Some(completion.pid) {
-            session.active_executions.shift_remove(token);
+            session.forget_execution(token);
             if let Some(lease) = session.lease.as_mut() {
                 lease.renewed_at = lease.renewed_at.max(completion.completed_at);
             }
@@ -6258,21 +6224,34 @@ fn forget_completions(consumed: &[PathBuf]) {
 }
 
 /// [`reconcile_executions`] for a decision that may not save otherwise: the record is saved
-/// when a completion applied, then the completions are removed.
-fn settle_executions(ctx: &Ctx, session: &mut Session) -> Result<()> {
+/// when a completion applied, then the completions are removed. `operation` is refused while a
+/// command still runs in the session, and on one from Stack 0.1.23 or earlier.
+fn settle_executions(ctx: &Ctx, session: &mut Session, operation: &str) -> Result<()> {
     let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
     if !consumed.is_empty() {
         save(ctx, session)?;
         forget_completions(&consumed);
     }
-    Ok(())
+    if has_active_executions(session) {
+        return Err(busy(session, operation));
+    }
+    require_current(ctx, Some(session))
 }
 
-/// After [`reconcile_executions`], whose liveness observation this keeps: every execution
-/// still recorded was running when its records were read. Checking its PID again here could
-/// find it exited after writing a record that read missed.
+/// After [`reconcile_executions`], whose liveness observation this keeps: every execution still
+/// recorded was running when its records were read.
 fn has_active_executions(session: &Session) -> bool {
     !session.active_executions.is_empty()
+}
+
+/// Whether a command runs in `session`, or may, so that nothing reclaims it: an execution still
+/// recorded (see [`has_active_executions`]), or a command registered for the directory the session
+/// recorded or, while the checkout is there, for that directory as it is identified now (see
+/// [`commands::may_run`]), whatever became of the lease or the Stack process that started it.
+fn command_running(state: &Path, session: &Session, checkout: &CheckoutState) -> bool {
+    let recorded = session.project_dir_id.map(|id| crate::checkout::identity_of(id, session.project_dir_created));
+    let now = (*checkout == CheckoutState::Present).then(|| crate::checkout::identity(&session.project)).flatten();
+    has_active_executions(session) || recorded.into_iter().chain(now).any(|id| commands::may_run(state, &id))
 }
 
 /// `session_busy` for `operation`, naming each Stack process that is running a command in the
@@ -6319,31 +6298,31 @@ fn same_config(session: &Session, report: &Report) -> bool {
     session.secondary_ports == report.secondary_ports && same_digest(session, report)
 }
 
-/// When only preset ports changed, determine whether any live service owns one of them.
-fn running_ports_changed(ctx: &Ctx, session: &Session, report: &Report) -> bool {
-    listing(ctx, report).iter().filter(|d| supervised(d)).any(|d| {
-        let Some(service) = report.stack.services.get(&d.name) else { return true };
-        if d.port != report.ports.get(&d.name).copied() {
-            return true;
-        }
-        let Some(preset) = service.value.preset.as_deref().and_then(Preset::find) else { return false };
-        preset.ports(&d.name, &session.secondary_ports) != preset.ports(&d.name, &report.secondary_ports)
-    })
-}
-
 /// Whether the configuration and primary ports match. Tasks are no part
 /// of it: they change what `stack run` runs, never a service. A session recorded by an earlier
 /// release, whose digest included the tasks, still counts while nothing else changed.
 ///
 /// The lock counts without what is the old supervisor's alone (the pin Stack 0.1.23 and earlier
-/// added for it) and without who last wrote it, so `stack compile` dropping that pin leaves a
-/// running session current. Records whose digest
-/// was taken over the lock file as it was (before this) are accepted too.
+/// added for it) and without who last wrote it. Records whose digest was taken over the lock file
+/// as it was are accepted too.
 fn same_digest(session: &Session, report: &Report) -> bool {
-    session.config_digest == config_digest(report)
+    let recorded = session.config_digest.strip_prefix(PARTIAL).unwrap_or(&session.config_digest);
+    recorded == config_digest(report)
         || [(true, true), (false, false), (true, false)]
             .into_iter()
-            .any(|(with_tasks, normalized)| session.config_digest == digest_of(report, with_tasks, normalized))
+            .any(|(with_tasks, normalized)| recorded == digest_of(report, with_tasks, normalized))
+}
+
+/// Begins the recorded digest of a session in which not every service has verified. Stack 0.2.0 and
+/// earlier, which take every service of a current session as started, find such a session stale.
+const PARTIAL: &str = "partial:";
+
+/// The digest a session with `services` records: [`config_digest`], after [`PARTIAL`] until each
+/// service of the configuration has verified.
+fn recorded_digest(report: &Report, services: &IndexMap<String, ServiceRecord>) -> String {
+    let verified = |name: &String| services.get(name).is_some_and(|r| r.verified_at != 0);
+    let tag = if report.stack.services.keys().all(verified) { "" } else { PARTIAL };
+    format!("{tag}{}", config_digest(report))
 }
 
 /// A launch and every verification use the lock snapshot that selected their binaries,
@@ -6362,7 +6341,6 @@ fn digest_of(report: &Report, with_tasks: bool, normalized: bool) -> String {
             }
         }
     } else if let Some(Value::Object(tasks)) = stack.get_mut("tasks") {
-        // As Stack 0.1.22 wrote them: an empty `services` was left out.
         for task in tasks.values_mut() {
             if let Some(value) = task.get_mut("value").and_then(Value::as_object_mut) {
                 if value.get("services").is_some_and(|s| s.as_array().is_some_and(Vec::is_empty)) {
@@ -6373,16 +6351,12 @@ fn digest_of(report: &Report, with_tasks: bool, normalized: bool) -> String {
     }
     let mut config =
         json!({ "lock": if normalized { normalized_lock_digest(report.native_lock.as_ref()) } else { report.lock_digest.clone() }, "stack": stack, "ports": report.ports });
-    // Changing project policy needs fresh services. Invocation-only
-    // filters don't change the digest. Keep the legacy digest byte for byte.
     if !report.security.is_default() {
         config["security"] = json!(report.security);
     }
-    // Only when a service has a probe, so records written before probes existed stay current.
     if !report.identities.is_empty() {
         config["identities"] = json!(report.identities);
     }
-    // Likewise only when present: stacks without implicit provider env keep their sessions.
     let python = report
         .versions
         .iter()
@@ -6403,32 +6377,26 @@ fn verify_session(
     session: Option<&Session>,
     timings: &Timings,
 ) -> Vec<Check> {
-    let mut checks = verify_all(&ctx.root, native_supervisor(ctx).as_deref(), report, env, statuses, timings);
+    let mut checks = verify_some(ctx, report, env, statuses, timings, None);
     let mut bindings = None;
     let reason = match session {
         None => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD)),
-        Some(s) if s.launching => Some((
-            ReasonCode::LaunchIncomplete,
-            "`stack up` did not finish verifying this launch (its error says why); run `stack up` to keep waiting, or `stack down`",
-        )),
+        Some(s) if s.launching => Some((ReasonCode::LaunchIncomplete, LAUNCH_INCOMPLETE)),
         Some(s) if !same_config(s, report) => {
             Some((ReasonCode::ConfigChanged, "session configuration changed; run `stack up` to restart and verify it"))
         }
         _ => None,
     };
     for check in &mut checks {
-        let changed_process = session
-            .and_then(|s| s.services.get(&check.service))
-            .is_some_and(|r| r.pid != check.pid);
-        // A service that failed its own check says why (its process is gone, its port closed);
-        // that the launched process is no longer there only adds to it. One that passed with a
-        // process other than the launched one is the changed process.
-        let process = match (&check.reason, changed_process) {
+        let record = session.and_then(|s| s.services.get(&check.service));
+        let process = match (&check.reason, record.is_some_and(|r| r.pid != check.pid)) {
+            _ if record.is_none() => Some((ReasonCode::NotLaunched, NO_LAUNCH_RECORD.into())),
             (Some(own), true) => Some((
                 check.reason_code.unwrap_or(ReasonCode::ProcessChanged),
                 format!("{own}; the process `stack up` started is gone; run `stack up` to start it again"),
             )),
             (None, true) => Some((ReasonCode::ProcessChanged, "service process changed since launch; run `stack up`".into())),
+            (None, false) if record.is_some_and(|r| r.verified_at == 0) => Some((ReasonCode::LaunchIncomplete, LAUNCH_INCOMPLETE.into())),
             _ => None,
         };
         if let Some((code, reason)) = reason.map(|(code, why)| (code, String::from(why))).or(process) {
@@ -6443,8 +6411,6 @@ fn verify_session(
             check.withheld = bindings.withheld(&check.service, service, env, inherited);
             managed::withhold(check, report, service);
         }
-        // A service that is not running leaves its port to whoever takes it. Said here, where
-        // the reader is deciding what to do, rather than only when `stack up` is refused.
         if let Some(conflict) = (!check.ready).then(|| foreign_listener(ctx, report, statuses, &check.service)).flatten() {
             let holder = conflict.holder.map_or_else(|| "another program".to_string(), |h| format!("another program (pid {} `{}`)", h.pid, h.command));
             let way_out = if conflict.pinned { "stop that program first" } else { "stop that program first, or run `stack up --reassign-ports`" };
@@ -6455,7 +6421,7 @@ fn verify_session(
             });
         }
         let watch = &report.stack.services[&check.service].value.watch;
-        let started = session.and_then(|s| s.services.get(&check.service)).and_then(|r| r.started_at_ms);
+        let started = record.and_then(|r| r.started_at_ms);
         if let (false, Some(started)) = (watch.is_empty(), started) {
             (check.changed_since_start, check.watch_incomplete) = changed_since(&ctx.root, watch, started);
         }
@@ -6463,10 +6429,9 @@ fn verify_session(
     checks
 }
 
-/// Most changed files a check names; the first are enough to act on.
+/// Most changed files a check names.
 const CHANGED_LIMIT: usize = 5;
-/// Most directory entries examined per check, so a huge tree cannot stall every command
-/// (checks run under the lifecycle lock).
+/// Most directory entries examined per check.
 const WATCH_SCAN_LIMIT: usize = 20_000;
 
 /// Files under `watch` (relative to `root`) modified after `started_at_ms`, in the order
@@ -6482,7 +6447,6 @@ pub(crate) fn changed_since(root: &Path, watch: &[String], started_at_ms: u64) -
     };
     let mut changed = Vec::new();
     let mut pending: Vec<PathBuf> = watch.iter().rev().map(|w| root.join(w)).collect();
-    // Every entry seen counts, including skipped ones, so one wide directory cannot run long.
     let mut budget = WATCH_SCAN_LIMIT;
     while let Some(path) = pending.pop() {
         if changed.len() >= CHANGED_LIMIT {
@@ -6509,7 +6473,6 @@ pub(crate) fn changed_since(root: &Path, watch: &[String], started_at_ms: u64) -
             if name.starts_with('.') || matches!(name.as_ref(), "node_modules" | "target" | "__pycache__") {
                 continue;
             }
-            // A link to a directory could loop; a link to a file is checked like a file.
             if entry.file_type().is_ok_and(|t| t.is_symlink()) && entry.path().is_dir() {
                 continue;
             }
@@ -6549,10 +6512,6 @@ impl ExecutionGuard {
             data: PathBuf::new(),
         };
         let completed_at = now();
-        // The lock is waited for briefly whatever the call's deadline: an expired one still
-        // gets the chance, and none (a CLI `exec` without `--timeout`) never waits unbounded.
-        // Shared, without passing the gate, and with the write lock: other commands may be
-        // planning or finishing too, and one waiting to change the project waits for this.
         let locked = {
             let _bound = crate::process::deadline_scope(Some(Instant::now() + RELEASE_GRACE));
             crate::state::project_lock_shared(&ctx.state, &ctx.root, false)
@@ -6560,8 +6519,6 @@ impl ExecutionGuard {
         };
         let _guard = match locked {
             Ok(guard) => guard,
-            // Another command holds the lock past RELEASE_GRACE: the next lifecycle command
-            // applies this record.
             Err(e) if e.code == "lock_busy" => {
                 let completion = Completion { session: self.session_id.clone(), token: self.token.clone(), pid: std::process::id(), completed_at };
                 let path = completions_dir(&ctx.state, &ctx.root).join(format!("{}.json", self.token));
@@ -6569,15 +6526,13 @@ impl ExecutionGuard {
             }
             Err(e) => return Err(e),
         };
-        // No session, or another generation's: nothing of this execution is recorded.
         let Some(mut session) = load(&ctx)? else {
             return Ok(());
         };
         if session.id != self.session_id {
             return Ok(());
         }
-        session.active_executions.shift_remove(&self.token);
-        // A `renew` that took the lock while this waited for it may have renewed later.
+        session.forget_execution(&self.token);
         if let Some(lease) = session.lease.as_mut() {
             lease.renewed_at = lease.renewed_at.max(completed_at);
         }
@@ -6635,7 +6590,6 @@ impl ExecPlan {
             Some(run(&mut self.command_in(root), budget))
         };
         match outcome {
-            // The deadline passed during admission, or while waiting to retry a busy script.
             Some(Err(e)) if e.get_ref().is_some_and(|e| e.is::<crate::process::LaunchExpired>()) => {}
             Some(result) => return Ok(result),
             None => {}
@@ -6660,13 +6614,7 @@ impl ExecPlan {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {
+pub(crate) fn normalized_lock_digest(lock: Option<&crate::runtime::lock::Lock>) -> String {
     lock.map(|lock| sha256_hex(crate::runtime::lock::content(lock).as_bytes())).unwrap_or_default()
 }
 

@@ -179,7 +179,6 @@ class ArmsTest(unittest.TestCase):
                 requested = '8' if service == 'redis' else arms.PINS[service]
                 self.assertEqual(stack['services'][service], {'preset': service, 'version': requested})
                 self.assertEqual(existing['tools'][backend], version)
-        # PostgreSQL is the same release in both arms; redis cannot be (see existing/arm.py).
         self.assertEqual(existing_arm.SERVICE_BACKENDS['postgres'][1], arms.PINS['postgres'])
 
     def test_readmes_do_not_leak_the_other_arm(self):

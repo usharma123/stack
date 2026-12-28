@@ -7,7 +7,6 @@ use crate::lock;
 use crate::manifest::Service;
 use crate::runtime::preset::Preset;
 use crate::source::Mode;
-use crate::tool::ToolOptions;
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 use std::fs;
@@ -46,7 +45,6 @@ impl Ctx {
             step: "compile",
             phase: if result.is_ok() { Phase::Ok } else { Phase::Failed },
             code: result.as_ref().err().map(|e| e.code),
-            detail: None,
         });
         let mut report = result?;
         report.warnings.extend(crate::init::conflicts(&self.root, &report));
@@ -116,12 +114,9 @@ pub struct VersionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     pub requested: String,
-    /// Allowlisted provider options declared with the request; omitted when there are none.
-    #[serde(skip_serializing_if = "ToolOptions::is_empty")]
-    pub options: ToolOptions,
     /// `None` only when nothing is locked yet and the command may not resolve (`inspect`).
     pub resolved: Option<String>,
-    /// `bundle:<name>`, `project`, `override`, or `provider` for tools stack adds itself.
+    /// `bundle:<name>`, `project` or `override`.
     pub origin: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<String>,
@@ -156,7 +151,7 @@ pub struct Report {
     /// Agent skills of the pinned releases (`inspect`, `compile`); see `skills::discover`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<crate::skills::Skill>>,
-    /// Skills of tools stack adds for its provider, listed only when asked for.
+    /// Empty, and present only with the ignored `--all-skills` (`all_skills` in MCP).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_skills: Option<Vec<crate::skills::Skill>>,
     /// `[skills] dir`: where `up` and `install` link the stack's skills.
@@ -200,17 +195,13 @@ impl Report {
         crate::skills::discover_native(&store, self.native_lock.as_ref(), &self.host, &self.versions)
     }
 
-    // TEMPORARY: `all` (`inspect --all-skills`) is accepted until 0.3.0; Stack adds no tool of
-    // its own, so `provider_skills` is always empty.
-    /// Add the skills of the releases this report pins. `all` also lists `provider_skills`,
-    /// which is empty.
+    /// Add the skills of the releases this report pins. `all` also adds an empty
+    /// `provider_skills`.
     fn attach_skills(&mut self, all: bool) {
         let found = self.discover_skills();
         self.warnings.extend(found.warnings);
         self.skills = Some(found.skills);
-        if all {
-            self.provider_skills = Some(found.provider_skills);
-        }
+        self.provider_skills = all.then(Vec::new);
     }
 
 }
@@ -225,33 +216,18 @@ pub fn inspect_mode(root: &Path) -> Mode {
 }
 
 pub fn default_cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("STACK_CACHE_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
-        return PathBuf::from(dir).join("stack");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache").join("stack")
+    crate::state::machine_dir("STACK_CACHE_DIR", "XDG_CACHE_HOME", ".cache")
 }
 
 /// `stack compile` (or `stack inspect`, when `opts.write` is false) on Stack's own runtime,
-/// with the store in Stack's data directory (see [`crate::runtime::data_dir`]).
-pub fn compile(opts: &Options) -> Result<Report> {
-    compile_in(opts, &crate::runtime::data_dir())
-}
-
-/// [`compile`]; `data` is Stack's data directory (the store's parent).
+/// with the store in `data`, Stack's data directory (see [`crate::runtime::data_dir`]).
 pub fn compile_in(opts: &Options, data: &Path) -> Result<Report> {
     let live = crate::runtime::resolve::Live::default();
     crate::runtime::compile::compile(opts, &crate::runtime::compile::Native { fetch: &live, host: crate::runtime::platform::Host::current(), data: data.to_path_buf() })
 }
 
-/// `STACK_SESSION` is stack's: `run` and `exec` set it to the session's id and remove it when
-/// there is none, so a declared value would be overridden or left dangling.
-/// `STACK_COMMAND_MARK` likewise: every command Stack starts gets the checkout's mark, and
+/// `STACK_SESSION` is stack's: `run` and `exec` set it to the session's id and remove it when there
+/// is none. `STACK_COMMAND_MARK` likewise: every command Stack starts gets the checkout's mark, and
 /// services must never carry one (see `checkout::COMMAND_VAR`).
 pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
     if let Some(e) = stack.env.get(crate::checkout::COMMAND_VAR) {
@@ -259,6 +235,7 @@ pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
             "invalid_env",
             format!("env.{} ({}) is reserved; stack sets it to mark the commands it starts for this checkout", crate::checkout::COMMAND_VAR, e.origin),
         )
+        .about("env", crate::checkout::COMMAND_VAR, &e.origin)
         .hint(format!("remove {} from [env]", crate::checkout::COMMAND_VAR)));
     }
     match stack.env.get("STACK_SESSION") {
@@ -266,13 +243,14 @@ pub(crate) fn reserved_env(stack: &Composed) -> Result<()> {
             "invalid_env",
             format!("env.STACK_SESSION ({}) is reserved; stack sets it to the running session's id", e.origin),
         )
+        .about("env", "STACK_SESSION", &e.origin)
         .hint("remove STACK_SESSION from [env]; tasks and `stack exec` receive it while a session is up")),
         None => Ok(()),
     }
 }
 
-/// Services with identity probes. Their token variables must not collide with each other or
-/// with variables the stack defines, or a service could be handed another's token.
+/// Services with identity probes. Their token variables must not collide with each other or with
+/// variables the stack defines.
 pub(crate) fn probed_services(stack: &Composed) -> Result<Vec<String>> {
     let mut seen: IndexMap<String, &String> = IndexMap::new();
     for (name, _) in stack.services.iter().filter(|(_, e)| e.value.identity.is_some()) {
@@ -323,8 +301,7 @@ pub(crate) fn secondary_keys(stack: &Composed) -> Result<IndexSet<String>> {
 const SINGLE_INSTANCE_PRESETS: [(Preset, &str); 2] = [(Preset::Postgres, "DATABASE_URL and PG*"), (Preset::Redis, "REDIS_URL")];
 
 /// At most one service per [`SINGLE_INSTANCE_PRESETS`] preset in the composed stack, whichever
-/// layers define them: refused at compile, before any port is reserved or service started,
-/// instead of `up` failing for one of them.
+/// layers define them: refused at compile, before any port is reserved or service started.
 pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
     for (preset, vars) in SINGLE_INSTANCE_PRESETS {
         let preset = preset.name();
@@ -357,22 +334,17 @@ pub(crate) fn check_single_instance_presets(stack: &Composed) -> Result<()> {
 }
 
 pub(crate) fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     if fs::read_to_string(path).ok().as_deref() == Some(contents) {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
     }
-    // Replaced in one step: a command planning under the shared project lock may be reading it.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_error(parent.display(), e))?;
-    // The mode a plain write would have given it (the temporary file is private).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
-        temp.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| io_error(temp.path().display(), e))?;
-    }
+    let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o644);
+    temp.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| io_error(temp.path().display(), e))?;
     std::io::Write::write_all(&mut temp, contents.as_bytes()).map_err(|e| io_error(temp.path().display(), e))?;
     temp.persist(path).map_err(|e| io_error(path.display(), e.error))?;
     Ok(())

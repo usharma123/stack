@@ -54,7 +54,8 @@ calls if the registered directory has been replaced. Unresolvable or out-of-scop
 fail with `scope_denied`.
 
 In either profile, scoped servers omit and refuse `stack_gc`, `stack_ps`, `stack_mv`, all
-snapshot tools, `from_snapshot` on `stack_up` and fleet selectors on status, logs and down.
+snapshot tools, `from_snapshot` on `stack_up`, `prepared` and `replace_stale` on
+`stack_up` and `stack_run`, and fleet selectors on status, logs and down.
 Snapshots are shared across worktrees. Scoped startup also skips automatic machine-wide
 garbage collection. Session labels on `stack_up` still work. The server rejects
 `--allow-host-purge` together with `--scope`.
@@ -86,8 +87,8 @@ project runs. An agent allowed to call `stack_exec` can run any command as the s
 Each tool has a short description that says when to use it, a one-line description for every
 argument whose name does not say it all, and the standard MCP annotations: a `title`, `readOnlyHint` for `stack_status`,
 `stack_inspect`, `stack_logs`, `stack_skill`, `stack_doctor`, `stack_ps`, `stack_env`,
-`stack_errors` and `stack_snapshot_list`, `destructiveHint` for `stack_down`, `stack_gc`, `stack_snapshot_restore`
-and `stack_snapshot_rm`, and `idempotentHint` for those that are
+`stack_errors` and `stack_snapshot_list`, `destructiveHint` for `stack_up`, `stack_run`,
+`stack_down`, `stack_gc`, `stack_snapshot_restore` and `stack_snapshot_rm`, and `idempotentHint` for those that are
 safe to repeat (`stack_up`, `stack_down`, `stack_compile` and `stack_install` among them).
 
 With `stack_init` and `detect: true`, read `data.warnings` and `data.images` as well as
@@ -123,16 +124,18 @@ missing releases from the lock. It never updates the lock for you.
 stack up --ttl 30m --timeout 5m          # start and verify; safe to repeat
 stack run test                           # a task from stack.toml
 stack restart api                        # after editing code a running service loaded
-stack restart --changed                  # or: every service whose `watch` files changed
+stack restart --changed                  # or: services whose `watch` files changed, and their dependents
 stack exec --require-all -- <command>    # anything else
 stack down                               # before you finish or remove the checkout
 ```
 
-To save a round-trip, `stack exec --up -- <command>` and `stack run --up <task>` start the
-stack if the session is missing, stale or expired, a service fails verification, or init is
-pending or failed. If another command is still initializing this checkout, a `session_busy`
+To save a round-trip, `stack exec --up -- <command>` starts the stack, and `stack run --up
+<task>` the services the task needs, if the session is missing, stale or expired, one of those
+services fails verification, or its init is pending or failed. If another command is still initializing this checkout, a `session_busy`
 response means you can retry once it finishes. After `stack up --no-init`, omit `--up`
 to keep skipping init.
+Check `data.warnings` for stale init on required services even when the command passed.
+Both `run` and `exec` also print the warning on stderr.
 `stack exec --install` installs missing pinned tools instead of failing with
 `tools_not_installed`. Over MCP these are `up`, `ttl` and `install` on `stack_exec` and
 `stack_run`; what ran is listed under `prepared`. A session `--up` starts without a lease to
@@ -289,6 +292,9 @@ discovery omit this field. For example, this command ran in the API checkout and
   exits mid-scan can hand off to a child the single pass misses. To know the services are up,
   read `data.started and data.healthy`, or skip the check and run `stack exec --up` or
   `--require-all`.
+- After `stack run --up <task>` started only what that task needs, `data.healthy` is false: not
+  everything is running, and `data.checks` gives the rest as `not_launched`. That is no failure
+  of the task. To get what another task needs, use `stack run --up` (`up` on `stack_run`) for it.
 - `ok: false` (MCP `isError: true`) means Stack could not do it. Act on `error.code` and
   `error.hint`. `error.details` carries the specifics. The CLI exits 70 (124 for
   `timed_out`); see [exit codes](commands.md#exit-codes).
@@ -460,6 +466,16 @@ argument (`secret` instead of `secrets`, `required` instead of `require`), a wro
 missing required argument or a conflicting pair (`timeout` with `timeout_secs`) is a `usage` error, and the hint lists the
 accepted names. `command` must be an argv list such as `["sh", "-c", "echo hi"]`; a string is
 refused, not split. `null` counts as omitted.
+
+Pass `prepared: true` to `stack_up` or to `stack_run` with `up: true` for
+[prepared databases](data.md#prepared-databases). This requires declared inputs for every
+init task and excludes secret grants to init tasks and services. It conflicts with
+`no_init`, `reinit` and `from_snapshot`. A stale covered service gives `init_stale`
+before the requested task runs. Use `stack_up` with `reinit: ["db"]` for a service
+named `db` to keep its data and rerun init. With `prepared: true`, both tools accept
+`replace_stale: true` to **discard local rows in all prepared databases of this checkout** if any
+covered init is stale. Leave it off to keep local rows. A concurrent call that would
+receive endpoints or change the launch during a build gets retryable `session_busy`.
 
 `stack_up` takes `no_init`, `reinit` (a list of services) and `from_snapshot`, like the CLI's
 `--no-init`, `--reinit` and `--from-snapshot` (see [service data](data.md)); `no_init` and

@@ -1,27 +1,13 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# A task cut short at its deadline does nothing more. A task that puts work in a process group
-# of its own escapes a kill of the group Stack started, and would finish that work after Stack
-# reported it killed. Judged by what the task does, not by
-# what Stack reports: through `stack run`, `stack run --json` and MCP `stack_run`, a task that
-# also ignores SIGTERM is gone when the call returns and never writes its last line.
-# Give cold startup its own allowance before measuring the three warm calls.
 calls=${STACK_E2E_CALL_SECONDS:-30} setup=${STACK_E2E_SETUP_SECONDS:-600} warmup=${STACK_E2E_WARMUP_SECONDS:-120}
-# The secondary-group worker is started through Perl.
 command -v perl >/dev/null 2>&1 || fail "scenario 16 needs perl on PATH to start its secondary-group worker"
 mkdir -p "$W/appU"
 cd "$W/appU" || exit 1
 git init -q
-# The task records its shell and a secondary-group worker (PID, PGID, parent PGID and start time)
-# so secondary-group session sweeping is proven, whichever group the task's shell itself is in.
-# Each ignores SIGTERM, says it began, and eight seconds later — well after the
-# three-second deadline — would write `finished`. They are not tracked for teardown by PID: a
-# recorded PID can be reused before it is signalled, and each ends by itself within eight
-# seconds. The start times they record serve only the liveness checks below.
 cat >stack.toml <<TOML
 [tasks.probe]
 run = '''
@@ -57,8 +43,6 @@ echo finished >>"$T/deadline-\$PROBE"
 run = 'true'
 TOML
 
-# Redirect only the command that within starts. The scenario shell keeps
-# its own stderr without passing a saved descriptor to any descendants.
 log_call() {
   local log=$1
   shift
@@ -88,8 +72,6 @@ within "$warmup" log_call "$T/deadline-warm.out" stack run warm || {
   exit "$status"
 }
 
-# Whether a process recorded for a probe is still running. Zombies have exited and cannot write
-# the final marker, so a container whose PID 1 delays reaping must not fail this check.
 pid_runs() {
   local pid="$1" when="$2" stat rest words=()
   read -r -a words <<<"$(ps -o stat=,lstart= -p "$pid" 2>/dev/null || true)"
@@ -101,9 +83,6 @@ pid_runs() {
   return 1
 }
 pid_gone() { ! pid_runs "$1" "$2"; }
-# cut_short NAME: both the task shell and its secondary-group worker began, recorded valid
-# PID/PGID/lstart metadata proving the worker actually moved to a secondary process group
-# (worker_pgid != task_pgid and worker_pgid != parent_pgid), and are no longer running.
 cut_short() {
   local name="$1" proc_file="$T/deadline-$1.proc" worker_file="$T/deadline-$1.worker.proc"
   local pid pgid parent_pgid when wpid wpgid wparent wwhen
@@ -148,7 +127,6 @@ jq -se 'map(select(.id == 2)) | length == 1 and .[0].result.structuredContent.er
 cut_short mcp
 
 echo 'No task finished after its deadline'
-# Longer than a task that was left running would need to write its last line.
 sleep 7
 for name in plain json mcp; do
   ! grep -qx finished "$T/deadline-$name" || fail "$name: the task finished its work after the deadline"

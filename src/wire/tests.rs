@@ -111,12 +111,12 @@ fn description(columns: i16) -> Vec<u8> {
     let mut body = columns.to_be_bytes().to_vec();
     for _ in 0..columns {
         body.extend(b"current_setting\0");
-        body.extend(0u32.to_be_bytes()); // table
-        body.extend(0i16.to_be_bytes()); // column
-        body.extend(25u32.to_be_bytes()); // text
-        body.extend((-1i16).to_be_bytes()); // length
-        body.extend((-1i32).to_be_bytes()); // modifier
-        body.extend(0i16.to_be_bytes()); // text format
+        body.extend(0u32.to_be_bytes());
+        body.extend(0i16.to_be_bytes());
+        body.extend(25u32.to_be_bytes());
+        body.extend((-1i16).to_be_bytes());
+        body.extend((-1i32).to_be_bytes());
+        body.extend(0i16.to_be_bytes());
     }
     msg(b'T', &body)
 }
@@ -152,9 +152,14 @@ fn pg_url(addr: SocketAddr) -> String {
 
 const QUERY: &str = "select current_setting('data_directory')";
 
+/// The answer of [`postgres_seeing`], connecting within the usual limit.
+fn ask_seeing(url: &str, vars: &[String], query: &str) -> Asked {
+    postgres_seeing(url, vars, query, CONNECT_TIMEOUT).0
+}
+
 fn ask_pg(script: Vec<Step>) -> Asked {
     let (addr, server) = scripted(script);
-    let asked = postgres_seeing(&pg_url(addr), &[], QUERY);
+    let asked = ask_seeing(&pg_url(addr), &[], QUERY);
     server.join().unwrap();
     asked
 }
@@ -185,28 +190,28 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
     let target = postgres_target("postgres://us%40er@[::1]:6000/my%20db").unwrap();
     assert_eq!((target.addr, target.user.as_str(), target.database.as_str()), ("[::1]:6000".parse().unwrap(), "us@er", "my db"));
     for url in [
-        "postgresql://postgres@localhost:5432/postgres",       // a host name: resolution is libpq's
-        "postgresql://postgres:secret@127.0.0.1:5432/postgres", // a password
+        "postgresql://postgres@localhost:5432/postgres",
+        "postgresql://postgres:secret@127.0.0.1:5432/postgres",
         "postgresql://postgres@127.0.0.1:5432/postgres?sslmode=require",
         "postgresql://postgres@127.0.0.1:5432/postgres#x",
-        "postgresql://127.0.0.1:5432/postgres",       // no user: PGUSER or the OS user
-        "postgresql://postgres@127.0.0.1:5432/",      // no database: PGDATABASE or the user
-        "postgresql://postgres@127.0.0.1:5432",       // no database either
-        "postgresql://postgres@127.0.0.1/postgres",   // no port: PGPORT or 5432
+        "postgresql://127.0.0.1:5432/postgres",
+        "postgresql://postgres@127.0.0.1:5432/",
+        "postgresql://postgres@127.0.0.1:5432",
+        "postgresql://postgres@127.0.0.1/postgres",
         "postgresql://postgres@127.0.0.1:0/postgres",
         "postgresql://postgres@127.0.0.1:1,127.0.0.1:2/postgres",
-        "postgresql://postgres@%2Ftmp/postgres",      // a socket directory
+        "postgresql://postgres@%2Ftmp/postgres",
         "postgresql://postgres@127.0.0.1:5432/post%zzgres",
         "postgresql://postgres@127.0.0.1:5432/post%+1gres",
         "postgresql://postgres@127.0.0.1:5432/post%",
         "postgresql://us@er@127.0.0.1:5432/postgres",
-        "host=127.0.0.1 port=5432 user=postgres",     // a keyword string
+        "host=127.0.0.1 port=5432 user=postgres",
         "postgresql://unverified.stack.invalid:5432/postgres",
-        "postgresql://postgres@::1:5432/postgres",    // IPv6 without brackets: psql refuses it
+        "postgresql://postgres@::1:5432/postgres",
         "",
     ] {
         assert_eq!(postgres_target(url), None, "{url}");
-        assert!(matches!(postgres_seeing(url, &[], QUERY), Asked::Fallback(_)), "{url}");
+        assert!(matches!(ask_seeing(url, &[], QUERY), Asked::Fallback(_)), "{url}");
     }
     assert_eq!(redis_target("redis://127.0.0.1:6379"), Some("127.0.0.1:6379".parse().unwrap()));
     assert_eq!(redis_target("redis://127.0.0.1:6379/"), Some("127.0.0.1:6379".parse().unwrap()));
@@ -214,7 +219,7 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
         "redis://localhost:6379",
         "redis://:secret@127.0.0.1:6379",
         "redis://user:secret@127.0.0.1:6379",
-        "redis://127.0.0.1:6379/2", // redis-cli selects the database first
+        "redis://127.0.0.1:6379/2",
         "redis://127.0.0.1:6379?x=1",
         "redis://127.0.0.1",
         "redis://::1:6379",
@@ -230,21 +235,18 @@ fn only_urls_the_client_would_connect_to_exactly_are_read() {
 fn client_variables_that_could_change_the_connection_leave_the_question_to_the_client() {
     let url = "postgresql://postgres@127.0.0.1:1/postgres";
     for var in ["PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGPASSFILE", "PGOPTIONS", "PGSERVICE", "PGGSSENCMODE", "PGAPPNAME"] {
-        assert_eq!(postgres_seeing(url, &[var.to_string()], QUERY), Asked::Fallback(format!("{var} is set")));
+        assert_eq!(ask_seeing(url, &[var.to_string()], QUERY), Asked::Fallback(format!("{var} is set")));
     }
-    // The URL wins over these four, as for libpq; nothing listens on port 1, so it fails.
     let overridden: Vec<String> = ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE", "PGCONNECT_TIMEOUT", "PATH"].map(String::from).to_vec();
-    assert!(matches!(postgres_seeing(url, &overridden, QUERY), Asked::Failed(_)));
+    assert!(matches!(ask_seeing(url, &overridden, QUERY), Asked::ConnectFailed(_)));
     assert_eq!(redis_dir_seeing("redis://127.0.0.1:1", &["REDISCLI_AUTH".into()]), Asked::Fallback("REDISCLI_AUTH is set".into()));
-    // What the provider environment adds counts as much as what Stack inherited.
     let env = IndexMap::from([("PGSSLMODE".to_string(), "require".to_string())]);
-    assert_eq!(postgres(url, &env, QUERY), Asked::Fallback("PGSSLMODE is set".into()));
+    assert_eq!(postgres(url, &env, QUERY, false, false).0, Asked::Fallback("PGSSLMODE is set".into()));
 }
 
 #[test]
 fn postgres_answers_are_printed_as_psql_prints_them() {
     assert_eq!(ask_pg(answering(vec![row(&[Some(b"/data/pg")])])), Asked::Answer("/data/pg\n".into()));
-    // Several rows, one per line, NULL as nothing, as `psql -At`.
     let rows = vec![row(&[Some(b"a")]), row(&[None]), row(&[Some(b"b")])];
     assert_eq!(ask_pg(answering(rows)), Asked::Answer("a\n\nb\n".into()));
     assert_eq!(ask_pg(answering(Vec::new())), Asked::Answer(String::new()));
@@ -252,7 +254,6 @@ fn postgres_answers_are_printed_as_psql_prints_them() {
 
 #[test]
 fn any_other_refusal_at_startup_is_left_to_psql_and_never_passes() {
-    // No such role or database, or a pg_hba.conf line that wants the encryption psql tries.
     for (code, message) in [("28000", "no pg_hba.conf entry for host \"127.0.0.1\", no encryption"), ("3D000", "database \"x\" does not exist")] {
         let asked = ask_pg(vec![Step::ReadStartup, Step::Write(error_coded(code, message))]);
         assert_eq!(asked, Asked::Fallback(format!("the server refused a plain connection: {message}")));
@@ -278,29 +279,21 @@ fn every_postgres_failure_fails_closed() {
         c.extend(ready());
         c
     };
-    // Refused at startup while starting up or shutting down, as psql would be, or an error
-    // for the query.
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(error_coded("57P03", "the database system is starting up"))]), "starting up");
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(connected()), Step::ReadMessage, Step::Write([error("no"), ready()].concat())]), "answered an error: no");
-    // Something that is not Postgres.
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec())]), "message");
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(b"-ERR unknown command\r\n".to_vec())]), "message");
-    // Ready before authenticating, parameters before authenticating, two AuthenticationOks.
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(ready())]), "unexpected message ('Z')");
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(msg(b'S', b"a\0b\0"))]), "unexpected message ('S')");
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write([auth(0), auth(0)].concat())]), "malformed authentication");
-    // An unknown message in the answer, a malformed or non-UTF-8 row.
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(connected()), Step::ReadMessage, Step::Write(msg(b'W', b"\0\0\0"))]), "unexpected message ('W')");
     failed(&ask_pg(replying([description(1), msg(b'D', &[0, 1, 0, 0, 0, 9, b'x'])].concat())), "malformed row");
     failed(&ask_pg(replying([description(1), msg(b'D', &[0, 1, 0, 0, 0, 1, b'x', b'y'])].concat())), "malformed row");
-    // A partial reply: the connection ends inside a message, or before the answer is complete.
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(auth(0)[..6].to_vec())]), "closed the connection");
     let mut cut = replying([description(1), row(&[Some(b"/data/pg")])].concat());
-    cut.pop(); // closes instead of waiting for the client to finish
+    cut.pop();
     failed(&ask_pg(cut), "closed the connection");
-    // No answer at all.
     failed(&ask_pg(vec![Step::ReadStartup]), "closed the connection");
-    // Oversized: one message beyond what a probe reads, or more messages than an answer has.
     let mut huge = vec![b'N'];
     huge.extend((10u32 * 1024 * 1024).to_be_bytes());
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(huge)]), "message of");
@@ -308,7 +301,6 @@ fn every_postgres_failure_fails_closed() {
     failed(&ask_pg(answering(vec![big.clone(), big])), "more than");
     let notices: Vec<u8> = (0..MESSAGE_COUNT_LIMIT + 1).flat_map(|_| notice_msg()).collect();
     failed(&ask_pg(vec![Step::ReadStartup, Step::Write(notices)]), "more than 256 messages");
-    // Slow: nothing within the deadline, or bytes trickling past it.
     {
         let _deadline = within(300);
         failed(&ask_pg(vec![Step::ReadStartup, Step::Sleep(Duration::from_millis(800))]), "no complete answer");
@@ -317,9 +309,8 @@ fn every_postgres_failure_fails_closed() {
         let _deadline = within(300);
         failed(&ask_pg(vec![Step::ReadStartup, Step::Trickle(connected(), Duration::from_millis(60))]), "no complete answer");
     }
-    // Nothing listening.
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    failed(&postgres_seeing(&pg_url(closed), &[], QUERY), "cannot connect");
+    assert!(matches!(ask_seeing(&pg_url(closed), &[], QUERY), Asked::ConnectFailed(why) if why.contains("cannot connect")));
 }
 
 #[test]
@@ -348,22 +339,16 @@ fn every_redis_failure_fails_closed() {
     failed(&ask(b"*x\r\n"), "malformed reply");
     failed(&ask(b"*2\r\n$3\r\ndirXY"), "malformed reply");
     failed(&ask(b"*2\r\n$3\r\ndir\r\n$3\r\n\xff\xfe\xfd\r\n"), "not UTF-8");
-    // Signed lengths are not RESP.
     failed(&ask(b"*+2\r\n$3\r\ndir\r\n$3\r\n/dd\r\n"), "malformed reply");
     failed(&ask(b"*2\r\n$+3\r\ndir\r\n$3\r\n/dd\r\n"), "unexpected reply");
     failed(&ask(&[b'*'; 600]), "too long");
-    // Partial: the connection ends inside the reply, or before any.
     failed(&ask(b"*2\r\n$3\r\ndir\r\n$9\r\n/data"), "closed the connection");
     failed(&ask_redis(vec![Step::ReadCommand]), "closed the connection");
-    // Oversized: too many elements, or an element larger than a probe reads.
     failed(&ask(b"*100\r\n"), "answered 100 elements");
     failed(&ask(format!("*1\r\n${}\r\n", 1024 * 1024).as_bytes()), "element of");
-    // Slow.
     let _deadline = within(300);
     failed(&ask_redis(vec![Step::ReadCommand, Step::Trickle(b"*2\r\n$3\r\ndir\r\n".to_vec(), Duration::from_millis(60))]), "no complete answer");
 }
-
-// ---- real servers -------------------------------------------------------------------------
 
 /// A directory holding `bins`, from PATH or from Stack's store's newest release of one of
 /// `tools` (see [`crate::runtime::testutil::store_bins`]).
@@ -380,13 +365,12 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// A child process stopped when dropped: `SIGINT` (Postgres's fast shutdown, which releases its
-/// shared memory; killing it would leak a System V segment), then `SIGKILL` after 10 seconds.
+/// A child process stopped when dropped: `SIGINT` (Postgres's fast shutdown), then `SIGKILL` after
+/// 10 seconds.
 struct Child(std::process::Child);
 
 impl Drop for Child {
     fn drop(&mut self) {
-        // SAFETY: signals only the child this test started, which has not been reaped yet.
         unsafe { libc::kill(self.0.id() as i32, libc::SIGINT) };
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
@@ -436,8 +420,7 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
     let asked = {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            // Accepting connections comes a moment before it accepts sessions.
-            match postgres_seeing(&url, &[], QUERY) {
+            match ask_seeing(&url, &[], QUERY) {
                 Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
                 other => break other,
             }
@@ -450,16 +433,14 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
         Asked::Answer(text) => assert_eq!(std::fs::canonicalize(text.trim()).unwrap(), std::fs::canonicalize(&data).unwrap()),
         other => panic!("{other:?}"),
     }
-    assert_eq!(postgres_seeing(&url, &[], "show server_encoding"), Asked::Answer("UTF8\n".into()));
-    // A role or database that does not exist is left to psql, which fails too.
-    let refused = |url: String, says: &str| match postgres_seeing(&url, &[], QUERY) {
+    assert_eq!(ask_seeing(&url, &[], "show server_encoding"), Asked::Answer("UTF8\n".into()));
+    let refused = |url: String, says: &str| match ask_seeing(&url, &[], QUERY) {
         Asked::Fallback(why) => assert!(why.contains(says), "{why}"),
         other => panic!("{other:?}"),
     };
     refused(format!("postgresql://nobody@127.0.0.1:{port}/postgres"), "nobody");
     refused(format!("postgresql://postgres@127.0.0.1:{port}/nothing"), "nothing");
-    // A query error fails.
-    failed(&postgres_seeing(&url, &[], "select current_setting('no_such_setting')"), "answered an error");
+    failed(&ask_seeing(&url, &[], "select current_setting('no_such_setting')"), "answered an error");
 }
 
 #[test]
@@ -490,7 +471,7 @@ fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
     let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
     let until = Instant::now() + Duration::from_secs(20);
     let asked = loop {
-        match postgres_seeing(&url, &[], QUERY) {
+        match ask_seeing(&url, &[], QUERY) {
             Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             other => break other,
         }
@@ -533,7 +514,6 @@ fn a_real_redis_answers_its_directory_as_redis_cli_does() {
             other => panic!("{other:?}"),
         }
     }
-    // With a password set, the question is left to redis-cli.
     let port_free = || TcpStream::connect(("127.0.0.1", port)).is_err();
     let until = Instant::now() + Duration::from_secs(10);
     while !port_free() && Instant::now() < until {
@@ -547,20 +527,14 @@ fn a_real_redis_answers_its_directory_as_redis_cli_does() {
 #[test]
 fn a_result_psql_would_reject_fails() {
     let dir = || row(&[Some(b"/data/this-checkout")]);
-    // A row with no RowDescription before it (psql: "server sent data ("D" message) without
-    // prior row description ("T" message)").
     failed(&ask_pg(replying([dir(), complete(), ready()].concat())), "row before");
     failed(&ask_pg(replying([dir(), ready()].concat())), "row before");
-    // Two descriptions, or one of another shape.
     failed(&ask_pg(replying([description(1), description(1), dir(), complete(), ready()].concat())), "second row description");
     failed(&ask_pg(replying([description(2), row(&[Some(b"/d"), Some(b"x")]), complete(), ready()].concat())), "2 columns");
     failed(&ask_pg(replying([msg(b'T', &[0, 1, b'x']), dir(), complete(), ready()].concat())), "malformed row description");
-    // A row of another width than described.
     failed(&ask_pg(replying([description(1), row(&[Some(b"/d"), Some(b"x")]), complete(), ready()].concat())), "malformed row");
-    // Ready before the command completed, or completion before any description.
     failed(&ask_pg(replying([description(1), dir(), ready()].concat())), "before the command completed");
     failed(&ask_pg(replying([complete(), ready()].concat())), "before a row description");
-    // Anything but ready after completion, and a malformed ReadyForQuery.
     failed(&ask_pg(replying([description(1), dir(), complete(), dir(), ready()].concat())), "after the command completed");
     failed(&ask_pg(replying([description(1), dir(), complete(), msg(b'Z', b"")].concat())), "malformed ReadyForQuery");
     failed(&ask_pg(replying([description(1), dir(), complete(), msg(b'Z', b"X")].concat())), "malformed ReadyForQuery");
@@ -570,7 +544,6 @@ fn a_result_psql_would_reject_fails() {
 
 #[test]
 fn the_startup_asks_for_no_client_encoding_and_text_that_is_not_utf8_goes_to_psql() {
-    // What the server receives: no `client_encoding`, so it sends what psql would print.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -581,12 +554,11 @@ fn the_startup_asks_for_no_client_encoding_and_text_that_is_not_utf8_goes_to_psq
         c.read_exact(&mut startup).unwrap();
         startup
     });
-    let _ = postgres_seeing(&pg_url(addr), &[], QUERY);
+    let _ = ask_seeing(&pg_url(addr), &[], QUERY);
     let startup = server.join().unwrap();
     let text = String::from_utf8_lossy(&startup);
     assert!(text.contains("user\0postgres\0database\0postgres\0"), "{text:?}");
     assert!(!text.contains("client_encoding"), "{text:?}");
-    // A LATIN1 path's bytes are psql's to print.
     let asked = ask_pg(answering(vec![row(&[Some(b"/data/pg\xe9")])]));
     assert!(matches!(asked, Asked::Fallback(ref why) if why.contains("not UTF-8")), "{asked:?}");
 }
@@ -618,7 +590,7 @@ fn a_real_latin1_cluster_under_a_non_ascii_path_answers_as_psql_prints_it() {
     let url = format!("postgresql://postgres@127.0.0.1:{port}/postgres");
     let until = Instant::now() + Duration::from_secs(20);
     let asked = loop {
-        match postgres_seeing(&url, &[], QUERY) {
+        match ask_seeing(&url, &[], QUERY) {
             Asked::Failed(why) if why.contains("starting up") && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             other => break other,
         }
@@ -636,11 +608,9 @@ fn notice_msg() -> Vec<u8> {
 #[test]
 fn asynchronous_messages_must_be_well_formed_wherever_they_come() {
     let dir = || row(&[Some(b"/data/this-checkout")]);
-    // Well formed, before and inside the answer: passed over.
     let notification = msg(b'A', b"\0\0\0\x07chan\0payload\0");
     let asked = ask_pg(replying([notice_msg(), description(1), notification.clone(), dir(), msg(b'S', b"TimeZone\0UTC\0"), complete(), ready()].concat()));
     assert_eq!(asked, Asked::Answer("/data/this-checkout\n".into()));
-    // Malformed: empty, unterminated, missing required fields, trailing bytes.
     for body in [&b""[..], b"\0", b"Mhi\0\0", b"SNOTICE\0C00000\0Mhi", b"SNOTICE\0C00000\0Mhi\0\0x"] {
         failed(&ask_pg(replying([description(1), msg(b'N', body), dir(), complete(), ready()].concat())), "malformed NoticeResponse");
         let mut connecting = vec![Step::ReadStartup, Step::Write([msg(b'N', body), auth(0)].concat())];
@@ -716,4 +686,23 @@ fn managed_valkey_requires_auth_and_exactly_the_dir_pair() {
     let started = Instant::now();
     assert!(ask(ok, Step::Trickle(pair.to_vec(), Duration::from_millis(35))).is_err());
     assert!(started.elapsed() < Duration::from_millis(700));
+}
+
+#[test]
+fn one_postgres_connection_proves_identity_and_reports_startup_encoding() {
+    let (addr, server) = scripted(answering(vec![row(&[Some(b"/data/pg")])]));
+    let url = pg_url(addr);
+    assert!(probes_endpoint(&url, addr));
+    assert!(!probes_endpoint(&url, SocketAddr::from(([127, 0, 0, 1], 0))));
+    assert!(!probes_endpoint(&format!("{url}?host=elsewhere"), addr));
+    let answer = postgres_seeing(&url, &[], QUERY, PORT_TIMEOUT);
+    server.join().unwrap();
+    assert_eq!(answer, (Asked::Answer("/data/pg\n".into()), Some("UTF8".into())));
+}
+
+#[test]
+fn a_missing_postgres_parameter_value_is_malformed() {
+    assert!(!parameter_status(b"server_encoding\0"));
+    assert!(!parameter_status(b"server_encoding\0a\0b\0"));
+    assert!(parameter_status(b"server_encoding\0\0"));
 }

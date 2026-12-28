@@ -105,10 +105,8 @@ impl Call {
 pub fn passed(command: &str, data: &Value) -> bool {
     match command {
         "exec" | "run" => data["exit_code"] == 0,
-        // A fleet status (`--project`, `--all`, `--label`) says whether it passed.
         "status" if data["passed"].is_boolean() => data["passed"] == true,
         "status" => data["healthy"] == true || data["started"] == false,
-        // A fleet down counts the checkouts that failed; one checkout's down fails as an error.
         "down" => data["failed"].as_u64().is_none_or(|failed| failed == 0),
         _ => true,
     }

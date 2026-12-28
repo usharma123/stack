@@ -14,7 +14,6 @@ function install(destination) {
   if (createHash('sha256').update(bytes).digest('hex') !== info.hashes[platform]) {
     throw new Error(`binary checksum mismatch for ${platform}`);
   }
-  // Publish the checked bytes atomically. Never replace another install or follow a link.
   const dir = path.dirname(destination);
   fs.mkdirSync(dir, { recursive: true });
   const stage = fs.mkdtempSync(path.join(dir, '.stack-'));

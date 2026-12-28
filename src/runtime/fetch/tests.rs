@@ -37,9 +37,6 @@ fn download_through(url: &str, config: ureq::config::Config, connector: impl ure
 
 #[test]
 fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
-    // Return HTTP 600 with a positive Content-Length and immediately close with an empty body:
-    // attempting to read the body before checking the status produces premature EOF instead of
-    // `http status: 600`.
     let fixture = OneShotFixture::spawn(
         b"HTTP/1.1 600 Fixture\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
     );
@@ -48,8 +45,6 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
     assert!(matches!(err, Error::Status(600)), "{err:?}");
     assert_eq!(err.to_string(), "http status: 600");
 
-    // Unsuccessful 3xx (304) and 4xx (404) fail with their status, and so do the successes
-    // that do not promise the whole archive (202, 204 and 206). Only 200 returns the body.
     for (status, body, expected_ok) in [
         (304u16, b"".as_slice(), false),
         (404, b"missing".as_slice(), false),
@@ -58,11 +53,6 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
         (206, b"partial-archive".as_slice(), false),
         (200, b"archive-bytes".as_slice(), true),
     ] {
-        // 204 and 304 have no body (ureq reads none, whatever the headers say, and RFC 9110
-        // forbids Content-Length on a 204), so they are sent without a length and prove only
-        // that the status is rejected. The 404, 202 and 206 replies advertise 1 KiB more than they
-        // send before closing: reading their body would fail on EOF, so passing proves the
-        // status is checked before the body is read. 200 sends exactly its length.
         let length = match status {
             204 | 304 => String::new(),
             _ => format!("Content-Length: {}\r\n", body.len() + if expected_ok { 0 } else { 1024 }),
@@ -82,9 +72,7 @@ fn download_rejects_unsuccessful_status_codes_before_reading_the_body() {
         }
     }
 
-    // The status that counts is the final one, after any redirect.
     let target = OneShotFixture::spawn(
-        // Advertises a body and closes after the headers: reading it would fail on EOF.
         b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1023/4096\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
     );
     let redirect = OneShotFixture::spawn(
@@ -167,8 +155,6 @@ fn download_follows_a_redirect_without_reading_its_body() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload".to_vec(),
     );
     let location = format!("http://{}/archive?X-Signature=secret", target.addr);
-    // The redirect promises a 1 MiB body, sends a little of it and then stalls until the
-    // fixture is dropped: draining it would end at the overall timeout instead.
     let redirect = RedirectFixture::spawn(move |_, mut stream, stop_rx| {
         let head = format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 1048576\r\n\r\n"
@@ -232,7 +218,6 @@ fn cancellation_during_a_download_stops_the_next_redirect_hop() {
     let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
     let fixture = RedirectFixture::spawn(move |n, mut stream, _| {
         if n == 0 {
-            // Cancel before the redirect reaches the client, with time left on the download.
             cancel.cancel();
             let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         } else {
@@ -249,17 +234,11 @@ fn one_deadline_covers_every_redirect_hop() {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    // The first hop answers at once, so the second request comes as soon as one loopback round
-    // trip is done: a whole `TIMEOUT` of slack for a loaded machine. Every later hop waits `HOP`,
-    // less than `TIMEOUT`, so a timeout per hop would never fire, but the four of them before the
-    // final reply need more than `TIMEOUT` together: only a deadline shared by every hop stops
-    // the chain.
     const HOP: Duration = Duration::from_millis(700);
     const TIMEOUT: Duration = Duration::from_secs(2);
     let final_served = std::sync::Arc::new(AtomicBool::new(false));
     let served_200 = final_served.clone();
     let fixture = RedirectFixture::spawn(move |n, mut stream, stop_rx| {
-        // Released early when the fixture is dropped.
         if n > 0 {
             let _ = stop_rx.recv_timeout(HOP);
         }
@@ -279,7 +258,6 @@ fn one_deadline_covers_every_redirect_hop() {
     assert!(matches!(err, Error::Download(_)), "{err:?}");
     assert!(err.to_string().contains("timeout: global"), "{}", err.to_string());
     assert!(!final_served.load(Ordering::SeqCst), "the final target was never answered");
-    // At least one redirect was followed before the deadline passed, and the chain was cut.
     assert!(served >= 2, "{served} requests: no redirect was followed");
     assert!(served < 1 + MAX_REDIRECTS as usize, "{served} requests: the chain did not run out");
 }
@@ -393,7 +371,6 @@ fn redirect_targets_refuse_dot_segments_however_they_are_spelled() {
         "/a\\asset",
         "\\\\evil.invalid/asset",
         "https://example.invalid/a/../asset",
-        // A scheme without `//` resolves as a relative path when it matches.
         "https:..",
         "https:../asset",
         "https:./asset",
@@ -423,18 +400,6 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    // Timeout-wiring coverage, through a real loopback CONNECT proxy and without
-    // machine-speed assumptions: `download` hands `timeout_connect` to the connector
-    // chain it builds (`oci::bounded_connector`), a proxy that stalls mid-reply ends in a
-    // connect timeout, and that failure is reported as a download error; a proxy that completes
-    // the tunnel then serves the download. A single stall would also time out under ureq's
-    // own proxy connector, so this does not prove the cumulative bound on fragmented replies
-    // or the release of that bound once the tunnel opens: those are proven with a controlled
-    // clock in
-    // `oci::tests::bounded_connector_bounds_connect_proxy_writes_and_fragmented_replies_then_releases_limit`.
-
-    // 1. A proxy that accepts CONNECT and stalls before completing the CONNECT reply must
-    // fail on the connect deadline for both HTTP and HTTPS targets.
     for url in [
         "http://example.invalid/tool.tar.gz",
         "https://example.invalid/tool.tar.gz",
@@ -447,8 +412,6 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
                     line.clear();
                 }
             }
-            // Send an incomplete CONNECT header block and stall until stopped so the client
-            // is bounded inside CONNECT response reading.
             if stream
                 .write_all(b"HTTP/1.1 200 Connection established\r\n")
                 .is_ok()
@@ -476,8 +439,6 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
         );
     }
 
-    // 2. With a generous connect budget, a complete CONNECT tunnel serves response headers
-    // followed by the body and succeeds regardless of runner speed.
     let connect_line = Arc::new(Mutex::new(String::new()));
     let seen_connect = connect_line.clone();
     let fixture = ProxyFixture::spawn(move |mut stream, _stop_rx| {
@@ -533,6 +494,61 @@ fn download_through_connect_proxy_bounds_stalled_reply_and_succeeds_with_tunnel(
     );
 }
 
+/// A configuration that gives up on a connection after `connect`.
+fn connecting_within(connect: Duration, proxy: Option<ureq::Proxy>) -> ureq::config::Config {
+    ureq::Agent::config_builder().timeout_global(Some(DOWNLOAD_TIMEOUT)).timeout_connect(Some(connect)).proxy(proxy).build()
+}
+
+#[test]
+fn a_request_that_found_no_connection_in_time_is_made_once_more() {
+    let stalled = std::sync::OnceLock::new();
+    let proxy = RedirectFixture::spawn(move |n, mut stream, _| {
+        if n == 0 {
+            let _ = stalled.set(stream);
+            return;
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let _ = stream.read(&mut [0; 1024]);
+        let _ = stream.write_all(&ok(b"payload"));
+    });
+    let through = ureq::Proxy::new(&format!("http://{}", proxy.addr)).unwrap();
+    let result = download_with("http://example.invalid/tool", connecting_within(Duration::from_secs(3), Some(through)));
+    assert_eq!(result.unwrap(), b"payload");
+    assert_eq!(proxy.served(), 2);
+}
+
+/// Finds no connection in time, counting the attempts and firing `cancel` during each.
+#[derive(Debug)]
+struct NoConnection {
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancel: Option<crate::process::Cancel>,
+}
+
+impl ureq::unversioned::transport::Connector<()> for NoConnection {
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(&self, _: &ureq::unversioned::transport::ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+        self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        Err(ureq::Error::Timeout(ureq::Timeout::Connect))
+    }
+}
+
+#[test]
+fn a_request_that_never_finds_a_connection_is_made_twice_and_once_when_cancelled() {
+    for (cancelled, expected, error) in [(false, 2, "timeout: connect"), (true, 1, "timeout: global")] {
+        let cancel = crate::process::Cancel::new();
+        let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
+        let attempts = std::sync::Arc::default();
+        let connector = NoConnection { attempts: std::sync::Arc::clone(&attempts), cancel: cancelled.then_some(cancel) };
+        let result = stream_via("http://127.0.0.1/tool", direct_download_config(), connector, &mut Vec::new(), &Expect::limit(LIMIT));
+        assert_eq!(result.unwrap_err().to_string(), error);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), expected);
+    }
+}
+
 /// A body no compressor shrinks, so its digest depends on every byte.
 fn noise(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -571,7 +587,6 @@ fn a_streamed_download_is_hashed_and_counted_as_it_is_written() {
     assert_eq!(fetched, Fetched { sha256: sha256.clone(), size: body.len() as u64 });
     assert!(names(dir.path()).is_empty(), "the download is an unnamed file");
 
-    // Without a length announced (the body ends when the connection closes), the same.
     let mut close_delimited = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
     close_delimited.extend_from_slice(&body);
     let fixture = serve(close_delimited);
@@ -585,18 +600,15 @@ fn an_over_limit_download_fails_and_leaves_nothing() {
     let body = noise(64 * 1024);
     let dir = tempfile::tempdir().unwrap();
     let limit = Expect::limit(32 * 1024);
-    // Announced too long: refused before the body is read.
     let fixture = serve(ok(&body));
     let err = fetch_into(&format!("http://{}/a", fixture.addr), dir.path(), &limit).unwrap_err();
     assert!(matches!(err, Error::TooLarge { limit: 32768 }), "{err:?}");
-    // Not announced: refused once it passes the limit.
     let mut close_delimited = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
     close_delimited.extend_from_slice(&body);
     let fixture = serve(close_delimited);
     let err = fetch_into(&format!("http://{}/a", fixture.addr), dir.path(), &limit).unwrap_err();
     assert!(matches!(err, Error::TooLarge { limit: 32768 }), "{err:?}");
     assert_eq!(err.to_string(), "archive exceeds 32768 bytes");
-    // An expected size over the limit: nothing is even asked for.
     let fixture = serve(ok(&body));
     let expect = Expect { limit: 1024, size: Some(body.len() as u64), sha256: None };
     let err = fetch_into(&format!("http://{}/a", fixture.addr), dir.path(), &expect).unwrap_err();
@@ -617,12 +629,9 @@ fn a_download_of_the_wrong_size_or_digest_fails_and_leaves_nothing() {
         response
     };
     for (expected, response, actual) in [
-        // Announced short or long: refused before the body is read.
         (10_001, ok(&body), 10_000),
         (9_999, ok(&body), 10_000),
-        // Unannounced and short: refused at its end.
         (10_001, close_delimited(&body), 10_000),
-        // Unannounced and long: refused as soon as it passes the expected size.
         (9_999, close_delimited(&body), 10_000),
     ] {
         let fixture = serve(response);

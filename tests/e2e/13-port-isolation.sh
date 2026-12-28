@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
 source "${STACK_E2E_ASSERT:-/tmp/stack-e2e-assert.sh}"
-# Port reservations across checkouts of their own (earlier and later scenarios' ports untouched):
-# concurrent compiles, stable reuse, pins against other checkouts and against the checkout's own
-# services, --reassign-ports, a checkout out of reach and a deleted one.
 git config --global user.email a@b
 git config --global user.name a
 git config --global init.defaultBranch main
-# mkport DIR [TOML]: a checkout with two light services (and TOML appended), not compiled.
 mkport() {
   mkdir -p "$1"
   cd "$1" || exit 1
@@ -61,8 +56,6 @@ expect_error port_conflict stack compile --json
 
 echo "A pin on the port the checkout's own earlier service was assigned compiles; that service goes elsewhere"
 mkport "$W/portP4"
-# Assigned from the same registry the pinned compile reads: never a port another checkout,
-# running or stopped, still reserves.
 stack compile --json >"$T/ports-p4-assigned.json"
 would=$(port_of "$T/ports-p4-assigned.json" web)
 mkport "$W/portP4" "" "port = $would"
@@ -84,7 +77,6 @@ done
 jq -se '[.[].data.checks[].port] | (unique | length) == 4' "$T/up-portP1.json" "$T/up-portP2.json" >/dev/null || fail 'running services share a port'
 [[ "$(checked web port "$T/up-portP2.json")" == "$(port_of "$T/ports-p2-reassigned.json" web)" ]] || fail 'up did not use the reassigned port'
 
-# Root reads through mode 000: only an unprivileged user can make a checkout refuse lookups.
 if [[ "$(id -u)" != 0 ]]; then
   echo "A checkout out of reach keeps its ports through other checkouts' compiles and gc"
   mkdir -p "$W/vault"
@@ -125,6 +117,5 @@ assert_json '.ok and .data.confirmed' "$T/down-portP1.json"
 assert_dead $(recorded_pids "$T/up-portP1.json")
 
 echo "gc reclaims the deleted checkout's records, and nothing of a checkout still there"
-# Later scenarios (3-leases) expect a machine-wide gc to find nothing of this one.
 stack gc --json >"$T/gc-ports.json"
 assert_json '.ok and (.data.reclaimed | length == 1) and (.data.reclaimed[0].project | endswith("/portP2")) and .data.reclaimed[0].reason == "project directory deleted"' "$T/gc-ports.json"

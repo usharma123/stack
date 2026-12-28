@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Assert OCI publish, locked replay, moved-tag updates, and validation failures.
 set -euo pipefail
 binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 work=$(mktemp -d)
@@ -25,7 +24,6 @@ printf '[bundle]\nname = "ci-test"\nversion = "1.0.0"\n[env]\nCI_VALUE = "first"
 ref="oci:localhost:$port/ci/bundle:1.0.0"
 "$binary" publish "$work/bundle" "$ref" --json > "$work/publish.json"
 jq -e '.ok == true and (.data.digest | startswith("sha256:"))' "$work/publish.json" >/dev/null
-# Republishing identical content to the same tag is a no-op, not a tag move.
 "$binary" publish "$work/bundle" "$ref" --json | jq -e --slurpfile p "$work/publish.json" '.ok == true and .data.digest == $p[0].data.digest' >/dev/null
 printf '[[use]]\nbundle = "%s"\n' "$ref" > "$work/project/stack.toml"
 "$binary" -C "$work/project" compile --json > "$work/first.json"
@@ -35,7 +33,6 @@ cp "$work/project/stack.lock" "$work/original.lock"
 cmp "$work/original.lock" "$work/project/stack.lock"
 sed 's/first/second/' "$work/bundle/bundle.toml" > "$work/bundle/new.toml"
 mv "$work/bundle/new.toml" "$work/bundle/bundle.toml"
-# Moving an existing tag to different content needs --force.
 if "$binary" publish "$work/bundle" "$ref" --json > "$work/moved.json"; then
   echo 'publish moved an existing tag without --force' >&2
   exit 1

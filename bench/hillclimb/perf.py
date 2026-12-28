@@ -49,7 +49,6 @@ def main():
             sh(["git", "worktree", "add", "-q", d, "-b", f"a{i}"], main_dir)
             trees.append(d)
 
-        # single checkout
         r["up_cold_ms"] = round(sh([binary, "up", "-q"], main_dir)[0], 1)
         r["exec_ms"] = med([sh([binary, "exec", "--", "true"], main_dir)[0] for _ in range(reps)])
         r["status_ms"] = med([sh([binary, "status", "--json"], main_dir)[0] for _ in range(reps)])
@@ -59,7 +58,6 @@ def main():
         r["down_ms"] = round(sh([binary, "down", "-q"], main_dir)[0], 1)
         r["up_again_ms"] = round(sh([binary, "up", "-q"], main_dir)[0], 1)
 
-        # fleet: every agent brings its worktree up at once, then works, then leaves
         def timed(cmd):
             def f(d): return sh([binary] + cmd, d)[0]
             return f
@@ -68,7 +66,6 @@ def main():
             r["fleet_up_wall_ms"] = round((time.perf_counter() - t) * 1000, 1); r["fleet_up_each_ms"] = med(each)
             t = time.perf_counter(); each = list(ex.map(timed(["exec", "--", "true"]), trees * 4))
             r["fleet_exec_wall_ms"] = round((time.perf_counter() - t) * 1000, 1); r["fleet_exec_each_ms"] = med(each)
-            # isolation: each worktree must reach its own database
             def ident(d):
                 _, p = sh([binary, "exec", "--", "sh", "-c", "echo $DATABASE_URL $REDIS_URL"], d)
                 return p.stdout.strip()

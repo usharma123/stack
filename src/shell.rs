@@ -57,8 +57,6 @@ fn exportable(key: &str) -> bool {
 
 /// Plan as `stack exec` does, then keep only the environment.
 pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
-    // `sh` stands in for the command: planning needs one on the stack's PATH. Nothing runs, so
-    // nothing is registered as running.
     let plan = session::plan_env(ctx)?;
     let mut env = IndexMap::new();
     let mut skipped = Vec::new();
@@ -102,7 +100,8 @@ pub fn plan(ctx: &Ctx) -> Result<EnvReport> {
     Ok(EnvReport { env, unset, withheld, skipped, credentials })
 }
 
-fn sh_quote(value: &str) -> String {
+/// `value` as one single-quoted POSIX shell word.
+pub(crate) fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
@@ -110,9 +109,9 @@ fn fish_quote(value: &str) -> String {
     format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-/// Comment lines are safe in every supported shell; a newline in a reason must not end one.
+/// `text` as a comment line every supported shell reads, each control character in it a space.
 fn comment(text: &str) -> String {
-    format!("# {}\n", text.replace(['\n', '\r'], " "))
+    format!("# {}\n", text.replace(char::is_control, " "))
 }
 
 /// Lines a shell can `eval`.
@@ -129,7 +128,6 @@ pub fn render(report: &EnvReport, shell: Shell) -> String {
     for (key, value) in &report.env {
         out.push_str(&match shell {
             Shell::Bash | Shell::Zsh => format!("export {key}={}\n", sh_quote(value)),
-            // fish keeps *PATH variables as lists; split them so each entry is one element.
             Shell::Fish if key.ends_with("PATH") => format!("set -gx {key} (string split : -- {})\n", fish_quote(value)),
             Shell::Fish => format!("set -gx {key} {}\n", fish_quote(value)),
         });
@@ -140,9 +138,6 @@ pub fn render(report: &EnvReport, shell: Shell) -> String {
             Shell::Fish => format!("set -e {key}\n"),
         });
     }
-    // Do not print a password, send it through a command argument or
-    // evaluate file data as shell code. A stale export cannot read a later
-    // generation. On read failure leave a poisoned URL and no password.
     for Credential { file, key, url, before, after } in &report.credentials {
         let bad = if *key == "PGPASSWORD" { "postgresql://unverified.stack.invalid" } else { "redis://unverified.stack.invalid" };
         out.push_str(&match shell {

@@ -1,7 +1,6 @@
 //! `up` and `restart` timeouts, through the CLI and MCP: a registry host the system resolver
 //! never answers for cannot hold startup past its timeout, and a timeout too long to track is
 //! refused before any work.
-#![cfg(unix)]
 
 use serde_json::{json, Value};
 use std::fs;
@@ -122,14 +121,11 @@ fn a_timeout_too_long_to_track_is_refused_before_any_work() {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(result["structuredContent"]["error"]["code"], "usage", "{result}");
     }
-    // No collection, lock, session or provider call happened.
     assert_eq!(project.written(), Vec::<PathBuf>::new());
 }
 
-/// Never answer the lookup. Arm a kernel timer *in the child, at the lookup*.
-/// Starting the binary and scheduling the test to collect it are outside that
-/// window. An ignored startup timeout cannot pass by eventually timing out at
-/// the registry's separate 30 s limit, even if the test wakes up much later.
+/// Never answer the lookup. Arm a kernel timer *in the child, at the lookup*. Starting the binary
+/// and scheduling the test to collect it are outside that window.
 const STALLING_RESOLVER: &str = r#"
 #define _GNU_SOURCE
 #include <fcntl.h>

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 # shellcheck source=tests/e2e/assert.sh
@@ -51,7 +50,6 @@ assert_json '.ok and (.data.session.lease.owner_pid > 0)' "$T/owner.json"
 stack exec --require-all -- true
 kill "$RUNNER"
 if wait "$RUNNER"; then fail 'owner unexpectedly exited successfully'; fi
-# Not healthy (exit 1): the next gc or up stops these services.
 if stack status --json >"$T/owner-status.json"; then fail 'status called an expired lease healthy'; fi
 assert_json '(.data.healthy == false) and (.data.lease_expired | contains("owner process"))' "$T/owner-status.json"
 cd "$W/appB" || exit 1

@@ -16,7 +16,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-// The store (1 MiB), one fnox answer (64 KiB) and framing for key/value pairs.
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
 
 fn failed(err: io::Error) -> StackError {
@@ -35,8 +34,6 @@ impl Delivery {
         if grants.is_empty() {
             return Ok(Self::default());
         }
-        // Keep paths short enough for sockaddr_un even when the checkout and state paths
-        // are long. Nothing is ever written to a regular file here.
         let directory = tempfile::Builder::new().prefix("stack-grants-")
             .permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(failed)?;
         let mut pending = Vec::new();
@@ -85,14 +82,12 @@ impl Delivery {
     }
 }
 
-/// Check both ends. A leaked socket name is insufficient even on a filesystem where
-/// directory ACLs allow another user to enter a private temporary directory.
+/// Check both ends.
 fn check_peer(peer: &UnixStream) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let uid = {
         let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: peer is open, cred has the requested size and is read only on success.
         unsafe {
             if libc::getsockopt(peer.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, cred.as_mut_ptr().cast(), &mut len) != 0 {
                 return Err(io::Error::last_os_error());
@@ -106,13 +101,11 @@ fn check_peer(peer: &UnixStream) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let uid = {
         let (mut uid, mut gid) = (0, 0);
-        // SAFETY: peer is open, both outputs are writable.
         if unsafe { libc::getpeereid(peer.as_raw_fd(), &mut uid, &mut gid) } != 0 {
             return Err(io::Error::last_os_error());
         }
         uid
     };
-    // SAFETY: geteuid only reads our credentials.
     if uid != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }

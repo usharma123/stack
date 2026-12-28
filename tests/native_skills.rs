@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Agent skills on Stack's own runtime: a tool whose lock target names
 //! a `skills_dir` and carries a `skills` artifact is installed as one store entry, `inspect`
 //! lists its skills from that entry, `stack skill` and MCP `stack_skill` read them, and
@@ -340,8 +339,6 @@ const SKILLS_DIR: &str = "[skills]\ndir = \".claude/skills\"\n";
 
 #[test]
 fn inspect_finds_the_entry_install_made_under_a_test_origin() {
-    // Downloads go to the loopback origin, but the entry is keyed by the lock's URLs, so
-    // listing skills (a lookup from the lock alone) finds what install made.
     let f = Fixture::new("1.39.0", "");
     let before = skills(&f.ok(&["--json", "inspect"]));
     assert_eq!(before.len(), 1, "{before:?}");
@@ -384,12 +381,10 @@ fn install_links_the_skills_of_the_store_entry_and_skill_reads_them_on_both_rout
         assert_eq!(fs::read_link(links.join(name)).unwrap(), entry.join("skills").join(name), "{name}");
         assert_eq!(fs::read_to_string(links.join(name).join("SKILL.md")).unwrap(), skill_text(name, "1.39.0"));
     }
-    // A stray file and a directory without SKILL.md are not skills.
     assert!(fs::symlink_metadata(links.join("README.md")).is_err() && fs::symlink_metadata(links.join("notes")).is_err());
     let ignore = fs::read_to_string(links.join(".gitignore")).unwrap();
     assert!(ignore.contains("\n/fnox\n") && ignore.contains("\n/fnox-extra\n") && ignore.contains("\n/.stack-skills.json\n"), "{ignore}");
 
-    // Inspect lists them from the entry, as available, on both routes.
     let cli = f.ok(&["--json", "inspect"]);
     let [mcp]: [Value; 1] = f.mcp(&[("stack_inspect", json!({}))]).try_into().unwrap();
     assert_eq!(cli["data"]["skills"], mcp["data"]["skills"], "CLI and MCP disagree");
@@ -399,7 +394,6 @@ fn install_links_the_skills_of_the_store_entry_and_skill_reads_them_on_both_rout
     assert_eq!(rows[0]["directory"], json!(entry.join("skills/fnox")), "{rows:?}");
     assert_eq!(rows[0]["entrypoint"], json!(entry.join("skills/fnox/SKILL.md")), "{rows:?}");
 
-    // `stack skill` and `stack_skill` return the same payload.
     let cli = f.ok(&["--json", "skill", "fnox", "--name", "fnox"]);
     let [mcp, several, missing]: [Value; 3] = f
         .mcp(&[
@@ -412,7 +406,6 @@ fn install_links_the_skills_of_the_store_entry_and_skill_reads_them_on_both_rout
     assert_eq!(cli["data"], mcp["data"], "CLI and MCP disagree");
     assert_eq!(cli["data"]["text"], skill_text("fnox", "1.39.0"), "{cli}");
     assert_eq!((cli["data"]["version"].as_str(), cli["data"]["entrypoint"].clone()), (Some("1.39.0"), json!(entry.join("skills/fnox/SKILL.md"))));
-    // Two skills and no name: the caller must choose; a name that is not a skill is not found.
     assert_eq!(f.error(&["--json", "skill", "fnox"]), several["error"], "CLI and MCP disagree");
     assert_eq!(several["error"]["code"], "usage", "{several}");
     assert_eq!(f.error(&["--json", "skill", "fnox", "--name", "notes"]), missing["error"], "CLI and MCP disagree");
@@ -430,7 +423,6 @@ fn a_repeated_install_changes_nothing_and_a_new_pin_relinks_and_prunes() {
     let record = fs::read(links.join(".stack-skills.json")).unwrap();
     let ignore = fs::read(links.join(".gitignore")).unwrap();
 
-    // Again: every link is in place, and nothing is rewritten or downloaded.
     let [again]: [Value; 1] = f.mcp(&[("stack_install", json!({}))]).try_into().unwrap();
     let sync = step(&again, "skills");
     assert_eq!(names(&sync["unchanged"]), ["fnox", "fnox-extra"], "{sync}");
@@ -439,7 +431,6 @@ fn a_repeated_install_changes_nothing_and_a_new_pin_relinks_and_prunes() {
     assert_eq!(fs::read(links.join(".gitignore")).unwrap(), ignore);
     assert_eq!(f.server.served(), 2);
 
-    // A new pin whose release drops a skill: the kept one follows the new entry, the other goes.
     f.pin("1.40.0", SKILLS_DIR);
     let before = skills(&f.ok(&["--json", "inspect"]));
     assert_eq!(before[0]["status"], "not_installed", "{before:?}");
@@ -457,7 +448,6 @@ fn a_repeated_install_changes_nothing_and_a_new_pin_relinks_and_prunes() {
     assert!(ignore.contains("\n/fnox\n") && !ignore.contains("fnox-extra"), "{ignore}");
     assert_eq!(f.server.served(), 4);
 
-    // Without [skills], nothing is synced and nothing is removed.
     f.pin("1.40.0", "");
     let plain = f.ok(&["--json", "install"]);
     assert!(plain["data"]["steps"].as_array().unwrap().iter().all(|s| s["step"] != "skills"), "{plain}");

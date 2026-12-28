@@ -3,7 +3,6 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 
 const MIB: u64 = 1 << 20;
 
-// Write past EOF first. APFS can zero-fill small gaps and gaps after the first write.
 pub(super) fn leading_hole(path: &Path) -> u64 {
     let len = 32 * MIB;
     let tail: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
@@ -86,7 +85,6 @@ fn holes_before_between_and_after_unaligned_data_and_an_all_hole_file() {
     let dir = tempfile::tempdir().unwrap();
     let from = dir.path().join("ranges");
     let file = fs::File::create(&from).unwrap();
-    // Longer than a read/write buffer and no flush before looking up the extents.
     file.write_all_at(&vec![0x79; 300_007], MIB + 17).unwrap();
     file.write_all_at(b"data", 4 * MIB + 4095).unwrap();
     let len = 8 * MIB + 37;

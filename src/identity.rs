@@ -1,9 +1,8 @@
 //! Instance tokens for services with identity probes.
 //!
-//! Each checkout's service gets a random token, kept in machine state like its ports. The
-//! service receives it in its environment and a probe must read it back from the live service:
-//! a healthy server belonging to another checkout, or to nothing stack started, cannot answer
-//! with it. Tokens tell instances apart; they are not credentials.
+//! Each checkout's service gets a random token, kept in machine state like its ports. The service
+//! receives it in its environment and a probe must read it back from the live service. Tokens tell
+//! instances apart; they are not credentials.
 
 use crate::error::{io_error, Result};
 use crate::hash::sha256_hex;
@@ -43,8 +42,6 @@ pub fn assign(state: &Path, project: &Path, services: &[String]) -> Result<Index
         let mut present = crate::checkout::Present::default();
         reg.tokens.retain(|t| (t.project != project || services.contains(&t.service)) && present.keep(&t.project, &t.project_at));
         let mut changed = reg.tokens.len() != before;
-        // This checkout's tokens record where it is now: a compile of it adopts the path's records
-        // (see [`crate::checkout::Recorded`]), keeping what they knew where nothing can be learned.
         if services.is_empty() {
             return Ok((IndexMap::new(), changed));
         }
@@ -129,16 +126,13 @@ pub fn rekey(state: &Path, old: &Path, new: &Path) -> Result<(usize, usize)> {
 }
 
 pub(crate) fn random_token() -> Result<String> {
+    use std::io::Read;
     let mut seed = Vec::with_capacity(64);
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut bytes = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut bytes))
-            .map_err(|e| io_error("/dev/urandom", e))?;
-        seed.extend_from_slice(&bytes);
-    }
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| io_error("/dev/urandom", e))?;
+    seed.extend_from_slice(&bytes);
     seed.extend_from_slice(format!("{:?}{}", std::time::SystemTime::now(), std::process::id()).as_bytes());
     Ok(format!("stack-{}", &sha256_hex(&seed)[..32]))
 }

@@ -79,7 +79,9 @@ fn script(bin: &Path, name: &str, body: &str) {
 }
 
 /// Write the stand-ins into `bin`. `postgres` reports `FAKE_PG_VERSION` (default 17.11) and
-/// `redis-server` `FAKE_REDIS_VERSION` (default 8.2.1).
+/// `redis-server` `FAKE_REDIS_VERSION` (default 8.2.1). Asked for its version while
+/// `$REVIEW_FIXTURE/hold-postgres` (or `hold-redis`) exists, each makes `holding-postgres` (or
+/// `holding-redis`) there and answers once the first is gone.
 pub fn install(bin: &Path) {
     fs::write(bin.join("listener.py"), LISTENER).unwrap();
     script(bin, "initdb", "#!/bin/sh\n# initdb -D <dir> -U postgres --auth=trust\necho \"LC_ALL=$LC_ALL ${FAKE_PG_VERSION:-17.11} $*\" >>\"$REVIEW_FIXTURE/initdb.log\"\nmkdir -p \"$2\" && chmod 700 \"$2\" && echo 17 >\"$2/PG_VERSION\"\n");
@@ -87,7 +89,12 @@ pub fn install(bin: &Path) {
         bin,
         "postgres",
         r#"#!/bin/sh
-case "$1" in --version) echo "postgres (PostgreSQL) ${FAKE_PG_VERSION:-17.11}"; exit 0 ;; esac
+held() {
+  test -f "${REVIEW_FIXTURE:-/nonexistent}/hold-$1" || return 0
+  : >"$REVIEW_FIXTURE/holding-$1"
+  n=0; while test -f "$REVIEW_FIXTURE/hold-$1" && test $n -lt 1000; do sleep .03; n=$((n+1)); done
+}
+case "$1" in --version) held postgres; echo "postgres (PostgreSQL) ${FAKE_PG_VERSION:-17.11}"; exit 0 ;; esac
 while test $# -gt 0; do case "$1" in -D) dir=$2; shift 2 ;; -p) port=$2; shift 2 ;; *) shift ;; esac; done
 printf 'postgres "-D" "%s"\n' "$dir" >"$dir/postmaster.opts"
 echo "${FAKE_PG_VERSION:-17.11}" >"$REVIEW_FIXTURE/postgres-$port.version"
@@ -98,13 +105,16 @@ exec "${REVIEW_PYTHON:-python3}" "$(dirname "$0")/listener.py" postgres "$port" 
         bin,
         "redis-server",
         r#"#!/bin/sh
-case "$1" in --version) echo "Redis server v=${FAKE_REDIS_VERSION:-8.2.1} sha=00000000:0"; exit 0 ;; esac
+held() {
+  test -f "${REVIEW_FIXTURE:-/nonexistent}/hold-$1" || return 0
+  : >"$REVIEW_FIXTURE/holding-$1"
+  n=0; while test -f "$REVIEW_FIXTURE/hold-$1" && test $n -lt 1000; do sleep .03; n=$((n+1)); done
+}
+case "$1" in --version) held redis; echo "Redis server v=${FAKE_REDIS_VERSION:-8.2.1} sha=00000000:0"; exit 0 ;; esac
 while test $# -gt 0; do case "$1" in --dir) dir=$2; shift 2 ;; --port) port=$2; shift 2 ;; *) shift ;; esac; done
 exec "${REVIEW_PYTHON:-python3}" "$(dirname "$0")/listener.py" redis "$port" "$dir"
 "#,
     );
-    // `psql <url> -Atc <query>`: the data directory of the server on the URL's port, or its
-    // encoding when asked.
     script(
         bin,
         "psql",
@@ -116,7 +126,6 @@ test -f "$record" || { echo "psql: error: connection to server on port $port fai
 case "$*" in *server_encoding*) echo UTF8 ;; *) cat "$record"; echo ;; esac
 "#,
     );
-    // `redis-cli -u <url> --no-auth-warning config get dir`.
     script(
         bin,
         "redis-cli",

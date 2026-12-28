@@ -19,7 +19,6 @@ version = "17"
 preset = "redis"
 version = "8"
 
-# Supporting files resolve against the bundle, wherever it is materialized.
 [tasks.seed]
 description = "Load the bundle's fixture data"
 run = "psql \"$DATABASE_URL\" -v ON_ERROR_STOP=1 -q -f {{bundle_dir}}/fixtures/seed.sql && psql \"$DATABASE_URL\" -Atc 'select v from seed_marker'"

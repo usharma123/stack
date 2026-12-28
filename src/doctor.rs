@@ -5,6 +5,7 @@ use crate::error::{Result, StackError};
 use crate::project::{Ctx, Report};
 use crate::runtime::{compile::host_key, store};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +19,7 @@ pub struct Check {
     pub ok: bool,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<&'static str>,
+    pub hint: Option<Cow<'static, str>>,
     /// The `storage` check's findings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
@@ -27,7 +28,13 @@ pub struct Check {
     pub security: Option<Security>,
 }
 
-/// Return all checks, also on failure so callers can report every issue at once.
+impl Check {
+    fn new(name: &'static str, ok: bool, detail: impl Into<String>, hint: Option<&'static str>) -> Self {
+        Self { name, ok, detail: detail.into(), hint: hint.map(Cow::from), storage: None, security: None }
+    }
+}
+
+/// Return all checks, also on failure.
 pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
     let Ctx { root, state, .. } = ctx;
     let mut checks = vec![
@@ -40,31 +47,22 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
         let compiled = ctx.preview();
         if let Ok(r) = &compiled {
             for detail in crate::init::conflicts(root, r) {
-                checks.push(Check { name: "compatibility", ok: false, detail, hint: None, storage: None, security: None });
+                checks.push(Check::new("compatibility", false, detail, Some("make stack.toml and the file the detail names agree, then run `stack compile`")));
             }
             let store = store::Store::open(r.store.clone());
             let secrets = crate::secrets::doctor(ctx, r, &store);
             checks.extend(store_checks(r, &store, matches!(secrets, Some(("fnox", _)))));
             if let Some((name, f)) = secrets {
                 let hint = f.hint.or_else(|| (!f.ok && name == "fnox").then_some("run `fnox env --json --describe` in the project to see fnox's own message; stack never shows it"));
-                checks.push(Check { name, ok: f.ok, detail: f.detail, hint, storage: None, security: None });
+                checks.push(Check::new(name, f.ok, f.detail, hint));
             }
         }
         checks.push(match compiled {
-            Ok(r) => Check {
-                name: "project",
-                ok: true,
-                detail: format!(
-                    "{} bundle(s), {} service(s){}",
-                    r.bundles.len(),
-                    r.stack.services.len(),
-                    if r.lock_changed { "; stack.lock needs `stack compile`" } else { "" }
-                ),
-                hint: None,
-                storage: None,
-                security: None,
-            },
-            Err(e) => Check { name: "project", ok: false, detail: e.to_string(), hint: None, storage: None, security: None },
+            Ok(r) => {
+                let stale = if r.lock_changed { "; stack.lock needs `stack compile`" } else { "" };
+                Check::new("project", true, format!("{} bundle(s), {} service(s){stale}", r.bundles.len(), r.stack.services.len()), None)
+            }
+            Err(e) => Check { hint: e.effective_hint().map(|hint| hint.to_string().into()), ..Check::new("project", false, format!("{}: {}", e.code, e.message), None) },
         });
     }
     let failed = checks.iter().filter(|c| !c.ok).count();
@@ -79,7 +77,7 @@ pub fn run(ctx: &Ctx) -> Result<Vec<Check>> {
 /// full check for secret resolution. A service named fnox is still checked here.
 fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Vec<Check> {
     let Some(lock) = &report.native_lock else { return Vec::new() };
-    let check = |ok, detail, hint| Check { name: "store", ok, detail, hint, storage: None, security: None };
+    let check = |ok, detail: String, hint| Check::new("store", ok, detail, hint);
     let tools = lock.tools.iter().filter(|p| !checked_fnox || p.name != crate::secrets::FNOX);
     let mut seen = HashSet::new();
     let mut checks = Vec::new();
@@ -87,8 +85,6 @@ fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Ve
         let platform = host_key(pin, &report.host);
         let tool = pin.tool.as_deref().unwrap_or(&pin.name);
         let version = &pin.resolved;
-        // Preview already rejected an outdated lock. A recorded miss can still pass under
-        // best-effort locking, but this machine cannot install that release.
         let Some(target) = pin.target(&platform) else {
             checks.push(check(
                 false,
@@ -120,23 +116,9 @@ fn store_checks(report: &Report, store: &store::Store, checked_fnox: bool) -> Ve
 fn tool(name: &'static str, program: &str, args: &[&str], hint: &'static str) -> Check {
     let out = Command::new(program).args(args).stdin(Stdio::null()).output();
     match out {
-        Ok(o) if o.status.success() => Check {
-            name,
-            ok: true,
-            detail: String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim().to_string(),
-            hint: None,
-            storage: None,
-            security: None,
-        },
-        Ok(o) => Check {
-            name,
-            ok: false,
-            detail: format!("`{program} {}` exited with {}", args.join(" "), o.status),
-            hint: Some(hint),
-            storage: None,
-            security: None,
-        },
-        Err(e) => Check { name, ok: false, detail: format!("cannot run {program}: {e}"), hint: Some(hint), storage: None, security: None },
+        Ok(o) if o.status.success() => Check::new(name, true, String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or_default().trim(), None),
+        Ok(o) => Check::new(name, false, format!("`{program} {}` exited with {}", args.join(" "), o.status), Some(hint)),
+        Err(e) => Check::new(name, false, format!("cannot run {program}: {e}"), Some(hint)),
     }
 }
 
@@ -165,14 +147,8 @@ fn stack_release(root: &Path) -> Check {
         notes.push(format!("note: stack.lock was last written by {other}"));
     }
     let warned = notes.iter().any(|n| n.starts_with("warning:") || n.starts_with("note:"));
-    Check {
-        name: "stack",
-        ok: true,
-        detail: notes.join("; "),
-        hint: warned.then_some("run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path"),
-        storage: None,
-        security: None,
-    }
+    let hint = "run the same Stack everywhere: put it first on PATH, or register MCP and hooks with its full path";
+    Check::new("stack", true, notes.join("; "), warned.then_some(hint))
 }
 
 /// The release that last wrote stack.lock, whatever the lock's version (Stack's own runtime
@@ -218,17 +194,9 @@ fn writable(state: &Path) -> (Check, std::io::Result<ProbeDir>) {
         Ok(dir) => dir.writable().map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     };
-    let ok = probe.is_ok();
-    let check = Check {
-        name: "state_dir",
-        ok,
-        detail: match probe {
-            Ok(()) => state.display().to_string(),
-            Err(e) => format!("{}: {e}", state.display()),
-        },
-        hint: (!ok).then_some("set STACK_STATE_DIR to a writable directory"),
-        storage: None,
-        security: None,
+    let check = match probe {
+        Ok(()) => Check::new("state_dir", true, state.display().to_string(), None),
+        Err(e) => Check::new("state_dir", false, format!("{}: {e}", state.display()), Some("set STACK_STATE_DIR to a writable directory")),
     };
     (check, opened)
 }
@@ -241,9 +209,9 @@ pub struct Storage {
     /// How it clones (`clonefile` or `reflink`), when it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clone: Option<&'static str>,
-    /// The directory probed: this project's snapshot store, or the nearest directory inside
-    /// the state directory it will be made in. Text for display: a path that is not UTF-8 is
-    /// shown with replacement characters (serializing the path itself would fail).
+    /// The directory probed: this project's snapshot store, or the nearest directory inside the
+    /// state directory it will be made in. Text for display: a path that is not UTF-8 is shown with
+    /// replacement characters.
     pub probed: String,
     /// This checkout's data directories on another volume than the snapshot store.
     pub cross_volume: Vec<CrossVolume>,
@@ -270,8 +238,6 @@ fn storage(root: &Path, state: &Path, opened: &std::io::Result<ProbeDir>) -> Che
             (e.service, dir, dev)
         })
         .collect();
-    // Only a missing component lets us try the parent. A dangling link, a file
-    // or an unreadable entry at the store must not give a result for its parent.
     let store = crate::snapshot::store_dir(state, root);
     let probed = store.ancestors()
         .take_while(|p| p.starts_with(state))
@@ -309,14 +275,9 @@ fn storage_check(probed: &Path, support: crate::cow::Support, store_dev: Option<
         notes.push(format!("warning: {}'s data at {} is on another volume than the snapshot store; its snapshots use file copies", c.service, c.data_dir));
     }
     let warned = cow == "no" || !cross_volume.is_empty();
-    Check {
-        name: "storage",
-        ok: true,
-        detail: notes.join("; "),
-        hint: warned.then_some("keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying"),
-        storage: Some(Storage { cow, clone, probed: probed.display().to_string(), cross_volume }),
-        security: None,
-    }
+    let hint = "keep STACK_STATE_DIR and service data on one volume that clones (APFS, Btrfs, or XFS with reflink=1) so snapshots clone instead of copying";
+    let storage = Some(Storage { cow, clone, probed: probed.display().to_string(), cross_volume });
+    Check { storage, ..Check::new("storage", true, notes.join("; "), warned.then_some(hint)) }
 }
 
 #[cfg(test)]
@@ -340,6 +301,21 @@ mod tests {
         assert_eq!(written_by(dir.path()), None, "no writer");
         std::fs::write(&lock, "version = 4\nwritten_by = 9\nthis is not toml").unwrap();
         assert_eq!(written_by(dir.path()), None, "not TOML");
+    }
+
+    #[test]
+    fn every_failing_check_has_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("compose.yaml"), "services:\n  db:\n    image: postgres:16\n").unwrap();
+        let ctx = Ctx { root: root.clone(), cache: dir.path().join("c"), state: dir.path().join("s"), data: dir.path().join("d") };
+        for (manifest, name) in [("[services.db]\npreset = 'postgres'\nversion = '17'\n", "compatibility"), ("[tols]\n", "project")] {
+            std::fs::write(root.join("stack.toml"), manifest).unwrap();
+            let details = run(&ctx).unwrap_err().details;
+            let failing: Vec<_> = details.iter().filter(|d| d["ok"] == false).collect();
+            assert!(failing.len() == 1 && failing[0]["name"] == name && failing[0]["hint"].is_string(), "{details:?}");
+        }
     }
 
     #[test]
@@ -388,7 +364,6 @@ mod tests {
         assert!(c.ok && c.hint.is_some(), "{c:?}");
         assert_eq!(c.storage.unwrap().cross_volume, vec![CrossVolume { service: "cache".into(), data_dir: "/other/cache".into() }]);
         assert!(c.detail.contains("cache's data at /other/cache is on another volume"), "{}", c.detail);
-        // A store whose device cannot be read flags nothing.
         let unread = storage_check(Path::new("/state"), Support::Yes("clonefile"), None, &dirs);
         assert!(unread.storage.unwrap().cross_volume.is_empty());
     }
@@ -425,10 +400,8 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let store = crate::snapshot::store_dir(&state, &root);
-        // The first directory under the state directory on the way to the store.
         let link = store.ancestors().find(|p| p.parent() == Some(state.as_path())).unwrap();
         std::os::unix::fs::symlink(&outside, link).unwrap();
-        // Containment must be checked before probing access to the destination.
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
         let c = storage(&root, &state);
         std::fs::set_permissions(&outside, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
@@ -437,7 +410,6 @@ mod tests {
         assert!(c.detail.contains("outside the state directory") && !c.detail.contains("cannot write"), "{}", c.detail);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
-        // A state directory that is itself reached through a link is probed where it is.
         let alias = dir.path().join("alias");
         std::fs::remove_file(link).unwrap();
         std::os::unix::fs::symlink(&state, &alias).unwrap();
@@ -474,7 +446,6 @@ mod tests {
         let (write, opened) = writable(&state);
         let c = super::storage(tmp.path(), &state, &opened);
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
-        // Root and some shared filesystems can write through a read-only mode.
         let can_write = fs::File::create_new(state.join("fixture")).is_ok();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(opened.is_ok(), "{write:?}");
@@ -546,7 +517,6 @@ mod tests {
             assert_eq!(json["storage"]["probed"], "/tmp/st\u{fffd}ate", "{json}");
             assert_eq!(json["storage"]["cross_volume"][0]["data_dir"], "/tmp/data\u{fffd}", "{json}");
         }
-        // The real checks, on a state directory with such a name: made or refused, never a panic.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join(std::ffi::OsStr::from_bytes(b"st\xffate"));
         for c in [writable(&state).0, storage(dir.path(), &state)] {

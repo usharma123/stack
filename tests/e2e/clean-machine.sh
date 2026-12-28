@@ -1,25 +1,4 @@
 #!/usr/bin/env bash
-# Clean-machine smoke of a packaged Stack binary (macOS or Linux): a new HOME, no Stack or XDG
-# state from the caller, and none of the tools Stack 0.1.x ran services through anywhere on
-# PATH. Stack installs PostgreSQL and Valkey (the redis preset) into its own store itself:
-#   setup (nothing to do) -> doctor -> compile -> compile --locked -> install -> up -> exec and
-#   run against the real Postgres and Redis endpoints -> down
-# with every service process gone and its port closed afterwards.
-#
-#   tests/e2e/clean-machine.sh <path-to-stack-binary>
-#
-# The retired tools are the program names the tripwire's provider-files.txt lists (its plain
-# `name` entries). Each is a failing stand-in first on Stack's PATH, generated from the
-# tripwire's sentinel.sh, and the smoke refuses to run if any is installed in a directory of
-# that PATH. It fails if a stand-in ran, or if a file or directory provider-files.txt names is
-# left anywhere in the work directory (HOME, the project, TMPDIR and Stack's data) afterwards.
-#
-# Needs bash, git, tar, jq and curl on the caller's PATH; Stack runs with only git and tar (and
-# the system directories) on its PATH. STACK_SMOKE_SECONDS (default 900) bounds each Stack command:
-# one still running then is stopped, its output shown, and the run fails. STACK_SMOKE_EVIDENCE
-# can name an existing directory for every command's output. The work directory is kept when
-# the run fails.
-# Variables in command strings are expanded by the child.
 # shellcheck disable=SC2016
 set -Eeuo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 <path-to-stack-binary>" >&2; exit 2; }
@@ -30,7 +9,6 @@ for tool in git tar jq; do
 done
 tripwire="$(cd "$(dirname "$0")" && pwd)/no-mise-tripwire"
 seconds=${STACK_SMOKE_SECONDS:-900}
-# A short path: Postgres and Stack keep sockets and locks under HOME.
 work=$(mktemp -d /tmp/ssmoke.XXXXXX)
 work=$(cd "$work" && pwd -P)
 home="$work/home" app="$work/app" out="$work/out" sysbin="$work/sysbin" standins="$work/standins"
@@ -43,8 +21,6 @@ standin_log="$work/standins.log"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "--- $*"; }
 
-# The retired tools: provider-files.txt's plain names (no glob, no dot). The walk after the run
-# looks for every name and path it lists.
 retired=() walk=()
 while read -r kind glob rest; do
   case "$kind" in name|path) ;; *) continue ;; esac
@@ -55,8 +31,6 @@ while read -r kind glob rest; do
 done <"$tripwire/provider-files.txt"
 [ ${#retired[@]} -gt 0 ] || fail "provider-files.txt names no program"
 
-# Fail before anything runs if this machine has one Stack could find, then put a failing
-# stand-in for each first on Stack's PATH.
 IFS=: read -r -a dirs <<<"${clean_path#"$standins":}"
 for dir in "${dirs[@]}"; do
   for name in "${retired[@]}"; do
@@ -73,35 +47,17 @@ done
 chmod +x "$standins/standin"
 for name in "${retired[@]}"; do ln -s standin "$standins/$name"; done
 
-# The clean environment: nothing inherited but what is named here.
 clean_env=(HOME="$home" PATH="$clean_path" USER="${USER:-runner}" LOGNAME="${LOGNAME:-runner}"
   TMPDIR="$work/tmp" LANG=C.UTF-8 GIT_CONFIG_GLOBAL="$home/.gitconfig" GIT_CONFIG_NOSYSTEM=1)
-# clean COMMAND...: COMMAND in the clean environment.
 clean() { env -i "${clean_env[@]}" "$@"; }
 mkdir -p "$work/tmp"
 
-# stack NAME ARGS...: `stack ARGS...` in the app, cleanly, bounded by $seconds, with its output
-# in $out/NAME.out. Returns its status; on a stall, stops it and returns 124. The background job
-# is Stack itself (the subshell execs env, which execs Stack), so no wrapper is left behind it.
-# It is launched in monitor mode, so it leads a process group of its own (its PID is the group's
-# ID) holding whatever it starts that does not detach; a stall or an interruption stops that
-# whole group. A supervisor that detaches into a session of its own is not in it: it is the
-# cleanup `down`'s to stop.
 running() { jobs -r -p | grep -qx "$1"; }
-# group PID: whether any process is still in the group PID leads. Only ever asked of a group
-# whose leader this shell started and has not yet waited for, or has waited for within the
-# last few seconds: the ID cannot name this shell's own group (that existed before the leader
-# did) and, while any member lives, no other process can take it.
 group() { kill -0 -- "-$1" 2>/dev/null; }
-# stop PID: TERM to its group (and to it, should it have left the group), up to 5s for every
-# member to end, then KILL to whatever remains; the leader is reaped before this returns, and
-# up to 2s more is given for the group to be empty. Fails if anything in the group survives.
 stop() {
   local pid=$1 tenths=0
   kill -TERM -- "-$pid" 2>/dev/null || true
   if running "$pid"; then kill -TERM "$pid" 2>/dev/null || true; fi
-  # Most stalled commands still have a group. Check it with the shell builtin before
-  # starting a pipeline to look for a leader that might have left it.
   while { group "$pid" || running "$pid"; } && [ "$tenths" -lt 50 ]; do
     sleep 0.1
     tenths=$((tenths + 1))
@@ -119,8 +75,6 @@ stop() {
     return 1
   fi
 }
-# This bash must give a monitor-mode job a group of its own, or a stall's descendants could
-# outlive it: checked once, on a job that cannot have ended yet.
 set -m
 sleep 30 >/dev/null 2>&1 &
 probe=$!
@@ -152,7 +106,6 @@ stack() {
   current=
   return "$status"
 }
-# ok NAME ARGS...: `stack --json ARGS...`, which must succeed with "ok": true.
 ok() {
   local name=$1 status=0
   shift
@@ -170,7 +123,6 @@ accepting() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 up=false
 cleanup() {
   local status=$?
-  # A Stack command still running (the run interrupted) is stopped and reaped first.
   if [ -n "$current" ]; then
     stop "$current" || true
     current=
@@ -281,7 +233,6 @@ stack run run smoke || { cat "$out/run.out" "$out/run.err" >&2; fail "stack run 
 PONG" ] || { cat "$out/run.out" "$out/run.err" >&2; fail "stack run smoke did not print 42 and PONG"; }
 
 step 'down stops everything'
-# Until every check below passes, the cleanup still runs its own down.
 ok down down
 assert_json '.data.confirmed == true' down
 for pid in $pids; do
@@ -290,7 +241,6 @@ done
 for port in "$pg_port" "$redis_port"; do
   if accepting "$port"; then fail "port $port still accepts after down"; fi
 done
-# Whether status exits zero with nothing running is not the question; what it reports is.
 stack status --json status || true
 assert_json '.data.session == null and .data.healthy == false' status
 up=false

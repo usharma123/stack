@@ -1,5 +1,4 @@
-//! One private directory per Unix listener. Its ownership record is separate
-//! from the credentials, so even a lost password need not strand a socket.
+//! One private directory per Unix listener. Its ownership record is separate from the credentials.
 use super::Kind;
 use crate::supervisor::Proc;
 use serde::{Deserialize, Serialize};
@@ -13,12 +12,9 @@ use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "stack-m1-";
 const RANDOM: usize = 16;
-// Darwin has 104 bytes including NUL. Reserve the same amount on Linux,
-// including space for Postgres's largest socket name.
 const PATH_BYTES: usize = 103;
 
 pub(crate) fn uid() -> u32 {
-    // SAFETY: no arguments or side effects.
     unsafe { libc::geteuid() }
 }
 
@@ -41,8 +37,6 @@ pub(super) fn protected(path: &Path) -> io::Result<()> {
 }
 
 fn suitable(base: &Path) -> bool {
-    // Avoid libpq host lists, configuration escaping, URI delimiters and
-    // lossy conversions. The path is still URI-encoded where appropriate.
     base.as_os_str().as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(b))
         && base.as_os_str().as_bytes().len() + PREFIX.len() + RANDOM + "/.s.PGSQL.65535".len() < PATH_BYTES
 }
@@ -176,7 +170,6 @@ fn verify_peer(process: &Proc, peer_uid: u32, peer_pid: libc::pid_t) -> io::Resu
 fn peer(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
-    // SAFETY: cred is writable for exactly len bytes. stream owns a live socket.
     if unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -190,7 +183,6 @@ fn peer(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
 fn peer(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
     let (mut uid, mut gid, mut pid) = (0, 0, 0 as libc::pid_t);
     let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
-    // SAFETY: uid, gid and pid have the types and sizes required by the socket APIs.
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0
         || unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len) } != 0
     {
@@ -200,11 +192,6 @@ fn peer(stream: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
         return Err(denied("incomplete Unix peer PID"));
     }
     Ok((uid, pid))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn peer(_: &UnixStream) -> io::Result<(u32, libc::pid_t)> {
-    Err(denied("cannot authenticate Unix peers on this platform"))
 }
 
 #[cfg(test)]

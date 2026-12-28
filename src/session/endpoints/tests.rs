@@ -50,7 +50,6 @@ fn poison_replaces_every_url_host_and_keeps_the_rest() {
             "postgresql://user@unverified.stack.invalid:5432/db",
         ),
         (
-            // Credentials and paths that merely contain a host name are left alone.
             PG,
             "postgres://localhost:p%40ss-127.0.0.1@localhost:5432/localhost?sslmode=disable",
             "postgres://localhost:p%40ss-127.0.0.1@unverified.stack.invalid:5432/localhost?sslmode=disable",
@@ -71,7 +70,6 @@ fn poison_replaces_every_url_host_and_keeps_the_rest() {
             "rediss://unverified.stack.invalid:6380",
         ),
         (
-            // libpq lets query parameters override the authority; they are dropped.
             PG,
             "postgresql://u@127.0.0.1/db?host=10.0.0.5&sslmode=disable",
             "postgresql://u@unverified.stack.invalid/db?sslmode=disable",
@@ -87,7 +85,6 @@ fn poison_replaces_every_url_host_and_keeps_the_rest() {
             "postgresql://u@unverified.stack.invalid/db?application_name=a%20b",
         ),
         (
-            // libpq has no fragments: the database is `db#x` and `host` is a parameter.
             PG,
             "postgresql://u@localhost/db#x?host=127.0.0.1",
             "postgresql://u@unverified.stack.invalid/db%23x",
@@ -98,7 +95,6 @@ fn poison_replaces_every_url_host_and_keeps_the_rest() {
             "postgresql://u@unverified.stack.invalid/db%23x",
         ),
         (
-            // libpq's user ends at the first `@`; a URL parser's at the last before `/?#`.
             PG,
             "postgresql://localhost#@127.0.0.1/db",
             "postgresql://localhost%23@unverified.stack.invalid/db",
@@ -119,13 +115,11 @@ fn poison_replaces_every_url_host_and_keeps_the_rest() {
             "postgresql://u@unverified.stack.invalid",
         ),
         (
-            // Other URL schemes have fragments; they are dropped so no parser reads a query.
             PG,
             "postgresql+asyncpg://u@localhost/db#x?host=127.0.0.1",
             "postgresql+asyncpg://u@unverified.stack.invalid/db",
         ),
         (
-            // No host: the path may be a socket.
             Some("redis"),
             "unix:///tmp/redis.sock",
             "unix://unverified.stack.invalid",
@@ -155,8 +149,6 @@ fn poison_fails_closed_for_hosts_and_malformed_endpoints() {
         }
     }
     for (preset, var, input, expected) in [
-        // Malformed or empty endpoints keep a value that names the invalid host: removal,
-        // or a bare word that libpq reads as a database name, would reach the default host.
         (
             PG,
             "DATABASE_URL",
@@ -200,7 +192,6 @@ fn poison_fails_closed_for_hosts_and_malformed_endpoints() {
             "host=unverified.stack.invalid port=5432 dbname=app",
         ),
         (
-            // libpq allows spaces around `=` and quoted values.
             PG,
             "DATABASE_URL",
             "host = localhost dbname = app",
@@ -267,7 +258,6 @@ fn poison_removes_bindings_that_name_no_host() {
 #[test]
 fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
     let preset = |p: &str| Service { preset: Some(p.into()), ..Service::default() };
-    // The provider's environment, as compile renders it, beside unrelated variables.
     let mut env: IndexMap<String, String> = IndexMap::new();
     let ports = IndexMap::from([
         ("crdb.http".into(), 41012), ("nats.monitor".into(), 41013),
@@ -305,7 +295,6 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
     assert_eq!(crdb["CRDB_HTTP_PORT"], "41012");
     let nats = verified("nats", &preset("nats"), 41003, &ports, &env);
     assert_eq!((nats["NATS_URL"].as_str(), nats["NATS_MONITOR_PORT"].as_str()), ("nats://127.0.0.1:41003", "41013"));
-    // SpiceDB's preshared key is a credential, not an address: never listed.
     let spicedb = verified("authz", &preset("spicedb"), 41004, &ports, &env);
     assert_eq!(spicedb.keys().collect::<Vec<_>>(), ["SPICEDB_ENDPOINT", "SPICEDB_HTTP_PORT", "SPICEDB_METRICS_PORT"]);
     assert!(!spicedb.values().any(|v| v.contains("-dev-key")), "{spicedb:?}");
@@ -315,8 +304,6 @@ fn endpoints_list_a_verified_services_own_addresses_as_commands_get_them() {
         owned(&[("API_GW_PORT", "41005"), ("API_GW_URL", "http://127.0.0.1:41005")])
     );
 
-    // What commands get wins: a project's [env] value, with any password in it masked. A
-    // variable commands do not get is not listed.
     env.insert("DATABASE_URL".into(), "postgresql://app:s3cret@127.0.0.1:41000/app?sslmode=disable".into());
     env.shift_remove("PGUSER");
     let pg = verified("postgres", &preset("postgres"), 41000, &ports, &env);
@@ -368,7 +355,6 @@ fn binding_vars_cover_preset_and_port_references() {
         ("REDIS_URL", "redis://127.0.0.1:45555"),
         ("PATH", "/usr/bin"),
     ]);
-    // Inherited by commands even though the provider does not set them.
     let inherited = map(&[
         ("PGSERVICE", "prod"),
         ("POSTGRES_HOST", "db.internal"),
@@ -410,7 +396,6 @@ fn binding_vars_cover_preset_and_port_references() {
     let vars = bindings.withheld("cache", &service, &env, &map(&[("CACHE_URL", "x")]));
     assert_eq!(vars, ["REDIS_URL", "CACHE_URL"]);
 
-    // Both spellings of a name whose upper case differs from the renderer's.
     service.preset = None;
     let set = map(&[("STRASSE_HOST", "127.0.0.1"), ("STRA_E_HOST", "127.0.0.1")]);
     let vars = bindings.withheld("straße", &service, &set, &IndexMap::new());
@@ -501,7 +486,6 @@ fn mailpit_owns_each_address_even_with_overlapping_names_and_decimal_ports() {
     assert!(verified("first", &mail, 2525, &reservations, &env).is_empty());
     assert_eq!(verified("second", &mail, 25250, &reservations, &env).len(), 5);
 
-    // A URL can select one SMTP server while HOST and PORT select another.
     env.insert("SMTP_URL".into(), "smtp://user:private@127.0.0.1:02525".into());
     env.insert("ALT_RELAY".into(), "smtp://localhost:02525".into());
     env.insert("REMOTE".into(), "smtp://remote.example:2525".into());

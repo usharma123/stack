@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use toml::de::{DeTable, DeValue};
 
 pub const BUNDLE_FILE: &str = "bundle.toml";
 pub const PROJECT_FILE: &str = "stack.toml";
@@ -70,7 +71,7 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch: Vec<String>,
     /// Services this one needs running first. They are started (and ready) before it; restarting
-    /// one, or `up` starting it again, restarts this one after it, so it reconnects.
+    /// one, or `up` starting it again, restarts this one after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
     /// Names granted to this service process only. Never store values in a manifest.
@@ -81,9 +82,8 @@ pub struct Service {
     /// failure stops the start with `setup_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
-    /// Tasks `up` runs, in order, once per data directory (see `init_tasks`). Composed as its
-    /// own key, apart from the rest of the definition, so it is never serialized with it: the
-    /// running services do not depend on it. A table that sets only `init` adds it to a
+    /// Tasks `up` runs, in order, once per data directory (see `init_tasks`). Composed as its own
+    /// key, apart from the rest of the definition. A table that sets only `init` adds it to a
     /// service another layer defines.
     #[serde(default, skip_serializing)]
     pub init: Option<Vec<String>>,
@@ -146,6 +146,9 @@ pub struct Task {
     /// task does not require runs it either way, its endpoints withheld while it is unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<String>>,
+    /// Checkout-relative file patterns that contribute to this task's init digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
     /// Names of secrets the task is granted (never values). Resolved by stack when the
     /// task runs; see `secrets.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -277,6 +280,10 @@ impl Service {
     }
 
     pub fn validate(&self, name: &str, origin: &str) -> Result<()> {
+        self.check(name, origin).map_err(|e| e.about("service", name, origin))
+    }
+
+    fn check(&self, name: &str, origin: &str) -> Result<()> {
         if !valid_service_name(name) {
             return Err(StackError::new("invalid_service", format!("service {name:?} in {origin}: a service name is one path component"))
                 .hint("name it without `/` or NUL, and not `.` or `..`: its log file and data directory are named after it"));
@@ -290,8 +297,6 @@ impl Service {
                 format!("service '{name}' in {origin} must set exactly one of `preset` or `run`"),
             ));
         }
-        // A preset service's version is a version request, literal like any tool's (see
-        // `tool::TEMPLATE`); the preset is a name.
         for (field, value) in [("version", &self.version), ("preset", &self.preset)] {
             if value.as_deref().is_some_and(crate::tool::templated) {
                 return Err(StackError::new(
@@ -351,20 +356,32 @@ impl Service {
 }
 
 pub fn read_project(root: &Path) -> Result<ProjectManifest> {
+    parse_project(&read_text(root)?, root)
+}
+
+/// The text of stack.toml in `root`.
+pub(crate) fn read_text(root: &Path) -> Result<String> {
     let path = root.join(PROJECT_FILE);
-    let text = fs::read_to_string(&path).map_err(|e| {
-        StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display()))
-            .hint("create a stack.toml; see README.md for the format")
-    })?;
-    let project: ProjectManifest = parse(&text).map_err(|e| e.into_error("manifest_invalid", &path, None))?;
+    fs::read_to_string(&path).map_err(|e| {
+        let error = StackError::new("manifest_missing", format!("cannot read {}: {e}", path.display()));
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return error;
+        }
+        StackError { no_next: true, ..error.hint("make stack.toml a readable file of UTF-8 text") }
+    })
+}
+
+/// `text` as the stack.toml of `root`.
+pub(crate) fn parse_project(text: &str, root: &Path) -> Result<ProjectManifest> {
+    let project: ProjectManifest = parse(text, false).map_err(|e| e.into_error("manifest_invalid", &root.join(PROJECT_FILE), None))?;
     project.default_ttl_secs()?;
     Ok(project)
 }
 
-/// The manifest of the bundle at `dir`, parsed from `bytes`: the very bytes of its
-/// [`BUNDLE_FILE`] the bundle's content hash covered (see [`crate::hash::hash_keeping`]), `None`
-/// when the tree hashed had none. So the manifest a compile uses is the one stack.lock pins,
-/// even if the file changes while it runs.
+/// The manifest of the bundle at `dir`, parsed from `bytes`: the very bytes of its [`BUNDLE_FILE`]
+/// the bundle's content hash covered (see [`crate::hash::hash_keeping`]), `None` when the tree
+/// hashed had none. The manifest a compile uses is the one stack.lock pins, even if the file
+/// changes while it runs.
 pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<BundleManifest> {
     let path = dir.join(BUNDLE_FILE);
     let bytes = bytes.ok_or_else(|| StackError::new("bundle_invalid", format!("{source} has no readable {BUNDLE_FILE}: it is not in the bundle")))?;
@@ -374,7 +391,6 @@ pub fn parse_bundle(bytes: Option<&[u8]>, dir: &Path, source: &str) -> Result<Bu
 
 pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
     let path = dir.join(BUNDLE_FILE);
-    // Read only as the regular file the content hash covers, never through a link.
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
         return Err(StackError::new(
             "bundle_invalid",
@@ -392,7 +408,7 @@ pub fn read_bundle(dir: &Path, source: &str) -> Result<BundleManifest> {
 /// decoded strings on both compile and publish, before even an overridden definition can
 /// contribute a name. Values such as commands and environment contents are not names.
 fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleManifest> {
-    let manifest: BundleManifest = parse_untrusted(text).map_err(|e| e.into_error("bundle_invalid", path, Some(source)))?;
+    let manifest: BundleManifest = parse(text, true).map_err(|e| e.into_error("bundle_invalid", path, Some(source)))?;
     let check = |field: &str, name: &str| {
         const MAX_NAME_CHARS: usize = 200;
         let why = if name.chars().nth(MAX_NAME_CHARS).is_some() {
@@ -404,8 +420,6 @@ fn parse_bundle_text(text: &str, path: &Path, source: &str) -> Result<BundleMani
         } else {
             return Ok(());
         };
-        // A malformed grant can be a pasted assignment. Identify the field
-        // without repeating a potential secret, even before composition.
         let shown = if field.ends_with(".secrets") { String::new() } else { format!(" '{}'", crate::error::shown_archive_text(name)) };
         Err(StackError::new("bundle_invalid", format!("{source}: {}: name{shown} in {field} {why}", path.display()))
             .hint("rename it in bundle.toml and update references to it")
@@ -451,11 +465,38 @@ fn forbidden_name_char(c: char) -> bool {
     c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// `e` with the file, line and column of every service, tool, task or variable its details name,
+/// where `text`, the stack.toml of `root`, defines it.
+pub(crate) fn locate_entries(mut e: StackError, root: &Path, text: &str) -> StackError {
+    let Ok(doc) = DeTable::parse(text) else { return e };
+    for detail in &mut e.details {
+        let key = [("service", "services"), ("tool", "tools"), ("task", "tasks"), ("env", "env")].into_iter().find_map(|(kind, table)| {
+            let name = detail.get(kind)?.as_str()?;
+            let layer = match detail.get("origin")?.as_str()? {
+                "project" => doc.get_ref(),
+                origin if origin.starts_with("bundle:") => return None,
+                _ => doc.get_ref().get("override")?.get_ref().as_table()?,
+            };
+            Some(layer.get(table)?.get_ref().as_table()?.get_key_value(name)?.0.span().start)
+        });
+        if let Some(offset) = key {
+            let (line, column) = line_column(text, offset);
+            detail["file"] = root.join(PROJECT_FILE).to_string_lossy().into();
+            detail["line"] = line.into();
+            detail["column"] = column.into();
+        }
+    }
+    e
+}
+
 /// A TOML document that failed to parse or to match its schema, located in its text.
 #[derive(Debug)]
 struct ParseFailure {
     message: String,
     at: Option<Location>,
+    hint: Option<String>,
+    /// The document's further unknown keys, each with none of its own.
+    more: Vec<ParseFailure>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -472,8 +513,7 @@ struct Location {
 const EXCERPT_WIDTH: usize = 100;
 
 /// `c` as a bundle's excerpt shows it: as it is if printable (tabs too, so the caret lines up),
-/// else escaped as `\u{..}`, so a bundle's text cannot drive the terminal. Quotes and
-/// backslashes stay as written, as the bundle has them.
+/// else escaped as `\u{..}`. Quotes and backslashes stay as written, as the bundle has them.
 fn shown_toml_char(c: char) -> String {
     let escaped: String = c.escape_debug().collect();
     if c == '\t' || matches!(c, '\\' | '\'' | '"') || !escaped.starts_with('\\') {
@@ -483,39 +523,65 @@ fn shown_toml_char(c: char) -> String {
     }
 }
 
-/// Parses the project's own `stack.toml`: its text is the reader's, shown as written.
-fn parse<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, ParseFailure> {
-    parse_shown(text, false)
-}
-
-/// Parses a fetched bundle's `bundle.toml`: the parser's message, which can echo the bundle's
-/// text, is escaped and bounded like other bundle text, and the excerpt is escaped.
-fn parse_untrusted<T: serde::de::DeserializeOwned>(text: &str) -> std::result::Result<T, ParseFailure> {
-    parse_shown(text, true)
-}
-
-fn parse_shown<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
+/// Parses a manifest. The project's own text is the reader's, shown as written. For an `untrusted`
+/// text, a fetched bundle's `bundle.toml`, the parser's message, which can echo the text, is escaped
+/// and bounded like other bundle text, and the excerpt is escaped.
+fn parse<T: serde::de::DeserializeOwned>(text: &str, untrusted: bool) -> std::result::Result<T, ParseFailure> {
     toml::from_str(text).map_err(|e| {
-        let raw = e.message().trim_end();
-        let message = if untrusted { shown_parser_message(raw) } else { raw.to_string() };
-        let at = error_offset(&e).map(|offset| match untrusted {
-            true => locate_shown(text, offset, true),
-            false => locate(text, offset),
-        });
-        ParseFailure { at, message }
+        let mut more: Vec<_> = further_unknown_keys::<T>(text, &e).iter().map(|e| parse_failure(text, untrusted, e)).collect();
+        more.iter_mut().filter_map(|f| f.at.as_mut()).for_each(|at| at.excerpt.clear());
+        ParseFailure { more, ..parse_failure(text, untrusted, &e) }
     })
+}
+
+const MAX_MISTAKES: usize = 8;
+
+/// The unknown keys `text` has besides the one `first` reports, found by reading it again
+/// without each key already reported.
+fn further_unknown_keys<T: serde::de::DeserializeOwned>(text: &str, first: &toml::de::Error) -> Vec<toml::de::Error> {
+    let mut found = Vec::new();
+    let Ok(mut doc) = DeTable::parse(text) else { return found };
+    while found.len() + 1 < MAX_MISTAKES && remove_key(doc.get_mut(), found.last().unwrap_or(first)) {
+        match T::deserialize(toml::Deserializer::from(doc.clone())) {
+            Err(e) if unknown_name(e.message()).is_some() => found.push(e),
+            _ => break,
+        }
+    }
+    found
+}
+
+/// Removes the key `e` points at from `table` or a table in it, and returns whether there is one.
+fn remove_key(table: &mut DeTable, e: &toml::de::Error) -> bool {
+    if let Some(key) = table.keys().find(|k| Some(k.span()) == e.span()).cloned() {
+        return table.remove(&key).is_some();
+    }
+    table.iter_mut().any(|(_, value)| if let DeValue::Table(inner) = value.get_mut() { remove_key(inner, e) } else { false })
+}
+
+/// The name serde refused and those it accepts there, from an ``unknown field `...` `` or
+/// ``unknown variant `...` `` message.
+fn unknown_name(message: &str) -> Option<(&str, Vec<&str>)> {
+    let (found, expected) = message.strip_prefix("unknown ")?.rsplit_once(", expected ")?;
+    let given = found.split_once('`')?.1.strip_suffix('`')?;
+    Some((given, expected.split('`').skip(1).step_by(2).collect()))
+}
+
+fn parse_failure(text: &str, untrusted: bool, e: &toml::de::Error) -> ParseFailure {
+    let raw = e.message().trim_end();
+    let message = if untrusted { shown_parser_message(raw) } else { raw.to_string() };
+    let at = error_offset(e).map(|offset| locate(text, offset, untrusted));
+    let hint = unknown_name(raw).and_then(|(given, known)| Some(format!("did you mean `{}`?", crate::error::closest(given, &known)?)));
+    ParseFailure { at, message, hint, more: Vec::new() }
 }
 
 /// A bundle's parser message, escaped and bounded like other bundle text. A message too long to
 /// show whole that has serde's shape (`invalid type: string "...", expected a sequence`, or
 /// `unknown field `...`, expected one of ...`) keeps its explanation: the `expected ...` tail,
-/// which serde words from the schema and puts last, is kept (itself bounded to half the limit)
-/// and the echoed bundle text before it is cut to the rest. It splits at the last `, expected `,
-/// so an echoed value that contains one stays in the echoed part.
+/// which serde words from the schema and puts last, is kept (itself bounded to half the limit) and
+/// the echoed bundle text before it is cut to the rest. It splits at the last `, expected `.
 fn shown_parser_message(raw: &str) -> String {
     use crate::error::{shown_archive_text, shown_archive_text_within, MAX_SHOWN_ARCHIVE_TEXT};
     const SERDE_FORMS: [&str; 5] = ["invalid type: ", "invalid value: ", "invalid length ", "unknown field `", "unknown variant `"];
-    // Stops counting at the first character past the limit.
     let fits = raw.chars().try_fold(0, |n, c| Some(n + c.escape_debug().count()).filter(|n| *n <= MAX_SHOWN_ARCHIVE_TEXT)).is_some();
     let split = raw.rsplit_once(", expected ").filter(|(found, _)| SERDE_FORMS.iter().any(|form| found.starts_with(form)));
     let Some((found, expected)) = split.filter(|_| !fits) else {
@@ -544,10 +610,14 @@ pub(crate) fn error_line_column(text: &str, e: &toml::de::Error) -> Option<(usiz
 
 impl ParseFailure {
     /// `<file>:<line>:<column>: <message>` and the excerpt. A bundle names its `use` source
-    /// first. The details repeat the location for programs.
-    fn into_error(self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
+    /// first. The details repeat the location for programs. Further unknown keys are listed after it.
+    fn into_error(mut self, code: &'static str, file: &Path, source: Option<&str>) -> StackError {
+        let more = std::mem::take(&mut self.more);
+        if !more.is_empty() {
+            let errors = std::iter::once(self).chain(more).map(|f| f.into_error(code, file, source)).collect();
+            return StackError::combined(errors, "fix each mistake at the line and column the message names, then retry");
+        }
         let origin = source.map(|s| format!("{s}: ")).unwrap_or_default();
-        // The cache directory need not be UTF-8. Use the same spelling as in the message.
         let mut detail = serde_json::json!({ "file": file.to_string_lossy() });
         if let Some(source) = source {
             detail["source"] = source.into();
@@ -556,11 +626,11 @@ impl ParseFailure {
             Some(at) => {
                 detail["line"] = at.line.into();
                 detail["column"] = at.column.into();
-                format!("{origin}{}:{}:{}: {}\n{}", file.display(), at.line, at.column, self.message, at.excerpt)
+                format!("{origin}{}:{}:{}: {}\n{}", file.display(), at.line, at.column, self.message, at.excerpt).trim_end().to_string()
             }
             None => format!("{origin}{}: {}", file.display(), self.message),
         };
-        StackError::new(code, message).with_detail(detail)
+        StackError { hint: self.hint, ..StackError::new(code, message) }.with_detail(detail)
     }
 }
 
@@ -580,13 +650,6 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (text[..start].matches('\n').count() + 1, text[start..offset].chars().count() + 1)
 }
 
-/// Where byte `offset` of `text` is. Offsets past the end, or inside a character, are moved
-/// back to the nearest character start.
-fn locate(text: &str, offset: usize) -> Location {
-    locate_shown(text, offset, false)
-}
-
-/// As [`locate`]; an untrusted text's excerpt shows control characters escaped.
 /// The window `[from, to)` of a bundle's `row` that an excerpt shows around `at`: at most
 /// [`EXCERPT_WIDTH`] characters once escaped (see [`shown_toml_char`]), up to half of them
 /// before `at`, and more before it only when the row ends sooner. For a row with nothing to
@@ -609,7 +672,10 @@ fn shown_window(row: &[char], at: usize) -> (usize, usize) {
     (from, to)
 }
 
-fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
+/// Where byte `offset` of `text` is. Offsets past the end, or inside a character, are moved
+/// back to the nearest character start. An untrusted text's excerpt shows control characters
+/// escaped.
+fn locate(text: &str, offset: usize, untrusted: bool) -> Location {
     let offset = char_start(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
     let end = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
@@ -617,7 +683,6 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
     let before = column - 1;
     let row: Vec<char> = text[start..end].trim_end_matches('\r').chars().collect();
 
-    // A window of the line that contains the column, marked where it was cut.
     let (from, to) = if untrusted {
         shown_window(&row, before.min(row.len()))
     } else {
@@ -630,8 +695,6 @@ fn locate_shown(text: &str, offset: usize, untrusted: bool) -> Location {
         if untrusted { chars.iter().copied().map(shown_toml_char).collect() } else { chars.iter().collect() }
     };
     let shown = show(&row[from..to]);
-    // Tabs are kept so the caret lines up however the terminal renders them; an escaped
-    // character takes the width of its escape.
     let pad: String = cut_before
         .chars()
         .chain(show(&row[from..before.min(row.len())]).chars())
@@ -655,7 +718,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(BUNDLE_FILE);
         let source = "path:../bundle";
-        // A valid TOML escape becomes a control character only after decoding.
         for (field, manifest) in [
             ("bundle.name", "[bundle]\nname=\"BAD\"\n"),
             ("tools", "[bundle]\nname='b'\n[tools]\n\"BAD\"='system'\n"),
@@ -687,7 +749,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn bundle_name_errors_can_report_a_cache_path_that_is_not_utf8() {
         use std::os::unix::ffi::OsStrExt;
         let dir = Path::new(std::ffi::OsStr::from_bytes(b"/cache-\xff/bundle"));
@@ -707,7 +768,6 @@ mod tests {
         };
         let at_limit = "界".repeat(200);
         assert_eq!(parse_name(&at_limit).unwrap().bundle.name, at_limit);
-        // Preserve decomposed accents, joining characters and spaces without normalization.
         let name = " Cafe\u{301} 👩\u{200d}💻 ";
         assert_eq!(parse_name(name).unwrap().bundle.name, name);
         let too_long = format!("{at_limit}x");
@@ -719,8 +779,6 @@ mod tests {
             assert_eq!(err.code, "bundle_invalid", "{bad:?}: {err}");
             assert!(err.message.contains("bundle.name"), "{err}");
         }
-        // Escaping the preview expands each character. Neither text nor structured details
-        // may copy the rest of the name, and the explanation must survive the cut.
         let err = parse_name(&format!("{}after-the-limit", r"\u202e".repeat(4096))).unwrap_err();
         let shown = crate::error::shown_archive_text(&"\u{202e}".repeat(4096));
         assert!(shown.ends_with("...") && err.message.contains(&shown), "{err:?}");
@@ -737,20 +795,17 @@ mod tests {
             let (row, caret) = (lines[lines.len() - 2], lines[lines.len() - 1]);
             (row.to_string(), row[caret.find('^').unwrap()..].to_string())
         };
-        // A raw control character, which TOML refuses where it stands.
         let err = parse_bundle(Some(b"x = \"\x1b[2J\"\n"), dir, "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
         let (row, at) = caret_under(&err);
         assert!(row.ends_with("x = \"\\u{1b}[2J\""), "{row}");
         assert!(at.starts_with("\\u{1b}"), "caret under the escape: {row}");
         assert_eq!(err.details[0]["column"], 6, "the source column is kept");
-        // An error after a character shown escaped: the caret moves by the escape's width.
         let err = parse_bundle(Some("x = \"\u{202e}\" !\n".as_bytes()), dir, "oci:x").unwrap_err();
         let (row, at) = caret_under(&err);
         assert!(row.ends_with("x = \"\\u{202e}\" !"), "{row}");
         assert_eq!(at, "!", "caret under the error: {row}");
         assert_eq!(err.details[0]["column"], 9, "the source column is kept");
-        // A key the schema does not know, echoed by the parser.
         let err = parse_bundle(Some(b"\"\\u001b]52;c;x\\u0007\" = 1\n"), dir, "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
         assert!(err.message.contains("\\u{1b}]52;c;x\\u{7}"), "{}", err.message);
@@ -758,8 +813,6 @@ mod tests {
 
     #[test]
     fn project_syntax_errors_render_as_written() {
-        // The project's own file is the reader's: the parser's message and the excerpt are
-        // shown as written, byte for byte. A missing token is shown where it belongs.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROJECT_FILE);
         for (text, expected) in [
@@ -780,7 +833,6 @@ mod tests {
         let (head, _excerpt) = err.message.split_once('\n').unwrap();
         let shown = head.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")).map(|(_, m)| m).unwrap();
         assert!(shown.chars().count() <= crate::error::MAX_SHOWN_ARCHIVE_TEXT, "{shown}");
-        // The key is cut; the fields the bundle may set are still named.
         assert!(shown.starts_with("unknown field `kkk") && shown.contains("kkk..., expected one of `name`, `version`"), "{shown}");
         assert!(err.message.len() < 1024, "the key is not shown in full: {} bytes", err.message.len());
     }
@@ -789,7 +841,6 @@ mod tests {
     fn an_over_long_bundle_value_keeps_what_the_field_expected() {
         let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
         let long = "a".repeat(300);
-        // Every list field of a bundle, given a string.
         for (field, toml) in [
             ("paths.bin", format!("[paths]\nbin = '{long}'\n")),
             ("depends_on", format!("[services.s]\nrun = 'x'\ndepends_on = '{long}'\n")),
@@ -799,26 +850,21 @@ mod tests {
             ("task services", format!("[tasks.t]\nrun = 'x'\nservices = '{long}'\n")),
             ("task secrets", format!("[tasks.t]\nrun = 'x'\nsecrets = '{long}'\n")),
         ] {
-            let f = parse_untrusted::<BundleManifest>(&format!("[bundle]\nname = 'b'\n{toml}")).unwrap_err();
+            let f = parse::<BundleManifest>(&format!("[bundle]\nname = 'b'\n{toml}"), true).unwrap_err();
             assert!(f.message.starts_with("invalid type: string \\\"aaa"), "{field}: {}", f.message);
             assert!(f.message.ends_with("aaa..., expected a sequence"), "{field}: {}", f.message);
             assert!(f.message.chars().count() <= cap, "{field}: {}", f.message.chars().count());
         }
-        // A short value is shown whole, as before.
-        let f = parse_untrusted::<BundleManifest>("[bundle]\nname = 'b'\n[paths]\nbin = 'bin'\n").unwrap_err();
+        let f = parse::<BundleManifest>("[bundle]\nname = 'b'\n[paths]\nbin = 'bin'\n", true).unwrap_err();
         assert_eq!(f.message, "invalid type: string \\\"bin\\\", expected a sequence");
-        // A value that itself says `, expected ` and carries control characters: the split is at
-        // serde's own tail, and nothing raw reaches the message.
         let hostile = format!("x, expected a string\\u001b[2J{}", "\\u0007".repeat(200));
         let text = format!("[bundle]\nname = 'b'\n[paths]\nbin = \"{hostile}\"\n");
-        let f = parse_untrusted::<BundleManifest>(&text).unwrap_err();
+        let f = parse::<BundleManifest>(&text, true).unwrap_err();
         assert!(f.message.ends_with("..., expected a sequence"), "{}", f.message);
-        // The parser quotes the value as Rust debug text, which is escaped again.
         assert!(f.message.contains("x, expected a string\\\\u{1b}[2J\\\\u{7}"), "{}", f.message);
         assert!(f.message.chars().count() <= cap, "{}", f.message);
         let err = parse_bundle(Some(text.as_bytes()), Path::new("/cache/oci-x"), "oci:x").unwrap_err();
         assert!(!err.message.chars().any(|c| c.is_control() && c != '\n'), "{:?}", err.message);
-        // The project's own file is shown as written, unbounded.
         let f = failure(&format!("[services.s]\nrun = 'x'\nwatch = '{long}'\n"));
         assert_eq!(f.message, format!("invalid type: string \"{long}\", expected a sequence"));
     }
@@ -827,18 +873,16 @@ mod tests {
     fn a_bundle_excerpt_is_bounded_after_escaping_with_the_caret_in_place() {
         let rlo = "\u{202e}".repeat(300);
         let text = format!("[bundle]\nname = 'b'\n[paths]\nbin = \"{rlo}\"\n");
-        let at = parse_untrusted::<BundleManifest>(&text).unwrap_err().at.unwrap();
+        let at = parse::<BundleManifest>(&text, true).unwrap_err().at.unwrap();
         let lines: Vec<&str> = at.excerpt.lines().collect();
         let row = lines[1].strip_prefix("4 | ").unwrap();
         assert!(row.chars().count() <= EXCERPT_WIDTH + 1, "{} characters: {row}", row.chars().count());
         assert!(row.starts_with("bin = \"\\u{202e}") && row.ends_with("\\u{202e}…"), "{row}");
-        // The caret is under the opening quote, where the error is reported.
         let caret = lines[2].strip_prefix("  | ").unwrap();
         let under = |row: &str, caret: &str| row.chars().skip(caret.chars().position(|c| c == '^').unwrap()).collect::<String>();
         assert!(under(row, caret).starts_with("\"\\u{202e}"), "{row}\n{caret}");
-        // Far into such a row, the window still holds the column and stays bounded.
         let text = format!("x = \"{rlo}\" !\n");
-        let at = parse_untrusted::<BundleManifest>(&text).unwrap_err().at.unwrap();
+        let at = parse::<BundleManifest>(&text, true).unwrap_err().at.unwrap();
         let lines: Vec<&str> = at.excerpt.lines().collect();
         let row = lines[1].strip_prefix("1 | ").unwrap();
         assert!(row.chars().count() <= EXCERPT_WIDTH + 2, "{} characters: {row}", row.chars().count());
@@ -860,13 +904,10 @@ mod tests {
     #[test]
     fn bundle_parser_messages_of_other_shapes_are_cut_as_before() {
         let cap = crate::error::MAX_SHOWN_ARCHIVE_TEXT;
-        // Not serde's shape: no tail is kept, even if the echoed text looks like one.
         let raw = format!("{}, expected a sequence", "z".repeat(300));
         assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
-        // serde's shape, but short enough to show whole: unchanged.
         let raw = format!("invalid type: string \"{}\", expected a sequence", "b".repeat(100));
         assert_eq!(shown_parser_message(&raw), crate::error::shown_archive_text(&raw));
-        // A tail longer than half the limit is itself cut, and the total stays within it.
         let raw = format!("unknown field `{}`, expected one of {}", "k".repeat(300), "`f`, ".repeat(100));
         let shown = shown_parser_message(&raw);
         assert!(shown.chars().count() <= cap && shown.contains("k..., expected one of `f`"), "{shown}");
@@ -874,7 +915,7 @@ mod tests {
     }
 
     fn failure(text: &str) -> ParseFailure {
-        parse::<ProjectManifest>(text).unwrap_err()
+        parse::<ProjectManifest>(text, false).unwrap_err()
     }
 
     #[test]
@@ -895,8 +936,41 @@ mod tests {
     }
 
     #[test]
+    fn every_unknown_key_is_reported_with_its_place_and_the_key_it_resembles() {
+        let refused = |text: &str| parse::<ProjectManifest>(text, false).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
+        let e = refused("[tols]\na = 1\n[services.w]\nzzone = 'x'\nprest = 'redis'\n[[use]]\nbundel = 'b'\n");
+        let found: Vec<_> = e.details.iter().map(|d| (d["line"].as_u64().unwrap(), d["hint"].as_str().unwrap().split('?').next().unwrap())).collect();
+        assert_eq!((found[0], found[2], found[3]), ((1, "did you mean `tools`"), (5, "did you mean `preset`"), (7, "did you mean `bundle`")), "{e}");
+        assert!(found.len() == 4 && found[1].0 == 4 && !found[1].1.contains("did you mean"), "{e}");
+        assert!(["tols", "zzone", "prest", "bundel"].iter().all(|key| e.message.contains(key)), "{e}");
+
+        let one = refused("[tasks.t]\nrun = 'x'\nservces = []\n");
+        assert_eq!((one.details.len(), one.hint.as_deref()), (1, Some("did you mean `services`?")));
+        let many: String = (0..50).map(|n| format!("zz{n} = 1\n")).collect();
+        assert_eq!(refused(&many).details.len(), MAX_MISTAKES);
+        assert_eq!(refused("[tasks.t]\nzz = 1\n").details.len(), 1, "the missing `run` may be what `zz` meant");
+    }
+
+    #[test]
+    fn only_the_first_mistake_quotes_its_line() {
+        let text = "[tols]\n[services]\nweb = { run = 'true', env = 'QUOTED', ready_cm = 'true' }\n[services.w]\nready_cm = 'QUOTED'\n";
+        let e = parse::<ProjectManifest>(text, false).unwrap_err().into_error("manifest_invalid", Path::new("/p/stack.toml"), None);
+        assert!(e.message.contains("1 | [tols]") && e.message.contains(":5:1: unknown field `ready_cm`"), "{e}");
+        assert!(!format!("{e:?}").contains("QUOTED"), "{e:?}");
+    }
+
+    #[test]
+    fn a_manifest_that_exists_but_cannot_be_read_does_not_offer_init() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_project(dir.path()).unwrap_err().next(None).len(), 1);
+        fs::write(dir.path().join(PROJECT_FILE), b"\xff").unwrap();
+        let e = read_project(dir.path()).unwrap_err();
+        assert!(e.code == "manifest_missing" && e.next(None).is_empty() && !e.effective_hint().unwrap().contains("init"), "{e}");
+    }
+
+    #[test]
     fn errors_about_the_whole_document_have_no_location() {
-        let f = parse::<BundleManifest>("[tools]\npython = '3'\n").unwrap_err();
+        let f = parse::<BundleManifest>("[tools]\npython = '3'\n", false).unwrap_err();
         assert!(f.message.contains("missing field `bundle`") && f.at.is_none(), "{f:?}");
         let e = f.into_error("bundle_invalid", Path::new("/b/bundle.toml"), Some("path:../b"));
         assert_eq!(e.message, "path:../b: /b/bundle.toml: missing field `bundle`");
@@ -904,10 +978,6 @@ mod tests {
 
     #[test]
     fn errors_at_the_start_of_a_short_document_are_located_in_projects_and_bundles() {
-        // The parser's own report, which Stack does not second-guess: v0.1.27 pointed at a bare
-        // `@` (1:1, "invalid key"); toml 1.x reports the missing `=` after it first, and reports
-        // the invalid key only once an `=` follows (`@ = 1`: 1:1, "invalid unquoted key"). After
-        // `[`, the caret is where the table's name belongs.
         for (text, message, column) in [
             ("@", "key with no value, expected `=`", 2),
             ("@\n", "key with no value, expected `=`", 2),
@@ -915,7 +985,7 @@ mod tests {
             ("@ = 1", "invalid unquoted key", 1),
             ("x = 1", "unknown field `x`", 1),
         ] {
-            for (kind, f) in [("project", failure(text)), ("bundle", parse::<BundleManifest>(text).unwrap_err())] {
+            for (kind, f) in [("project", failure(text)), ("bundle", parse::<BundleManifest>(text, false).unwrap_err())] {
                 assert!(f.message.contains(message), "{kind} {text:?}: {f:?}");
                 let at = f.at.as_ref().unwrap_or_else(|| panic!("{kind} {text:?} lost its location: {f:?}"));
                 assert_eq!((at.line, at.column), (1, column), "{kind} {text:?}");
@@ -936,7 +1006,7 @@ mod tests {
             assert!(f.message.starts_with("missing field"), "{text:?}: {f:?}");
             assert_eq!(f.at.map(|at| (at.line, at.column)), Some((1, 1)), "{text:?}");
         }
-        let f = parse::<BundleManifest>("[bundle]\nversion = '1'\n").unwrap_err();
+        let f = parse::<BundleManifest>("[bundle]\nversion = '1'\n", false).unwrap_err();
         assert!(f.message.contains("missing field `name`") && f.at.is_some(), "{f:?}");
     }
 
@@ -950,11 +1020,6 @@ mod tests {
 
     #[test]
     fn syntax_errors_are_located_across_lines_line_endings_tabs_and_non_ascii_text() {
-        // Each caret is where the reader fixes the file: where the missing token belongs, or
-        // under the duplicate. A CR is never shown, a tab is kept so the caret lines up, and a
-        // column counts characters, not bytes. The caret is padded one space per character,
-        // so under wide characters (`日本`, two cells each) a terminal shows it too far left;
-        // only the column is checked there.
         for (text, message, line, column, excerpt) in [
             ("x = [1, 2\n", "unclosed array, expected `]`", 1, 10, "1 | x = [1, 2\n  |          ^"),
             ("x = 'a'\r\ny =\r\n", "string values must be quoted, expected literal string", 2, 4, "2 | y =\n  |    ^"),
@@ -977,11 +1042,9 @@ mod tests {
 
     #[test]
     fn toml_1_1_syntax_reads_in_projects_and_bundles() {
-        // Multi-line inline tables with a trailing comma, and the `\e` and `\xHH` escapes. A
-        // file that uses them cannot be read by Stack 0.1.27 or older.
         let tables = "[tools]\nrust = {\n  version = \"1.93\",\n  strip = 1,\n}\n[env]\nESC = \"\\e[0m\"\nHEX = \"\\x41\\x7f\"\n";
-        let project: ProjectManifest = parse(tables).unwrap();
-        let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
+        let project: ProjectManifest = parse(tables, false).unwrap();
+        let bundle: BundleManifest = parse(&format!("[bundle]\nname = 'b'\n{tables}"), true).unwrap();
         for (tools, env) in [(&project.tools, &project.env), (&bundle.tools, &bundle.env)] {
             assert_eq!(tools["rust"]["version"].as_str(), Some("1.93"));
             assert_eq!(tools["rust"]["strip"].as_integer(), Some(1));
@@ -992,12 +1055,9 @@ mod tests {
 
     #[test]
     fn a_dotted_key_may_extend_a_table_only_a_deeper_header_implied() {
-        // `[services.api.identity]` implies `services.api`; toml 1.x lets a dotted key under
-        // `[services]` add to it, as toml 0.8 (Stack 0.1.27 and older) did not. Defining a key
-        // twice is still refused.
         let tables = "[services.api.identity]\ncommand = 'id'\n[services]\napi.run = 'serve'\n";
-        let project: ProjectManifest = parse(tables).unwrap();
-        let bundle: BundleManifest = parse_untrusted(&format!("[bundle]\nname = 'b'\n{tables}")).unwrap();
+        let project: ProjectManifest = parse(tables, false).unwrap();
+        let bundle: BundleManifest = parse(&format!("[bundle]\nname = 'b'\n{tables}"), true).unwrap();
         for services in [&project.services, &bundle.services] {
             assert_eq!(services["api"].run.as_deref(), Some("serve"));
             assert_eq!(services["api"].identity.as_ref().map(|i| i.command.as_str()), Some("id"));
@@ -1016,23 +1076,20 @@ mod tests {
 
     #[test]
     fn datetimes_are_still_refused_where_a_string_version_or_port_is_expected() {
-        // TOML 1.1 makes the seconds optional, so `07:32` is now a time rather than a syntax
-        // error; it is refused as every other datetime was.
         for value in ["07:32", "1979-05-27T07:32", "1979-05-27 07:32:00", "1979-05-27T07:32:00Z"] {
             let f = failure(&format!("[env]\nA = {value}\n"));
             assert_eq!(f.message, "invalid type: map, expected a string", "{value}");
             assert_eq!(f.at.map(|at| (at.line, at.column)), Some((2, 5)), "{value}");
-            let f = parse_untrusted::<BundleManifest>(&format!("[bundle]\nname = 'b'\nversion = {value}\n")).unwrap_err();
+            let f = parse::<BundleManifest>(&format!("[bundle]\nname = 'b'\nversion = {value}\n"), true).unwrap_err();
             assert_eq!(f.message, "invalid type: map, expected a string", "{value}");
 
-            let project: ProjectManifest = parse(&format!("[tools]\nnode = {value}\nrust = {{ version = {value} }}\n")).unwrap();
+            let project: ProjectManifest = parse(&format!("[tools]\nnode = {value}\nrust = {{ version = {value} }}\n"), false).unwrap();
             let refused = |name: &str| crate::tool::ToolSpec::parse(name, &project.tools[name], "stack.toml").unwrap_err().message;
             assert!(refused("node").ends_with("found datetime"), "{value}: {}", refused("node"));
             assert!(refused("rust").ends_with("`version` must be a string, found datetime"), "{value}: {}", refused("rust"));
 
-            let project: ProjectManifest = parse(&format!("[services.s]\nrun = 'x'\nport = {value}\n")).unwrap();
+            let project: ProjectManifest = parse(&format!("[services.s]\nrun = 'x'\nport = {value}\n"), false).unwrap();
             let e = project.services["s"].validate("s", "stack.toml").unwrap_err();
-            // Shown in TOML's own spelling (a space before the time is written `T`).
             let shown = value.replace(' ', "T");
             assert_eq!(e.message, format!("service 's' in stack.toml has port {shown}; use \"auto\" or 1-65535"));
         }
@@ -1042,22 +1099,21 @@ mod tests {
     fn offsets_inside_a_character_or_past_the_end_still_locate() {
         let text = "a = 1\nb = \"ü\"";
         let inside = text.find('ü').unwrap() + 1;
-        assert_eq!(locate(text, inside).column, 6);
-        let end = locate(text, text.len() + 10);
+        assert_eq!(locate(text, inside, false).column, 6);
+        let end = locate(text, text.len() + 10, false);
         assert_eq!((end.line, end.column), (2, 8));
-        assert_eq!(locate("", 0).excerpt, "  |\n1 | \n  | ^");
-        assert_eq!(locate("x\r\ny", 1).excerpt, "  |\n1 | x\n  |  ^");
+        assert_eq!(locate("", 0, false).excerpt, "  |\n1 | \n  | ^");
+        assert_eq!(locate("x\r\ny", 1, false).excerpt, "  |\n1 | x\n  |  ^");
     }
 
     #[test]
     fn tabs_stay_under_the_caret_and_long_lines_are_cut_around_it() {
-        assert_eq!(locate("\tk = ?", 5).excerpt, "  |\n1 | \tk = ?\n  | \t    ^");
+        assert_eq!(locate("\tk = ?", 5, false).excerpt, "  |\n1 | \tk = ?\n  | \t    ^");
         let long = format!("k = \"{}\" ?", "x".repeat(300));
-        let at = locate(&long, long.len() - 1);
+        let at = locate(&long, long.len() - 1, false);
         let lines: Vec<&str> = at.excerpt.lines().collect();
         assert!(lines[1].starts_with("1 | …x") && lines[1].ends_with("\" ?"), "{}", at.excerpt);
         assert_eq!(lines[1].chars().count(), "1 | …".chars().count() + EXCERPT_WIDTH);
-        // The caret is under the last character shown.
         assert_eq!(lines[2].chars().count(), lines[1].chars().count());
         assert_eq!(at.column, long.chars().count());
     }
@@ -1065,7 +1121,6 @@ mod tests {
     #[test]
     fn a_service_name_is_one_path_component() {
         let service: Service = toml::from_str("run = 'serve'").unwrap();
-        // Dots, dashes, spaces, case and other scripts name services as before.
         for name in ["web", "api.v2", "db.http", "My Service", "w_1-2", "...", ".hidden", "サービス"] {
             assert!(valid_service_name(name), "{name}");
             service.validate(name, "project").unwrap();
@@ -1076,7 +1131,6 @@ mod tests {
                 assert_eq!(service.validate(name, origin).unwrap_err().code, "invalid_service", "{name:?}");
             }
         }
-        // An init-only table names a service too.
         let init: Service = toml::from_str("init = ['true']").unwrap();
         assert_eq!(init.validate("../x", "project").unwrap_err().code, "invalid_service");
     }
@@ -1127,22 +1181,19 @@ mod tests {
             assert!(e.hint.as_deref().unwrap().contains("30m"), "{bad}: {e:?}");
             assert_eq!(e.details[0]["key"], "session.default_ttl");
         }
-        // Not a string, or a key [session] does not have: the schema refuses it, located.
         write("[session]\ndefault_ttl = 30\n");
         assert_eq!(read_project(dir.path()).unwrap_err().code, "manifest_invalid");
         write("[session]\nttl = '30m'\n");
         let e = read_project(dir.path()).unwrap_err();
         assert!(e.code == "manifest_invalid" && e.message.contains("unknown field `ttl`"), "{e}");
 
-        // A bundle cannot set it.
-        let f = parse::<BundleManifest>("[bundle]\nname = 'b'\n[session]\ndefault_ttl = '30m'\n").unwrap_err();
+        let f = parse::<BundleManifest>("[bundle]\nname = 'b'\n[session]\ndefault_ttl = '30m'\n", false).unwrap_err();
         assert!(f.message.contains("unknown field `session`"), "{f:?}");
         let bundle = tempfile::tempdir().unwrap();
         fs::write(bundle.path().join(BUNDLE_FILE), "[bundle]\nname = 'b'\n[session]\ndefault_ttl = '30m'\n").unwrap();
         assert_eq!(read_bundle(bundle.path(), "path:../b").unwrap_err().code, "bundle_invalid");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_bundle_toml_is_read_only_as_a_regular_file() {
         let outside = tempfile::tempdir().unwrap();
@@ -1169,12 +1220,11 @@ mod tests {
 
     #[test]
     fn a_task_tells_omitted_services_from_none() {
-        let tasks = |text: &str| parse::<ProjectManifest>(text).unwrap().tasks;
+        let tasks = |text: &str| parse::<ProjectManifest>(text, false).unwrap().tasks;
         let t = tasks("[tasks.a]\nrun = 'x'\n[tasks.b]\nrun = 'x'\nservices = []\n[tasks.c]\nrun = 'x'\nservices = ['pg']\n");
         assert_eq!(t["a"].services, None);
         assert_eq!(t["b"].services, Some(vec![]));
         assert_eq!(t["c"].services, Some(vec!["pg".to_string()]));
-        // Omitted stays omitted in `inspect` and `compile` output; `[]` is shown as written.
         assert!(serde_json::to_value(&t["a"]).unwrap().get("services").is_none());
         assert_eq!(serde_json::to_value(&t["b"]).unwrap()["services"], serde_json::json!([]));
         assert_eq!(serde_json::to_value(&t["c"]).unwrap()["services"], serde_json::json!(["pg"]));
