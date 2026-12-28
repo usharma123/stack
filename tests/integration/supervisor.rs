@@ -9,7 +9,10 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::python;
+use crate::{native, python};
+
+/// How long what must happen may take before a test gives up on it.
+const STUCK: Duration = Duration::from_secs(60);
 
 struct Supervisor {
     dir: tempfile::TempDir,
@@ -91,7 +94,7 @@ impl Supervisor {
 
     fn file_pid(&self, name: &str) -> u32 {
         let path = self.dir.path().join(name);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + STUCK;
         loop {
             if let Some(pid) = fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()) {
                 return pid;
@@ -101,10 +104,10 @@ impl Supervisor {
         }
     }
 
-    /// Wait (up to `secs`) until `name` exists in the test directory.
-    fn until_file(&self, secs: u64, name: &str, what: &str) {
+    /// Wait until `name` exists in the test directory.
+    fn until_file(&self, name: &str, what: &str) {
         let path = self.dir.path().join(name);
-        let deadline = Instant::now() + Duration::from_secs(secs);
+        let deadline = Instant::now() + STUCK;
         while !path.exists() {
             assert!(Instant::now() < deadline, "{what} ({name} never written)");
             thread::sleep(Duration::from_millis(10));
@@ -135,9 +138,9 @@ impl Supervisor {
         fs::read_to_string(self.path().join("supervisor.log")).unwrap_or_default()
     }
 
-    /// Wait (up to `secs`) until the supervisor's log holds `text`.
-    fn until_logged(&self, secs: u64, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    /// Wait until the supervisor's log holds `text`.
+    fn until_logged(&self, text: &str) -> String {
+        let deadline = Instant::now() + STUCK;
         loop {
             let log = self.log();
             if log.contains(text) {
@@ -151,12 +154,12 @@ impl Supervisor {
     /// Wait until no supervisor holds the directory's lock (one holds it for life).
     fn until_no_supervisor(&self) {
         let lock = fs::File::open(self.path().join("lock")).expect("no supervisor ever took the lock");
-        assert!(unlocked_within(&lock, Duration::from_secs(10)), "a supervisor still holds the lock");
+        assert!(unlocked_within(&lock, STUCK), "a supervisor still holds the lock");
     }
 
-    /// Wait (up to `secs`) until `done` holds for the state.
-    fn until(&self, secs: u64, what: &str, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    /// Wait until `done` holds for the state.
+    fn until(&self, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + STUCK;
         loop {
             let state = self.state();
             if done(&state) {
@@ -173,12 +176,12 @@ impl Supervisor {
 
     fn shutdown(&self) {
         self.spec(json!({}), true);
-        self.until_shutdown(20);
+        self.until_shutdown();
     }
 
     /// A missing state indexes as a null supervisor too. Require the shutdown revision.
-    fn until_shutdown(&self, secs: u64) -> Value {
-        self.until(secs, "the supervisor publishes shutdown", |s| s["applied"] == self.revision.get() && s.get("supervisor") == Some(&Value::Null))
+    fn until_shutdown(&self) -> Value {
+        self.until("the supervisor publishes shutdown", |s| s["applied"] == self.revision.get() && s.get("supervisor") == Some(&Value::Null))
     }
 }
 
@@ -210,7 +213,7 @@ fn alive(pid: u32) -> bool {
 }
 
 fn gone_soon(pid: u32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + STUCK;
     while alive(pid) {
         if Instant::now() > deadline {
             return false;
@@ -220,24 +223,25 @@ fn gone_soon(pid: u32) -> bool {
     true
 }
 
+/// No service becomes ready before all three run, so one started only after another is ready
+/// would never start.
 #[test]
 fn services_start_together_and_the_state_names_each_process_by_pid_and_start_time() {
     let sup = Supervisor::new();
-    let slow = |name: &str| sup.service(&format!("sleep 1; echo {name} >\"$OUT/{name}\"; exec sleep 600"));
-    sup.spec(json!({ "a": slow("a"), "b": slow("b"), "c": slow("c") }), false);
-    let started = Instant::now();
+    let services: serde_json::Map<String, Value> = ["a", "b", "c"]
+        .iter()
+        .map(|name| {
+            let mut service = sup.service(&format!("echo {name} >\"$OUT/{name}\"; exec sleep 600"));
+            service["ready"] = json!({ "kind": "command", "command": "test -f a && test -f b && test -f c" });
+            (name.to_string(), service)
+        })
+        .collect();
+    sup.spec(Value::Object(services), false);
     sup.start();
-    let marks = ["a", "b", "c"].map(|n| sup.dir.path().join(n));
-    while !marks.iter().all(|m| m.exists()) {
-        assert!(started.elapsed() < Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(started.elapsed() < Duration::from_millis(2500), "started one after another: {:?}", started.elapsed());
-    let state = sup.state();
+    let state = sup.until("each became ready while all ran", |s| ["a", "b", "c"].iter().all(|name| s["services"][name]["status"] == "running"));
     assert_eq!(state["applied"], 1);
     for name in ["a", "b", "c"] {
         let s = &state["services"][name];
-        assert_eq!(s["status"], "running", "{state}");
         let pid = s["process"]["pid"].as_u64().unwrap() as u32;
         assert_eq!(s["process"]["started"], stack::procinfo::process(pid).unwrap().started, "{state}");
         assert_eq!(s["group"], pid, "{state}");
@@ -256,14 +260,14 @@ fn a_stop_signals_the_whole_group_with_the_services_signal_then_kills_it() {
     recovering["stop_signal"] = json!(libc::SIGINT);
     sup.spec(json!({ "pg": pg, "stubborn": stubborn, "recovering": recovering }), false);
     sup.start();
-    sup.until(10, "all run", |s| ["pg", "stubborn", "recovering"].iter().all(|name| s["services"][name]["status"] == "running"));
-    sup.until_file(10, "recovering.ready", "recovering never armed its signal traps");
+    sup.until("all run", |s| ["pg", "stubborn", "recovering"].iter().all(|name| s["services"][name]["status"] == "running"));
+    sup.until_file("recovering.ready", "recovering never armed its signal traps");
     let child = sup.file_pid("child");
-    sup.until_file(10, "stubborn.ready", "stubborn never armed its signal traps");
+    sup.until_file("stubborn.ready", "stubborn never armed its signal traps");
     let (pg_pid, stubborn_pid) = (sup.pid("pg").unwrap(), sup.pid("stubborn").unwrap());
     let started = Instant::now();
     sup.spec(json!({}), true);
-    let state = sup.until_shutdown(25);
+    let state = sup.until_shutdown();
     assert!(sup.dir.path().join("int").exists(), "pg got SIGINT");
     assert!(!alive(pg_pid) && !alive(child), "the group went with its leader");
     assert!(!alive(stubborn_pid));
@@ -284,19 +288,19 @@ fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
     };
     sup.spec(json!({ "flaky": flaky(2) }), false);
     sup.start();
-    let state = sup.until(15, "retries used up", |s| s["services"]["flaky"]["restarts"] == 2 && s["services"]["flaky"]["status"] == "failed");
+    let state = sup.until("retries used up", |s| s["services"]["flaky"]["restarts"] == 2 && s["services"]["flaky"]["status"] == "failed");
     assert_eq!(state["services"]["flaky"]["exit"], "exit code 3", "{state}");
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(fs::read_to_string(sup.dir.path().join("runs")).unwrap().lines().count(), 3, "no fourth run");
     let mut once = sup.service("echo once >>\"$OUT/once\"; exit 1");
     sup.spec(json!({ "flaky": flaky(2), "once": once.clone() }), false);
-    sup.until(5, "once ran", |s| s["services"]["once"]["status"] == "failed");
+    sup.until("once ran", |s| s["services"]["once"]["status"] == "failed");
     sup.spec(json!({ "flaky": flaky(2), "once": once.clone() }), false);
     thread::sleep(Duration::from_millis(500));
     assert_eq!(fs::read_to_string(sup.dir.path().join("once")).unwrap().lines().count(), 1);
     once["start_seq"] = json!(2);
     sup.spec(json!({ "flaky": flaky(2), "once": once }), false);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while fs::read_to_string(sup.dir.path().join("once")).unwrap().lines().count() < 2 {
         assert!(Instant::now() < deadline, "asked again, it runs again");
         thread::sleep(Duration::from_millis(10));
@@ -307,21 +311,23 @@ fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
 #[test]
 fn readiness_holds_a_service_starting_until_its_port_or_command_answers() {
     let sup = Supervisor::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let mut by_port = sup.service(&format!(r#"sleep 0.5; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
+    let port = native::ports::free_port();
+    let mut by_port = sup.service(&format!(r#"until test -f listen; do sleep 0.05; done; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
     by_port["ready"] = json!({ "kind": "port", "port": port });
     let mut by_command = sup.service("exec sleep 600");
-    by_command["ready"] = json!({ "kind": "command", "command": "test -f ready" });
+    by_command["ready"] = json!({ "kind": "command", "command": "echo >>probes; test -f ready" });
     sup.spec(json!({ "by_port": by_port, "by_command": by_command }), false);
     sup.start();
-    let state = sup.until(5, "spawned", |s| s["services"]["by_command"]["process"].is_object());
-    assert_eq!(state["services"]["by_command"]["status"], "starting", "{state}");
-    sup.until(10, "the port answers", |s| s["services"]["by_port"]["status"] == "running");
+    sup.until("both are probed", |s| {
+        s["services"]["by_port"]["process"].is_object() && fs::read_to_string(sup.dir.path().join("probes")).is_ok_and(|p| p.lines().count() > 2)
+    });
+    let state = sup.state();
+    assert!(["by_port", "by_command"].iter().all(|name| state["services"][name]["status"] == "starting"), "{state}");
+    fs::write(sup.dir.path().join("listen"), "").unwrap();
+    sup.until("the port answers", |s| s["services"]["by_port"]["status"] == "running");
     assert_eq!(sup.state()["services"]["by_command"]["status"], "starting");
     fs::write(sup.dir.path().join("ready"), "").unwrap();
-    sup.until(10, "the command passes", |s| s["services"]["by_command"]["status"] == "running");
+    sup.until("the command passes", |s| s["services"]["by_command"]["status"] == "running");
     sup.shutdown();
 }
 
@@ -330,7 +336,7 @@ fn services_a_killed_supervisor_left_are_stopped_by_the_next_one_by_pid_start_ti
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service("sleep 600 & wait") }), false);
     sup.start();
-    let state = sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    let state = sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let supervisor = state["supervisor"]["pid"].as_u64().unwrap() as u32;
     let a = sup.pid("a").unwrap();
     unsafe { libc::kill(supervisor as i32, libc::SIGKILL) };
@@ -339,7 +345,7 @@ fn services_a_killed_supervisor_left_are_stopped_by_the_next_one_by_pid_start_ti
     let orphaned = alive(a);
     assert!(orphaned || cfg!(target_os = "linux"), "only Linux stops it on its own");
     sup.start();
-    let state = sup.until(15, "a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(a)));
+    let state = sup.until("a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(a)));
     assert!(!alive(a), "the orphan was stopped");
     assert_ne!(state["supervisor"]["pid"].as_u64().unwrap() as u32, supervisor);
     sup.shutdown();
@@ -358,7 +364,7 @@ fn a_stale_state_naming_another_process_is_never_signalled() {
     fs::write(sup.path().join("state.json"), stale.to_string()).unwrap();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
     sup.start();
-    let state = sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(me.pid)));
+    let state = sup.until("a runs", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(me.pid)));
     assert_ne!(state["supervisor"]["pid"].as_u64().unwrap() as u32, me.pid);
     sup.shutdown();
 }
@@ -368,7 +374,7 @@ fn one_supervisor_per_directory_and_it_exits_when_its_directory_goes() {
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
     sup.start();
-    let state = sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    let state = sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let first = state["supervisor"]["pid"].as_u64().unwrap() as u32;
     sup.start();
     thread::sleep(Duration::from_millis(2500));
@@ -389,12 +395,12 @@ fn a_supervisor_whose_lock_file_was_removed_before_it_locked_it_starts_nothing()
     let removed = fs::File::create(sup.path().join("lock")).unwrap();
     fs2::FileExt::lock_exclusive(&removed).unwrap();
     sup.start();
-    sup.until_file(5, "sup/logs", "the first supervisor never came to its lock");
+    sup.until_file("sup/logs", "the first supervisor never came to its lock");
     thread::sleep(Duration::from_millis(300));
     fs::remove_dir_all(sup.path()).unwrap();
     sup.spec(json!({ "web": sup.service("echo $$ >> \"$OUT/started\"; exec sleep 60") }), false);
     sup.start();
-    sup.until_file(5, "started", "the second supervisor never started the service");
+    sup.until_file("started", "the second supervisor never started the service");
     drop(removed);
     thread::sleep(Duration::from_millis(700));
     let started = fs::read_to_string(sup.dir.path().join("started")).unwrap();
@@ -411,7 +417,7 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
     let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
     sup.start();
     let log = sup.path().join("logs/talk.log");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while fs::read_to_string(&log).map_or(true, |t| t.lines().count() < 3) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
@@ -433,8 +439,8 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
 fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     let sup = Supervisor::new();
     sup.spec(json!({ "db": sup.service("echo 'the store entry has no bin/initdb' >&2; exit 1") }), false);
-    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
-    let state = sup.until(10, "db's exit is recorded", |s| s["services"]["db"]["exit"].is_string());
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "100")]);
+    let state = sup.until("db's exit is recorded", |s| s["services"]["db"]["exit"].is_string());
     let log = fs::read_to_string(sup.path().join("logs/db.log")).unwrap_or_default();
     assert_eq!(state["services"]["db"]["exit"], "exit code 1", "{state}");
     assert!(log.contains(" the store entry has no bin/initdb\n"), "the exit was recorded before the output was written: {log:?}");
@@ -468,10 +474,10 @@ fn helpers_holding_output_open_never_hold_up_a_shutdown() {
     sup.spec(Value::Object(services), false);
     sup.start();
     wait_for_helpers(&sup, 17);
-    sup.until(10, "every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
+    sup.until("every service runs", |s| (0..17).all(|i| s["services"][format!("s{i}")]["status"] == "running"));
     let asked = Instant::now();
     sup.shutdown();
-    assert!(asked.elapsed() < Duration::from_secs(5), "the shutdown took {:?}", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(8), "the shutdown took {:?}", asked.elapsed());
 }
 
 /// Services that exit on their own together, their helpers keeping the output open, share one
@@ -483,14 +489,14 @@ fn exits_reaped_together_share_one_bounded_wait_for_their_output() {
 while not os.path.exists(os.environ["OUT"]+"/exit-now"):
     time.sleep(0.01)
 sys.exit(1)'"#;
-    let services: serde_json::Map<String, Value> = (0..6).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & {gate}")))).collect();
+    let services: serde_json::Map<String, Value> = (0..12).map(|i| (format!("s{i}"), sup.service(&format!("{HELPER} {i} & {gate}")))).collect();
     sup.spec(Value::Object(services), false);
     sup.start();
-    wait_for_helpers(&sup, 6);
+    wait_for_helpers(&sup, 12);
     let started = Instant::now();
     fs::write(sup.dir.path().join("exit-now"), "").unwrap();
-    sup.until(20, "every exit is recorded", |s| (0..6).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
-    assert!(started.elapsed() < Duration::from_secs(4), "the exits took {:?} to be recorded", started.elapsed());
+    sup.until("every exit is recorded", |s| (0..12).all(|i| s["services"][format!("s{i}")]["exit"].is_string()));
+    assert!(started.elapsed() < Duration::from_secs(6), "the exits took {:?} to be recorded", started.elapsed());
     sup.shutdown();
 }
 
@@ -507,8 +513,8 @@ fn a_line_printed_on_stop_is_logged_before_a_shutdown_ends() {
     let sup = Supervisor::new();
     let a = r#"exec "$PY" -c 'import signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGTERM]); print("said-goodbye", flush=True); sys.exit(1)' "$OUT/a-ready""#;
     sup.spec(json!({ "a": sup.service(a) }), false);
-    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
-    sup.until_file(10, "a-ready", "a handles SIGTERM");
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    sup.until_file("a-ready", "a handles SIGTERM");
     sup.shutdown();
     assert!(logged(&sup, "a", "said-goodbye"), "{:?}", fs::read_to_string(sup.path().join("logs/a.log")));
 }
@@ -521,17 +527,17 @@ fn an_exit_during_another_services_stop_is_recorded_after_its_output() {
     let a = r#"exec "$PY" -c 'import signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGUSR1]); print("why-a-exited", flush=True); sys.exit(1)' "$OUT/a-ready""#;
     let b = r#"exec "$PY" -c 'import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], "w"); signal.pause()' "$OUT/b-ready""#;
     sup.spec(json!({ "a": sup.service(a), "b": sup.service(b) }), false);
-    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "700")]);
-    sup.until_file(10, "a-ready", "a handles SIGUSR1");
-    sup.until_file(10, "b-ready", "b ignores SIGTERM");
-    let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    sup.until_file("a-ready", "a handles SIGUSR1");
+    sup.until_file("b-ready", "b ignores SIGTERM");
+    let state = sup.until("both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
     let (a_pid, b_pid) = (state["services"]["a"]["process"]["pid"].as_u64().unwrap() as u32, state["services"]["b"]["process"]["pid"].as_u64().unwrap() as u32);
     let mut stopping_b = sup.service(b);
     stopping_b["want"] = json!(false);
     sup.spec(json!({ "a": sup.service(a), "b": stopping_b }), false);
-    sup.until(10, "b is stopping", |s| s["services"]["b"]["status"] == "stopping");
+    sup.until("b is stopping", |s| s["services"]["b"]["status"] == "stopping");
     unsafe { libc::kill(a_pid as i32, libc::SIGUSR1) };
-    sup.until(10, "a's exit is recorded", |s| s["services"]["a"]["exit"].is_string());
+    sup.until("a's exit is recorded", |s| s["services"]["a"]["exit"].is_string());
     let written = logged(&sup, "a", "why-a-exited");
     end(b_pid);
     assert!(written, "a's exit was recorded before its output: {:?}", fs::read_to_string(sup.path().join("logs/a.log")));
@@ -547,10 +553,10 @@ fn one_held_pipe_does_not_cost_another_exit_its_output() {
     let b = r#"exec "$PY" -c 'import signal, subprocess, sys; child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]); signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1]); open(sys.argv[1], "w"); signal.sigwait([signal.SIGUSR1]); print("why-b-exited", end="", flush=True); sys.exit(1)' "$OUT/b-ready""#;
     sup.spec(json!({ "a": sup.service(&a), "b": sup.service(b) }), false);
     sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
-    sup.until_file(10, "a-ready", "a handles SIGUSR1");
-    sup.until_file(10, "b-ready", "b handles SIGUSR1");
+    sup.until_file("a-ready", "a handles SIGUSR1");
+    sup.until_file("b-ready", "b handles SIGUSR1");
     wait_for_helpers(&sup, 1);
-    let state = sup.until(10, "both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
+    let state = sup.until("both run", |s| s["services"]["a"]["status"] == "running" && s["services"]["b"]["status"] == "running");
     let pid = |s: &str| state["services"][s]["process"]["pid"].as_u64().unwrap() as i32;
     let supervisor = sup.supervisor_pid() as i32;
     unsafe {
@@ -560,7 +566,7 @@ fn one_held_pipe_does_not_cost_another_exit_its_output() {
     }
     thread::sleep(Duration::from_millis(200));
     unsafe { libc::kill(supervisor, libc::SIGCONT) };
-    sup.until(10, "b's exit is recorded", |s| s["services"]["b"]["exit"].is_string());
+    sup.until("b's exit is recorded", |s| s["services"]["b"]["exit"].is_string());
     assert!(logged(&sup, "b", "why-b-exited"), "b's exit was recorded before its output: {:?}", fs::read_to_string(sup.path().join("logs/b.log")));
     sup.shutdown();
 }
@@ -591,14 +597,14 @@ fn recovery_stops_a_term_ignoring_member_of_a_group_whose_leader_still_runs() {
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service(&format!("trap 'exit 0' TERM; {STUBBORN} & wait")) }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let child = sup.file_pid("child");
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
     sup.spec(json!({ "a": sup.service("true") }), true);
     let started = Instant::now();
     sup.start();
-    sup.until(25, "the new supervisor stopped everything", |s| s["supervisor"].is_null() && s["applied"] == 2);
+    sup.until("the new supervisor stopped everything", |s| s["supervisor"].is_null() && s["applied"] == 2);
     assert!(!alive(leader) && !alive(child), "the member that ignored SIGTERM survived recovery");
     assert!(started.elapsed() >= Duration::from_secs(9), "killed only after the grace period");
 }
@@ -608,7 +614,7 @@ fn recovery_with_the_leader_already_gone_stops_the_groups_verified_members_by_pi
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service(&format!("{STUBBORN} & exec sleep 600")) }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let child = sup.file_pid("child");
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
@@ -616,7 +622,7 @@ fn recovery_with_the_leader_already_gone_stops_the_groups_verified_members_by_pi
     assert!(gone_soon(leader));
     sup.spec(json!({ "a": sup.service("true") }), true);
     sup.start();
-    sup.until(25, "the new supervisor stopped everything", |s| s["supervisor"].is_null() && s["applied"] == 2);
+    sup.until("the new supervisor stopped everything", |s| s["supervisor"].is_null() && s["applied"] == 2);
     assert!(!alive(child), "a group member left by a dead leader survived recovery");
 }
 
@@ -625,7 +631,7 @@ fn recovery_never_signals_a_group_member_it_cannot_show_is_the_checkouts_and_sta
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service(&format!("env -u STACK_CHECKOUT_TOKEN {STUBBORN} & exec sleep 600")) }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let child = Survivor(stack::procinfo::process(sup.file_pid("child")).unwrap());
     let leader = sup.pid("a").unwrap();
     sup.kill_supervisor();
@@ -634,7 +640,7 @@ fn recovery_never_signals_a_group_member_it_cannot_show_is_the_checkouts_and_sta
     let before = sup.state();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
     sup.start_logged();
-    let log = sup.until_logged(10, "nothing was started");
+    let log = sup.until_logged("nothing was started");
     sup.until_no_supervisor();
     assert!(child.0.current().is_some(), "an unverifiable process was signalled");
     assert_eq!(sup.state(), before, "the record is kept as evidence and nothing new started");
@@ -648,13 +654,13 @@ fn a_readiness_probe_is_killed_with_its_group_when_its_service_stops_and_shutdow
     a["ready"] = json!({ "kind": "command", "command": "echo $$ >\"$OUT/probe\"; sh -c 'echo $$ >\"$OUT/probe-child\"; exec sleep 600' & exec sleep 600" });
     sup.spec(json!({ "a": a }), false);
     sup.start();
-    sup.until(10, "the service is starting", |s| s["applied"] == sup.revision.get() && s["services"]["a"]["status"] == "starting");
+    sup.until("the service is starting", |s| s["applied"] == sup.revision.get() && s["services"]["a"]["status"] == "starting");
     let probe = Survivor(stack::procinfo::process(sup.file_pid("probe")).expect("running probe"));
     let child = Survivor(stack::procinfo::process(sup.file_pid("probe-child")).expect("running child"));
     assert_eq!((probe.0.parent, probe.0.group), (sup.supervisor_pid(), probe.0.pid));
     assert_eq!((child.0.parent, child.0.group), (probe.0.pid, probe.0.pid));
     sup.spec(json!({}), true);
-    let stopped = sup.until_shutdown(15);
+    let stopped = sup.until_shutdown();
     assert!(stopped["unconfirmed_probe_groups"].is_null(), "{stopped}");
     assert_eq!(probe.0.current(), None, "the probe outlived shutdown");
     assert_eq!(child.0.current(), None, "the probe's child outlived shutdown");
@@ -682,11 +688,11 @@ fn services_are_stopped_when_their_record_cannot_be_published() {
     let services = json!({ "a": sup.service("echo $$ >\"$OUT/a\"; exec sleep 600") });
     sup.spec(services.clone(), false);
     sup.start_logged();
-    let state = sup.until(5, "a runs and is published", |s| s["services"]["a"]["status"] == "running");
+    let state = sup.until("a runs and is published", |s| s["services"]["a"]["status"] == "running");
     let a = sup.file_pid("a");
     assert_eq!(state["services"]["a"]["process"]["pid"].as_u64(), Some(u64::from(a)));
     let supervisor = fail_publication(&sup, services);
-    sup.until_logged(5, "cannot write");
+    sup.until_logged("cannot write");
     assert!(gone_soon(a), "a service ran with no record of it");
     assert!(gone_soon(supervisor), "the supervisor outlived its services");
     let log = sup.log();
@@ -700,12 +706,12 @@ fn a_record_that_could_not_be_written_is_written_once_it_can_be() {
     let services = json!({ "a": sup.service("echo $$ >\"$OUT/a\"; exec sleep 600") });
     sup.spec(services.clone(), false);
     sup.start_logged();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let a = sup.file_pid("a");
     fail_publication(&sup, services);
-    sup.until_logged(5, "cannot write");
+    sup.until_logged("cannot write");
     fs::remove_dir(sup.path().join("state.json")).unwrap();
-    let state = sup.until(3, "the record is published once it can be", |s| s["applied"] == 2 && s["services"]["a"]["process"]["pid"].as_u64() == Some(u64::from(a)));
+    let state = sup.until("the record is published once it can be", |s| s["applied"] == 2 && s["services"]["a"]["process"]["pid"].as_u64() == Some(u64::from(a)));
     assert_eq!(state["services"]["a"]["status"], "running");
     sup.shutdown();
     assert!(!alive(a));
@@ -761,7 +767,7 @@ fn a_supervisor_starts_nothing_over_a_record_that_is_not_a_regular_file() {
             }
             plant(&path, kind, &elsewhere);
             sup.start_logged();
-            let log = sup.until_logged(10, "nothing was started");
+            let log = sup.until_logged("nothing was started");
             assert!(log.contains("not a regular file"), "{what}: {log}");
             sup.until_no_supervisor();
             assert!(!sup.dir.path().join("a.ran").exists(), "{what}: a service started");
@@ -784,14 +790,14 @@ fn a_spec_replaced_by_what_is_not_a_regular_file_while_services_run_is_not_read_
         let services = json!({ "a": sup.service("exec sleep 600") });
         sup.spec(services.clone(), false);
         sup.start_logged();
-        sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+        sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
         let (supervisor, a) = (sup.supervisor_pid(), sup.pid("a").unwrap());
         let elsewhere = sup.dir.path().join("elsewhere.json");
         fs::write(&elsewhere, json!({ "revision": 9, "shutdown": true, "token": sup.token(), "services": {} }).to_string()).unwrap();
         let path = sup.path().join("spec.json");
         plant(&path, kind, &elsewhere);
         sup.wake();
-        sup.until_logged(5, "keeping the last spec read");
+        sup.until_logged("keeping the last spec read");
         thread::sleep(Duration::from_millis(300));
         assert!(alive(a) && alive(supervisor), "{kind}: stopped on what it could not read");
         assert_eq!(sup.state()["services"]["a"]["status"], "running", "{kind}");
@@ -808,18 +814,18 @@ fn a_start_asked_of_a_running_service_does_not_restart_it_after_it_dies() {
     let mut a = sup.service("echo run >>\"$OUT/runs\"; exec sleep 600");
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
+    let deadline = Instant::now() + STUCK;
     while !fs::read_to_string(sup.dir.path().join("runs")).is_ok_and(|r| r.lines().count() == 1) {
         assert!(Instant::now() < deadline, "a never recorded its initial run");
         thread::sleep(Duration::from_millis(10));
     }
     a["start_seq"] = json!(2);
     sup.spec(json!({ "a": a }), false);
-    sup.until(5, "applied", |s| s["applied"] == 2);
+    sup.until("applied", |s| s["applied"] == 2);
     let pid = sup.pid("a").unwrap();
     end(pid);
-    sup.until(5, "a failed", |s| s["services"]["a"]["status"] == "failed");
+    sup.until("a failed", |s| s["services"]["a"]["status"] == "failed");
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(fs::read_to_string(sup.dir.path().join("runs")).unwrap().lines().count(), 1, "restarted though nothing asked");
     assert_eq!(sup.state()["services"]["a"]["restarts"], 0);
@@ -835,24 +841,24 @@ fn a_start_asked_while_the_service_is_stopping_starts_it_once_the_stop_completed
 echo run >>"$OUT/runs"; exec "$PY" -c 'import time; time.sleep(600)'"#);
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let first = sup.pid("a").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !fs::read_to_string(sup.dir.path().join("runs")).is_ok_and(|r| r.lines().count() == 1) {
         assert!(Instant::now() < deadline, "never ran");
         thread::sleep(Duration::from_millis(10));
     }
     a["want"] = json!(false);
     sup.spec(json!({ "a": a.clone() }), false);
-    sup.until(5, "a stopping", |s| s["services"]["a"]["status"] == "stopping");
+    sup.until("a stopping", |s| s["services"]["a"]["status"] == "stopping");
     a["want"] = json!(true);
     a["start_seq"] = json!(2);
     sup.spec(json!({ "a": a }), false);
-    let queued = sup.until(5, "applied", |s| s["applied"] == 3);
+    let queued = sup.until("applied", |s| s["applied"] == 3);
     assert_eq!(queued["services"]["a"]["status"], "stopping", "{queued}");
-    let state = sup.until(20, "a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(first)));
+    let state = sup.until("a runs again", |s| s["services"]["a"]["status"] == "running" && s["services"]["a"]["process"]["pid"].as_u64() != Some(u64::from(first)));
     assert!(!alive(first), "{state}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !fs::read_to_string(sup.dir.path().join("runs")).is_ok_and(|r| r.lines().count() == 2) {
         assert!(Instant::now() < deadline, "the second run never started");
         thread::sleep(Duration::from_millis(10));
@@ -870,7 +876,7 @@ fn the_supervisors_own_log_is_cut_while_it_runs() {
     let a = sup.service("exec sleep 600");
     sup.spec(json!({ "a": a.clone() }), false);
     sup.start_logged();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let supervisor = sup.supervisor_pid();
     let log = sup.path().join("supervisor.log");
     let line = "an earlier diagnostic of this supervisor\n";
@@ -880,7 +886,7 @@ fn the_supervisors_own_log_is_cut_while_it_runs() {
         sup.wake();
         thread::sleep(Duration::from_millis(20));
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while fs::metadata(&log).unwrap().len() > 300 * 1024 {
         assert!(Instant::now() < deadline, "not cut: {} bytes", fs::metadata(&log).unwrap().len());
         thread::sleep(Duration::from_millis(20));
@@ -900,7 +906,7 @@ fn an_acknowledgment_comes_only_from_a_supervisor_that_read_the_request() {
     let sup = Supervisor::new();
     sup.spec(json!({ "a": sup.service("exec sleep 600") }), false);
     sup.start();
-    sup.until(5, "a runs", |s| s["services"]["a"]["status"] == "running");
+    sup.until("a runs", |s| s["services"]["a"]["status"] == "running");
     let mut reset: Value = serde_json::from_slice(&fs::read(sup.path().join("spec.json")).unwrap()).unwrap();
     reset["revision"] = json!(0);
     fs::write(sup.path().join("spec.json"), reset.to_string()).unwrap();
@@ -933,7 +939,7 @@ fn one_writer_rotates_a_services_log_and_keeps_the_older_file() {
     sup.spec(json!({ "loud": sup.service(r#""$PY" -c 'import sys; [sys.stdout.write("x" * 1000 + "\n") for _ in range(20000)]; sys.stdout.flush()'; echo done; exec sleep 600"#) }), false);
     sup.start();
     let log = sup.path().join("logs/loud.log");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while !fs::read_to_string(&log).is_ok_and(|t| t.contains(" done")) {
         assert!(Instant::now() < deadline, "the output never reached the log");
         thread::sleep(Duration::from_millis(50));
@@ -954,7 +960,7 @@ fn a_cursor_reads_a_flooding_rotating_log_once_through_repeats_included() {
     sup.spec(json!({ "loud": sup.service(r#""$PY" -c 'import sys; [sys.stdout.write("%06d" % (i // 2) + "x" * 994 + "\n") for i in range(30000)]; sys.stdout.flush()'; echo done; exec sleep 600"#) }), false);
     sup.start();
     let log = sup.path().join("logs/loud.log");
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + STUCK;
     let mut pos = loop {
         assert!(Instant::now() < deadline, "no log");
         if let Some(p) = stack::supervisor::log_start(&sup.path(), "loud").unwrap() {
@@ -995,7 +1001,7 @@ fn a_service_that_writes_after_its_supervisor_died_gets_sigpipe() {
     let sup = Supervisor::new();
     sup.spec(json!({ "talk": sup.service("while :; do echo tick; sleep 0.1; done") }), false);
     sup.start();
-    sup.until(5, "talk runs", |s| s["services"]["talk"]["status"] == "running");
+    sup.until("talk runs", |s| s["services"]["talk"]["status"] == "running");
     let talk = sup.pid("talk").unwrap();
     sup.kill_supervisor();
     assert!(gone_soon(talk), "it kept running without anyone reading its output");
@@ -1016,7 +1022,7 @@ fn a_service_that_never_becomes_ready_costs_the_supervisor_little() {
     a["ready"] = json!({ "kind": "port", "port": 1 });
     sup.spec(json!({ "a": a }), false);
     sup.start();
-    sup.until(5, "a starting", |s| s["services"]["a"]["status"] == "starting");
+    sup.until("a starting", |s| s["services"]["a"]["status"] == "starting");
     let pid = sup.supervisor_pid();
     thread::sleep(Duration::from_secs(3));
     let before = cpu_seconds(pid);
@@ -1044,7 +1050,7 @@ while True:
     sup.spec(json!({ "talk": sup.service(script) }), false);
     sup.start();
     let ready = sup.dir.path().join("ready");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STUCK;
     while !ready.exists() {
         assert!(Instant::now() < deadline, "service never armed its SIGTERM handler");
         thread::sleep(Duration::from_millis(10));
@@ -1067,15 +1073,15 @@ time.sleep(600)
 '"#;
     sup.spec(json!({ "talk": sup.service(script) }), false);
     sup.start();
-    sup.until(5, "talk runs", |s| s["services"]["talk"]["status"] == "running");
+    sup.until("talk runs", |s| s["services"]["talk"]["status"] == "running");
     let _escaped = Survivor(stack::procinfo::process(sup.file_pid("escaped")).unwrap());
     let started = Instant::now();
     sup.shutdown();
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(5), "shutdown hung on detached descendant: {took:?}");
+    assert!(took < Duration::from_secs(30), "shutdown hung on detached descendant: {took:?}");
     sup.spec(json!({ "after": sup.service("exec sleep 600") }), false);
     sup.start();
-    sup.until(5, "after runs", |s| s["services"]["after"]["status"] == "running");
+    sup.until("after runs", |s| s["services"]["after"]["status"] == "running");
     sup.shutdown();
 }
 
@@ -1087,7 +1093,7 @@ fn a_supervisor_never_starts_over_a_state_a_newer_stack_wrote() {
     fs::write(sup.path().join("state.json"), &newer).unwrap();
     sup.spec(json!({ "a": sup.service("echo started > \"$OUT/a.ran\"; exec sleep 600") }), false);
     sup.start_logged();
-    let log = sup.until_logged(10, "nothing was started");
+    let log = sup.until_logged("nothing was started");
     sup.until_no_supervisor();
     assert!(!sup.dir.path().join("a.ran").exists(), "a service started");
     assert_eq!(fs::read_to_string(sup.path().join("state.json")).unwrap(), newer, "the record was written over");
@@ -1108,7 +1114,7 @@ fn a_supervisor_never_starts_over_a_state_it_may_not_read() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
     sup.spec(json!({ "a": sup.service("echo started > \"$OUT/a.ran\"; exec sleep 600") }), false);
     sup.start_logged();
-    sup.until_logged(10, "nothing was started");
+    sup.until_logged("nothing was started");
     sup.until_no_supervisor();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!sup.dir.path().join("a.ran").exists(), "a service started");

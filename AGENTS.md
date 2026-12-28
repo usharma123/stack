@@ -66,8 +66,9 @@ everything passed. Prefer it to a full suite on this Mac.
 - It sends only what git tracks in the commit. Commit first; a local commit is enough.
 - It resumes the VM and stops it again. Leave that to it: an idle VM costs money.
   `STACK_VM_KEEP=1` keeps the VM for the next run, for an hour at most.
-- Every worktree on this Mac shares one VM, `stack-suite`, and runs wait for each other. To replace a
-  lost one: `boat new --name stack-suite --personal --no-env --ttl 3600`. The first run prepares it.
+- Runs on one VM wait for each other. The default is `stack-suite`; `STACK_VM=<name>` picks another, so
+  that several commits are checked at once. To make one:
+  `boat new --name <name> --personal --no-env --ttl 3600`. The first run prepares it.
 - Never put credentials, `.env` files or keys on the VM, and never buy or upgrade a Boat plan.
 - It covers x64 Linux on ext4 only. macOS code, ARM Linux, filesystems that clone files, and the
   OCI, Services and Formal verification jobs of `.github/workflows/validate.yml` are left to CI.

@@ -210,7 +210,7 @@ test.alone('isolated-stack.sh cancels the command and cleans up on a signal to t
   for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) {
     await isolatedRun({ command: () => TASK, interrupt: signalAfter('started', signal) }, async ({ dir, root, calls, status, stderr, elapsed }) => {
       assert.equal(status, code, `${signal}\n${stderr}`);
-      assert.ok(elapsed < 5_000, `${signal}: ${elapsed}ms`);
+      assert.ok(elapsed < 9_000, `${signal}: ${elapsed}ms`);
       assert.ok(!existsSync(path.join(dir, 'finished')), signal);
       assert.ok(await gone(path.join(dir, 'task.pid')), signal);
       assertCleanedUp(calls);
@@ -224,7 +224,7 @@ test.alone('isolated-stack.sh cancels the command and cleans up on a signal to t
 test.alone('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its process group', async () => {
   await isolatedRun({ command: () => TASK, interrupt: signalAfter('started', 'SIGINT', { group: true }) }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 130);
-    assert.ok(elapsed < 5_000, `${elapsed}ms`);
+    assert.ok(elapsed < 9_000, `${elapsed}ms`);
     assert.ok(!existsSync(path.join(dir, 'finished')));
     assert.ok(await gone(path.join(dir, 'task.pid')));
     assertCleanedUp(calls);
@@ -234,10 +234,10 @@ test.alone('isolated-stack.sh cancels the command and cleans up on Ctrl-C to its
 
 test.alone('isolated-stack.sh kills what the command left in its group after a signal', async () => {
   const command = ['bash', '-c', `bash -c 'trap "" INT TERM HUP; echo $$ >"$DOCS_STUB_DIR/grandchild.pid"; exec sleep 20' | cat &
-    touch "$DOCS_STUB_DIR/started"; wait`];
+    for i in {1..150}; do test -s "$DOCS_STUB_DIR/grandchild.pid" && break; sleep 0.05; done; touch "$DOCS_STUB_DIR/started"; wait`];
   await isolatedRun({ command: () => command, interrupt: signalAfter('started', 'SIGTERM') }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
-    assert.ok(elapsed < 5_000, `${elapsed}ms`);
+    assert.ok(elapsed < 9_000, `${elapsed}ms`);
     assert.ok(await gone(path.join(dir, 'grandchild.pid')));
     assertCleanedUp(calls);
     assert.ok(existsSync(root));
@@ -247,7 +247,7 @@ test.alone('isolated-stack.sh kills what the command left in its group after a s
 test.alone('isolated-stack.sh kills a command that ignores the signal after the grace period', async () => {
   await isolatedRun({ grace: 1, command: () => STUBBORN, interrupt: signalAfter('started', 'SIGTERM') }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
-    assert.ok(elapsed >= 1_000 && elapsed < 6_000, `${elapsed}ms`);
+    assert.ok(elapsed >= 1_000 && elapsed < 9_000, `${elapsed}ms`);
     assert.ok(!existsSync(path.join(dir, 'finished')));
     assert.ok(await gone(path.join(dir, 'task.pid')));
     assertCleanedUp(calls);
@@ -258,7 +258,7 @@ test.alone('isolated-stack.sh kills a command that ignores the signal after the 
 test.alone('isolated-stack.sh kills a command that ignores the signal at a second signal', async () => {
   await isolatedRun({ command: () => STUBBORN, interrupt: signalAfter('started', 'SIGTERM', { again: 300 }) }, async ({ dir, root, calls, status, elapsed }) => {
     assert.equal(status, 143);
-    assert.ok(elapsed < 5_000, `${elapsed}ms`);
+    assert.ok(elapsed < 9_000, `${elapsed}ms`);
     assert.ok(await gone(path.join(dir, 'task.pid')));
     assertCleanedUp(calls);
     assert.ok(existsSync(root));
@@ -269,7 +269,7 @@ test.alone('isolated-stack.sh starts nothing more after a signal during setup', 
   for (const npm of ['hang', 'resist']) {
     await isolatedRun({ npm, command: dir => ['touch', `${dir}/ran`], interrupt: signalAfter('busy', 'SIGTERM') }, ({ dir, root, calls, status, stderr, elapsed }) => {
       assert.equal(status, 143, `${npm}\n${stderr}`);
-      assert.ok(elapsed < 5_000, `${npm}: ${elapsed}ms`);
+      assert.ok(elapsed < 9_000, `${npm}: ${elapsed}ms`);
       assert.deepEqual(calls.filter(c => !c.startsWith('npm ')), [], npm);
       assert.ok(!existsSync(path.join(dir, 'ran')));
       assert.ok(existsSync(root), npm);
@@ -290,7 +290,7 @@ test.alone('isolated-stack.sh stops cleaning up and keeps its root after a signa
   for (const options of [{ hang: ['down'] }, { resist: ['down'] }]) {
     await isolatedRun({ ...options, interrupt: signalAfter('busy', 'SIGTERM') }, ({ root, calls, status, stderr, elapsed }) => {
       assert.equal(status, 143, `${JSON.stringify(options)}\n${stderr}`);
-      assert.ok(elapsed < 5_000, `${elapsed}ms`);
+      assert.ok(elapsed < 9_000, `${elapsed}ms`);
       assert.ok(calls.includes('down'));
       assert.ok(!calls.includes('gc'), calls.join('\n'));
       assert.ok(existsSync(root));

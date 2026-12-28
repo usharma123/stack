@@ -604,10 +604,14 @@ test('the clean-machine smoke, interrupted while Stack runs, stops Stack\'s grou
   }
 });
 
+/** A Stack that passes the smoke but for `fault`; its services listen below the ports the system gives out. */
 function passingStack(dir, fault) {
   writeFileSync(path.join(dir, 'listener.js'), `const fs = require('fs');
-const server = require('net').createServer(socket => socket.end()).listen(0, '127.0.0.1', () => {
-  fs.writeFileSync(process.argv[2] + '.new', String(server.address().port));
+let port = 10000 + process.pid % 10000;
+const server = require('net').createServer(socket => socket.end());
+server.on('error', () => server.listen(++port, '127.0.0.1'));
+server.listen(port, '127.0.0.1', () => {
+  fs.writeFileSync(process.argv[2] + '.new', String(port));
   fs.renameSync(process.argv[2] + '.new', process.argv[2]);
 });
 `);

@@ -6,6 +6,16 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// Say that `what` was not tested here and why, on GitHub also in the job's summary, which shows it
+/// for a test that passed.
+pub fn skipped(what: &str, why: &str) {
+    eprintln!("SKIPPED {what}: {why}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
+        writeln!(file, "- SKIPPED {what}: {why}").unwrap();
+    }
+}
+
 /// Check once after observing the deadline, even if the test itself was descheduled.
 pub fn poll<T>(until: Instant, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     loop {

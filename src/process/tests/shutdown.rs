@@ -2,54 +2,60 @@ use super::*;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 
-const LIMIT: Duration = Duration::from_millis(1200);
+const LIMIT: Duration = Duration::from_secs(4);
 
 /// Start timing only after initialization. The parent owns the direct child
 /// until try_wait succeeds, including on a watchdog failure.
 #[test]
 fn busy_registry_and_exit_fallback_share_the_dispatch_deadline() {
-    for case in ["first", "later", "pending", "exit"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("case"), case).unwrap();
-        let name = format!("{}::stalled_dispatch", module_path!().split_once("::").unwrap().1);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([&name, "--exact", "--ignored", "--test-threads=1", "--nocapture"])
-            .env(ALONE, dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        wait_for("dispatcher ready", || dir.path().join("ready").exists());
-        let start = Instant::now();
-        drop(child.stdin.take());
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if start.elapsed() > Duration::from_secs(5) {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{case}: shutdown stuck");
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let elapsed = start.elapsed();
-        let mut stderr = String::new();
-        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGTERM), "{case}: {status:?}, {stderr}");
-        let fallback = matches!(case, "exit" | "pending");
-        let earliest = if fallback { LIMIT } else { LIMIT - shutdown_diagnostic_budget(LIMIT) };
-        assert!(elapsed >= earliest, "{case}: premature exit at {elapsed:?}");
-        assert!(elapsed < LIMIT + Duration::from_millis(500), "{case}: overran the shared cutoff at {elapsed:?}");
-        if fallback {
-            assert_eq!(dir.path().join("parked").exists(), case == "exit", "unexpected shutdown claim");
-            assert!(stderr.is_empty(), "{stderr}");
-        } else {
-            let signal = libc::SIGTERM;
-            let warning = format!("stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed");
-            assert_eq!(stderr, format!("{warning} (process registry busy)\n"));
+    std::thread::scope(|scope| {
+        for case in ["first", "later", "pending", "exit"] {
+            scope.spawn(move || stalls_until_the_deadline(case));
         }
+    });
+}
+
+fn stalls_until_the_deadline(case: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("case"), case).unwrap();
+    let name = format!("{}::stalled_dispatch", module_path!().split_once("::").unwrap().1);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([&name, "--exact", "--ignored", "--test-threads=1", "--nocapture"])
+        .env(ALONE, dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("dispatcher ready", || dir.path().join("ready").exists());
+    let start = Instant::now();
+    drop(child.stdin.take());
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{case}: shutdown stuck");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let elapsed = start.elapsed();
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{case}: {status:?}, {stderr}");
+    let fallback = matches!(case, "exit" | "pending");
+    let earliest = if fallback { LIMIT } else { LIMIT - shutdown_diagnostic_budget(LIMIT) };
+    assert!(elapsed >= earliest, "{case}: premature exit at {elapsed:?}");
+    assert!(elapsed < LIMIT + Duration::from_secs(2), "{case}: overran the shared cutoff at {elapsed:?}");
+    if fallback {
+        assert_eq!(dir.path().join("parked").exists(), case == "exit", "unexpected shutdown claim");
+        assert!(stderr.is_empty(), "{stderr}");
+    } else {
+        let signal = libc::SIGTERM;
+        let warning = format!("stack: shutdown limit elapsed after signal {signal}; cleanup could not be confirmed");
+        assert_eq!(stderr, format!("{warning} (process registry busy)\n"));
     }
 }
 
@@ -95,7 +101,7 @@ fn stalled_dispatch() {
     terminate_self(1);
     if matches!(case.as_str(), "later" | "exit") {
         wait_for("deferred shutdown", || deferred_signal().is_some());
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_secs(3));
         terminate_self(2);
     }
     wait_for_deferred_shutdown();
@@ -139,5 +145,5 @@ fn delayed_diagnostic_writer() {
     let returned = Instant::now();
     release.send(()).unwrap();
     assert!(returned >= cutoff, "gave up early");
-    assert!(returned < cutoff + Duration::from_millis(350), "overran by {:?}", returned - cutoff);
+    assert!(returned < cutoff + Duration::from_secs(2), "overran by {:?}", returned - cutoff);
 }

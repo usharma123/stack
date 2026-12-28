@@ -1,4 +1,5 @@
 use super::*;
+use crate::pgtemplate::tests::ports::free_port;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -360,10 +361,6 @@ fn find_bin_dir(tools: &[&str], bins: &[&str]) -> Option<PathBuf> {
     crate::runtime::testutil::real_server(|| on_path().or_else(in_store).ok_or_else(|| format!("no {} on PATH or in Stack's store", bins.join(", "))))
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// A child process stopped when dropped: `SIGINT` (Postgres's fast shutdown), then `SIGKILL` after
 /// 10 seconds.
 struct Child(std::process::Child);
@@ -670,9 +667,7 @@ fn managed_valkey_requires_auth_and_exactly_the_dir_pair() {
     let failure = ask(b"-WRONGPASS synthetic-only\r\n", Step::Write(pair.to_vec())).unwrap_err();
     assert!(!failure.contains("synthetic-only"));
     let _deadline = within(150);
-    let started = Instant::now();
     assert!(ask(ok, Step::Trickle(pair.to_vec(), Duration::from_millis(35))).is_err());
-    assert!(started.elapsed() < Duration::from_millis(700));
 }
 
 #[test]

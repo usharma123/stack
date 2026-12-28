@@ -280,9 +280,7 @@ fn both_presets_compile_install_and_start_the_same_through_cli_and_mcp() {
     let cli: Vec<Value> = ["compile", "install", "up"].iter().map(|c| f.ok(&["--json", c])).collect();
 
     let other = f.sandbox.work().join("repo-mcp");
-    fs::create_dir_all(&other).unwrap();
-    fs::write(other.join("stack.toml"), format!("{}{BOTH}", native::lock_table())).unwrap();
-    f.sandbox.write_lock(&other);
+    f.checkout(&other, BOTH);
     f.sandbox.set_data(f.sandbox.work().join("data-mcp"));
     let mcp = f.sandbox.mcp(&other, &[("stack_compile", json!({})), ("stack_install", json!({})), ("stack_up", json!({}))]);
     for (i, command) in ["compile", "install", "up"].iter().enumerate() {
@@ -532,6 +530,7 @@ fn redis_data_is_refused_untouched_until_purged() {
     assert!(human.contains("written by Redis 7"), "a person sees why too: {human}");
 
     f.ok(&["--json", "down", "--purge"]);
+    f.ports.compile(&f.sandbox.state(), || f.ok(&["--json", "compile"])["data"].take());
     f.ok(&["--json", "up"]);
     assert_eq!(names(&data), vec![".stack-daemon-version"]);
     assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");
@@ -816,7 +815,7 @@ fn a_presets_identity_client_comes_from_its_own_store_entry() {
     for program in ["postgres", "initdb", "psql", "redis-server"] {
         fs::remove_file(f.sandbox.bin().join(program)).unwrap();
     }
-    let cli = json_of(&f.run(&["--json", "up", "--timeout", "3s"]));
+    let cli = json_of(&f.run(&["--json", "up", "--timeout", "10s"]));
     let entry = f.sandbox.entries("valkey", "8.1.12")[0].clone();
     let said = cli["error"].to_string();
     assert!(said.contains(&format!("the store entry {} that cache runs has no bin/redis-cli", entry.display())), "{cli}");

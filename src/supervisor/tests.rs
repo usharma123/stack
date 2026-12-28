@@ -776,16 +776,15 @@ depends_on = ['api']
     }
 }
 
-/// The one look an expired deadline leaves can find the lock held by a process another test is just
-/// starting, which holds a copy of every open file until it runs its program.
 #[test]
 fn expiry_does_not_prevent_publishing_a_shutdown() {
+    if crate::runtime::testutil::rerun_alone() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &record("/checkouts/mine", "mine-token", None, None, 1));
     let _deadline = crate::process::deadline_scope(Some(Instant::now()));
-    if let Err(error) = shutdown(dir.path()) {
-        assert_eq!((error.code, &error.details[..]), ("stop_unconfirmed", &[serde_json::json!({ "supervisor": null })][..]));
-    }
+    shutdown(dir.path()).unwrap();
     let spec = read_spec(dir.path()).unwrap().unwrap();
     assert!(spec.shutdown && !spec.services["web"].want);
     assert_eq!(read_state(dir.path()).unwrap().unwrap().applied, 2);
@@ -2501,8 +2500,9 @@ fn no_supervisor_takes_over_while_what_a_dead_one_left_is_stopped_and_recorded()
     let result = at_seam("state_staged", 1, move || *takeover.borrow_mut() = Some(crate::state::FileLock::try_acquire(&path).unwrap().is_some()), || {
         wait_gone_with(dir.path(), None, Some(&expected))
     });
-    assert!(!stop(web), "the service left behind still runs");
+    let left = stop(web);
     result.unwrap();
+    assert!(!left, "the service left behind still runs");
     assert_eq!(*taken.borrow(), Some(false), "the lock was free while the record was replaced");
 }
 

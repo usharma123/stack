@@ -10,11 +10,15 @@
 //! checks for calls and files from the old runtime.
 #![allow(dead_code)]
 
+#[path = "ports.rs"]
+pub mod ports;
 #[path = "retired.rs"]
 pub mod retired;
 #[path = "tree.rs"]
 pub mod tree;
 
+#[allow(unused_imports)]
+pub use ports::FixturePorts;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -417,57 +421,6 @@ fn answer(mut stream: TcpStream, files: &BTreeMap<String, Vec<u8>>) -> std::io::
         stream.write_all(body)
     } else {
         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-    }
-}
-
-/// Separate state directories share one host. All test binaries of a user share
-/// lock files, whatever worktree or Cargo output directory they come from. Keep the guards through the last restart, including secondary ports.
-#[derive(Default)]
-pub struct FixturePorts(std::sync::Mutex<BTreeMap<u16, stack::state::FileLock>>);
-
-impl FixturePorts {
-    /// Claim the whole set or return the contended port and drop all new locks.
-    pub fn hold(&self, ports: impl IntoIterator<Item = u16>) -> Result<(), u16> {
-        let mut held = self.0.lock().unwrap();
-        let mut pending = BTreeMap::new();
-        for port in ports {
-            if held.contains_key(&port) {
-                continue;
-            }
-            let path = PathBuf::from(format!("/tmp/stack-fixture-ports-{}/{port}", unsafe { libc::getuid() }));
-            let Some(lock) = stack::state::FileLock::try_acquire(&path).unwrap() else { return Err(port) };
-            pending.insert(port, lock);
-        }
-        held.append(&mut pending);
-        Ok(())
-    }
-
-    /// Resolve contention during setup only. `compile --reassign-ports` moves
-    /// unrelated ports and can alternate between two occupied candidates.
-    /// Instead, temporarily pin every blocked number in this checkout's private
-    /// registry. The allocator moves only the displaced services. The next plain
-    /// compile drops the temporary pins and reports the real assignments.
-    pub fn compile(&self, state: &Path, run: impl Fn() -> Value) -> Value {
-        use stack::ports::{assign, Request};
-        let mut blocked = std::collections::BTreeSet::new();
-        loop {
-            let data = run();
-            let primary = data["ports"].as_object().unwrap_or_else(|| panic!("missing fixture ports: {data}"));
-            let secondary = data["secondary_ports"].as_object().into_iter().flatten();
-            let ports = primary.iter().chain(secondary);
-            let Err(port) = self.hold(ports.clone().map(|(_, p)| u16::try_from(p.as_u64().unwrap()).unwrap())) else {
-                return data;
-            };
-            assert!(blocked.insert(port), "fixture port {port} was assigned again");
-            let project = Path::new(data["output"].as_str().unwrap()).parent().unwrap();
-            let mut requests: Vec<_> = ports.map(|(name, value)| {
-                let fixed = data["stack"]["services"][name]["value"]["port"].as_u64().map(|p| u16::try_from(p).unwrap());
-                assert_ne!(fixed, Some(port), "fixture pins {name} to port {value} held by another fixture");
-                Request { service: name.clone(), fixed }
-            }).collect();
-            requests.extend(blocked.iter().map(|&p| Request { service: format!("blocked/{p}"), fixed: Some(p) }));
-            assign(state, project, &requests, false, |_| false).unwrap();
-        }
     }
 }
 

@@ -28,7 +28,6 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,6 +35,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/child.rs"]
 mod child;
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/postmaster.rs"]
 mod postmaster;
 use postmaster::psql;
@@ -184,7 +185,7 @@ fn stack_bin() -> PathBuf {
 /// Run the preset until Postgres accepts queries, call `ready` with its port, stop it with `SIGINT` (it is
 /// the postmaster after its `exec`), and return what it logged.
 fn run_preset(bin: &Path, version: &str, data: &Path, templates: &Path, log: &Path, ready: impl FnOnce(u16)) -> String {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::free_port();
     let mut command = Command::new(stack_bin());
     command
         .args(["__preset", "postgres", data.to_str().unwrap(), &port.to_string(), version, &format!("templates={}", templates.display())])

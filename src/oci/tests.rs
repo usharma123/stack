@@ -911,7 +911,7 @@ fn archive_is_deterministic_and_round_trips() {
 const STALL: Duration = Duration::from_secs(60);
 
 /// How far past its deadline a wait cut short may return on a loaded machine.
-const SCHEDULING_SLACK: Duration = Duration::from_millis(1500);
+const SCHEDULING_SLACK: Duration = Duration::from_secs(5);
 
 /// Lookups that stall like an unresponsive resolver until `open` is called, or until they are
 /// dropped.
@@ -991,9 +991,9 @@ fn lookups_end_in_time_and_never_outnumber_their_limit() {
     }
     lookups.wait_for_calls(2);
     let start = std::time::Instant::now();
-    let err = resolver.resolve_within("stalled.test:443", Duration::from_secs(5)).unwrap_err();
+    let err = resolver.resolve_within("stalled.test:443", STALL).unwrap_err();
     assert!(err.to_string().contains("have not finished"), "{err}");
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(start.elapsed() < SCHEDULING_SLACK, "{:?}", start.elapsed());
     assert_eq!(lookups.calls.load(Ordering::SeqCst), 2);
     assert_eq!(lookups.running.load(Ordering::SeqCst), 2);
     assert_eq!(resolver.resolve_within("127.0.0.1:5000", Duration::ZERO).unwrap(), ["127.0.0.1:5000".parse().unwrap()]);

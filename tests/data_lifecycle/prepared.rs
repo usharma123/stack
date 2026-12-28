@@ -238,6 +238,7 @@ fn purge_finishes_a_committed_replacement_and_reports_old_data_it_cannot_remove(
             assert!(kept.is_empty() && !old.exists(), "{down}");
         }
         assert!(!journal.exists() && !f.data_dir(at).exists() && !f.data_of(at, "cache").exists(), "{down}");
+        f.compile(at);
         assert_eq!(f.ok(at, &["up"])["init"]["db"]["ran"], json!(["migrate"]));
         assert_eq!(f.applied(at), "schema v2\n");
     }
@@ -1210,6 +1211,7 @@ fn two_starts_in_one_checkout_build_once_and_only_purge_discards_current_edits()
     assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
     assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
     f.ok(a, &["down", "--purge"]);
+    f.compile(a);
     assert_eq!(prepared(&f.ok(a, &["up", "--prepared"]))["outcome"], "hit");
     assert_eq!(f.applied(a), "schema v1\n");
     assert_eq!(f.tasks_log().lines().count(), 1);
@@ -1415,6 +1417,7 @@ fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
     use std::os::unix::fs::PermissionsExt;
     let (f, dirs) = worktrees(PROJECT, 4);
     let killed = |at: &Path| {
+        f.compile(at);
         f.ok(at, &["up"]);
         f.ok(at, &["down"]);
         let target = f.data_dir(at).canonicalize().unwrap();
@@ -1702,12 +1705,12 @@ fn a_prepared_start_that_starts_over_keeps_the_lease_and_labels() {
     let id = f.ok(b, &["snapshot", "list"])["project"]["id"].as_str().unwrap().to_owned();
     let lock = stack::state::FileLock::acquire(&f.sandbox.state().join(format!("snapshots/{id}.lock"))).unwrap();
     let mut waiting = f
-        .command(b, &["--json", "run", "--up", "--prepared", "--replace-stale", "--timeout", "10s", "read"])
+        .command(b, &["--json", "run", "--up", "--prepared", "--replace-stale", "--timeout", "60s", "read"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let until = Instant::now() + Duration::from_secs(6);
+    let until = Instant::now() + Duration::from_secs(45);
     let session_path = b.join(".stack/session.json");
     while session_path.exists() && Instant::now() < until {
         if waiting.try_wait().unwrap().is_some() {
@@ -1744,10 +1747,10 @@ fn a_prepared_start_that_starts_over_keeps_its_deadline() {
     let claim = stack::state::FileLock::acquire(&f.sandbox.state().join("data.lock")).unwrap();
     let start = Instant::now();
     let mut child =
-        f.command(b, &["--json", "up", "--prepared", "--timeout", "2s"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        f.command(b, &["--json", "up", "--prepared", "--timeout", "5s"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     wait_for_file(&mut child, &f.data_of(b, "db.stack-checkout"));
     edit(b);
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_secs(3));
     drop(claim);
     let reply = result(&child.wait_with_output().unwrap());
     let elapsed = start.elapsed();
@@ -1756,7 +1759,7 @@ fn a_prepared_start_that_starts_over_keeps_its_deadline() {
     f.ok(c, &["down"]);
     f.ok(b, &["down"]);
     assert_eq!(reply["error"]["code"], "timed_out", "{reply}");
-    assert!(elapsed < Duration::from_millis(2850), "{elapsed:?} {reply}");
+    assert!(elapsed >= Duration::from_secs(5) && elapsed < Duration::from_millis(7500), "{elapsed:?} {reply}");
     assert!(!f.data_dir(b).exists() && !f.journal(b).exists());
 }
 
@@ -1894,7 +1897,7 @@ time.sleep(600)' '''
     let (db, app) = (pid_of("db"), pid_of("app"));
     write_local(&f, b);
     edit(b);
-    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "2s"]);
+    let failed = f.json(b, &["up", "--prepared", "--replace-stale", "--timeout", "6s"]);
     let stopped = !stack::state::pid_alive(db as u32);
     if failed["error"]["code"] == "timed_out" {
         unsafe { libc::kill(app, libc::SIGKILL) };
@@ -2210,7 +2213,7 @@ fn a_start_repeated_with_other_ports_says_a_service_was_stopped() {
     let pid = f.ok(at, &["up"])["checks"][0]["pid"].as_u64().unwrap() as u32;
     f.rewrite_stack(at, &(PROJECT.to_owned() + "\n[services.app]\nrun = 'sleep 99'\n"));
     edit(at);
-    let port = f.ok(at, &["compile"])["ports"]["app"].as_u64().unwrap() as u16;
+    let port = f.compile(at)["ports"]["app"].as_u64().unwrap() as u16;
     let _occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let failed = f.json(at, &["up", "--prepared", "--reassign-ports"]);
     let stopped = !stack::state::pid_alive(pid);

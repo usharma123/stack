@@ -1,12 +1,14 @@
 use super::*;
+use crate::runtime::testutil::rerun_alone;
 use std::cell::Cell;
-use std::net::TcpListener;
 
 thread_local! {
     /// Treat every install as settled (fake installs are made seconds before they are keyed).
     pub(super) static INSTALLS_SETTLED: Cell<bool> = const { Cell::new(false) };
     /// Make the identity edit fail as a full disk would, where it would first write.
     pub(super) static EDIT_WRITE_FAILS: Cell<bool> = const { Cell::new(false) };
+    /// How long the last [`lock`] was allowed to wait.
+    pub(super) static LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
     /// Run once at one of three points: 0, just before the next look at a template directory's
     /// identity (`generation`'s first, when a start begins); 1, between `generation`'s first
     /// look and its read of the record; 2, between that read and its second look.
@@ -192,13 +194,15 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
 
 #[path = "../../tests/support/child.rs"]
 mod child;
+#[path = "../../tests/support/ports.rs"]
+pub(crate) mod ports;
 #[path = "../../tests/support/postmaster.rs"]
 mod postmaster;
 use postmaster::{psql, Server};
 
 impl Server {
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = ports::free_port();
         let mut command = std::process::Command::new(bin.join("postgres"));
         command.args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""]);
         let log = data.with_extension("postmaster.log");
@@ -1036,26 +1040,9 @@ impl Published {
     }
 }
 
-/// A concurrent test's fork can keep the build or retirement lock open until exec. Run the whole
-/// sequence alone.
-fn rerun_retirement_alone() -> bool {
-    const ISOLATED: &str = "STACK_TEST_PGTEMPLATE_RETIRE_ISOLATED";
-    if std::env::var_os(ISOLATED).is_some() {
-        return false;
-    }
-    let thread = std::thread::current();
-    let name = thread.name().expect("libtest names its test threads");
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.args([name, "--exact", "--test-threads=1"]).env(ISOLATED, "1");
-    let run = crate::process::capture(&mut command, Duration::from_secs(60), 1 << 20).unwrap();
-    assert!(!run.timed_out && run.exit_code == Some(0) && run.stdout.contains("test result: ok. 1 passed;"),
-        "{name} failed in isolation\nstdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    true
-}
-
 #[test]
 fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
-    if rerun_retirement_alone() {
+    if rerun_alone() {
         return;
     }
     let _settled = Settled::new();
@@ -1070,7 +1057,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(4), "the injected wait, not the default");
+    assert!(started.elapsed() < RETIRE_WAIT, "the injected wait, not the default");
     assert!(p.dir.join(RECORD).exists(), "still there, as the log says");
     assert!(!p.tmp.path().join("staging/b").exists(), "and not used");
     let notes = p.make("c").unwrap();
@@ -1086,7 +1073,7 @@ fn a_bad_template_whose_lock_is_held_is_left_in_place_and_the_log_says_so() {
 
 #[test]
 fn retire_reports_what_became_of_the_template() {
-    if rerun_retirement_alone() {
+    if rerun_alone() {
         return;
     }
     let _settled = Settled::new();
@@ -1716,12 +1703,11 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
     fs::create_dir_all(&root).unwrap();
     let key = Recipe::new(&bin.join("initdb"), &path_env(&bin)).unwrap().key;
     let _held = lock(&root, &key, Duration::ZERO).ok().unwrap();
-    let started = Instant::now();
     match warm(&root, "postgres:17", &path_env(&bin)) {
         Ok(Warmed::Skipped { reason }) => assert!(reason.starts_with("another start or install holds") && reason.ends_with("it is building the template"), "{reason}"),
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(1), "no wait for the lock");
+    assert_eq!(LOCK_WAIT.take(), Some(Duration::ZERO), "no wait for the lock");
     assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
 }
 

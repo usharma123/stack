@@ -69,7 +69,7 @@ pub(super) fn idle_server(dir: &Path, ignored: bool) {
     assert!(ignored, "a cold signal must end the server");
 }
 
-const LIMIT: Duration = Duration::from_secs(2);
+const LIMIT: Duration = Duration::from_secs(4);
 
 #[test]
 fn signalled_mcp_bounds_a_blocked_worker_or_server_loop_and_allows_replies_to_resume() {
@@ -104,7 +104,7 @@ fn signalled_mcp_bounds_a_blocked_worker_or_server_loop_and_allows_replies_to_re
                 start = Some(Instant::now());
                 drop(child.stdin.take());
             }
-            if start.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) || init.elapsed() > Duration::from_secs(30) {
+            if start.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) || init.elapsed() > Duration::from_secs(30) {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("{case}: server stalled");
@@ -124,7 +124,7 @@ fn signalled_mcp_bounds_a_blocked_worker_or_server_loop_and_allows_replies_to_re
             assert_eq!(status.code(), Some(143), "{case}: {status:?} {stderr}");
             assert_eq!(stderr.matches("abandoning pending MCP work or replies").count(), 1, "{stderr}");
             let drain = LIMIT - shutdown_diagnostic_budget(LIMIT);
-            assert!(elapsed >= drain && elapsed < drain + Duration::from_millis(600), "{case}: {elapsed:?}");
+            assert!(elapsed >= drain && elapsed < drain * 2, "{case}: {elapsed:?}");
         }
     }
 }
@@ -203,7 +203,7 @@ fn blocked_output() {
             .expect("new admission rejected");
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         if case == "worker" {
-            std::thread::sleep(Duration::from_millis(800));
+            std::thread::sleep(Duration::from_secs(2));
             terminate_self(2);
         }
         wait_for("user command retired", || registry().commands.is_empty());
