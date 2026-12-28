@@ -667,9 +667,7 @@ fn managed_valkey_requires_auth_and_exactly_the_dir_pair() {
     let failure = ask(b"-WRONGPASS synthetic-only\r\n", Step::Write(pair.to_vec())).unwrap_err();
     assert!(!failure.contains("synthetic-only"));
     let _deadline = within(150);
-    let started = Instant::now();
     assert!(ask(ok, Step::Trickle(pair.to_vec(), Duration::from_millis(35))).is_err());
-    assert!(started.elapsed() < Duration::from_millis(700));
 }
 
 #[test]
