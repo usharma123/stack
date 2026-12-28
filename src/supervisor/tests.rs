@@ -2549,6 +2549,22 @@ fn a_shutdown_is_not_confirmed_on_a_state_read_before_the_supervisors_last_one()
     }
 }
 
+/// A process that holds the lock at `path`. This one never has it open, so no child that another
+/// test starts can hold a copy of it.
+fn holds_lock(path: &Path) -> std::process::Child {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let lock = move || {
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+        if fd < 0 || unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    let mut command = std::process::Command::new("sleep");
+    unsafe { command.arg("60").pre_exec(lock) }.spawn().unwrap()
+}
+
 #[test]
 fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     let dir = tempfile::tempdir().unwrap();
@@ -2556,15 +2572,11 @@ fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     assert!(forget(&supervisor) && !supervisor.parent().unwrap().exists(), "nothing there is nothing to remove, or to create");
     fs::create_dir_all(&supervisor).unwrap();
     write(&supervisor, &record("/checkouts/mine", "mine-token", None, None, 1));
-    let held = crate::state::FileLock::try_acquire(&supervisor.join("lock")).unwrap().unwrap();
+    let mut holder = holds_lock(&supervisor.join("lock"));
     assert!(!forget(&supervisor) && supervisor.join("lock").exists(), "removed under the supervisor holding its lock");
-    drop(held);
-    let until = Instant::now() + Duration::from_secs(5);
-    while !forget(&supervisor) {
-        assert!(Instant::now() < until, "a child another test starts holds a copy of the lock only until it runs its program");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!supervisor.exists());
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(forget(&supervisor) && !supervisor.exists(), "kept though nothing holds its lock");
 }
 
 /// Between the two looks a clean state is replaced by another clean one, or goes with its directory:
