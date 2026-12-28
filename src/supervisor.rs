@@ -3356,7 +3356,7 @@ pub(crate) fn init_data(p: &Server, data_dir: &Path, pinned: Option<&str>, templ
 pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let usage = || {
-        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{MARKER_ARG}] [{BIN_ARG}<dir>] [{ORIGIN_ARG}<value>] [{WARM_ARG}<ms>,<parent pid>]");
+        crate::diagnostic!("usage: stack {PRESET} <preset> <data dir> <port> [<pinned version>|-] [<role>=<port>...] [{TEMPLATES_ARG}<dir>] [{BIN_ARG}<dir>] [{ORIGIN_ARG}<value>] [{WARM_ARG}<ms>,<parent pid>]");
         2
     };
     let [preset_name, data_dir, port, rest @ ..] = args else { return usage() };
@@ -3374,7 +3374,7 @@ pub fn main_preset(args: &[std::ffi::OsString]) -> i32 {
     let mut bin = None;
     let origin = rest.iter().find_map(|arg| arg.to_str()?.strip_prefix(ORIGIN_ARG));
     for arg in rest.iter().skip(1) {
-        if arg == MARKER_ARG || arg.to_str().is_some_and(|a| a.starts_with(ORIGIN_ARG)) {
+        if arg.to_str().is_some_and(|a| a.starts_with(ORIGIN_ARG)) {
             continue;
         }
         if let Some(dir) = arg.to_str().and_then(|a| a.strip_prefix(BIN_ARG)) {
@@ -3497,10 +3497,6 @@ pub(crate) fn from_entry(preset: Preset, bin: &Path, path: Option<&std::ffi::OsS
     Ok(bin.join(preset.server()))
 }
 
-/// What Stack 0.1.x appended to a preset's argv on its native runtime, when a fresh data
-/// directory could record its version in either file. [`STACK_VERSION_FILE`] is now the only
-/// one written: the argument is accepted and ignored, and never written.
-pub const MARKER_ARG: &str = "marker=stack";
 /// Appended to a Postgres service's [`preset_argv`] (`stack install`) as `warm=<ms>,<pid>`: a
 /// budget in milliseconds and the pid of the install that runs it. Build the template the
 /// service's first start would clone, in the environment and working directory it starts with,

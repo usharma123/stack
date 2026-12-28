@@ -1,17 +1,16 @@
 use super::*;
 
-/// A session or data record Stack's own supervisor wrote still has the retired supervisor's
-/// field older releases require (empty, naming nothing), and reads back as Stack's.
+/// A session's provider record names Stack's supervisor or is refused; one Stack 0.1.24 to 0.2
+/// wrote, with the empty field it still carried, is Stack's. A data record still has that field,
+/// which older releases sharing the machine's `data.json` require.
 #[test]
-fn records_of_stacks_supervisor_stay_readable_by_older_releases() {
+fn a_session_names_stacks_supervisor_or_is_refused() {
     let native = ProviderRecord::native("/s/supervisors/abc".into());
-    let json = serde_json::to_value(&native).unwrap();
-    assert_eq!(json, serde_json::json!({ "pitchfork": "", "state_dir": "/s/supervisors/abc", "supervisor": "stack" }));
-    let back: ProviderRecord = serde_json::from_value(json).unwrap();
-    assert_eq!(back, native);
-    assert!(back.legacy().is_none());
-    let old: ProviderRecord = serde_json::from_value(serde_json::json!({ "pitchfork": "/pf", "state_dir": "/st" })).unwrap();
-    assert_eq!(old.legacy(), Some(Path::new("/pf")));
+    assert_eq!(serde_json::to_value(&native).unwrap(), serde_json::json!({ "state_dir": "/s/supervisors/abc", "supervisor": "stack" }));
+    let read = |v| serde_json::from_value::<ProviderRecord>(v);
+    assert_eq!(read(serde_json::json!({ "pitchfork": "", "state_dir": "/s/supervisors/abc", "supervisor": "stack" })).unwrap(), native);
+    assert!(read(serde_json::json!({ "pitchfork": "/pf", "state_dir": "/st" })).is_err());
+    assert!(read(serde_json::json!({ "state_dir": "/st", "supervisor": "other" })).is_err());
     let data = crate::datadirs::Supervisor { retired_binary: None, state_dir: "/d".into(), id: "db".into() };
     assert_eq!(serde_json::to_value(&data).unwrap()["pitchfork"], "");
 }

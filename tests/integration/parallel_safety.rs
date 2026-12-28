@@ -17,7 +17,7 @@ use crate::python;
 use native::{Payload, Sandbox, Tool};
 
 /// The binary a session of Stack 0.1.23 or earlier names as its supervisor: Stack never runs it
-/// (such a session is refused), so it only logs that it ran.
+/// (such a session record is unreadable), so it only logs that it ran.
 const RETIRED_SUPERVISOR: &str = "#!/bin/sh\necho \"$*\" >>\"$REVIEW_FIXTURE/retired-supervisor.log\"\n";
 
 /// jq 1.8.2: served from loopback and pinned in the lock.
@@ -340,7 +340,6 @@ fn a_stopped_service_is_dead_even_before_the_fixture_reaps_it() {
 
 struct Running {
     service: Group,
-    port: u16,
     /// Holds the service's port while the test runs.
     _listener: std::net::TcpListener,
 }
@@ -368,72 +367,37 @@ impl Fixture {
             fs::write(path, session.to_string()).unwrap();
         }
         let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        Running { service, port, _listener: listener }
-    }
-
-    /// What the supervisor says it tracks under the recorded id, and what `stop` kills.
-    fn supervisor_tracks(&self, pid: u32, port: u16) {
-        fs::write(self.path("pf-status.json"), json!({ "id": WEB_ID, "status": "running", "pid": pid, "active_port": port }).to_string()).unwrap();
-        fs::write(self.path("pf-tracked-pid"), pid.to_string()).unwrap();
+        Running { service, _listener: listener }
     }
 
     /// What the retired supervisor logged: nothing, unless Stack ran it.
     fn retired_log(&self) -> String {
         fs::read_to_string(self.path("retired-supervisor.log")).unwrap_or_default()
     }
-
-    /// Rewrite the index record of a checkout whose directory is gone.
-    fn edit_index(&self, edit: impl Fn(&mut Value)) {
-        for path in self.index_files() {
-            let mut session: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            edit(&mut session);
-            fs::write(&path, session.to_string()).unwrap();
-        }
-    }
 }
 
-/// A deleted checkout's session from Stack 0.1.23, its service alive and every recorded fact
-/// matching it (start time, the pid its supervisor tracks, the port): `gc`, with or without
-/// `--stop-orphans` (a no-op since 0.2.0), never asks the retired supervisor, never signals the
-/// service and keeps the record, offering the command to inspect it.
+/// A deleted checkout's session from Stack 0.1.23, its service alive and its port open: `gc`,
+/// also with `--reclaim-data`, never runs the retired supervisor, never signals the service, and
+/// keeps the record and the port, naming the record.
 #[test]
-fn stop_orphans_never_signals_a_retired_supervisors_service_even_when_every_recorded_fact_matches() {
+fn gc_keeps_a_deleted_checkouts_session_under_a_retired_supervisor() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web();
-    let pid = running.service.id();
-    let started = stack::procinfo::process(pid).and_then(|p| p.started_unix_ms()).expect("start time readable");
-    fixture.supervisor_tracks(pid, running.port);
-    fixture.edit_index(|s| s["services"]["web"]["started_at_ms"] = json!(started));
+    let index = fixture.index_files().remove(0);
+    let ports = fixture.path("state/ports.json");
+    let before = (fs::read(&index).unwrap(), fs::read(&ports).unwrap());
     fs::remove_dir_all(fixture.path("app")).unwrap();
-    for args in [&[][..], &["--stop-orphans"]] {
+    for args in [&[][..], &["--reclaim-data"]] {
         let (ok, result) = fixture.gc(args);
         assert!(!ok && result["error"]["code"] == "gc_incomplete", "{args:?}: {result}");
-        let service = &result["error"]["details"][0]["services"][0];
-        let error = service["error"].as_str().unwrap_or_else(|| panic!("{args:?}: {result}"));
-        assert!(error.contains("retired supervisor") && error.contains("not signalled"), "{args:?}: {error}");
-        assert_eq!(service["recovery"]["recorded_pid"], pid, "{args:?}: {result}");
-        assert!(service["recovery"]["inspect"].is_string(), "{args:?}: {result}");
+        let entry = &result["error"]["details"][0];
+        assert_eq!(entry["reason"], "session record unreadable", "{args:?}: {result}");
+        assert!(entry["error"].as_str().unwrap().contains(index.to_str().unwrap()), "{args:?}: {result}");
+        assert!(result["error"]["hint"].as_str().unwrap().contains("delete the record named"), "{args:?}: {result}");
         assert!(!running.service.exited().unwrap(), "{args:?}: signalled");
         assert!(fixture.retired_log().is_empty(), "{args:?}: the retired supervisor was asked: {}", fixture.retired_log());
-        assert!(!fixture.index_files().is_empty(), "{args:?}: the record was dropped");
+        assert_eq!((fs::read(&index).unwrap(), fs::read(&ports).unwrap()), before, "{args:?}");
     }
-}
-
-#[test]
-fn stop_orphans_never_stops_a_service_whose_supervisor_reports_another_pid() {
-    let fixture = Fixture::with_bundle(WEB);
-    let running = fixture.start_web();
-    let other = detached();
-    fixture.supervisor_tracks(other.id(), running.port);
-    fs::remove_dir_all(fixture.path("app")).unwrap();
-    let (ok, result) = fixture.gc(&["--stop-orphans"]);
-    assert!(!ok && result["error"]["code"] == "gc_incomplete", "{result}");
-    assert!(!running.service.exited().unwrap() && !other.exited().unwrap());
-    assert!(!fixture.retired_log().contains(" stop "));
-    let (ok, result) = fixture.gc(&["--dry-run", "--stop-orphans"]);
-    assert!(!ok && result["error"]["code"] == "usage", "{result}");
-    let results = fixture.mcp(&[("stack_gc", json!({ "dry_run": true, "stop_orphans": true, "dir": null }))]);
-    assert_eq!(results[0]["error"]["code"], "usage", "{}", results[0]);
 }
 
 fn unix_now() -> u64 {

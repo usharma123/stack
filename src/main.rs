@@ -65,12 +65,7 @@ enum Cmd {
         reassign_ports: bool,
     },
     /// Show the composed stack without writing anything
-    Inspect {
-        /// Accepted and ignored: Stack pins no provider tools whose skills it would list
-        /// (TEMPORARY: removed in 0.3.0)
-        #[arg(long)]
-        all_skills: bool,
-    },
+    Inspect,
     /// Print the SKILL.md of a pinned tool's agent skill (as listed by `inspect`)
     Skill {
         /// Tool name as `inspect` lists it under skills, e.g. fnox
@@ -251,13 +246,6 @@ enum Cmd {
     /// Stop services; succeeds only once their processes are gone. Stack's supervisor for the
     /// checkout exits with them
     Down {
-        /// Accepted and ignored: Stack's supervisor always exits with the checkout's services
-        /// (TEMPORARY: removed in 0.3.0)
-        #[arg(long, conflicts_with = "stop_supervisor")]
-        keep_supervisor: bool,
-        /// Accepted and ignored: what `down` always does (TEMPORARY: removed in 0.3.0)
-        #[arg(long)]
-        stop_supervisor: bool,
         /// Then remove the service data `up` recorded for this checkout, where it is safe to,
         /// and release its ports and identity tokens
         #[arg(long)]
@@ -297,12 +285,8 @@ enum Cmd {
         reclaim_data: bool,
         /// Show what would be reclaimed (sessions, and the ports and data of deleted checkouts)
         /// and change nothing
-        #[arg(long, conflicts_with_all = ["watch", "stop_orphans"])]
+        #[arg(long, conflicts_with = "watch")]
         dry_run: bool,
-        /// Accepted and ignored: Stack's supervisor exits with a deleted checkout's services, so
-        /// there are no orphans to stop (TEMPORARY: removed in 0.3.0)
-        #[arg(long)]
-        stop_orphans: bool,
     },
     /// List every checkout Stack has records for on this machine (read-only, liveness checks only)
     Ps {
@@ -344,9 +328,6 @@ enum Cmd {
     },
     /// Stack needs no setup; with --gc-agent, set up the background garbage collector
     Setup {
-        /// Accepted and ignored (TEMPORARY: removed in 0.3.0)
-        #[arg(long, conflicts_with = "gc_agent")]
-        force: bool,
         /// Write a launchd agent (macOS) or systemd user unit (Linux) running
         /// `stack gc --watch`, and print the command that loads it. Loads nothing unless --enable
         #[arg(long)]
@@ -444,7 +425,7 @@ impl Cmd {
     fn text_only(&self) -> bool {
         matches!(
             self,
-            Self::Hook { .. } | Self::Completions { .. } | Self::Errors { .. } | Self::Inspect { .. }
+            Self::Hook { .. } | Self::Completions { .. } | Self::Errors { .. } | Self::Inspect
                 | Self::Skill { .. } | Self::Status { .. } | Self::Logs { .. } | Self::Ps { .. }
                 | Self::Env { .. } | Self::Doctor | Self::Gc { dry_run: true, watch: false, .. }
                 | Self::Setup { gc_agent: true, print: true, .. } | Self::Snapshot { action: SnapshotCmd::List }
@@ -460,7 +441,7 @@ impl Cmd {
             | Self::Hook { .. } | Self::Completions { .. } => false,
             Self::Status { project, labels, .. } | Self::Down { project, labels, .. }
             | Self::Logs { project, labels, .. } => project.is_none() && labels.is_empty(),
-            Self::Init { .. } | Self::Compile { .. } | Self::Inspect { .. } | Self::Skill { .. }
+            Self::Init { .. } | Self::Compile { .. } | Self::Inspect | Self::Skill { .. }
             | Self::Install | Self::Up { .. } | Self::Restart { .. } | Self::Exec { .. }
             | Self::Run { .. } | Self::Renew { .. } | Self::Env { .. } | Self::Doctor
             | Self::Snapshot { .. } | Self::Secrets { .. } => true,
@@ -643,7 +624,7 @@ fn dispatch(cli: Cli) -> ExitCode {
         Cmd::Compile { update, locked, reassign_ports } => ctx
             .compile(Mode::for_compile(*update, *locked), *reassign_ports)
             .map(|r| report(cli.json, &r)),
-        Cmd::Inspect { all_skills } => ctx.inspect(*all_skills).map(|r| report(cli.json, &r)),
+        Cmd::Inspect => ctx.inspect().map(|r| report(cli.json, &r)),
         Cmd::Skill { tool, name } => stack::skills::pinned(&ctx, tool, name.as_deref()).map(|skill| {
             emit(cli.json, &skill, || {
                 stack::diagnostic!("# {} {} skill {} ({})", skill.tool, skill.version, skill.name, skill.entrypoint.display());
@@ -840,7 +821,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 let code = emit(cli.json, &r, || stack::fleet::print_fleet_down(&r));
                 if r.failed == 0 { code } else { ExitCode::from(contract::exit::UNHEALTHY) }
             }),
-        Cmd::Down { keep_supervisor: _, stop_supervisor: _, purge, forget_unrecorded, .. } => session::down(&ctx, &DownOptions { purge: *purge, forget_unrecorded: *forget_unrecorded, ..DownOptions::default() }).map(|r| {
+        Cmd::Down { purge, forget_unrecorded, .. } => session::down(&ctx, &DownOptions { purge: *purge, forget_unrecorded: *forget_unrecorded, ..DownOptions::default() }).map(|r| {
             emit(cli.json, &r, || {
                 if r.forgotten_unrecorded > 0 {
                     outln!("forgot {} unrecorded command(s)", r.forgotten_unrecorded);
@@ -892,7 +873,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             gc_watch(&ctx.state, cli.json, interval.as_deref(), *max_passes, *reclaim_data)
         }
         Cmd::Gc { dry_run: true, reclaim_data, .. } => session::gc_plan(&ctx.state, &ctx.data, *reclaim_data).map(|r| emit(cli.json, &r, || print_gc_plan(&r))),
-        Cmd::Gc { reclaim_data, stop_orphans: _, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| {
+        Cmd::Gc { reclaim_data, .. } => session::gc_checked_in(&ctx.state, &ctx.data, *reclaim_data).map(|r| {
             emit(cli.json, &r, || {
                 print_gc_entries(&r.entries);
                 let store_said = print_store_gc(&r.store);
@@ -921,7 +902,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             emit(cli.json, &r, || outln!("published {}\nuse: bundle = \"{}\"", r["digest"], r["pinned"].as_str().unwrap_or_default()))
         }),
         Cmd::Setup { gc_agent: true, print, remove, enable, .. } => gc_agent(cli.json, *print, *remove, *enable),
-        Cmd::Setup { force, .. } => stack::setup::run(*force).map(|r| emit(cli.json, &r, || outln!("{}", r.detail))),
+        Cmd::Setup { .. } => stack::setup::run().map(|r| emit(cli.json, &r, || outln!("{}", r.detail))),
         Cmd::Env { shell } if cli.json && shell.is_some() => Err(stack::shell::json_conflict()),
         Cmd::Env { shell } => stack::shell::plan(&ctx).map(|r| {
             emit(cli.json, &r, || {

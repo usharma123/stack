@@ -36,24 +36,22 @@ fn json(out: &std::process::Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)))
 }
 
-/// Bare `stack setup`, with or without the `--force` 0.1.x scripts pass (accepted until 0.3.0),
-/// downloads nothing, writes nothing and runs no provider: it says there is nothing to set up.
+/// Bare `stack setup` downloads nothing, writes nothing and runs no provider: it says there is
+/// nothing to set up.
 #[test]
-fn setup_is_an_informational_no_op_with_or_without_force() {
+fn setup_is_an_informational_no_op() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let bin = data.path().join("sentinels");
     let log = sentinels(&bin);
     let path = format!("{}:/usr/bin:/bin", bin.display());
-    for args in [&["setup", "--json"][..], &["setup", "--force", "--json"][..]] {
-        let out = stack(data.path(), home.path(), &path, args);
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        let v = json(&out);
-        assert_eq!((v["data"]["runtime"].clone(), v["data"]["installed"].clone()), (Value::from("native"), Value::Bool(false)), "{v}");
-        assert!(v["data"]["detail"].as_str().unwrap().contains("nothing to set up"), "{v}");
-        let text = stack(data.path(), home.path(), &path, &args[..args.len() - 1]);
-        assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("nothing to set up"));
-    }
+    let out = stack(data.path(), home.path(), &path, &["setup", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json(&out);
+    assert_eq!((v["data"]["runtime"].clone(), v["data"]["installed"].clone()), (Value::from("native"), Value::Bool(false)), "{v}");
+    assert!(v["data"]["detail"].as_str().unwrap().contains("nothing to set up"), "{v}");
+    let text = stack(data.path(), home.path(), &path, &["setup"]);
+    assert!(text.status.success() && String::from_utf8_lossy(&text.stdout).contains("nothing to set up"));
     assert!(!log.exists(), "no provider ran: {:?}", fs::read_to_string(&log));
     let written: Vec<_> = fs::read_dir(data.path()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n != "sentinels").collect();
     assert!(written.iter().all(|n| n != "bin"), "{written:?}");

@@ -42,10 +42,6 @@ Without `stack.lock` nothing is pinned and every entry is `unavailable`. When an
 established, `warnings` carries `skills_unavailable` with the reason, and the command still
 succeeds.
 
-`stack inspect --all-skills` (MCP `all_skills: true`) is accepted and ignored until Stack 0.3.0:
-it listed the skills of the supervisor Stack 0.1.23 and earlier pinned, which Stack no longer
-installs.
-
 ## Reading a skill
 
 `stack skill <tool> [--name N]` prints the skill's text (`--json` returns the object below);

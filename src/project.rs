@@ -49,7 +49,7 @@ impl Ctx {
         });
         let mut report = result?;
         report.warnings.extend(crate::init::conflicts(&self.root, &report));
-        report.attach_skills(false);
+        report.attach_skills();
         Ok(report)
     }
 
@@ -58,11 +58,11 @@ impl Ctx {
         compile_in(&self.options(inspect_mode(&self.root), false, false), &self.data)
     }
 
-    pub fn inspect(&self, all_skills: bool) -> Result<Report> {
+    pub fn inspect(&self) -> Result<Report> {
         let mut report = self.preview()?;
         report.warnings.extend(crate::session::stale_session(self, &report));
         report.warnings.extend(crate::init::conflicts(&self.root, &report));
-        report.attach_skills(all_skills);
+        report.attach_skills();
         Ok(report)
     }
 
@@ -152,9 +152,6 @@ pub struct Report {
     /// Agent skills of the pinned releases (`inspect`, `compile`); see `skills::discover`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<crate::skills::Skill>>,
-    /// Empty, and present only with the ignored `--all-skills` (`all_skills` in MCP).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_skills: Option<Vec<crate::skills::Skill>>,
     /// `[skills] dir`: where `up` and `install` link the stack's skills.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
@@ -196,15 +193,12 @@ impl Report {
         crate::skills::discover_native(&store, self.native_lock.as_ref(), &self.host, &self.versions)
     }
 
-    /// Add the skills of the releases this report pins. `all` also adds an empty
-    /// `provider_skills`.
-    fn attach_skills(&mut self, all: bool) {
+    /// Add the skills of the releases this report pins.
+    fn attach_skills(&mut self) {
         let found = self.discover_skills();
         self.warnings.extend(found.warnings);
         self.skills = Some(found.skills);
-        self.provider_skills = all.then(Vec::new);
     }
-
 }
 
 /// `stack inspect` previews a project that has no lock yet; once locked it reports drift.

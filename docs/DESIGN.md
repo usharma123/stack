@@ -667,14 +667,6 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   docs/user/guarantees.md describes. A supervisor whose directory is removed stops its services
   and exits; one still running for a deleted checkout with no session left is shut down by `gc`
   under the checkout's lock, then its directory is removed.
-- **Sessions of Stack 0.1.23 and earlier.** Such a session's `provider` record names the
-  retired supervisor's binary and state directory; Stack's own sessions record
-  `provider.supervisor = "stack"` and its directory, and still write the old binary field,
-  empty, because Stack 0.1.24 to 0.1.28 require it. Control of the old sessions' processes ended at 0.2.0:
-  `up`, `restart`, `status`, `logs`, `down` and snapshot restores refuse the session with
-  `session_stale`, naming each recorded process and whether it is alive, and the hint gives the
-  `rm` of the session records once they are stopped. Nothing is asked of that supervisor and no
-  program is run. `gc` keeps such a record and reports `gc_incomplete` with recovery commands.
 - **Checkout token.** Every service gets `STACK_CHECKOUT_TOKEN` in its own daemon environment
   (never in `[env]`, so no task or `exec` command has it): a hash of the checkout's
   path, device, inode and creation time, so stable for one directory and different for one
@@ -738,8 +730,7 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   (each process only while its pid and process start time match, so a reused pid is never
   signalled) and drops the record once nothing recorded runs; its supervisor directory goes once
   no session of it is left. Live, unknown, transitional and incomplete-launch states retain the
-  record and return `gc_incomplete`, as does every service of a session Stack 0.1.23 or earlier
-  started (its supervisor is not asked; the result carries recovery commands). A confirmed
+  record and return `gc_incomplete`. A confirmed
   stopped service with no live recorded PID permits release. Unrelated listeners remain
   untouched. Nothing is recreated, and data is kept. While ownership remains unresolved, a new
   directory at the old path gets `session_conflict`.
@@ -784,7 +775,8 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   when services were last verified (`exec`, `status`, `env`, and `up` finding the same verified
   launch running) is not, and a machine crash may leave such a record empty or partial on
   filesystems that do not flush a file's data before replacing it. A session record (the
-  machine index's or the project copy) that exists but cannot be read or parsed is a state of
+  machine index's or the project copy) that exists but cannot be read or parsed, or whose
+  `provider` does not name Stack's supervisor (as every session of 0.1.23 and earlier), is a state of
   its own, never no session, an expired or a stale one, and the other copy does not stand in
   for it: `status`, `exec`, `run`, `env`, `up`, `restart` and the commands that use the record
   fail `state_invalid`, naming `stack down`, and start nothing; `gc` (and its pass in another
@@ -792,7 +784,8 @@ disk references, unused for 14 days, whose lease and lock it can take without wa
   checkout (whichever copy is damaged, expired or not), going on with the others; `gc
   --dry-run` lists it the same way and plans nothing for it; `ps` marks it `unreadable`. Each
   names the checkout where the supervisor's `spec.json` or the port registry does, else the
-  record. Only `stack down`, under the checkout's lock, recovers it. It reads both copies once
+  record. Only `stack down`, under the checkout's lock, recovers it, and never one naming another
+  supervisor: that it refuses, keeping everything. It reads both copies once
   (what decides one is unreadable is what any removal is compared with). With the supervisor's
   own records of exactly that checkout (`spec.json` naming its path and its directory's token,
   and a `state.json` that acknowledged a request (`applied` at least 1, at most the spec's
@@ -961,8 +954,8 @@ staging directory behind.
 
 ## Compatibility with 0.1
 
-Stack 0.2 still reads what a 0.1 release left on the machine, and changes none of it it cannot
-show is its own. Items marked temporary are removed in 0.3.0.
+Stack still reads what a 0.1 release left on the machine, and changes none of it it cannot
+show is its own.
 
 - **Locks.** Versions 1 to 3 are parsed (`src/lock.rs`) only to migrate them on `compile` and to
   refuse them with `lock_outdated` elsewhere.
@@ -971,18 +964,14 @@ show is its own. Items marked temporary are removed in 0.3.0.
   first line is the header Stack wrote, then the directories that leaves empty.
 - **Sessions.** Sessions of 0.1.24 to 0.1.28 ran under this supervisor and are stopped as
   Stack's own; `status` on an older lock with such a session says `down` still stops it.
-  Sessions of 0.1.23 and earlier are refused (temporary, see *Sessions of Stack 0.1.23 and
-  earlier*), and their supervisor specs' `MARKER_ARG` is accepted and ignored (temporary).
+  Sessions of 0.1.23 and earlier name another supervisor, so their records are unreadable
+  (see *Concurrent access*): nothing of them is signalled, reclaimed or removed.
 - **Data.** A preset data directory under the state directory of the tool 0.1 ran services with
   is found (through `data.json`, the session, or that tool's state for the path) and read, never
   written, moved or removed: `up` refuses with `start_failed` and the `mv` that moves it under
   `$STACK_STATE_DIR/data`, restores refuse the same way, and `down --purge` and
   `gc --reclaim-data` keep it. The version record's older file name is read as a fallback and
   never written.
-- **Accepted no-ops (temporary).** `down --keep-supervisor` and `--stop-supervisor` (MCP
-  `stop_supervisor`), `inspect --all-skills` (MCP `all_skills`), `gc --stop-orphans` (MCP
-  `stop_orphans`) and `setup --force`. The blanket template check on `[tasks]` bodies is
-  temporary too.
 - **`stack init --detect`** still reads the old tool's project file for plain pins, as an
   onboarding hint.
 

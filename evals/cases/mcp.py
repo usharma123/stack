@@ -23,10 +23,9 @@ FLEET = "project:boolean labels:object"
 TIMEOUT = "timeout_secs:integer timeout:string"
 ARGUMENTS = {
     "stack_compile": "update:boolean locked:boolean reassign_ports:boolean",
-    "stack_down": f"stop_supervisor:boolean purge:boolean forget_unrecorded:boolean {FLEET}",
+    "stack_down": f"purge:boolean forget_unrecorded:boolean {FLEET}",
     "stack_exec": f"command!:array require:array require_all:boolean secrets:array install:boolean clean_env:boolean up:boolean ttl:string {TIMEOUT}",
     "stack_gc": "reclaim_data:boolean dry_run:boolean", "stack_init": "tools:array services:array detect:boolean",
-    "stack_inspect": "all_skills:boolean",
     "stack_logs": f"service:string tail:integer since_start:boolean since:string grep:string ignore_case:boolean cursor:string {FLEET}",
     "stack_mv": "from!:string to!:string", "stack_ps": f"no_size:boolean state:string worktrees:boolean {FLEET}", "stack_renew": "ttl:string",
     "stack_restart": f"services:array changed:boolean {TIMEOUT}",

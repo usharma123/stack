@@ -608,7 +608,7 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     let listeners = f.up(&["web"]);
     for record in session_records(&f) {
         let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
-        assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
+        assert_eq!(v["provider"]["supervisor"], "stack", "{}: {v}", record.display());
     }
     fs::write(f.app().join("stack.lock"), "version = 3\n\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
     let cli = f.error(&["--json", "status"]);
@@ -632,54 +632,52 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.assert_untouched();
 }
 
-/// A session Stack 0.1.23 or earlier started under the retired supervisor is still read, and
-/// every command that would control it refuses with the same clear message on the CLI and over
-/// MCP: nothing is asked of that supervisor and no program is run. `gc` keeps the record, even once the checkout is
-/// gone.
+/// A session record naming a supervisor that is not Stack's, as Stack 0.1.23 and earlier wrote,
+/// is unreadable: every command that would use it refuses, on the CLI and over MCP, even beside a
+/// supervisor directory of the checkout's own. Nothing is stopped, and both copies and the ports
+/// stay as they were.
 #[test]
-fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kept() {
+fn a_session_under_another_supervisor_is_refused_and_everything_of_it_kept() {
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "compile"]);
     let listeners = f.up(&["web"]);
     let records = session_records(&f);
     let originals: Vec<String> = records.iter().map(|r| fs::read_to_string(r).unwrap()).collect();
-    for (record, text) in records.iter().zip(&originals) {
-        let mut v: Value = serde_json::from_str(text).unwrap();
-        v["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
-        fs::write(record, v.to_string()).unwrap();
+    let mut old: Value = serde_json::from_str(&originals[0]).unwrap();
+    old["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
+    let pid = old["services"]["web"]["pid"].as_u64().unwrap() as u32;
+    let old = old.to_string();
+    for record in &records {
+        fs::write(record, &old).unwrap();
     }
-    let calls: [(&[&str], (&str, Value)); 6] = [
-        (&["--json", "snapshot", "save", "s1"], ("stack_snapshot_save", json!({ "name": "s1" }))),
+    let ports = f.work().join("state/ports.json");
+    let reserved = fs::read(&ports).unwrap();
+    let calls: [(&[&str], (&str, Value)); 7] = [
         (&["--json", "down"], ("stack_down", json!({}))),
+        (&["--json", "down", "--purge"], ("stack_down", json!({ "purge": true }))),
         (&["--json", "up"], ("stack_up", json!({}))),
         (&["--json", "status"], ("stack_status", json!({}))),
         (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
         (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
+        (&["--json", "exec", "--", "true"], ("stack_exec", json!({ "command": ["true"] }))),
     ];
-    let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
-    let [.., (_, v3)] = older_locks();
-    let v3 = v3.as_str();
-    for ((cli, mcp), lock) in calls.iter().flat_map(|call| [(call, current.as_str()), (call, v3)]) {
-        let (cli, mcp) = (*cli, mcp.clone());
-        fs::write(f.app().join("stack.lock"), lock).unwrap();
+    for (cli, mcp) in calls {
         let error = f.error(cli);
-        assert_eq!(error["code"], "session_stale", "{cli:?} {lock:?}: {error}");
-        assert!(error["message"].as_str().unwrap().contains("retired supervisor, which this Stack does not control"), "{cli:?}: {error}");
-        let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("rm -f") && records.iter().all(|r| hint.contains(r.to_str().unwrap())), "{cli:?}: {hint}");
-        let mcp_error = f.mcp(std::slice::from_ref(&mcp)).remove(0)["error"].clone();
-        assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&error["code"], &error["message"]), "{}: {mcp_error}", mcp.0);
-        for (record, text) in records.iter().zip(&originals) {
-            assert_ne!(&fs::read_to_string(record).unwrap(), text, "{cli:?}");
-            assert!(record.exists(), "{cli:?} dropped {}", record.display());
+        assert_eq!(error["code"], "state_invalid", "{cli:?}: {error}");
+        assert!(error["message"].as_str().unwrap().contains(records[0].to_str().unwrap()), "{cli:?}: {error}");
+        if cli.contains(&"down") {
+            assert!(error["message"].as_str().unwrap().contains("names a supervisor that is not Stack's: nothing was stopped"), "{error}");
+            assert!(error["hint"].as_str().unwrap().contains("delete the unreadable record by hand"), "{error}");
         }
+        let tool = mcp.0;
+        let mcp_error = f.mcp(&[mcp]).remove(0)["error"].clone();
+        assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&error["code"], &error["message"]), "{tool}: {mcp_error}");
+        for record in &records {
+            assert_eq!(fs::read_to_string(record).unwrap(), old, "{tool}: {}", record.display());
+        }
+        assert_eq!(fs::read(&ports).unwrap(), reserved, "{tool}");
+        assert!(stack::state::pid_alive(pid), "{tool} stopped the service");
     }
-    fs::write(f.app().join("stack.lock"), &current).unwrap();
-    let moved = f.work().join("app-moved");
-    fs::rename(f.app(), &moved).unwrap();
-    let gc = f.command_at(&f.work(), &["--json", "gc"]).output().unwrap();
-    assert!(records[0].exists(), "gc dropped the record: {}", String::from_utf8_lossy(&gc.stdout));
-    fs::rename(&moved, f.app()).unwrap();
     for (record, text) in records.iter().zip(&originals) {
         fs::write(record, text).unwrap();
     }
@@ -688,37 +686,15 @@ fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kep
     f.assert_untouched();
 }
 
-/// `down --keep-supervisor` and `--stop-supervisor`, MCP `stop_supervisor` either way, and
-/// `inspect --all-skills` (MCP `all_skills`) are accepted and change nothing until 0.3.0:
-/// `down` stops the services and Stack's supervisor exits with them whatever was asked.
+/// Flags Stack 0.2 accepted and ignored are unknown options.
 #[test]
-fn the_retired_supervisor_and_skills_flags_are_accepted_and_change_nothing() {
-    let f = Fixture::new(&sleeper("web"));
-    f.ok(&["--json", "compile"]);
-    let plain = f.ok(&["--json", "inspect"]);
-    let all = f.ok(&["--json", "inspect", "--all-skills"]);
-    assert_eq!(plain["data"]["skills"], all["data"]["skills"]);
-    assert!(all["data"].get("provider_skills").is_none_or(|v| v.as_array().is_none_or(Vec::is_empty)), "{all}");
-    let [mcp_all]: [Value; 1] = f.mcp(&[("stack_inspect", json!({ "all_skills": true }))]).try_into().unwrap();
-    assert_eq!(mcp_all["data"]["skills"], plain["data"]["skills"]);
-    let downs: [&dyn Fn() -> Value; 4] = [
-        &|| f.ok(&["--json", "down", "--keep-supervisor"]),
-        &|| f.ok(&["--json", "down", "--stop-supervisor"]),
-        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": false }))]).remove(0),
-        &|| f.mcp(&[("stack_down", json!({ "stop_supervisor": true }))]).remove(0),
-    ];
-    for (i, down) in downs.iter().enumerate() {
-        let listeners = f.up(&["web"]);
-        drop(listeners);
-        let report = down();
-        assert_eq!(report["ok"], true, "{i}: {report}");
-        assert_eq!(report["data"]["supervisor"]["stopped"], true, "{i}: {report}");
-        assert!(!f.app().join(".stack/session.json").exists(), "{i}: {report}");
-        let supervisors = f.work().join("state/supervisors");
-        assert!(fs::read_dir(&supervisors).map_or(true, |d| d.flatten().all(|e| !e.path().join("sock").exists())), "{i}: a supervisor was kept");
-        let _ = fs::remove_file(f.work().join("started-web"));
+fn the_flags_removed_in_0_3_0_are_usage_errors() {
+    let f = Fixture::new(TASKS);
+    for args in [["down", "--keep-supervisor"], ["down", "--stop-supervisor"], ["inspect", "--all-skills"], ["gc", "--stop-orphans"], ["setup", "--force"]] {
+        let out = f.command(&["--json", args[0], args[1]]).output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!((out.status.code(), &result["error"]["code"]), (Some(2), &json!("usage")), "{args:?}: {result}");
     }
-    f.assert_untouched();
 }
 
 #[test]

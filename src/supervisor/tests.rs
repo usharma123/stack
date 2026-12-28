@@ -1040,13 +1040,14 @@ fn what_a_dead_supervisor_left_is_read_again_once_its_lock_is_held() {
     for read in ["apply_read", "wait_read"] {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (child(false), child(false));
-        write(dir.path(), &record("/checkouts/mine", "mine-token", Proc::observe(first.id()), None, 1));
-        let (target, next) = (state_path(dir.path()), record("/checkouts/mine", "mine-token", Proc::observe(second.id()), None, 1).1);
+        let [before, after] = [&first, &second].map(|c| Some(Proc::observe(c.id()).expect("a child that has written is seen")));
+        write(dir.path(), &record("/checkouts/mine", "mine-token", before, None, 1));
+        let (target, next) = (state_path(dir.path()), record("/checkouts/mine", "mine-token", after, None, 1).1);
         let result = at_seam(read, 1, move || replace(&target, &record_bytes(&next)), || match read {
             "apply_read" => shutdown(dir.path()),
             _ => wait_gone(dir.path(), None),
         });
-        assert_eq!((stop(first), stop(second)), (true, false), "{read}: which of the two still runs");
+        assert_eq!((stop(first), stop(second)), (true, false), "{read}: which of the two still runs, after {result:?}");
         result.unwrap();
     }
 }
@@ -1351,10 +1352,8 @@ fn valkey_marks_redis_data_as_its_own_and_only_the_stack_marker_is_written() {
     assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
     assert!(!root.path().join("data/other").exists());
 
-    let argv = preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, None).unwrap();
-    assert!(!argv.iter().any(|a| a.starts_with("marker=")), "{argv:?}");
-    let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=other"].iter().map(Into::into).collect();
-    assert_eq!(main_preset(&args), 2);
+    let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=stack"].iter().map(Into::into).collect();
+    assert_eq!(main_preset(&args), 2, "an argument Stack no longer knows");
     assert!(!Path::new("/nonexistent/data").exists());
 }
 

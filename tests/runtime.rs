@@ -1891,7 +1891,9 @@ fn mcp_rejects_malformed_arguments_before_any_work() {
         ("stack_restart", json!({ "services": "web" }), "`services` must be an array", ""),
         ("stack_logs", json!({ "service": "web", "tail": 0 }), "`tail` must be from 1 to 10000", ""),
         ("stack_logs", json!({ "grep": 5 }), "`grep` must be a string", ""),
-        ("stack_inspect", json!({ "all_skills": 1 }), "`all_skills` must be true or false", ""),
+        ("stack_inspect", json!({ "all_skills": true }), "unknown argument `all_skills`", ""),
+        ("stack_down", json!({ "stop_supervisor": true }), "unknown argument `stop_supervisor`", ""),
+        ("stack_gc", json!({ "stop_orphans": true }), "unknown argument `stop_orphans`", ""),
         ("stack_skill", json!({ "tool": "jq", "name": 3 }), "`name` must be a string", ""),
         ("stack_status", json!({ "verbose": true }), "unknown argument `verbose`", "stack_status accepts: project, labels, all, dir"),
         ("stack_gc", json!({ "force": true }), "unknown argument `force`", ""),
@@ -5989,7 +5991,7 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     let start = Instant::now();
     let out = fixture.command(&["up", "--timeout", "2s", "--json"]).output().unwrap();
     let took = start.elapsed();
-    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?}");
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?} {out:?}");
     assert_eq!(out.status.code(), Some(124));
     let result = json_result(&out);
     let error = &result["error"];

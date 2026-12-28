@@ -54,7 +54,6 @@ fn a_legacy_digest_with_tasks_spells_an_empty_services_list_as_omitted() {
             written: false,
             warnings: Vec::new(),
             skills: None,
-            provider_skills: None,
             skills_dir: None,
             artifact_policy: Default::default(),
             default_ttl_secs: None,

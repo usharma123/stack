@@ -433,8 +433,8 @@ fn watching_is_described_as_reporting_never_as_reloading() {
     assert!(description("stack_restart").contains("it never reloads"));
 }
 
-/// Each argument says what it does now: `locked` keeps stack.lock as it is while the other
-/// writes of a compile still happen, and the arguments kept for compatibility do nothing.
+/// `locked` says what it does: it keeps stack.lock as it is while the other writes of a compile
+/// still happen.
 #[test]
 fn arguments_describe_what_they_do_now() {
     let tools = tools_for(Profile::Full, &Policy::default());
@@ -446,9 +446,6 @@ fn arguments_describe_what_they_do_now() {
         .as_str()
         .unwrap()
         .contains("Even locked mode removes Stack 0.1.x provider files."));
-    for (tool, key) in [("stack_inspect", "all_skills"), ("stack_down", "stop_supervisor"), ("stack_gc", "stop_orphans")] {
-        assert_eq!(property(tool, key), "Accepted and ignored since 0.2.0; removed in 0.3.0", "{tool}.{key}");
-    }
 }
 
 fn make_fifo(path: &std::path::Path) {

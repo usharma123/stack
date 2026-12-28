@@ -1592,14 +1592,6 @@ fn roll_back(journal: &Journal, path: &Path, cause: StackError, failed: &str) ->
     }
 }
 
-/// The checkout's locked compile, writing nothing, on the runtime `ctx` selects.
-/// The project as compiled, without writing: refused first, before the lock is read, when the
-/// checkout's session is one under the retired supervisor (see [`session::refuse_retired`]).
-fn compile_readonly(ctx: &Ctx) -> Result<Report> {
-    session::refuse_retired(ctx)?;
-    ctx.compile_locked(false)
-}
-
 #[derive(Debug, Serialize)]
 pub struct SnapshotReport {
     pub name: String,
@@ -1663,7 +1655,7 @@ fn save_as(
     }
     valid_name(name)?;
     let project = project_id(&ctx.root);
-    let report = compile_readonly(ctx)?;
+    let report = ctx.compile_locked(false)?;
     let services = chosen(&report, named)?;
     let final_dir = store(&ctx.state, &project).join(name);
     if lookup(&store(&ctx.state, &project), name)?.is_some() && !force {
@@ -1801,7 +1793,7 @@ pub fn restore(ctx: &Ctx, name: &str) -> Result<SnapshotReport> {
     valid_name(name)?;
     let project = project_id(&ctx.root);
     let chosen = preflight(&ctx.state, &project, name)?;
-    compatible(&chosen.meta, &compile_readonly(ctx)?)?;
+    compatible(&chosen.meta, &ctx.compile_locked(false)?)?;
     let services: Vec<String> = chosen.meta.services.keys().cloned().collect();
     let _run = init_tasks::run_lock(&ctx.state, &ctx.root)?;
     let mut warnings = Vec::new();
