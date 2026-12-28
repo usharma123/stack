@@ -174,6 +174,12 @@ pub fn gone(path: &Path, recorded: &Recorded) -> bool {
     presence(path, recorded) == Presence::Absent
 }
 
+/// Whether the ports and identities the Stack state `state` keeps for the checkout recorded at
+/// `path` may go: it is [`gone`] and no session record of it is kept (its services may still run).
+pub fn releasable(state: &Path, path: &Path, recorded: &Recorded) -> bool {
+    gone(path, recorded) && crate::session::unrecorded(state, path)
+}
+
 /// During one registry plan a present checkout keeps all its services. Only
 /// positive observations can be shared: two missing paths with the same
 /// spelling can have different evidence of which volume they were on.
@@ -181,7 +187,8 @@ pub fn gone(path: &Path, recorded: &Recorded) -> bool {
 pub(crate) struct Present(std::collections::HashSet<PathBuf>);
 
 impl Present {
-    pub fn keep(&mut self, path: &Path, at: &Recorded) -> bool {
+    /// Whether what `state` keeps for the checkout at `path` stays (see [`releasable`]).
+    pub fn keep(&mut self, state: &Path, path: &Path, at: &Recorded) -> bool {
         if self.0.contains(path) {
             return true;
         }
@@ -191,7 +198,7 @@ impl Present {
                 true
             }
             Presence::Unknown(_) => true,
-            Presence::Absent => false,
+            Presence::Absent => !crate::session::unrecorded(state, path),
         }
     }
 }
@@ -842,16 +849,22 @@ mod tests {
         let known = Recorded::of(&wt);
         let unknown = Recorded::default();
         let mut first = Present::default();
-        assert!(first.keep(&wt, &known));
+        assert!(first.keep(root.path(), &wt, &known));
         std::fs::remove_dir(&wt).unwrap();
-        assert!(first.keep(&wt, &known));
+        assert!(first.keep(root.path(), &wt, &known));
 
         let mut next = Present::default();
-        assert!(next.keep(&wt, &unknown));
-        assert!(!next.keep(&wt, &known));
-        assert!(next.keep(&wt, &unknown));
+        assert!(next.keep(root.path(), &wt, &unknown));
+        assert!(!next.keep(root.path(), &wt, &known));
+        assert!(next.keep(root.path(), &wt, &unknown));
+        let session = crate::session::index_path(root.path(), &wt);
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(&session, "").unwrap();
+        assert!(next.keep(root.path(), &wt, &known), "a session record of it is kept");
+        std::fs::remove_file(&session).unwrap();
+        assert!(!next.keep(root.path(), &wt, &known));
         std::fs::create_dir(&wt).unwrap();
-        assert!(next.keep(&wt, &known));
+        assert!(next.keep(root.path(), &wt, &known));
     }
 
     /// The same decisions on the disk: a refused lookup, a recorded mount that is not the one

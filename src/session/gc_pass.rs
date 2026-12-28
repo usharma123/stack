@@ -1,7 +1,7 @@
 //! How a GC pass chooses what to lock, so that one checkout's `up` never waits on, or fails
 //! because of, another checkout, and what `gc --dry-run` reports.
 
-use super::{checkout_state, gc_locked, index_path, is_unreadable, session_indexes, session_record, CheckoutState, GcEntry, Session, Steps};
+use super::{checkout_state, gc_locked, is_unreadable, session_indexes, session_record, unrecorded, CheckoutState, GcEntry, Session, Steps};
 use crate::error::{Result, StackError};
 use crate::state::{now, pid_alive, project_lock, project_try_lock};
 use serde::Serialize;
@@ -345,7 +345,7 @@ pub fn gc_plan(state: &Path, store: &Path, reclaim_data: bool) -> Result<GcDryRu
 /// The plan for the deleted checkout `project` in `deleted`, added when it has none yet.
 fn deleted_plan<'a>(state: &Path, deleted: &'a mut Vec<DeletedPlan>, project: &Path) -> &'a mut DeletedPlan {
     let i = deleted.iter().position(|d| d.project == project).unwrap_or_else(|| {
-        let after_session = index_path(state, project).exists();
+        let after_session = !unrecorded(state, project);
         deleted.push(DeletedPlan { project: project.to_path_buf(), after_session, ports: Vec::new(), data: Vec::new() });
         deleted.len() - 1
     });

@@ -72,6 +72,12 @@ pub(crate) fn index_path(state: &Path, root: &Path) -> PathBuf {
         .join(format!("{}.json", project_key(root)))
 }
 
+/// Whether `state` is shown to keep no session record of `project`: one that cannot be looked up
+/// may be there.
+pub(crate) fn unrecorded(state: &Path, project: &Path) -> bool {
+    matches!(index_path(state, project).try_exists(), Ok(false))
+}
+
 /// The session index files under `state`, in a stable order (none when there is no `sessions`
 /// directory), and why some could not be listed.
 pub(crate) fn session_indexes(state: &Path) -> (Vec<PathBuf>, Option<String>) {
@@ -5190,12 +5196,12 @@ fn gc_locked(state: &Path, path: &Path) -> Result<Option<GcEntry>> {
 /// checkout's token runs. A checkout whose session record is kept (`gc_incomplete`), and a
 /// path that holds a directory again, keep everything.
 fn reclaim_deleted(state: &Path, remove_data: bool) -> Result<Vec<GcEntry>> {
-    let recorded = |project: &Path| index_path(state, project).exists();
+    let recorded = |project: &Path| !unrecorded(state, project);
     let mut found: IndexMap<PathBuf, Vec<GcService>> = IndexMap::new();
     let mut note = |project: &Path, service: &str, outcome: String| {
         found.entry(project.to_path_buf()).or_default().push(GcService { service: service.into(), outcome: Some(outcome), error: None, recovery: None });
     };
-    for reservation in crate::ports::release_gone(state, recorded)? {
+    for reservation in crate::ports::release_gone(state)? {
         note(&reservation.project, &reservation.service, format!("port {} released", reservation.port));
     }
     let _ = crate::datadirs::refresh_checkouts(state);

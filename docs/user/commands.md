@@ -1304,8 +1304,8 @@ reports it); data that is already gone is dropped from the record.
 
 Ports and tokens that a compile at the new path assigned (a worktree hook usually compiles
 first) are replaced by the old ones, and the result's `notes` say so. A compile anywhere
-releases the reservations of a path that no longer exists, so run `stack mv` before other
-Stack commands to keep the old ports; the data moves either way.
+releases the reservations of a checkout shown to be deleted that has no session left, so run
+`stack mv` before other Stack commands to keep the old ports; the data moves either way.
 
 ## completions
 

@@ -536,6 +536,33 @@ fn no_pass_reclaims_an_expired_session_while_a_command_runs_in_it() {
     }
 }
 
+/// A checkout whose directory is renamed while a command runs in it, and back after another
+/// checkout's `up`: its session is kept, and so is the port its service still listens on.
+#[test]
+fn a_checkout_away_while_another_starts_finds_its_running_services_port_again() {
+    let reaper = Reaper::default();
+    let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\n", crate::parallel_safety::LISTEN));
+    let (app, away, other) = (fixture.path("app"), fixture.path("away"), fixture.add_project("other"));
+    fixture.ok(&["up"]);
+    let port = || fixture.json(&["inspect"]).1["data"]["ports"]["web"].clone();
+    let before = port();
+    let pidfile = fixture.path("holder.pid");
+    let exec = reaper.child(fixture.hold("sleep", 60, &pidfile));
+    let holder = reaper.pid(pid_in(&pidfile));
+
+    fs::rename(&app, &away).unwrap();
+    fixture.ok_at(&other, &["up"]);
+    fs::rename(&away, &app).unwrap();
+    let (code, status) = fixture.json(&["status"]);
+    assert_eq!((code, &status["data"]["healthy"]), (Some(0), &json!(true)), "{status}");
+    assert_eq!(port(), before);
+
+    end(holder);
+    reaper.wait(exec);
+    fixture.ok(&["down"]);
+    fixture.ok_at(&other, &["down"]);
+}
+
 /// What a command started and left running when it exited (a child in a process group or a
 /// session of its own) carries the checkout's command mark: `down` finds it by that.
 #[test]

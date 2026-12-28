@@ -88,13 +88,6 @@ impl From<StoredReservation> for Reservation {
     }
 }
 
-impl Reservation {
-    /// Its checkout is shown to be gone (see [`crate::checkout::gone`]).
-    pub fn checkout_gone(&self) -> bool {
-        crate::checkout::gone(&self.project, &self.project_at)
-    }
-}
-
 /// The process listening on a port, when the platform's tools can say without privileges.
 #[derive(Debug, Clone, Serialize)]
 pub struct Holder {
@@ -219,7 +212,7 @@ fn assign_outside(
 ) -> Result<IndexMap<String, u16>> {
     let (file, lock) = paths(state);
     crate::state::update_registry(&file, &lock, |reg: &mut Registry| {
-        let (ports, mut changed) = reg.assign(project, requests, reassign, ephemeral)?;
+        let (ports, mut changed) = reg.assign(state, project, requests, reassign, ephemeral)?;
         for r in reg.reservations.iter_mut().filter(|r| r.project == project) {
             let unix = uds(&r.service);
             changed |= r.uds != unix;
@@ -232,6 +225,7 @@ fn assign_outside(
 impl Registry {
     fn assign(
         &mut self,
+        state: &Path,
         project: &Path,
         requests: &[Request],
         reassign: bool,
@@ -239,7 +233,7 @@ impl Registry {
     ) -> Result<(IndexMap<String, u16>, bool)> {
         let before = self.reservations.len();
         let mut present = crate::checkout::Present::default();
-        self.reservations.retain(|r| present.keep(&r.project, &r.project_at));
+        self.reservations.retain(|r| present.keep(state, &r.project, &r.project_at));
         let previous_at = self.reservations.iter().find(|r| r.project == project && r.project_at.location.is_some()).map(|r| r.project_at.clone()).unwrap_or_default();
         let at = crate::checkout::Recorded::adopted(project, &previous_at);
         let pins: Vec<u16> = requests.iter().filter_map(|q| q.fixed).collect();
@@ -327,13 +321,11 @@ fn reassign_outside(state: &Path, project: &Path, services: &[String], ephemeral
     Ok(moved)
 }
 
-/// Release the reservations of projects shown to be gone (see [`crate::checkout::presence`]),
-/// except those `keep` holds on to (a project whose session record is still kept: its services may
-/// still listen there). The reservations of checkouts still there are brought up to date as far as
-/// observation may (see [`crate::checkout::Refresh`]): one from another boot gets the mount's ids
-/// there; one naming no mount is completed by the next command run in its checkout. Returns what
-/// was released.
-pub fn release_gone(state: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<Reservation>> {
+/// Release the reservations that may go (see [`crate::checkout::releasable`]). Those of checkouts
+/// still there are brought up to date as far as observation may (see
+/// [`crate::checkout::Refresh`]): one from another boot gets the mount's ids there; one naming no
+/// mount is completed by the next command run in its checkout. Returns what was released.
+pub fn release_gone(state: &Path) -> Result<Vec<Reservation>> {
     let (file, lock) = paths(state);
     if !file.exists() {
         return Ok(Vec::new());
@@ -341,7 +333,7 @@ pub fn release_gone(state: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<Re
     let _guard = FileLock::acquire(&lock)?;
     let mut reg: Registry = read_json(&file)?;
     let (gone, mut kept): (Vec<Reservation>, Vec<Reservation>) =
-        reg.reservations.into_iter().partition(|r| !keep(&r.project) && r.checkout_gone());
+        reg.reservations.into_iter().partition(|r| crate::checkout::releasable(state, &r.project, &r.project_at));
     let mut refresh = crate::checkout::Refresh::default();
     let mut refreshed = false;
     for r in &mut kept {
@@ -874,7 +866,7 @@ mod tests {
                         given[c].clear();
                     }
                     6 => {
-                        release_gone(&state, |_| false).unwrap();
+                        release_gone(&state).unwrap();
                         prunes = true;
                     }
                     7 if can_refuse && !deleted[c] => {
