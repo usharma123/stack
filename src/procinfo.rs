@@ -110,6 +110,25 @@ pub fn environ_value(pid: u32, key: &str) -> Option<Option<String>> {
         .map(|vars| vars.split(|b| *b == 0).find_map(|v| v.strip_prefix(prefix.as_bytes()).map(|value| String::from_utf8_lossy(value).into_owned())))
 }
 
+/// What every variable Stack finds processes by starts with.
+const OURS: &str = "STACK_";
+
+/// Which run of a program a process is: its PID, the number the kernel gives no other process,
+/// and the version it changes at each `fork` and `exec`. While it stays the same, so does the
+/// environment the process was started with.
+type Generation = (u32, u64, i32);
+
+/// The generations whose environment was read and sets no variable of Stack's ([`OURS`]), all
+/// noted since `since`.
+struct Unmarked {
+    since: std::time::Instant,
+    known: std::collections::HashSet<Generation>,
+}
+
+/// How long a search relies on what earlier ones read, so that no answer outlives the command it
+/// was for by more than this in a process that serves many.
+const UNMARKED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Every process whose environment sets `key` to `value` (see [`environ_has`]), other than this
 /// one, each observed before and after its environment was read, so a process that replaced
 /// another under its PID is never credited with what the other carried.
@@ -119,15 +138,32 @@ pub fn carrying(key: &str, value: &str) -> Vec<Process> {
 
 /// [`carrying`] for several `(key, value)` pairs at once: every process whose environment sets
 /// any of them, each environment read once.
+///
+/// Processes are listed anew each time. One is passed over unread only while it is the same
+/// [`Generation`] as when a search read that it sets no variable of Stack's; one that sets any,
+/// that could not be read, or whose generation the platform does not tell is read every time.
 pub fn carrying_any(pairs: &[(&str, &str)]) -> Vec<Process> {
+    static UNMARKED: std::sync::LazyLock<std::sync::Mutex<Unmarked>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Unmarked { since: std::time::Instant::now(), known: Default::default() }));
+    let mut unmarked = UNMARKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unmarked.since.elapsed() > UNMARKED_FOR {
+        *unmarked = Unmarked { since: std::time::Instant::now(), known: Default::default() };
+    }
+    let ours = pairs.iter().all(|(key, _)| key.starts_with(OURS));
     let me = std::process::id();
     let wanted: Vec<String> = pairs.iter().map(|(key, value)| format!("{key}={value}")).collect();
     imp::readable_pids()
         .into_iter()
         .filter(|pid| *pid != me && *pid > 1)
         .filter_map(|pid| {
+            let generation = imp::generation(pid);
+            if ours && generation.is_some_and(|g| unmarked.known.contains(&g)) {
+                return None;
+            }
             let before = process(pid)?;
             let vars = imp::environ(pid).filter(|vars| !vars.is_empty())?;
+            if !vars.split(|b| *b == 0).any(|v| v.starts_with(OURS.as_bytes())) {
+                unmarked.known.extend(generation.filter(|_| imp::generation(pid) == generation));
+            }
             let carries = vars.split(|b| *b == 0).any(|v| wanted.iter().any(|w| v == w.as_bytes()));
             (carries && before.current().is_some()).then_some(before)
         })
@@ -516,6 +552,16 @@ mod imp {
         })
     }
 
+    /// `pid`'s generation, from `PROC_PIDUNIQIDENTIFIERINFO`: a UUID, then its number at 16 and
+    /// its version at 32, of 56 bytes.
+    pub fn generation(pid: u32) -> Option<super::Generation> {
+        const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+        let mut info = [0u64; 7];
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let n = unsafe { libc::proc_pidinfo(libc::c_int::try_from(pid).ok()?, PROC_PIDUNIQIDENTIFIERINFO, 0, info.as_mut_ptr().cast(), size) };
+        (n == size).then_some((pid, info[2], info[4] as i32))
+    }
+
     /// `started` is microseconds since the epoch.
     pub fn started_unix_ms(started: u64) -> Option<u64> {
         Some(started / 1000)
@@ -654,6 +700,12 @@ mod imp {
         }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         super::procfs::parse_linux_stat_is_dead_zombie(&stat)
+    }
+
+    /// Never told: a start time stays the same through `exec`, and nothing else in `/proc` is
+    /// sure to change.
+    pub fn generation(_pid: u32) -> Option<super::Generation> {
+        None
     }
 
     /// `pid`'s environment, NUL-separated: empty when it holds no entry, `None` when it cannot be
@@ -971,6 +1023,40 @@ mod tests {
         assert_ne!(environ_has(child.id(), "STACK_PROCINFO_ARG", "yes"), Some(true));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// [`carrying_any`] finds what a plain reading of every environment on the machine finds, also
+    /// when it searched before, and never a process that only names a pair in its arguments.
+    #[test]
+    fn a_search_finds_what_reading_every_environment_finds() {
+        let (token, mark) = (format!("token-{}", std::process::id()), format!("mark-{}", std::process::id()));
+        let pairs = [("STACK_SEARCH_TOKEN", token.as_str()), ("STACK_SEARCH_MARK", mark.as_str())];
+        let sets: [&[usize]; 4] = [&[0], &[1], &[0, 1], &[]];
+        let mut children: Vec<_> = sets.iter().map(|set| child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").envs(set.iter().map(|i| pairs[*i])); })).collect();
+        children.push(child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").arg(format!("STACK_SEARCH_TOKEN={token}")); }));
+        children.push(child_with(|c| { c.env("STACK_PROCINFO_TEST", "search").env("STACK_SEARCH_TOKEN", format!("{token}-longer")); }));
+        children.push(child_with(|c| { c.env_clear(); }));
+        let started = |c: &std::process::Child| imp::argv0(c.id()).is_some_and(|a| a == std::env::current_exe().unwrap().as_os_str().as_encoded_bytes()) && environ_has(c.id(), "STACK_PROCINFO_TEST", "search") != Some(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !children.iter().all(started) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sorted = |mut pids: Vec<u32>| {
+            pids.sort_unstable();
+            pids
+        };
+        let search = |pairs: &[(&str, &str)]| sorted(carrying_any(pairs).iter().map(|p| p.pid).collect());
+        let one: Vec<_> = pairs.iter().map(|pair| search(&[*pair])).collect();
+        let both = [search(&pairs), search(&pairs)];
+        let plain = sorted(imp::pids().into_iter().filter(|pid| pairs.iter().any(|(k, v)| environ_has(*pid, k, v) == Some(true))).collect());
+        for child in &mut children {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let expected = |of: &[usize]| sorted(of.iter().map(|n| children[*n].id()).collect());
+        assert_eq!(plain, expected(&[0, 1, 2]));
+        assert_eq!(both, [plain.clone(), plain]);
+        assert_eq!(one, [expected(&[0, 2]), expected(&[1, 2])]);
     }
 
     #[test]
