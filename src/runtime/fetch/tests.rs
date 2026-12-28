@@ -518,15 +518,15 @@ fn a_request_that_found_no_connection_in_time_is_made_once_more() {
 }
 
 #[test]
-fn a_request_to_a_server_that_cannot_answer_for_now_is_made_once_more() {
+fn a_server_that_cannot_answer_for_now_is_asked_again() {
     let busy = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes();
-    for (first, again) in [("502 Bad Gateway", true), ("503 Busy", true), ("504 Gateway Timeout", true), ("500 Broken", false), ("404 Not Found", false)] {
+    for (first, times) in [("502 Bad Gateway", 1), ("503 Busy", 2), ("504 Gateway Timeout", 1), ("500 Broken", 0), ("404 Not Found", 0)] {
         let answer = busy(first);
         let server = RedirectFixture::spawn(move |n, mut stream, _| {
-            let _ = stream.write_all(&if n == 0 { answer.clone() } else { ok(b"payload") });
+            let _ = stream.write_all(&if n < times.max(1) { answer.clone() } else { ok(b"payload") });
         });
         let result = download_with(&format!("http://{}/tool", server.addr), plain_http());
-        assert_eq!((result.is_ok(), server.served()), (again, 1 + usize::from(again)), "{first}: {result:?}");
+        assert_eq!((result.is_ok(), server.served()), (times > 0, 1 + times), "{first}: {result:?}");
     }
 }
 
@@ -542,6 +542,38 @@ fn a_busy_server_is_not_asked_again_without_the_time_for_it() {
         assert!(error.contains("503") && began.elapsed() < short, "scoped {scoped}: {error} after {:?}", began.elapsed());
         assert_eq!(server.served(), 1);
     }
+}
+
+#[test]
+fn a_busy_server_is_quoted_when_the_time_runs_out_on_the_next_request() {
+    let server = RedirectFixture::spawn(|n, mut stream, _| {
+        if n > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_millis(1200))).build();
+    let error = download_with(&format!("http://{}/tool", server.addr), config).unwrap_err().to_string();
+    assert!(error.contains("503"), "{error}");
+}
+
+#[test]
+fn cancelling_ends_the_wait_for_a_busy_server() {
+    let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+    let cancel = crate::process::Cancel::new();
+    let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while server.served() < 3 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+        });
+        let began = Instant::now();
+        assert!(download_with(&format!("http://{}/tool", server.addr), plain_http()).is_err());
+        assert!(began.elapsed() < Duration::from_secs(3), "waited {:?}", began.elapsed());
+    });
+    assert_eq!(server.served(), 3);
 }
 
 /// Finds no connection in time, counting the attempts and firing `cancel` during each.

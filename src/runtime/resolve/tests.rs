@@ -203,7 +203,7 @@ fn a_changed_request_is_resolved_again() {
     let mut s = Session::new(&fetch);
     let old = refresh(&mut s, None, &[Wanted::tool("python", "3.13.16")], &defaults(), &Update::None).unwrap().lock;
     assert_eq!(old.tools[0].resolved, "3.13.16");
-    assert!(!fetch.asked("latest-release.json"));
+    assert!(!fetch.asked("python-build-standalone/releases/latest"));
     let mut s = Session::new(&fetch);
     let new = refresh(&mut s, Some(&old), &[Wanted::tool("python", "3.13")], &defaults(), &Update::None).unwrap().lock;
     assert_eq!(new.tools[0].resolved, "3.13.18");
@@ -403,7 +403,7 @@ fn an_added_platform_keeps_the_pinned_python_build_or_records_a_miss() {
     assert_eq!(pin.tag.as_deref(), Some("20261207"));
     assert_eq!(pin.target("linux-x64").unwrap().artifacts[0].url, linux);
     assert_eq!(pin.coverage("linux-arm64"), lock::Coverage::Missing, "a build without the platform is a miss, not another build");
-    assert!(!fetch.asked("latest-release.json"));
+    assert!(!fetch.asked("python-build-standalone/releases/latest"));
 }
 
 #[test]

@@ -28,7 +28,6 @@
 "https://go.dev/dl/?mode=json&include=all" = "go/index.json"
 "https://nodejs.org/dist/index.json" = "node/index.json"
 "https://nodejs.org/dist/v24.23.0/SHASUMS256.txt" = "node/v24.23.0/SHASUMS256.txt"
-"https://raw.githubusercontent.com/astral-sh/python-build-standalone/latest-release/latest-release.json" = "python/latest-release.json"
 "https://raw.githubusercontent.com/cockroachdb/docs/main/src/current/_data/releases.yml" = "cockroach/releases.yml"
 "https://static.rust-lang.org/dist/channel-rust-1.93.1.toml" = "rust/channel-rust-1.93.1.toml"
 
@@ -91,6 +90,7 @@
 "https://static.rust-lang.org/dist/2026-02-12/rustfmt-1.93.1-x86_64-unknown-linux-gnu.tar.gz" = 3047484
 
 [location]
+"https://github.com/astral-sh/python-build-standalone/releases/latest" = "https://github.com/astral-sh/python-build-standalone/releases/tag/20261201"
 "https://github.com/astral-sh/uv/releases/latest" = "https://github.com/astral-sh/uv/releases/tag/0.13.13"
 "https://github.com/axllent/mailpit/releases/latest" = "https://github.com/axllent/mailpit/releases/tag/v1.35.0"
 "https://github.com/meilisearch/meilisearch/releases/latest" = "https://github.com/meilisearch/meilisearch/releases/tag/v1.60.1"

@@ -8,7 +8,7 @@ for app in appM appN; do
   mkdir -p "$W/$app"
   cd "$W/$app" || exit 1
   git init -q
-  printf '[tools]\npython = "3.13"\n' >stack.toml
+  printf '[tools]\npython = "3.13.16"\n' >stack.toml
   within "$setup" stack compile >/dev/null
   within "$setup" stack install >/dev/null
 done

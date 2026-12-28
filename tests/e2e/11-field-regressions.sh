@@ -99,7 +99,7 @@ git init -q
 cp "$E2E_HTTP" .
 cat >stack.toml <<'TOML'
 [tools]
-python = "3.13"
+python = "3.13.16"
 
 [services.first]
 run = "while [ ! -e second-up ]; do sleep 0.2; done; exec python3 loopback_http.py $PORT"
