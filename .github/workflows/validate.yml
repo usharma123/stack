@@ -137,6 +137,10 @@ jobs:
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
         env: *test-debug
+      - name: OCI bundles against a real registry, with the binary the tests used
+        if: matrix.platform == 'linux-x64'
+        timeout-minutes: 10
+        run: bash tests/e2e/ci-oci.sh target/debug/stack
       - name: Every Rust test the verify skills list passed
         if: runner.os == 'Linux'
         timeout-minutes: 1
@@ -247,29 +251,6 @@ jobs:
     timeout-minutes: 25
     env: *native-env
     steps: *build-steps
-  oci:
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.93.1 --profile minimal
-        timeout-minutes: 5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        timeout-minutes: 5
-        with: &read-checks-cache
-          shared-key: checks
-          save-if: false
-        env: *test-debug
-      - run: cargo +1.93.1 build --locked
-        timeout-minutes: 15
-        env: *test-debug
-      - run: bash tests/e2e/ci-oci.sh target/debug/stack
-        timeout-minutes: 10
   formal:
     permissions:
       contents: read
@@ -391,7 +372,9 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
-        with: *read-checks-cache
+        with:
+          shared-key: checks
+          save-if: false
         env: *test-debug
       - name: Install Stack's releases for the service tests and compile the tests
         timeout-minutes: 15
@@ -647,7 +630,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, checks-remaining, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
+    needs: [lint, dependencies, checks, checks-remaining, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

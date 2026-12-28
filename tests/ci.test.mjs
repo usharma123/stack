@@ -611,7 +611,7 @@ test('every job that restores rust-cache builds its tests and debug binaries wit
   const builds = /cargo \+1\.93\.1 (?:test|build|nextest) /;
   const cached = Object.entries(validate.jobs).filter(([name, job]) => !name.startsWith('build-') && job.steps?.some(cacheAction));
   assert.deepEqual(cached.map(([name]) => name).toSorted(),
-    ['checks', 'checks-remaining', 'oci', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
+    ['checks', 'checks-remaining', 'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64']);
   for (const [name, job] of cached) {
     const using = job.steps.filter(step => cacheAction(step) || builds.test(String(step.run ?? '')));
     const [cache] = using;
@@ -758,6 +758,15 @@ test('checks run the whole Rust suite once under nextest\'s ci profile, which re
   assert.deepEqual(run.map(step => step.run), ['cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail']);
 });
 
+test('the OCI check uses the debug binary Nextest has just built', () => {
+  for (const { name, job, leg } of checkLegs) {
+    const steps = ran(name, job, leg).map(step => step.run ?? '');
+    const oci = steps.indexOf('bash tests/e2e/ci-oci.sh target/debug/stack');
+    assert.equal(oci >= 0, leg.platform === 'linux-x64', leg.platform);
+    if (oci >= 0) assert.match(steps[oci - 1], /^cargo \S+ nextest run --locked --all-targets /);
+  }
+});
+
 test('both Linux Checks require psql before Nextest runs and check its report afterwards', () => {
   for (const { name, job, leg } of checkLegs.filter(({ leg }) => leg.platform.startsWith('linux-'))) {
     const steps = ran(name, job, leg).map(step => step.run ?? '');
@@ -868,7 +877,7 @@ test('a pull request checks one Linux and one macOS platform, and every other ru
   }
   const jobs = simulate('pull_request');
   const ran = Object.keys(jobs).filter(name => jobs[name] === 'success');
-  assert.deepEqual(ran.toSorted(), ['build-darwin-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal', 'lint', 'oci', 'services-darwin-arm64', 'services-linux-x64']);
+  assert.deepEqual(ran.toSorted(), ['build-darwin-arm64', 'build-linux-x64', 'checks', 'dependencies', 'formal', 'lint', 'services-darwin-arm64', 'services-linux-x64']);
   assert.deepEqual(legs('checks', validate.jobs.checks).map(leg => leg.platform), ['linux-x64', 'darwin-arm64']);
 });
 
@@ -876,7 +885,7 @@ test('"CI passed" requires every validation job of the run to succeed', () => {
   const { verdict } = validate.jobs;
   assert.deepEqual(Object.keys(validate.jobs).toSorted(), [
     'build-darwin-arm64', 'build-darwin-x64', 'build-linux-arm64', 'build-linux-x64', 'checks', 'checks-remaining', 'dependencies', 'formal',
-    'install-darwin-arm64', 'install-darwin-x64', 'install-linux', 'lint', 'oci', 'package',
+    'install-darwin-arm64', 'install-darwin-x64', 'install-linux', 'lint', 'package',
     'services-darwin-arm64', 'services-linux-arm64', 'services-linux-x64', 'verdict',
   ]);
   assert.deepEqual(needsOf(verdict).toSorted(), Object.keys(validate.jobs).filter(name => name !== 'verdict').sort(), 'the verdict waits for every job');
