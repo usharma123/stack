@@ -135,14 +135,7 @@ fn pg_bins() -> Result<Vec<PgBin>, String> {
 
 fn real_postgres() -> Option<Vec<PgBin>> {
     static BINS: std::sync::OnceLock<Result<Vec<PgBin>, String>> = std::sync::OnceLock::new();
-    match BINS.get_or_init(pg_bins) {
-        Ok(bins) => Some(bins.clone()),
-        Err(why) if std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_some() => panic!("STACK_REQUIRE_PGTEMPLATE is set: {why}"),
-        Err(why) => {
-            eprintln!("skipping: {why}");
-            None
-        }
-    }
+    crate::runtime::testutil::real_server(|| BINS.get_or_init(pg_bins).clone())
 }
 
 /// The recipe and the real initdb must see the same locale data. When the runner
@@ -255,7 +248,7 @@ fn first_segment(data: &Path) -> String {
 }
 
 #[test]
-fn a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
+fn real_server_a_clone_is_a_fresh_cluster_of_its_own_on_every_installed_major() {
     for bin in pg_or_skip!() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("templates");
@@ -342,7 +335,7 @@ fn crash(mut server: Server, data: &Path) {
 }
 
 #[test]
-fn a_clone_recovers_from_a_crash_through_its_edited_wal() {
+fn real_server_a_clone_recovers_from_a_crash_through_its_edited_wal() {
     for bin in pg_or_skip!() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("templates");
@@ -362,7 +355,7 @@ fn a_clone_recovers_from_a_crash_through_its_edited_wal() {
 }
 
 #[test]
-fn the_identity_edit_changes_exactly_its_fields_on_every_installed_major() {
+fn real_server_the_identity_edit_changes_exactly_its_fields_on_every_installed_major() {
     for bin in pg_or_skip!() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("d");
@@ -386,7 +379,7 @@ fn the_identity_edit_changes_exactly_its_fields_on_every_installed_major() {
 }
 
 #[test]
-fn concurrent_first_starts_build_one_template() {
+fn real_server_concurrent_first_starts_build_one_template() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -407,7 +400,7 @@ fn concurrent_first_starts_build_one_template() {
 }
 
 #[test]
-fn a_build_that_died_or_another_boots_unflushed_template_is_never_used() {
+fn real_server_a_build_that_died_or_another_boots_unflushed_template_is_never_used() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -439,7 +432,7 @@ fn a_build_that_died_or_another_boots_unflushed_template_is_never_used() {
 }
 
 #[test]
-fn a_changed_template_is_removed_and_a_failed_clone_keeps_it() {
+fn real_server_a_changed_template_is_removed_and_a_failed_clone_keeps_it() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -467,7 +460,7 @@ fn a_changed_template_is_removed_and_a_failed_clone_keeps_it() {
 }
 
 #[test]
-fn whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
+fn real_server_whole_second_times_wait_and_a_held_build_lock_times_out_to_initdb() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -702,7 +695,7 @@ fn the_template_fixture_requires_a_supported_server_and_every_tool() {
 }
 
 #[test]
-fn the_required_template_fixture_never_substitutes_the_server_on_path() {
+fn real_server_the_required_template_fixture_never_substitutes_the_server_on_path() {
     const CHILD: &str = "STACK_TEST_PGTEMPLATE_DISCOVERY_CHILD";
     if std::env::var_os(CHILD).is_some() {
         let bins = pg_or_skip!();
@@ -719,7 +712,7 @@ fn the_required_template_fixture_never_substitutes_the_server_on_path() {
     let selected = fake_pg_bin(&tmp.path().join("selected"), "18.7");
     let run = |bin: Option<&Path>, required: bool, success: bool, message: &str| {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", "pgtemplate::tests::the_required_template_fixture_never_substitutes_the_server_on_path", "--nocapture"])
+        child.args(["--exact", "pgtemplate::tests::real_server_the_required_template_fixture_never_substitutes_the_server_on_path", "--nocapture"])
             .env_clear().env(CHILD, "1").env("STACK_DATA_DIR", tmp.path()).env("PATH", &fallback)
             .env("LOCPATH", "/test").env("LOCALE_ARCHIVE", "/test").env("LOCALE_ARCHIVE_9_99", "/test").env("LOCALE_ARCHIVEX", "kept");
         if let Some(bin) = bin {
@@ -1675,7 +1668,7 @@ fn a_read_only_warm_needs_a_settled_install_verified_layout_and_current_record()
 }
 
 #[test]
-fn warm_builds_the_template_a_first_start_then_clones() {
+fn real_server_warm_builds_the_template_a_first_start_then_clones() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -1689,7 +1682,7 @@ fn warm_builds_the_template_a_first_start_then_clones() {
 }
 
 #[test]
-fn warm_fails_without_failing_anything_else_where_templates_cannot_be_kept() {
+fn real_server_warm_fails_without_failing_anything_else_where_templates_cannot_be_kept() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");
@@ -1748,7 +1741,7 @@ fn the_recipe_names_stacks_own_marker_and_a_fresh_cluster_has_only_that_marker()
 }
 
 #[test]
-fn a_template_holds_only_stacks_own_marker() {
+fn real_server_a_template_holds_only_stacks_own_marker() {
     let bin = pg_or_skip!().remove(0);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("templates");

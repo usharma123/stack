@@ -127,9 +127,22 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      - name: Require psql
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client
+          fi
+          psql --version
+          echo STACK_REQUIRE_PSQL=1 >> "$GITHUB_ENV"
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
         env: *test-debug
+      - name: Every Rust test the verify skills list passed
+        if: runner.os == 'Linux'
+        timeout-minutes: 1
+        run: verification/rust-ran.sh target/nextest/ci/junit.xml
       - name: Clippy for darwin-x64
         if: ${{ !cancelled() && matrix.platform == 'darwin-arm64' }}
         timeout-minutes: 15
@@ -267,8 +280,10 @@ jobs:
           test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
-      - run: verification/check.sh "$SKILL"
+      - run: verification/check-changed.sh "$SKILL"
         timeout-minutes: 40
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
@@ -278,47 +293,7 @@ jobs:
             target/verification/${{ matrix.skill }}.*/
             !target/verification/**/*.states
             !target/verification/**/*.states/**
-          if-no-files-found: warn
-          retention-days: 14
-  formal-rust:
-    permissions:
-      contents: read
-    name: Formal verification (Rust regressions)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      STACK_REQUIRE_PSQL: '1'
-      VERIFY_SKIP_MODELS: '1'
-      VERIFY_TARGET_DIR: ${{ github.workspace }}/target
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.93.1 --profile minimal
-        timeout-minutes: 5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        timeout-minutes: 5
-        with: *read-checks-cache
-      - name: Require psql
-        timeout-minutes: 5
-        run: |
-          if ! command -v psql >/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -yqq postgresql-client
-          fi
-          psql --version
-      - run: verification/check.sh
-        timeout-minutes: 30
-        env:
-          CARGO: cargo +1.93.1
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        timeout-minutes: 5
-        with:
-          name: verification-rust
-          path: target/verification/*.*/
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14
   services-linux-x64:
     permissions:
@@ -439,7 +414,7 @@ jobs:
           scripts/ci/fetch-verified.sh "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-$arch-unknown-linux-gnu.tar.gz" "$sha" "$RUNNER_TEMP/pg18.tgz"
           mkdir "$RUNNER_TEMP/pg18"
           tar -xzf "$RUNNER_TEMP/pg18.tgz" --strip-components=1 -C "$RUNNER_TEMP/pg18"
-      - name: Library tests against the real PostgreSQL 17 and Valkey 8
+      - name: Library tests that use a real server, against PostgreSQL 17 and Valkey 8
         timeout-minutes: 15
         env:
           STACK_REQUIRE_PGTEMPLATE: '1'
@@ -450,8 +425,8 @@ jobs:
           test -x "$pg_bin/postgres"
           test -x "$valkey_bin/redis-server"
           set -o pipefail
-          STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"
-          if grep -Ei 'skipping: no (postgres|redis-server)' "$RUNNER_TEMP/lib-tests.log"; then exit 1; fi
+          STACK_TEST_PG_BIN="$pg_bin" PATH="$pg_bin:$valkey_bin:$PATH" cargo +1.93.1 test --locked --lib ::real_server_ -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-tests.log"
+          grep '^test result: ' "$RUNNER_TEMP/lib-tests.log" | tail -1 | grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'
           grep -Fq 'pgtemplate: PostgreSQL 17 clone and restart verified' "$RUNNER_TEMP/lib-tests.log"
       - name: Postgres template library tests against PostgreSQL 18
         if: runner.os == 'Linux'
@@ -462,7 +437,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           set -o pipefail
-          cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"
+          cargo +1.93.1 test --locked --lib pgtemplate::tests::real_server_ -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lib-pg18.log"
+          grep '^test result: ' "$RUNNER_TEMP/lib-pg18.log" | tail -1 | grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;'
           grep -Fq 'pgtemplate: PostgreSQL 18 clone and restart verified' "$RUNNER_TEMP/lib-pg18.log"
       - name: Real multi-worktree isolation
         timeout-minutes: 15
@@ -656,7 +632,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, formal-rust, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
+    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

@@ -60,7 +60,9 @@ line	.github/workflows/validate.yml	- run: verification/no-mise/self-test.sh	CI 
 line	.github/workflows/validate.yml	- run: tests/e2e/no-mise-tripwire/self-test.sh	CI runs the tripwire's self-test by its path (5.2 category 1)
 line	.github/workflows/validate.yml	- run: verification/no-mise/gate.sh --enforce	CI runs the gate by its path (5.2 category 1)
 line	.github/workflows/validate.yml	run: tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack	CI runs every tripwire scenario by its path (5.2 category 1)
-line	tests/ci.test.mjs	const [gate, tripwire] = ['verification/no-mise', 'tests/e2e/no-mise-tripwire'];	the CI policy test names the gate's and the tripwire's directories, to check CI runs them (5.2 category 1)
+line	tests/ci.test.mjs	assert.ok(index('tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack') < rust);	the CI policy test names the gate's and the tripwire's directories, to check CI runs them (5.2 category 1)
+line	tests/ci.test.mjs	['tests/e2e/no-mise-tripwire/run.sh --network dist-bin/stack', packaged],	the CI policy test names the command CI must run (5.2 category 1)
+line	tests/ci.test.mjs	['verification/no-mise/gate.sh --enforce', ['linux-x64']],	the CI policy test names the command CI must run (5.2 category 1)
 line	tests/e2e/clean-machine.sh	tripwire="$(cd "$(dirname "$0")" && pwd)/no-mise-tripwire"	the clean-machine smoke uses the tripwire's sentinels by its directory (5.2 category 1)
 
 # Kept by the cutover: removing the provider files Stack 0.1.x generated (5.2 category 4).

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -176,81 +176,122 @@ test('a parallel run that is stopped stops every TLC it started', () => {
   } finally { rmSync(fake.dir, { recursive: true, force: true }); }
 });
 
-const FAKE_CARGO = `#!/usr/bin/env bash
-dir=
-while [ $# -gt 0 ] && [ "$1" != --exact ]; do
-  [ "$1" = --target-dir ] && dir=$2
-  shift
-done
-echo "$dir" >>"$FAKE_DIR/target-dirs"
-shift
-for name in "$@"; do
-  [ "$name" = "$FAKE_FAIL" ] && { echo "test $name ... FAILED"; exit 101; }
-  echo "test $name ... ok"
-done
-`;
 const SKILLS = readFileSync('verification/check.sh', 'utf8').match(/\|\| skills=\(([^)]+)\)$/m)[1].split(/\s+/).filter(Boolean);
-const listed = skill => readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8')
-  .split('\n').filter(line => line !== '' && !line.startsWith('#'));
-const rustOnly = (env, args = []) => {
+const listed = SKILLS.flatMap(skill => readFileSync(`.cursor/skills/verify-stack-${skill}/rust-tests.txt`, 'utf8')
+  .split('\n').filter(line => line !== '' && !line.startsWith('#')));
+
+test('a local run fails when a listed Rust test does not pass', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-rust-'));
-  writeFileSync(path.join(dir, 'cargo'), FAKE_CARGO, { mode: 0o755 });
-  const result = spawnSync('verification/check.sh', args, {
-    env: { ...process.env, CARGO: path.join(dir, 'cargo'), FAKE_DIR: dir, FAKE_FAIL: '', VERIFY_SKIP_MODELS: '1', VERIFY_SKIP_RUST: '', VERIFY_TARGET_DIR: undefined, ...env },
-    encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' });
-  for (const [, evidence] of result.stdout.matchAll(/^Evidence: (.*)$/gm)) rmSync(evidence, { recursive: true, force: true });
-  const dirs = existsSync(path.join(dir, 'target-dirs')) ? readFileSync(path.join(dir, 'target-dirs'), 'utf8').trim().split('\n') : [];
-  rmSync(dir, { recursive: true, force: true });
-  return { ...result, dirs };
-};
-
-test('VERIFY_SKIP_MODELS=1 runs every skill\'s Rust list, checks no model, and reports each skill\'s count', () => {
-  const result = rustOnly({ VERIFY_TARGET_DIR: '/elsewhere/target' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal((result.stdout.match(/^Models skipped \(VERIFY_SKIP_MODELS=1\)$/gm) ?? []).length, SKILLS.length);
-  const summary = result.stdout.split('Rust regressions passed, by skill:\n')[1].split('\n').slice(0, SKILLS.length);
-  assert.deepEqual(summary, SKILLS.map(skill => `  ${skill}: ${listed(skill).length}`));
-  for (const skill of SKILLS) assert.ok(listed(skill).length > 0, `${skill} lists no Rust test`);
-  assert.ok(result.dirs.length > 0 && result.dirs.every(d => d === '/elsewhere/target'), `built in ${result.dirs}`);
-  assert.match(result.stdout, new RegExp(`^All verification passed: ${SKILLS.join(' ')}$`, 'm'));
+  try {
+    const cargo = path.join(dir, 'cargo');
+    const run = result => {
+      writeFileSync(cargo, `#!/bin/sh\nwhile [ "$1" != --exact ]; do shift; done\nshift\nfor name; do echo "test $name ... ${result}"; done\n`, { mode: 0o755 });
+      return spawnSync('bash', ['-c', 'source verification/lib.sh && EVIDENCE=$EV && verify_rust_list .cursor/skills/verify-stack-session/rust-tests.txt'],
+        { env: { ...process.env, CARGO: cargo, EV: dir, VERIFY_SKIP_RUST: '' }, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    };
+    const passed = run('ok');
+    assert.equal(passed.status, 0, passed.stderr);
+    const ignored = run('ignored');
+    assert.equal(ignored.status, 1);
+    assert.match(ignored.stderr, /did not pass/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('without VERIFY_TARGET_DIR the Rust tests build in target/verification/build, as always', () => {
-  const result = rustOnly({}, ['pgtemplate']);
-  assert.equal(result.status, 0, result.stderr);
-  const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout.trim();
-  assert.deepEqual(result.dirs, [path.join(root, 'target/verification/build')]);
-});
-
-test('in the Rust-only run, a listed test that does not pass fails the run', () => {
-  const [failing] = listed('session');
-  const result = rustOnly({ FAKE_FAIL: failing.replace(/^(tests\/\S+|src\/main\.rs) /, '') });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /^Rust regressions failed: session$/m);
-  for (const skill of ['pgtemplate', 'session', 'snapshot', 'endpoints', 'bundles', 'ports-mcp']) {
-    assert.match(result.stdout, new RegExp(`^== ${skill}$`, 'm'));
-  }
-  assert.doesNotMatch(result.stdout, /All verification passed|Rust regressions passed/);
-});
-
-test('VERIFY_SKIP_MODELS=1 with VERIFY_SKIP_RUST=1 refuses to check nothing', () => {
-  const result = rustOnly({ VERIFY_SKIP_RUST: '1' });
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /would check nothing/);
-});
-
-test('every skill\'s check.sh checks its model and then its own Rust list', () => {
-  for (const skill of SKILLS) {
-    const lines = readFileSync(`.cursor/skills/verify-stack-${skill}/check.sh`, 'utf8').split('\n');
-    const models = lines.filter(line => line.startsWith('verify_model '));
-    assert.equal(models.length, 1, `${skill}: verify_model`);
-    if (skill === 'ports-mcp') {
-      assert.equal(models[0], 'verify_model "$skill" PortAndMcpContract.tla FALSE.cfg');
-      const table = readFileSync('.cursor/skills/verify-stack-ports-mcp/expected.tsv', 'utf8');
-      assert.match(table, /^FALSE\.cfg\t0\t-\t[1-9]\d*$/m, 'only an exhaustive baseline may use two workers');
-    } else {
-      assert.match(models[0], /^verify_model "\$skill" \w+\.tla$/, `${skill}: one worker per config`);
+test('Checks fails unless its Nextest report shows every listed Rust test passed', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-junit-'));
+  try {
+    const report = path.join(dir, 'junit.xml');
+    const cases = listed.map(entry => {
+      const [, target, name] = entry.match(/^(?:tests\/(\S+)\.rs |(?=src\/main\.rs ))?(?:src\/main\.rs )?(\S+)$/);
+      const binary = target ? `stack::${target}` : entry.startsWith('src/main.rs ') ? 'stack::bin/stack' : 'stack';
+      return `        <testcase name="${name}" classname="${binary}" timestamp="2026-12-28T14:09:16.103-05:00" time="0.016"/>`;
+    });
+    const ran = lines => {
+      writeFileSync(report, `<testsuites name="nextest-run">\n    <testsuite name="stack">\n${lines.join('\n')}\n    </testsuite>\n</testsuites>\n`);
+      return spawnSync('verification/rust-ran.sh', [report], { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+    };
+    const all = ran(cases);
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(all.stdout, `${new Set(listed).size} tests of ${SKILLS.length} verify skills passed\n`);
+    writeFileSync(report, readFileSync(report, 'utf8').replace('</testsuites>\n', ''));
+    assert.equal(spawnSync('verification/rust-ran.sh', [report], { timeout: 60000 }).status, 2, 'a report cut short');
+    const name = cases[0].match(/name="([^"]+)"/)[1];
+    for (const [why, lines] of [
+      ['absent', cases.filter(line => !line.includes(`"${name}"`))],
+      ['failed', cases.map(line => line.includes(`"${name}"`) ? line.replace('/>', '>\n            <failure type="test failure"/>\n        </testcase>') : line)],
+      ['in another binary', cases.map(line => line.includes(`"${name}"`) ? line.replace('classname="', 'classname="other') : line)],
+    ]) {
+      const result = ran(lines);
+      assert.equal(result.status, 1, why);
+      assert.ok(result.stderr.includes(name), why);
     }
-    assert.ok(lines.indexOf('verify_rust_list "$skill/rust-tests.txt"') > lines.indexOf(models[0]), `${skill}: verify_rust_list after the model`);
-  }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('every skill\'s check fails when its model does', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-models-'));
+  try {
+    for (const tree of ['verification', '.cursor/skills']) cpSync(tree, path.join(dir, tree), { recursive: true });
+    const env = { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(dir), PATH: `${dir}/bin:${process.env.PATH}`, VERIFY_TLA_JAR: path.join(dir, 'jar'), VERIFY_SKIP_RUST: '1', VERIFY_SKIP_MODELS: '', VERIFY_TLC_JOBS: '1' };
+    for (const args of [['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-q', '--allow-empty', '-m', 'x']]) {
+      assert.equal(spawnSync('git', ['-C', dir, ...args], { env }).status, 0);
+    }
+    mkdirSync(path.join(dir, 'bin'));
+    writeFileSync(path.join(dir, 'jar'), '');
+    const sha = readFileSync('verification/lib.sh', 'utf8').match(/^TLA_SHA256=(\w+)$/m)[1];
+    writeFileSync(path.join(dir, 'bin/sha256sum'), `#!/bin/sh\necho "${sha}  $1"\n`, { mode: 0o755 });
+    writeFileSync(path.join(dir, 'bin/java'), '#!/bin/sh\nexit 75\n', { mode: 0o755 });
+    for (const skill of SKILLS) {
+      const result = spawnSync(path.join(dir, 'verification/check.sh'), [skill], { env, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL' });
+      assert.equal(result.status, 1, `${skill}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stdout, /exit 75 .* MISMATCH$/m, skill);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a model is checked unless nothing it reads has changed since the base commit', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-changed-'));
+  try {
+    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const git = (...args) => {
+      const result = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { env, encoding: 'utf8', timeout: 60000 });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const write = (file, text, mode = 0o644) => {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text, { mode });
+      git('add', '-A');
+      git('commit', '-qm', file);
+      return git('rev-parse', 'HEAD');
+    };
+    git('init', '-q');
+    git('remote', 'add', 'origin', dir);
+    write('verification/check-changed.sh', readFileSync('verification/check-changed.sh', 'utf8'), 0o755);
+    write('verification/check.sh', '#!/bin/sh\necho "checked $1"\n', 0o755);
+    write('.github/workflows/validate.yml', 'a');
+    write('.cursor/skills/verify-stack-b/check.sh', '#!/bin/sh\n', 0o755);
+    const first = write('.cursor/skills/verify-stack-a/check.sh', '#!/bin/sh\n', 0o755);
+    const checked = (base, skill = 'a') => {
+      const result = spawnSync(path.join(dir, 'verification/check-changed.sh'), [skill], { env: { ...env, BASE: base }, encoding: 'utf8', timeout: 60000 });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.includes(`checked ${skill}`);
+    };
+    const code = write('src/session.rs', 'changed');
+    const allowed = write('verification/notes/a.sh', 'changed');
+    assert.equal(checked(first), false, 'only files no model reads changed');
+    for (const base of ['', '0'.repeat(40), 'f'.repeat(40)]) assert.equal(checked(base), true, `base '${base}'`);
+    assert.equal(checked(first, 'unknown'), true, 'an unknown skill is left to check.sh, which refuses it');
+    const model = write('.cursor/skills/verify-stack-a/A.tla', 'changed');
+    assert.deepEqual([checked(code), checked(allowed, 'b')], [true, false], 'one skill changed');
+    const runner = write('verification/lib.sh', 'changed');
+    assert.equal(checked(model, 'b'), true, 'the runner changed');
+    write('.github/workflows/validate.yml', 'b');
+    assert.equal(checked(runner, 'b'), true, 'the workflow changed');
+    for (const file of ['.gitattributes', '.cursor/.gitattributes']) {
+      const base = git('rev-parse', 'HEAD');
+      write(file, '*.tsv text eol=crlf\n');
+      assert.equal(checked(base, 'b'), true, `${file} changed`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

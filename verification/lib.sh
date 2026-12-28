@@ -50,10 +50,6 @@ verify_evidence() {
 }
 
 verify_model() {
-  if [ "${VERIFY_SKIP_MODELS:-0}" = 1 ]; then
-    echo "Models skipped (VERIFY_SKIP_MODELS=1)"
-    return 0
-  fi
   local dir=$1 spec=$2 failed=0 checked=0 cfg exit invariant states
   local jobs=${VERIFY_TLC_JOBS:-1}
   case "$jobs" in ''|*[!0-9]*) echo "VERIFY_TLC_JOBS must be a positive integer, not '$jobs'" >&2; return 2 ;; esac
@@ -219,7 +215,7 @@ verify_rust() {
       bin) select=(--bin stack) ;;
       *) select=(--test "$target") ;;
     esac
-    (cd "$VERIFY_ROOT" && "${cargo[@]}" test --locked --target-dir "${VERIFY_TARGET_DIR:-$VERIFY_ROOT/target/verification/build}" "${select[@]}" -- --exact "${names[@]}") \
+    (cd "$VERIFY_ROOT" && "${cargo[@]}" test --locked --target-dir "$VERIFY_ROOT/target/verification/build" "${select[@]}" -- --exact "${names[@]}") \
       >>"$EVIDENCE/rust.log" 2>&1 || { tail -40 "$EVIDENCE/rust.log" >&2; return 1; }
   done
   for entry in "$@"; do

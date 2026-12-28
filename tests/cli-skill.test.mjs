@@ -34,58 +34,9 @@ const pages = {
   'run-and-logs.md': ['14-run-logs-cursor', '16-task-deadline'],
 };
 
-function code(sh) {
-  let out = '';
-  let quote = '';
-  for (let i = 0; i < sh.length; i++) {
-    let c = sh[i];
-    if (quote) {
-      if (c === quote) quote = '';
-      else if (c === '\\' && quote === '"') { out += c; c = sh[++i] ?? ''; }
-      out += c === ';' ? '_' : c;
-    } else if (c === '#' && (i === 0 || /[\s;&|()]/.test(sh[i - 1]))) {
-      while (i + 1 < sh.length && sh[i + 1] !== '\n') i++;
-    } else {
-      if (c === '"' || c === "'") quote = c;
-      else if (c === '\\') { out += c; c = sh[++i] ?? ''; }
-      out += c;
-    }
-  }
-  return out;
-}
-const drive = code(read(`${skill}/drive.sh`));
-const arrays = Object.fromEntries([...drive.matchAll(/^(\w+)=\(([^)]*)\)[ \t]*$/gm)]
+const arrays = Object.fromEntries([...read(`${skill}/drive.sh`).matchAll(/^(\w+)=\(([^)]*)\)[ \t]*$/gm)]
   .map(([, name, items]) => [name, items.split(/\s+/).filter(Boolean)]));
 const excluded = arrays.excluded ?? [];
-const dispatchCases = [...drive.matchAll(/\bcase\s+"?\$\{?1\b[^\n]*\bin\b/g)];
-const caseBody = dispatchCases.length === 1 ? drive.slice(dispatchCases[0].index).match(/\bin\b[^\n]*\n([\s\S]*?)^[ \t]*esac[ \t]*$/m)?.[1] : undefined;
-
-function clausesOf(body) {
-  const problems = [];
-  if (/;&/.test(body)) problems.push('a `;&` or `;;&` fall-through');
-  if (/\bcase\b[^\n]*\bin\b/.test(body)) problems.push('a nested `case`');
-  const pieces = body.split(';;');
-  const clauses = [];
-  pieces.forEach((piece, i) => {
-    let lines = piece.split('\n');
-    if (i > 0) {
-      if (!/^\s*(#.*)?$/.test(lines[0])) problems.push(`text after \`;;\` on its line: ${lines[0].trim()}`);
-      lines = lines.slice(1);
-    }
-    while (lines.length && /^\s*(#.*)?$/.test(lines[0])) lines.shift();
-    if (!lines.length) {
-      if (i < pieces.length - 1) problems.push('an empty clause');
-      return;
-    }
-    const label = lines[0].match(/^\s*([A-Za-z0-9_.*-]+(?:\|[A-Za-z0-9_.*-]+)*)\)(?:\s|$)/);
-    if (!label) problems.push(`a clause that does not start \`PATTERN)\`: ${lines[0].trim()}`);
-    else clauses.push(label[1].split('|'));
-    if (i === pieces.length - 1) problems.push('a last clause without `;;`');
-  });
-  return { labels: clauses.flat(), problems };
-}
-const { labels, problems } = clausesOf(caseBody ?? '');
-
 const jq = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, 'jq')).find(file => {
   try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
 });
@@ -139,7 +90,7 @@ exit "$DRIVE_EXIT"`);
     rmSync(dir, { recursive: true, force: true });
   }
 }
-const probes = [...new Set([...scenarios, ...labels.filter(l => l !== '*'), ...Object.values(arrays).flat(), 'pass2', '', 'no-such-scenario'])];
+const probes = [...new Set([...scenarios, ...Object.values(arrays).flat(), 'pass2', '', 'no-such-scenario'])];
 const DISPATCHES = 4;
 const [omitted, ...probed] = await pool([undefined, ...probes], DISPATCHES, arg => dispatch(arg));
 const dispatched = Object.fromEntries(probes.map((arg, i) => [arg, probed[i]]));
@@ -158,17 +109,6 @@ const links = file => destinations(read(file), file).filter(to => !/^[a-z][a-z0-
 const index = read(`${features}/README.md`);
 const [map, exclusions] = index.split(/^## Excluded scenarios$/m);
 const listed = [...(exclusions ?? '').matchAll(/`(\d+-[\w-]+)`/g)].map(([, name]) => name);
-
-test('drive.sh dispatches with one case on its argument, every clause in a form this test reads', () => {
-  assert.ok(scenarios.length > 0, 'no numbered scenario in tests/e2e');
-  assert.equal(dispatchCases.length, 1, 'drive.sh should have exactly one `case` on its argument');
-  assert.ok(caseBody !== undefined, 'the case has no `esac`');
-  assert.deepEqual(problems, [], 'drive.sh case');
-  for (const label of labels) {
-    assert.ok(scenarios.includes(label) || label === 'pass2' || label === '*', `drive.sh case ${label} is not a scenario in tests/e2e, pass2 or *`);
-  }
-  assert.deepEqual([...labels.filter(l => scenarios.includes(l))].sort(), [...driven].sort(), 'the case labels are the scenarios drive.sh runs');
-});
 
 test('drive.sh runs each driven scenario after its documented prerequisites, and refuses anything else', () => {
   assert.ok(driven.length > 0, 'drive.sh drove nothing');

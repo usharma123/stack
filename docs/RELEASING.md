@@ -32,10 +32,15 @@ builds the artifact that releases promote and does the following:
   macOS targets. Apple Silicon checks both macOS targets. Intel Macs still build and
   execute the Intel binary and tests.
 - Builds with Rust 1.93.1 and executes each native binary to verify its version.
-- Model-checks each TLA+ verify skill in its own job. Each job checks the TLC 1.7.4 jar's
+- Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
+  dispatches, so on every commit that can be released. A pull request checks a model only when
+  its skill, the scripts in `verification/`, `validate.yml` or a `.gitattributes` differ from the
+  base commit.
+  Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
-  One separate job runs every skill's linked Rust regressions and requires `psql`.
+  The Rust tests each skill links run in Checks with all others. On Linux, Checks requires
+  `psql` and fails unless its Nextest report shows every linked test passed.
 - Tests OCI publication, digest replay, moved-tag updates, and rejected uploads
   against a real Docker registry, with assertions and nonzero failure exits.
 - Runs the packaged binary of Linux x64, Linux arm64 and macOS arm64 (checked against its
@@ -44,8 +49,10 @@ builds the artifact that releases promote and does the following:
   the Postgres template clone with the path it must take (copy on ext4, clonefile on APFS,
   reflink on a loop-mounted XFS image). Linux also runs the bind mount and PID namespace
   regressions in namespaces of their own. macOS x64 is built, tested and install-smoked only.
-- Runs the full library suite in Services with Stack's PostgreSQL 17 and Valkey 8.
-  Both Linux architectures also run the `pgtemplate` library tests with PostgreSQL 18.
+- Runs the library tests that use a real server in Services, with Stack's PostgreSQL 17 and
+  Valkey 8: those named `real_server_*`, a name the fixture that finds the server insists on
+  wherever the test runs. A missing server, an ignored test or an empty run fails the job. Checks runs every
+  other library test. Both Linux architectures also run the `pgtemplate` ones with PostgreSQL 18.
   Each run requires a complete install and checks the major reported by a restarted
   server that retained the writes to its clone.
 - Checks each artifact's commit, version, platform, and SHA-256 before packing.
@@ -58,16 +65,17 @@ release. Builds use Cargo.lock and no
 release build on a main push or a manual dispatch restores cached dependencies. After
 uploading its verified binary, a main build can seed that platform's dependency cache
 for pull requests. Separately, Checks writes the debug dependency cache for each OS and
-CPU. Services, OCI and the Rust verification job can read it and build normally on a miss.
+CPU. Services and OCI can read it and build normally on a miss.
 CI verifies the SHA-256 of each Nextest archive before extracting it.
 
 The PostgreSQL 18.7 fixture comes from [theseus-rs/postgresql-binaries 18.7.0](https://github.com/theseus-rs/postgresql-binaries/releases/tag/18.7.0).
 It stays under the runner's temporary directory, outside Stack's store and off `PATH`.
 To refresh it, verify the x86_64 and aarch64 Linux GNU archives against the publisher's
 `.sha256` files and release asset digests. Update the URL and both hashes in
-`validate.yml` and the matching pins in `tests/ci.test.mjs`, then run both Linux jobs.
+`validate.yml`, then run both Linux jobs.
 To require the tests locally, set `STACK_REQUIRE_PGTEMPLATE=1` and `STACK_TEST_PG_BIN`
-to a PostgreSQL 17 or 18 `bin` directory and run `cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture`.
+to a PostgreSQL 17 or 18 `bin` directory and run
+`cargo +1.93.1 test --locked --lib pgtemplate::tests::real_server_ -- --nocapture`.
 
 Packaging starts when all four native builds pass. Each Services job waits only for its
 own binary. Its two scenario workers share one port registry. Once the second worker
