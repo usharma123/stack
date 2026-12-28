@@ -71,4 +71,4 @@ everything passed. Prefer it to a full suite on this Mac.
   `boat new --name <name> --personal --no-env --ttl 3600`. The first run prepares it.
 - Never put credentials, `.env` files or keys on the VM, and never buy or upgrade a Boat plan.
 - It covers x64 Linux on ext4 only. macOS code, ARM Linux, filesystems that clone files, and the
-  OCI, Services and Formal verification jobs of `.github/workflows/validate.yml` are left to CI.
+  OCI check and the Services and Formal verification jobs of `.github/workflows/validate.yml` are left to CI.

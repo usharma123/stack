@@ -249,7 +249,7 @@ test('every skill\'s check fails when its model does', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a model is checked unless nothing it reads has changed since the base commit', () => {
+test('every model is checked but those of which nothing has changed since the base commit', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-verify-changed-'));
   try {
     const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
@@ -267,31 +267,31 @@ test('a model is checked unless nothing it reads has changed since the base comm
     };
     git('init', '-q');
     git('remote', 'add', 'origin', dir);
-    write('verification/check-changed.sh', readFileSync('verification/check-changed.sh', 'utf8'), 0o755);
-    write('verification/check.sh', '#!/bin/sh\necho "checked $1"\n', 0o755);
+    write('verification/changed.sh', readFileSync('verification/changed.sh', 'utf8'), 0o755);
+    write('.cursor/skills/verify-stack-cli/SKILL.md', 'no model');
     write('.github/workflows/validate.yml', 'a');
     write('.cursor/skills/verify-stack-b/check.sh', '#!/bin/sh\n', 0o755);
     const first = write('.cursor/skills/verify-stack-a/check.sh', '#!/bin/sh\n', 0o755);
-    const checked = (base, skill = 'a') => {
-      const result = spawnSync(path.join(dir, 'verification/check-changed.sh'), [skill], { env: { ...env, BASE: base }, encoding: 'utf8', timeout: 60000 });
+    const checked = base => {
+      const result = spawnSync(path.join(dir, 'verification/changed.sh'), [], { env: { ...env, BASE: base }, encoding: 'utf8', timeout: 60000 });
       assert.equal(result.status, 0, result.stderr);
-      return result.stdout.includes(`checked ${skill}`);
+      return result.stdout;
     };
+    const [none, both] = ['[]\n', '["a","b"]\n'];
     const code = write('src/session.rs', 'changed');
-    const allowed = write('verification/notes/a.sh', 'changed');
-    assert.equal(checked(first), false, 'only files no model reads changed');
-    for (const base of ['', '0'.repeat(40), 'f'.repeat(40)]) assert.equal(checked(base), true, `base '${base}'`);
-    assert.equal(checked(first, 'unknown'), true, 'an unknown skill is left to check.sh, which refuses it');
+    write('verification/notes/a.sh', 'changed');
+    assert.equal(checked(first), none, 'only files no model reads changed');
+    for (const base of ['', '0'.repeat(40), 'f'.repeat(40)]) assert.equal(checked(base), both, `base '${base}'`);
     const model = write('.cursor/skills/verify-stack-a/A.tla', 'changed');
-    assert.deepEqual([checked(code), checked(allowed, 'b')], [true, false], 'one skill changed');
+    assert.equal(checked(code), '["a"]\n', 'one skill changed');
     const runner = write('verification/lib.sh', 'changed');
-    assert.equal(checked(model, 'b'), true, 'the runner changed');
+    assert.equal(checked(model), both, 'the runner changed');
     write('.github/workflows/validate.yml', 'b');
-    assert.equal(checked(runner, 'b'), true, 'the workflow changed');
+    assert.equal(checked(runner), both, 'the workflow changed');
     for (const file of ['.gitattributes', '.cursor/.gitattributes']) {
       const base = git('rev-parse', 'HEAD');
       write(file, '*.tsv text eol=crlf\n');
-      assert.equal(checked(base, 'b'), true, `${file} changed`);
+      assert.equal(checked(base), both, `${file} changed`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -15,7 +15,12 @@ including `npm install --ignore-scripts`.
 ## Checks
 
 `ci.yml` runs on pull requests, main pushes, and manual dispatch. `validate.yml`
-builds the artifact that releases promote and does the following:
+builds the artifact that releases promote. A main push and a dispatch run all of it. A pull
+request runs Checks, Build and Services on Linux x64 and macOS arm64 only. It leaves Linux
+arm64, Intel Macs, the npm package and its installation to the main push that follows, or to
+`gh workflow run ci.yml --ref <branch>`, which checks a branch on all four platforms before it is
+merged. Use that for a change to the workflows, the packaging or code for one platform. No
+release can come from a pull request's run. `validate.yml` does the following:
 
 - Lints every workflow and the Dependabot configuration with pinned actionlint 1.7.12
   (shellcheck on every `run:` script) and zizmor 1.32.0, and the scripts CI runs with
@@ -24,25 +29,28 @@ builds the artifact that releases promote and does the following:
   RustSec database at a pinned commit, offline (`scripts/ci/dependency-policy.sh pinned`),
   so a pull request's result depends on its own content. `audit.yml` checks the newest
   advisories and yanked crates weekly, on main and on demand.
-- Runs the Node suite and locked Rust tests on all four platforms. Checks use Nextest
+- Runs the Node suite and locked Rust tests on each platform of the run. Checks use Nextest
   0.9.152 with the `ci` profile in `.config/nextest.toml`. All selected tests run even after
   a failure, with no automatic retries. Intel Macs finish installing Rust before running
   the timing-sensitive Node tests. The other three runners overlap those steps.
 - Runs Clippy (`-D warnings`) for both Linux hosts, both musl release targets and both
-  macOS targets. Apple Silicon checks both macOS targets. Intel Macs still build and
-  execute the Intel binary and tests.
-- Builds with Rust 1.93.1 and executes each native binary to verify its version.
+  macOS targets. Apple Silicon checks both macOS targets, so a pull request still compiles the
+  Intel code. A pull request does not lint the two Linux arm64 targets.
+- Builds with Rust 1.93.1 and executes each native binary to verify its version. A pull request
+  compiles the `stack` crate with 16 codegen units, not the 1 that `Cargo.toml` sets, so its
+  Services test the same code in a slightly different build. A main push
+  tests the binaries a release ships.
 - Model-checks each TLA+ verify skill in its own job: every model on main pushes and manual
   dispatches, so on every commit that can be released. A pull request checks a model only when
   its skill, the scripts in `verification/`, `validate.yml` or a `.gitattributes` differ from the
-  base commit.
-  Each job checks the TLC 1.7.4 jar's
+  base commit. The lint job finds which (`verification/changed.sh`), and no other model starts a
+  job. Each job checks the TLC 1.7.4 jar's
   SHA-256 and runs the baseline, historical mutants, witnesses and limits within a budget
   of four workers. The exhaustive ports and MCP search uses two of those workers.
   The Rust tests each skill links run in Checks with all others. On Linux, Checks requires
   `psql` and fails unless its Nextest report shows every linked test passed.
 - Tests OCI publication, digest replay, moved-tag updates, and rejected uploads
-  against a real Docker registry, with assertions and nonzero failure exits.
+  against a real Docker registry in Checks on Linux x64, with the binary its tests built.
 - Runs the packaged binary of Linux x64, Linux arm64 and macOS arm64 (checked against its
   build-info first) on a clean machine (`tests/e2e/clean-machine.sh`: a new HOME and an empty
   store, then doctor, compile --locked, up, exec and run against Postgres, and down), through every native service scenario, the multi-worktree isolation test and
@@ -65,7 +73,7 @@ release. Builds use Cargo.lock and no
 release build on a main push or a manual dispatch restores cached dependencies. After
 uploading its verified binary, a main build can seed that platform's dependency cache
 for pull requests. Separately, Checks writes the debug dependency cache for each OS and
-CPU. Services and OCI can read it and build normally on a miss.
+CPU. Services can read it and build normally on a miss.
 CI verifies the SHA-256 of each Nextest archive before extracting it.
 
 The PostgreSQL 18.7 fixture comes from [theseus-rs/postgresql-binaries 18.7.0](https://github.com/theseus-rs/postgresql-binaries/releases/tag/18.7.0).
@@ -94,8 +102,9 @@ run. Each main push, dispatch on `main` (or a case variant of it) and tag dispat
 concurrency group of its own, so no other CI run cancels or replaces it; releases cannot cancel
 an active publication. Release runs queue instead of replacing pending
 releases. Set the `CI passed` job as a required branch protection check. It requires every job
-in `validate.yml` to succeed, through that workflow's verdict job: a job skipped by a condition
-counts as a failure, though GitHub would count it towards a successful workflow. A cancelled
+in `validate.yml` to succeed, through that workflow's verdict job, except that a pull request must
+have skipped exactly the jobs the verdict names, and the models if none changed. Any other skipped job counts as a failure,
+though GitHub would count it towards a successful workflow. A cancelled
 (superseded) run records `CI passed` as cancelled, never as a pass.
 The Docker-based `tests/e2e/run.sh` remains an additional manual check.
 

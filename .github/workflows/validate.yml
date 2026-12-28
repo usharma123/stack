@@ -13,11 +13,21 @@ jobs:
       contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      models: ${{ steps.models.outputs.models }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           persist-credentials: false
+      - id: models
+        run: |
+          models=$(verification/changed.sh)
+          echo "models=$models" | tee -a "$GITHUB_OUTPUT"
+        timeout-minutes: 1
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
       - run: scripts/ci/lint.sh
         timeout-minutes: 8
       - run: verification/no-mise/self-test.sh
@@ -33,10 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - run: rustup toolchain install 1.93.1 --profile minimal
         timeout-minutes: 5
       - run: scripts/ci/dependency-policy.sh pinned
@@ -52,20 +59,16 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-24.04, platform: linux-x64, target: x86_64-unknown-linux-musl }
-          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
-          - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
           - { runner: macos-15, platform: darwin-arm64, target: aarch64-apple-darwin }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env: &native-env
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+    steps: &checks-steps
+      - *checkout
+      - &setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:
           node-version: '24.16.0'
@@ -139,6 +142,10 @@ jobs:
       - run: cargo +1.93.1 nextest run --locked --all-targets --profile ci --no-tests=fail
         timeout-minutes: 15
         env: *test-debug
+      - name: OCI bundles against a real registry, with the binary the tests used
+        if: matrix.platform == 'linux-x64'
+        timeout-minutes: 10
+        run: bash tests/e2e/ci-oci.sh target/debug/stack
       - name: Every Rust test the verify skills list passed
         if: runner.os == 'Linux'
         timeout-minutes: 1
@@ -149,6 +156,21 @@ jobs:
         run: |
           rustup target add --toolchain 1.93.1 x86_64-apple-darwin
           cargo +1.93.1 clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+  checks-remaining:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    name: Checks (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64, target: aarch64-unknown-linux-musl }
+          - { runner: macos-15-intel, platform: darwin-x64, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env: *native-env
+    steps: *checks-steps
   build-linux-x64:
     permissions:
       contents: read
@@ -161,15 +183,8 @@ jobs:
     timeout-minutes: 25
     env: *native-env
     steps: &build-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - name: Install Rust
         timeout-minutes: 5
         run: rustup toolchain install 1.93.1 --profile minimal --target "$TARGET"
@@ -177,6 +192,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ github.event_name == 'pull_request' }}
         timeout-minutes: 5
+      - name: Compile Stack itself in parallel, for a binary no release uses
+        if: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: 1
+        run: printf '[profile.release.package.stack]\ncodegen-units = 16\nstrip = true\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - run: cargo +1.93.1 build --locked --release --target "$TARGET"
         timeout-minutes: 15
         env:
@@ -197,6 +216,7 @@ jobs:
         with:
           lookup-only: true
   build-linux-arm64:
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
     name: Build (${{ matrix.platform }})
@@ -209,6 +229,7 @@ jobs:
     env: *native-env
     steps: *build-steps
   build-darwin-x64:
+    if: github.event_name != 'pull_request'
     permissions:
       contents: read
     name: Build (${{ matrix.platform }})
@@ -232,37 +253,16 @@ jobs:
     timeout-minutes: 25
     env: *native-env
     steps: *build-steps
-  oci:
-    permissions:
-      contents: read
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install 1.93.1 --profile minimal
-        timeout-minutes: 5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        timeout-minutes: 5
-        with: &read-checks-cache
-          shared-key: checks
-          save-if: false
-        env: *test-debug
-      - run: cargo +1.93.1 build --locked
-        timeout-minutes: 15
-        env: *test-debug
-      - run: bash tests/e2e/ci-oci.sh target/debug/stack
-        timeout-minutes: 10
   formal:
+    needs: lint
+    if: needs.lint.outputs.models != '[]'
     permissions:
       contents: read
     name: Formal verification (${{ matrix.skill }})
     strategy:
       fail-fast: false
       matrix:
-        skill: [pgtemplate, session, snapshot, endpoints, bundles, ports-mcp, store]
+        skill: ${{ fromJSON(needs.lint.outputs.models) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
@@ -270,20 +270,15 @@ jobs:
       VERIFY_SKIP_RUST: '1'
       VERIFY_TLC_JOBS: '4'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Require Java 17
         timeout-minutes: 5
         run: |
           test -x "$JAVA_HOME_17_X64/bin/java" || { echo "no Java 17 at JAVA_HOME_17_X64=$JAVA_HOME_17_X64" >&2; exit 1; }
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
           "$JAVA_HOME_17_X64/bin/java" -version
-      - run: verification/check-changed.sh "$SKILL"
+      - run: verification/check.sh "$SKILL"
         timeout-minutes: 40
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         timeout-minutes: 5
@@ -307,10 +302,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 110
     steps: &services-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
@@ -376,7 +368,9 @@ jobs:
         run: rustup toolchain install 1.93.1 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         timeout-minutes: 5
-        with: *read-checks-cache
+        with:
+          shared-key: checks
+          save-if: false
         env: *test-debug
       - name: Install Stack's releases for the service tests and compile the tests
         timeout-minutes: 15
@@ -553,15 +547,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
@@ -597,15 +584,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps: &install-steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+      - *checkout
+      - *setup-node
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         timeout-minutes: 5
         with:
@@ -632,7 +612,7 @@ jobs:
     name: Every validation job passed
     permissions: {}
     if: ${{ !cancelled() }}
-    needs: [lint, dependencies, checks, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, oci, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
+    needs: [lint, dependencies, checks, checks-remaining, build-linux-x64, build-linux-arm64, build-darwin-x64, build-darwin-arm64, formal, services-linux-x64, services-linux-arm64, services-darwin-arm64, package, install-linux, install-darwin-x64, install-darwin-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -642,7 +622,17 @@ jobs:
         timeout-minutes: 1
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          MODELS: ${{ needs.lint.outputs.models }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
-          if ! jq -e -s 'length == 1 and (.[0] | type == "object" and length > 0 and all(.[]; .result == "success"))' <<<"$NEEDS" >/dev/null; then exit 1; fi
+          left_out=''
+          if [ "$EVENT" = pull_request ]; then
+            left_out='checks-remaining build-linux-arm64 build-darwin-x64 services-linux-arm64 package install-linux install-darwin-x64 install-darwin-arm64'
+            if [ "$MODELS" = '[]' ]; then left_out="$left_out formal"; fi
+          fi
+          if ! jq -e -s --arg left_out "$left_out" '
+            ($left_out | split(" ")) as $out | length == 1 and (.[0] | type == "object" and length > 0 and
+              all(to_entries[]; .value.result == (if IN(.key; $out[]) then "skipped" else "success" end)))
+          ' <<<"$NEEDS" >/dev/null; then exit 1; fi
           echo verdict=passed >> "$GITHUB_OUTPUT"
