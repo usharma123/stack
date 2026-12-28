@@ -808,7 +808,8 @@ fn dispatch(cli: Cli) -> ExitCode {
                 Require::Only(require.clone())
             };
             prepare(*up, ttl.as_deref(), *install, *clean_env).and_then(|prepare| {
-                run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
+                let limit = timeout.as_deref().map(parse_duration).transpose()?.map(Duration::from_secs);
+                run_command(&ctx, cli.json, limit, |captured| {
                     prepare.exec(&ctx, cmd, &req, &Grant { keys: secret.clone(), captured, refuse_store: false }).map(|mut plan| {
                         plan.dir = child_dir.clone();
                         plan
@@ -822,7 +823,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             let (task, args) = task_and_args(task);
             let limit = timeout.as_deref().map(parse_duration).transpose()?.map(Duration::from_secs);
             stack::slots::within(&ctx.state, limit, || if !cli.json { note(format_args!("stack: waiting for a run slot")) }, |slot| {
-                run_command(&ctx, cli.json, timeout.as_deref(), |captured| {
+                run_command(&ctx, cli.json, limit, |captured| {
                     prepare.task(&ctx, task, args, captured).map(|mut plan| {
                         if let Some(waited) = slot.as_ref().map(|slot| slot.waited).filter(|waited| !captured && waited.as_millis() >= 100) {
                             note(format_args!("stack: waited {:.1}s for a run slot", waited.as_secs_f64()));
@@ -1401,10 +1402,9 @@ fn report(as_json: bool, r: &Report) -> ExitCode {
 fn run_command(
     ctx: &Ctx,
     as_json: bool,
-    timeout: Option<&str>,
+    timeout: Option<Duration>,
     plan: impl FnOnce(bool) -> Result<session::ExecPlan>,
 ) -> Result<ExitCode> {
-    let timeout = timeout.map(parse_duration).transpose()?.map(Duration::from_secs);
     let (plan, _deadline) = session::plan_within(timeout, "raise --timeout", || plan(as_json))?;
     for warning in &plan.init_warnings {
         note(format_args!("stack: warning: {warning}"));

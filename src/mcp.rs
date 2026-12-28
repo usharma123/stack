@@ -449,7 +449,7 @@ fn exec(args: &Value, ctx: &Ctx, here: Option<PathBuf>, checkout_only: bool) -> 
     let secrets = strings(args, "secrets");
     let require = if args["require_all"] == true { Require::All } else { Require::Only(strings(args, "require")) };
     let prepare = prepare(args, args["install"] == true, checkout_only)?;
-    captured(args, ctx, || {
+    captured(timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?, ctx, || {
         prepare.exec(ctx, &command, &require, &Grant { keys: secrets, captured: true, refuse_store: true }).map(|mut plan| {
             plan.dir = here;
             plan.env.extend(crate::slots::exec_mark());
@@ -487,7 +487,7 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
     let prepare = prepare(args, false, checkout_only)?;
     let limit = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
     crate::slots::within(&ctx.state, Some(limit), || (), |slot| {
-        captured(args, ctx, || {
+        captured(limit, ctx, || {
             prepare.task(ctx, task, &extra, true).map(|mut plan| {
                 plan.slot = slot;
                 plan
@@ -498,8 +498,7 @@ fn run(args: &Value, ctx: &Ctx, checkout_only: bool) -> Result<Value> {
 
 /// Planning (including a task's install of missing pins) and the command share `timeout_secs`
 /// or `timeout`. Admission and checkout discovery have already finished.
-fn captured(args: &Value, ctx: &Ctx, plan: impl FnOnce() -> Result<session::ExecPlan>) -> Result<Value> {
-    let timeout = timeout_arg(args, Duration::from_secs(DEFAULT_EXEC_TIMEOUT))?;
+fn captured(timeout: Duration, ctx: &Ctx, plan: impl FnOnce() -> Result<session::ExecPlan>) -> Result<Value> {
     let (mut plan, _deadline) = session::plan_within(Some(timeout), "raise timeout_secs", plan)?;
     let (result, cleanup) = run_and_finish(ctx, &mut plan, timeout, "raise timeout_secs")?;
     if result["timed_out"] == true {
