@@ -458,14 +458,19 @@ impl Gate {
         std::fs::write(Self::path(&self.base, "release"), "go\n").unwrap();
     }
 
-    /// What still runs, released so a failing schedule leaves nothing behind: the PID
-    /// written to `base` (0 if none was), or `None` if nothing runs.
+    /// What still runs after a second, released so a failing schedule leaves nothing behind: the PID
+    /// written to `base` (0 if none was), or `None` if nothing runs. A process that is ending is
+    /// gone from the process table before its FIFO closes.
     fn left(&self) -> Option<i32> {
-        if !self.running() {
-            return None;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.running() {
+            if Instant::now() >= deadline {
+                self.release();
+                return Some(pid_in(&self.base).unwrap_or(0));
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        self.release();
-        Some(pid_in(&self.base).unwrap_or(0))
+        None
     }
 
     /// Require the waiter identified by the command to acknowledge our release before it closes its
