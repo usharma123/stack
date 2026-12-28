@@ -3,29 +3,25 @@
 //! Each file's stamp (times, size, inode, mode) is taken before a command starts and compared
 //! after it ends, so an edit that was undone still counts. What Git listed is kept in the
 //! worktree's own Git directory with each file's object id, and Git is asked again only when a
-//! directory, the index or a file with Git's settings has changed since. The tree's id is computed
-//! from the object ids while the command runs.
+//! directory, the index or a file with Git's settings has changed since. No Git command runs beside
+//! the command, so a signal meanwhile is the command's alone.
 //!
 //! What Git does not answer within [`super::PATIENCE`] is not known, never unchanged.
 
 use crate::gitdir::{self, GitDirs};
 use crate::hash::hex;
+use crate::process;
 use aws_lc_rs::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 /// File times can lag the clock by one tick of the kernel's timer.
@@ -46,65 +42,50 @@ const ABSENT: Stamp = (0, 0, 0);
 /// Equal to no stamp that is taken.
 const UNSETTLED: Stamp = (-1, 0, 0);
 
-/// A repository's code, as another thread reads it.
-pub(crate) struct Code {
-    /// The files of the repository, then those of its submodules, once they are stamped.
-    pub(super) files: Receiver<Option<Vec<Files>>>,
-    /// The id of the tree Git would record if they were committed.
-    pub(super) tree: Receiver<Option<String>>,
-    /// Set to end the Git commands the reader still runs.
-    stop: Arc<AtomicBool>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl Drop for Code {
-    /// Leave no Git command behind.
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = self.reader.take().map(JoinHandle::join);
-    }
-}
+/// A repository's code as it was before a command: its files, then those of its submodules, or
+/// `None` when Git did not list them, and since when the contents of the first were read, if they
+/// were.
+pub(crate) struct Code(Option<Vec<Files>>, Option<i64>);
 
 impl Code {
-    /// Begin to read the repository holding `root`; `None` outside Git.
+    /// Read the repository holding `root`, but leave the command most of the time it has. `None`
+    /// outside Git.
     pub(crate) fn read(root: &Path) -> Option<Self> {
         let dirs = gitdir::locate(root)?;
-        let ((stamped, files), (written, tree), stop) = (channel(), channel(), Arc::new(AtomicBool::new(false)));
-        let limit = Limit { until: Instant::now() + super::PATIENCE, stop: stop.clone() };
-        let reader = std::thread::spawn(move || {
-            let all = Files::with_submodules(dirs, limit);
-            let _ = stamped.send(all.clone());
-            let _ = written.send(all.and_then(|mut all| all[0].tree()));
-        });
-        Some(Self { files, tree, stop, reader: Some(reader) })
+        let time = process::remaining().map_or(super::PATIENCE, |left| super::PATIENCE.min(left / 4));
+        let mut files = {
+            let _limit = limit(time);
+            Files::with_submodules(dirs)
+        };
+        let (_limit, began) = (limit(time / 2), moments_ago());
+        let read = files.as_mut().and_then(|files| files[0].read());
+        Some(Self(files, read.map(|()| began)))
+    }
+
+    /// The id of the tree Git would record if the files were committed, and those added, edited,
+    /// replaced or removed since, by their path in the first repository, at most [`NAMED`] of
+    /// them; `None` for what Git does not say.
+    pub(super) fn ended(self) -> Option<(Option<String>, Vec<String>)> {
+        let (before, _limit) = (self.0?, limit(super::PATIENCE));
+        std::thread::scope(|scope| {
+            let tree = self.1.map(|began| scope.spawn({
+                let top = before[0].clone();
+                move || top.tree(began)
+            }));
+            let mut changed = Vec::new();
+            for files in &before {
+                let edited = files.changes()?.into_iter().map(|name| files.dirs.toplevel.join(path(&name)));
+                changed.extend(edited.map(|path| path.strip_prefix(&before[0].dirs.toplevel).unwrap_or(&path).to_string_lossy().into_owned()));
+            }
+            changed.truncate(NAMED);
+            Some((tree.and_then(|tree| tree.join().ok()?).filter(|_| changed.is_empty()), changed))
+        })
     }
 }
 
-/// The files added, edited, replaced or removed since `before`, by their path in the first
-/// repository, at most [`NAMED`] of them; `None` when Git cannot list them.
-pub(super) fn changes(mut before: Vec<Files>) -> Option<Vec<String>> {
-    let (top, until) = (before[0].dirs.toplevel.clone(), Instant::now() + super::PATIENCE);
-    let mut changed = Vec::new();
-    for files in &mut before {
-        files.limit.until = until;
-        let edited = files.changes()?.into_iter().map(|name| files.dirs.toplevel.join(path(&name)));
-        changed.extend(edited.map(|path| path.strip_prefix(&top).unwrap_or(&path).to_string_lossy().into_owned()));
-    }
-    changed.truncate(NAMED);
-    Some(changed)
-}
-
-/// How long Git may take.
-#[derive(Clone)]
-struct Limit {
-    until: Instant,
-    stop: Arc<AtomicBool>,
-}
-
-impl Limit {
-    fn left(&self) -> Duration {
-        if self.stop.load(Ordering::Relaxed) { Duration::ZERO } else { self.until.saturating_duration_since(Instant::now()) }
-    }
+/// How long Git may take, until the scope is dropped.
+fn limit(time: Duration) -> process::DeadlineScope {
+    process::deadline_scope(Some(Instant::now() + time))
 }
 
 /// One repository's files.
@@ -112,7 +93,6 @@ impl Limit {
 pub(super) struct Files {
     dirs: GitDirs,
     known: Known,
-    limit: Limit,
 }
 
 /// A path in a repository, or an absolute one.
@@ -172,14 +152,14 @@ impl Known {
 
 impl Files {
     /// `None` when Git cannot list the repository or a submodule.
-    fn with_submodules(dirs: GitDirs, limit: Limit) -> Option<Vec<Self>> {
-        let mut files = Self { known: Known::default(), dirs, limit: limit.clone() };
+    fn with_submodules(dirs: GitDirs) -> Option<Vec<Self>> {
+        let mut files = Self { known: Known::default(), dirs };
         files.known = contents(&files.store()).and_then(|text| Known::read(&text)).unwrap_or_default();
         files.known = files.now()?;
         let submodules: Vec<_> = files.known.submodules.keys().filter_map(|name| files.submodule(name)).collect();
         let mut all = vec![files];
         for dirs in submodules {
-            all.extend(Self::with_submodules(dirs, limit.clone())?);
+            all.extend(Self::with_submodules(dirs)?);
         }
         Some(all)
     }
@@ -246,8 +226,12 @@ impl Files {
         }
         let (mut next, settings) = if afresh { self.settings()? } else { (self.known.clone(), Vec::new()) };
         let read = if afresh { &BTreeMap::new() } else { &self.known.files };
+        let bound = process::inherit();
         let (tracked, mut untracked) = std::thread::scope(|scope| {
-            let everything = afresh.then(|| scope.spawn(|| self.untracked(&[])));
+            let everything = afresh.then(|| scope.spawn(|| {
+                let _bound = bound.enter();
+                self.untracked(&[])
+            }));
             let tracked = if afresh || !rules.is_empty() { Some(self.tracked(afresh)?) } else { None };
             if let Some((files, _)) = tracked.as_ref().filter(|_| !afresh) {
                 unknown.extend(next.files.keys().filter(|name| !files.contains_key(*name)).cloned());
@@ -308,8 +292,8 @@ impl Files {
     /// The commit a submodule has checked out, from Git itself where refs are not kept in files.
     fn head(&self, dirs: GitDirs) -> Option<String> {
         gitdir::commit(&dirs).or_else(|| {
-            let submodule = Self { dirs, known: Known::default(), limit: self.limit.clone() };
-            let head = submodule.answer(submodule.git().args(["rev-parse", "--verify", "HEAD"]))?;
+            let submodule = Self { dirs, known: Known::default() };
+            let head = process::answer(submodule.git().args(["rev-parse", "--verify", "HEAD"]))?;
             Some(String::from_utf8(head).ok()?.trim().into())
         })
     }
@@ -317,7 +301,7 @@ impl Files {
     /// Nothing known but how the repository is set up, and every file those settings come from or
     /// name.
     fn settings(&self) -> Option<(Known, Vec<Name>)> {
-        let listed = self.answer(self.git().args(["config", "--list", "--show-origin", "-z"]))?;
+        let listed = process::answer(self.git().args(["config", "--list", "--show-origin", "-z"]))?;
         let (mut known, mut from, home) = (Known { environment: environment(), ..Known::default() }, Vec::new(), std::env::var_os("HOME").map(PathBuf::from));
         let mut fields = names(&listed);
         while let (Some(origin), Some(setting)) = (fields.next(), fields.next()) {
@@ -340,7 +324,7 @@ impl Files {
     /// file that differs from its entry has none; otherwise only one that a sparse checkout leaves
     /// out has.
     fn tracked(&self, all: bool) -> Option<(BTreeMap<Name, String>, BTreeMap<Name, String>)> {
-        let listed = self.answer(self.git().args(["ls-files", "-z", "--cached", "--stage", "-t"]).args(all.then_some("--modified")))?;
+        let listed = process::answer(self.git().args(["ls-files", "-z", "--cached", "--stage", "-t"]).args(all.then_some("--modified")))?;
         let (mut files, mut submodules) = (BTreeMap::new(), BTreeMap::new());
         for entry in names(&listed) {
             let at = entry.iter().position(|b| *b == b'\t')?;
@@ -358,7 +342,7 @@ impl Files {
     /// watch for more. Another repository is left out.
     fn untracked(&self, among: &[Name]) -> Option<(Vec<Name>, BTreeSet<Name>)> {
         let among = if among.len() > MANY { &[] } else { among };
-        let listed = self.answer(self.others().args(["--directory", "--"]).args(among.iter().map(|name| path(name))))?;
+        let listed = process::answer(self.others().args(["--directory", "--"]).args(among.iter().map(|name| path(name))))?;
         let (files, directories): (Vec<&[u8]>, Vec<&[u8]>) = names(&listed).partition(|name| !name.ends_with(b"/"));
         let mut around = BTreeSet::new();
         let inside = self.within(directories.into_iter().map(|name| path(&name[..name.len() - 1])), &mut around)?;
@@ -372,7 +356,7 @@ impl Files {
         if inside.is_empty() {
             return Some(Vec::new());
         }
-        let listed = self.answer(self.others().arg("--").args(inside))?;
+        let listed = process::answer(self.others().arg("--").args(inside))?;
         Some(names(&listed).filter(|name| !name.ends_with(b"/")).map(Name::from).collect())
     }
 
@@ -393,30 +377,6 @@ impl Files {
         git.into_iter().chain(user).map(|path| path.into_os_string().into_vec())
     }
 
-    /// The standard output of a command that succeeds in time. One that does not end in time is
-    /// killed with its process group, and so is what still holds its output.
-    fn answer(&self, command: &mut Command) -> Option<Vec<u8>> {
-        let mut child = command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let (mut output, (sender, receiver)) = (child.stdout.take()?, channel());
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = sender.send(output.read_to_end(&mut text).ok().map(|_| text));
-        });
-        let mut text = None;
-        while !self.limit.left().is_zero() {
-            text = text.or_else(|| receiver.recv_timeout(self.limit.left().min(TICK)).ok());
-            if text.is_some() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return text.flatten().filter(|_| status.success());
-                }
-                std::thread::sleep(Duration::from_micros(100));
-            }
-        }
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        let _ = child.wait();
-        None
-    }
-
     /// `git` in the repository, set to run no hook or monitor.
     fn git(&self) -> Command {
         let mut command = crate::git::command();
@@ -424,9 +384,8 @@ impl Files {
         command
     }
 
-    /// The tree's id, after reading the files whose object ids are not known.
-    fn tree(&mut self) -> Option<String> {
-        let began = moments_ago();
+    /// Read the files whose object ids are not known; `None` when a tree cannot be told from them.
+    fn read(&mut self) -> Option<()> {
         let regular = |mode: u32| mode & 0o170000 == 0o100000;
         if self.known.unlike {
             return None;
@@ -434,7 +393,7 @@ impl Files {
         let unread: Vec<&Path> = self.known.files.iter().filter(|(_, (stamp, object))| object.is_empty() && regular(stamp.2)).map(|(name, _)| path(name)).collect();
         let mut hashed = String::new();
         for names in unread.chunks(MANY) {
-            hashed += &String::from_utf8(self.answer(self.git().args(["hash-object", "--"]).args(names))?).ok()?;
+            hashed += &String::from_utf8(process::answer(self.git().args(["hash-object", "--"]).args(names))?).ok()?;
         }
         let known = self.known.files.values().map(|file| &file.1).chain(self.known.submodules.values()).find(|object| !object.is_empty());
         let long = known.map(|object| object.len() - 7).or(hashed.lines().next().map(str::len)) == Some(64);
@@ -446,9 +405,15 @@ impl Files {
                 *object = format!("120000 {}", hex(&object_id("blob", target.as_os_str().as_bytes(), long)));
             }
         }
+        Some(())
+    }
+
+    /// The tree's id, once the files were read since `began`.
+    fn tree(mut self, began: i64) -> Option<String> {
         let files = self.known.files.iter().map(|(name, file)| (name, &file.1)).filter(|(_, object)| !object.is_empty());
         let mut entries: Vec<(&[u8], &str)> = files.chain(&self.known.submodules).map(|(name, object)| (name.as_slice(), object.as_str())).collect();
         entries.sort_unstable();
+        let long = entries.first().is_some_and(|(_, object)| object.len() == 71);
         let id = hex(&tree_id(&entries, long)?);
         self.save(began);
         Some(id)

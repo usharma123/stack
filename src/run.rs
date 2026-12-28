@@ -14,7 +14,7 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 /// slot, before the result is returned and the next call can start the stack again: also when the
 /// command could not be run at all.
 pub fn run_and_finish(ctx: &Ctx, plan: &mut session::ExecPlan, timeout: Duration, raise: &str) -> Result<(Value, Cleanup)> {
-    let receipt = plan.receipt.take().map(crate::receipt::Receipt::begin);
+    let receipt = plan.receipt.take();
     let mut outcome = run_captured(ctx, plan, timeout, raise);
     if let (Some(receipt), Ok((result, _))) = (receipt, &mut outcome) {
         result["receipt"] = receipt.finish(ctx, &plan.redactor, result);

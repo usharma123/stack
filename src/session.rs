@@ -4715,7 +4715,9 @@ fn declared_task<'a>(stack: &'a Composed, name: &str) -> Result<&'a Entry<Task>>
     })
 }
 
-fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
+/// `code` reads the checkout's code for a receipt. It is done before anything is recorded for the
+/// command, so a signal that ends Stack meanwhile leaves nothing to clean up.
+fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare, code: Option<std::thread::ScopedJoinHandle<'_, Option<crate::receipt::Code>>>) -> Result<ControlFlow<prepare::Step, ExecPlan>> {
     let mut timings = Timings::new("exec");
     const INIT_EXECUTION: &str = "STACK_PREPARED_INIT";
     let internal = matches!(target, Target::Task { init: Some(_), .. });
@@ -4896,6 +4898,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
         }
     };
 
+    let code = code.and_then(|code| code.join().expect("reading the code does not panic"));
     let mut execution = None;
     let _writing = write_lock()?;
     if shared {
@@ -4969,7 +4972,7 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare) -> Result<Co
     }
     let clean_env = report.clean_env;
     let receipt = match target {
-        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, report, &checks, name, args)),
+        Target::Task { name, args, captured: true, init: None } => Some(crate::receipt::Receipt::of(ctx, report, &checks, name, args, code)),
         _ => None,
     };
     Ok(ControlFlow::Continue(ExecPlan {

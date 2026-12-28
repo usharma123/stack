@@ -153,12 +153,7 @@ impl Prepare {
     /// and grant it was planned with, whatever is compiled while it waits or runs. What the task
     /// itself reads is its own: a file of the project it opens is read as it is then.
     pub fn task(self, ctx: &Ctx, name: &str, args: &[String], captured: bool) -> Result<ExecPlan> {
-        let code = if captured { crate::receipt::Code::read(&ctx.root) } else { None };
-        let mut plan = self.plan(ctx, Target::Task { name, args, captured, init: None })?;
-        if let Some(receipt) = &mut plan.receipt {
-            receipt.code = if plan.prepared.is_empty() { code } else { crate::receipt::Code::read(&ctx.root) };
-        }
-        Ok(plan)
+        self.plan(ctx, Target::Task { name, args, captured, init: None })
     }
 
     pub(crate) fn init_task(self, ctx: &Ctx, name: &str, init: init_tasks::Invocation<'_>) -> Result<ExecPlan> {
@@ -168,8 +163,17 @@ impl Prepare {
     pub(super) fn plan(mut self, ctx: &Ctx, target: Target<'_>) -> Result<ExecPlan> {
         let mut prepared = Vec::new();
         let mut started = false;
+        let receipt = matches!(target, Target::Task { captured: true, init: None, .. });
+        let bound = crate::process::inherit();
         loop {
-            match super::plan_locked(ctx, target, self)? {
+            let planned = std::thread::scope(|scope| {
+                let code = receipt.then(|| scope.spawn(|| {
+                    let _bound = bound.enter();
+                    crate::receipt::Code::read(&ctx.root)
+                }));
+                super::plan_locked(ctx, target, self, code)
+            });
+            match planned? {
                 ControlFlow::Continue(mut plan) => {
                     plan.prepared = prepared;
                     return Ok(plan);

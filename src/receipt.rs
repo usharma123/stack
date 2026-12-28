@@ -30,12 +30,13 @@ pub struct Receipt {
     data: Option<String>,
     /// The services verified for the command.
     services: IndexMap<String, Option<Serving>>,
-    pub(crate) code: Option<Code>,
+    /// `None` outside Git.
+    code: Option<Code>,
 }
 
 impl Receipt {
     /// Describe `task`, planned from `report` with the services in `checks`.
-    pub(crate) fn of(ctx: &Ctx, report: Report, checks: &[Check], task: &str, args: &[String]) -> Self {
+    pub(crate) fn of(ctx: &Ctx, report: Report, checks: &[Check], task: &str, args: &[String], code: Option<Code>) -> Self {
         let state = supervisor::state_lossy(&supervisor::dir(&ctx.state, &ctx.root));
         let ready = || checks.iter().filter(|c| c.ready);
         let services = ready()
@@ -44,30 +45,15 @@ impl Receipt {
         let data_dirs = ready().map(|c| (&c.service, state.services.get(&c.service).and_then(|i| i.data_dir.as_deref())));
         let built = init_tasks::built_with(&ctx.state, &ctx.root, &report.stack, data_dirs);
         let data = built.map(|digests| prepared::key(&report, &digests));
-        Self { task: task.into(), args: args.to_vec(), report, data, services, code: None }
+        Self { task: task.into(), args: args.to_vec(), report, data, services, code }
     }
 
-    /// Wait until the code is stamped, right before the command starts, but leave the command most
-    /// of the time it has.
-    pub(crate) fn begin(self) -> Started {
-        let wait = process::remaining().map_or(PATIENCE, |left| PATIENCE.min(left / 4));
-        let files = self.code.as_ref().and_then(|code| code.files.recv_timeout(wait).ok().flatten());
-        Started { receipt: self, files }
-    }
-}
-
-/// A receipt whose command may be running.
-pub(crate) struct Started {
-    receipt: Receipt,
-    files: Option<Vec<code::Files>>,
-}
-
-impl Started {
     /// The receipt of a command that ended with `result`. Call before other commands may restart
     /// the services.
     pub(crate) fn finish(self, ctx: &Ctx, redactor: &process::Redactor, result: &Value) -> Value {
         let _grace = process::grace_scope(PATIENCE);
-        let Self { receipt: Receipt { task, args, report, data, services, code: watched }, files } = self;
+        let Self { task, args, report, data, services, code } = self;
+        let (watched, bound) = (code.is_some(), process::inherit());
         let before = inputs(&report, &task);
         let (sender, now) = channel();
         std::thread::spawn({
@@ -80,8 +66,11 @@ impl Started {
                 }));
             }
         });
-        let (services, code) = std::thread::scope(|scope| {
-            let code = scope.spawn(|| files.and_then(code::changes));
+        let (services, ended) = std::thread::scope(|scope| {
+            let code = scope.spawn(move || {
+                let _bound = bound.enter();
+                code.and_then(Code::ended)
+            });
             let checks = {
                 let _whole = process::deadline_scope(None);
                 session::checks_now(ctx, &report).unwrap_or_default()
@@ -92,13 +81,14 @@ impl Started {
             let services: Vec<&String> = services.iter().filter(changed).map(|(name, _)| name).collect();
             (services, code.join().unwrap_or_default())
         });
+        let (tree, code) = ended.unzip();
         let configuration = now.recv_timeout(PATIENCE).ok().flatten().as_ref() != Some(&before);
         let edited = code.as_ref().is_some_and(|c| !c.is_empty());
         let outcome = if configuration || !services.is_empty() {
             Some("environment_changed")
         } else if edited {
             Some("code_changed")
-        } else if watched.is_some() && code.is_none() {
+        } else if watched && code.is_none() {
             None
         } else if result["exit_code"] == 0 && result["timed_out"] != true {
             Some("passed")
@@ -106,14 +96,13 @@ impl Started {
             Some("failed")
         };
         let code: Option<Vec<String>> = code.map(|names| names.iter().map(|name| redactor.redact(name)).collect());
-        let tree = watched.filter(|_| code.is_some() && !edited).and_then(|code| code.tree.recv_timeout(PATIENCE).ok().flatten());
         json!({
             "outcome": outcome,
             "changed": { "services": services, "configuration": configuration, "code": code },
             "task": task,
             "run": redactor.redact(&report.stack.tasks[&task].value.run),
             "args": args.iter().map(|a| redactor.redact(a)).collect::<Vec<_>>(),
-            "tree": tree,
+            "tree": tree.flatten(),
             "environment": before.0,
             "data": data,
         })
