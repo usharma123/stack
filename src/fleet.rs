@@ -938,8 +938,8 @@ struct DataMove {
 /// them, and data recorded for another directory once at `old` stays where it is, for `gc` to
 /// report. Only with nothing running, a service's setup included. Nothing is refused once a port
 /// reservation moved, and a refusal before that leaves everything as it was. A failure to write
-/// after that puts the data directories back, keeps the session, init markers and data record of
-/// `old`, and leaves the reservations and tokens that moved at `new`: running it again finishes the
+/// after that puts the data directories back, keeps the session, init markers, data record and logs
+/// of `old`, and leaves the reservations and tokens that moved at `new`: running it again finishes the
 /// move.
 pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport> {
     let new = normalize(&base.join(new)).canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
@@ -1038,15 +1038,10 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         for m in moves {
             done.push(move_data(m, new_token.as_deref().unwrap_or_default())?);
         }
-        if !crate::supervisor::forget(&old_supervisor) {
-            if let Some(held) = supervised() {
-                return Err(refused(vec![held]));
-            }
-            if old_supervisor.join("auth").symlink_metadata().is_ok() {
-                return Err(StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
-                    .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying"));
-            }
-        }
+        crate::supervisor::cleanup_stopped(&old_supervisor, None).map_err(|_| {
+            StackError::new("mv_services_running", "could not safely remove the old supervisor's private endpoints")
+                .hint("move the checkout back, confirm the private directory is intact and run `stack down` before retrying")
+        })?;
         let ports = ports::rekey(state, &old, &new)?;
         let tokens = identity::rekey(state, &old, &new)?;
         if let Some(mut session) = session.clone() {
@@ -1080,11 +1075,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             let _ = copy.map_or_else(|| fs::remove_file(&mirror), |copy| fs::write(&mirror, copy));
         }
     })?;
+    let _ = crate::init_tasks::replace_markers(state, &old, Default::default());
     for (entry, _) in &done {
         let _ = fs::remove_file(session::data_marker(&entry.dir));
     }
+    crate::supervisor::forget(&old_supervisor);
     session::remove_if_exists(&old_index)?;
-    let _ = crate::init_tasks::replace_markers(state, &old, Default::default());
     if ports_replaced + tokens_replaced > 0 {
         notes.push(format!(
             "replaced {ports_replaced} port reservation(s) and {tokens_replaced} identity token(s) a compile at {} had assigned",
@@ -1517,6 +1513,9 @@ mod tests {
             write_json(&if indexed { session::index_path(&state, &old) } else { copy.clone() }, &session).unwrap();
             initialised(&state, &old, "web", Some(&data));
             initialised(&state, &new, "other", None);
+            let log = crate::supervisor::dir(&state, &old).join("logs/web.log");
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, "").unwrap();
             let path = new.parent().unwrap().join(blocked);
             if ledger {
                 fs::remove_file(&path).unwrap();
@@ -1533,10 +1532,12 @@ mod tests {
             assert_eq!(markers(&state, &old), [("web".to_string(), Some(data.clone()))], "{blocked}");
             assert_eq!(markers(&state, &new), [("other".to_string(), None)], "{blocked}");
             assert!(data.is_dir() && !session::index_path(&state, &new).exists(), "{blocked}: left at the new path");
+            assert!(log.exists(), "{blocked}: the services' logs were removed");
             assert!(session::session_record(&copy).unwrap().is_none_or(|s| s.project == old), "{blocked}: the copy in the checkout names the new path");
             let moved = mv(&state, dir.path(), &old, &new).unwrap_or_else(|e| panic!("{blocked}: {e:?}"));
             let saved = session::session_record(&session::index_path(&state, &new)).unwrap().unwrap();
             assert_eq!(moved.data.len(), 1, "{blocked}");
+            assert!(!log.exists(), "{blocked}: the logs of the old path stayed");
             assert_eq!(markers(&state, &new), [("web".to_string(), Some(moved.data[0].to.clone()))], "{blocked}");
             assert_eq!((saved.project.as_path(), saved.services["web"].data_dir.as_deref().map(Path::new)), (new.as_path(), Some(moved.data[0].to.as_path())), "{blocked}");
             assert!(moved.data[0].to.is_dir() && !session::index_path(&state, &old).exists(), "{blocked}");

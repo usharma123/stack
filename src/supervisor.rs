@@ -1254,7 +1254,9 @@ fn wait_gone_with(dir: &Path, names: Option<&[String]>, accounted: Option<&Expec
     }
 }
 
-fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
+/// Remove the private endpoints in `dir` of the services in `names` (all of them, for `None`), which
+/// are stopped.
+pub(crate) fn cleanup_stopped(dir: &Path, names: Option<&[String]>) -> Result<()> {
     if let Err(e) = dir.join("auth").symlink_metadata() {
         return if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(io_error(dir.display(), e)) };
     }
