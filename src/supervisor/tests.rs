@@ -92,11 +92,12 @@ fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (fs::read(spec_path(dir)).unwrap(), fs::read(state_path(dir)).unwrap())
 }
 
-/// A child in a process group of its own: `sleep`, or one that ignores SIGHUP.
+/// A child in a process group of its own, ready to be signalled: `sleep`, or one that ignores SIGHUP.
 fn child(ignore_hup: bool) -> std::process::Child {
-    let script = if ignore_hup { "trap '' HUP; exec sleep 30" } else { "exec sleep 30" };
-    let child = std::process::Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    let script = if ignore_hup { "trap '' HUP; echo; exec sleep 30" } else { "echo; exec sleep 30" };
+    let mut command = std::process::Command::new("sh");
+    let mut child = command.args(["-c", script]).process_group(0).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     child
 }
 
