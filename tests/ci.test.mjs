@@ -627,7 +627,7 @@ test('each services job proves the packaged binary works before installing Rust'
   }
 });
 
-test('Services needs a successful library run and a verified clone on the requested PostgreSQL major', () => {
+test('Services runs every library test that uses a real server, ignores none and verifies a clone on the requested PostgreSQL major', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'stack-pg-ci-'));
   try {
     for (const binary of ['postgres/17.1/bin/postgres', 'valkey/8.1.1/bin/redis-server']) {
@@ -636,24 +636,36 @@ test('Services needs a successful library run and a verified clone on the reques
     }
     const steps = validate.jobs['services-linux-x64'].steps;
     const proof = major => `pgtemplate: PostgreSQL ${major} clone and restart verified`;
+    const real = readdirSync('src', { recursive: true }).filter(f => f.endsWith('.rs'))
+      .flatMap(f => [...readFileSync(path.join('src', f), 'utf8').matchAll(/fn (real_server_\w+)\(/g)].map(([, name]) => `${f.slice(0, -3).split(path.sep).join('::')}::${name}`));
     for (const major of [17, 18]) {
       const step = steps.find(s => s.run?.includes(proof(major)));
+      const args = path.join(dir, 'args');
       const run = (output, code = 0) => {
         const result = spawnSync('/bin/bash', ['-ec', `
-          cargo() { echo "$OUTPUT"; return "$CODE"; }
+          cargo() { printf '%s\\n' "$@" >"$ARGS"; echo "$OUTPUT"; return "$CODE"; }
           ${step.run}
         `], {
-          env: { ...step.env, PATH: '/usr/bin:/bin', RUNNER_TEMP: dir, STACK_TEST_RELEASES: dir, OUTPUT: output, CODE: String(code) },
+          env: { ...step.env, PATH: '/usr/bin:/bin', RUNNER_TEMP: dir, STACK_TEST_RELEASES: dir, ARGS: args, OUTPUT: output, CODE: String(code) },
           timeout: 10000, killSignal: 'SIGKILL', encoding: 'utf8',
         });
         assert.ifError(result.error);
         return result.status;
       };
-      assert.equal(run(proof(major)), 0);
-      assert.notEqual(run('test result: ok. 0 passed'), 0);
-      assert.notEqual(run(proof(major === 17 ? 18 : 17)), 0);
-      assert.notEqual(run(proof(major), 101), 0, 'tee must preserve Cargo failure');
-      if (major === 17) assert.notEqual(run(`${proof(major)}\nskipping: no redis-server`), 0);
+      const summary = (passed, ignored) => `test result: ok. ${passed} passed; 0 failed; ${ignored} ignored; 0 measured; 1180 filtered out`;
+      assert.equal(step.env.STACK_REQUIRE_PGTEMPLATE, '1');
+      assert.equal(run(`${proof(major)}\n${summary(14, 0)}`), 0);
+      const [toolchain, command, locked, target, filter, ...rest] = readFileSync(args, 'utf8').trimEnd().split('\n');
+      assert.deepEqual([toolchain, command, locked, target, ...rest], ['+1.93.1', 'test', '--locked', '--lib', '--', '--nocapture']);
+      const wanted = real.filter(name => major === 17 || name.startsWith('pgtemplate::'));
+      assert.ok(wanted.length > 0 && real.some(name => name.startsWith('wire::')));
+      assert.deepEqual(real.filter(name => name.includes(filter)), wanted, `PostgreSQL ${major}: the tests ${filter} selects`);
+      assert.notEqual(run(summary(14, 0)), 0);
+      assert.notEqual(run(`${proof(major === 17 ? 18 : 17)}\n${summary(14, 0)}`), 0);
+      assert.notEqual(run(`${proof(major)}\n${summary(14, 0)}`, 101), 0, 'tee must preserve Cargo failure');
+      assert.notEqual(run(`${proof(major)}\n${summary(0, 0)}`), 0, 'a run of no test fails the step');
+      assert.notEqual(run(`${proof(major)}\n${summary(1, 0)}\n${summary(14, 1)}`), 0, 'an ignored test fails the step, whatever a child run printed');
+      assert.equal(run(`${proof(major)}\n${summary(0, 1)}\n${summary(14, 0)}`), 0, 'only the last summary counts');
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

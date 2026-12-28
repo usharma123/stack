@@ -354,11 +354,10 @@ fn every_redis_failure_fails_closed() {
 /// `tools` (see [`crate::runtime::testutil::store_bins`]).
 fn find_bin_dir(tools: &[&str], bins: &[&str]) -> Option<PathBuf> {
     let has = |dir: &Path| bins.iter().all(|b| dir.join(b).is_file());
-    if let Some(dir) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).find(|d| has(d))) {
-        return Some(dir);
-    }
+    let on_path = || std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).find(|d| has(d)));
     let data = crate::runtime::data_dir();
-    tools.iter().find_map(|tool| crate::runtime::testutil::store_bins(&data, tool, bins).pop().map(|(_, bin)| bin))
+    let in_store = || tools.iter().find_map(|tool| crate::runtime::testutil::store_bins(&data, tool, bins).pop().map(|(_, bin)| bin));
+    crate::runtime::testutil::real_server(|| on_path().or_else(in_store).ok_or_else(|| format!("no {} on PATH or in Stack's store", bins.join(", "))))
 }
 
 fn free_port() -> u16 {
@@ -393,11 +392,8 @@ fn wait_for(port: u16) {
 }
 
 #[test]
-fn a_real_postgres_answers_its_data_directory_as_psql_does() {
-    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else {
-        eprintln!("skipping: no postgres, initdb and psql on PATH or in Stack's store");
-        return;
-    };
+fn real_server_postgres_answers_its_data_directory_as_psql_does() {
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let out = std::process::Command::new(bin.join("initdb"))
@@ -444,11 +440,8 @@ fn a_real_postgres_answers_its_data_directory_as_psql_does() {
 }
 
 #[test]
-fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
-    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres"]) else {
-        eprintln!("skipping: no postgres and initdb on PATH or in Stack's store");
-        return;
-    };
+fn real_server_postgres_that_wants_a_password_is_left_to_psql() {
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres"]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let pw = dir.path().join("pw");
@@ -480,11 +473,8 @@ fn a_real_postgres_that_wants_a_password_is_left_to_psql() {
 }
 
 #[test]
-fn a_real_redis_answers_its_directory_as_redis_cli_does() {
-    let Some(bin) = find_bin_dir(&["valkey", "redis"], &["redis-server", "redis-cli"]) else {
-        eprintln!("skipping: no redis-server and redis-cli on PATH or in Stack's store");
-        return;
-    };
+fn real_server_redis_answers_its_directory_as_redis_cli_does() {
+    let Some(bin) = find_bin_dir(&["valkey", "redis"], &["redis-server", "redis-cli"]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let server = |args: &[&str]| {
@@ -564,11 +554,8 @@ fn the_startup_asks_for_no_client_encoding_and_text_that_is_not_utf8_goes_to_psq
 }
 
 #[test]
-fn a_real_latin1_cluster_under_a_non_ascii_path_answers_as_psql_prints_it() {
-    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else {
-        eprintln!("skipping: no postgres, initdb and psql on PATH or in Stack's store");
-        return;
-    };
+fn real_server_latin1_cluster_under_a_non_ascii_path_answers_as_psql_prints_it() {
+    let Some(bin) = find_bin_dir(&["postgres"], &["initdb", "postgres", "psql"]) else { return };
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("pg\u{e9}").join("data");
     std::fs::create_dir_all(data.parent().unwrap()).unwrap();

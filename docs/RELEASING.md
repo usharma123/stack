@@ -44,8 +44,10 @@ builds the artifact that releases promote and does the following:
   the Postgres template clone with the path it must take (copy on ext4, clonefile on APFS,
   reflink on a loop-mounted XFS image). Linux also runs the bind mount and PID namespace
   regressions in namespaces of their own. macOS x64 is built, tested and install-smoked only.
-- Runs the full library suite in Services with Stack's PostgreSQL 17 and Valkey 8.
-  Both Linux architectures also run the `pgtemplate` library tests with PostgreSQL 18.
+- Runs the library tests that use a real server in Services, with Stack's PostgreSQL 17 and
+  Valkey 8: those named `real_server_*`, a name the fixture that finds the server insists on
+  wherever the test runs. A missing server, an ignored test or an empty run fails the job. Checks runs every
+  other library test. Both Linux architectures also run the `pgtemplate` ones with PostgreSQL 18.
   Each run requires a complete install and checks the major reported by a restarted
   server that retained the writes to its clone.
 - Checks each artifact's commit, version, platform, and SHA-256 before packing.
@@ -67,7 +69,8 @@ To refresh it, verify the x86_64 and aarch64 Linux GNU archives against the publ
 `.sha256` files and release asset digests. Update the URL and both hashes in
 `validate.yml`, then run both Linux jobs.
 To require the tests locally, set `STACK_REQUIRE_PGTEMPLATE=1` and `STACK_TEST_PG_BIN`
-to a PostgreSQL 17 or 18 `bin` directory and run `cargo +1.93.1 test --locked --lib pgtemplate:: -- --nocapture`.
+to a PostgreSQL 17 or 18 `bin` directory and run
+`cargo +1.93.1 test --locked --lib pgtemplate::tests::real_server_ -- --nocapture`.
 
 Packaging starts when all four native builds pass. Each Services job waits only for its
 own binary. Its two scenario workers share one port registry. Once the second worker

@@ -168,6 +168,22 @@ pub(crate) fn plain_http() -> ureq::config::Config {
     crate::runtime::fetch::config(std::time::Duration::from_secs(60)).https_only(false).proxy(None).build()
 }
 
+/// The server a test runs against, as `find` finds it. The test's name must start with
+/// `real_server_`: CI's Services jobs run the library tests of that name against Stack's own
+/// releases, with `STACK_REQUIRE_PGTEMPLATE` set, where a server not found fails the test. Elsewhere
+/// it skips the test.
+pub(crate) fn real_server<T>(find: impl FnOnce() -> Result<T, String>) -> Option<T> {
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or_default();
+    assert!(test.contains("::real_server_"), "{test} uses a real server, so its name must start with real_server_");
+    let found = find();
+    if let Err(why) = &found {
+        assert!(std::env::var_os("STACK_REQUIRE_PGTEMPLATE").is_none(), "STACK_REQUIRE_PGTEMPLATE is set: {why}");
+        eprintln!("skipping: {why}");
+    }
+    found.ok()
+}
+
 /// Each release of `tool` installed in Stack's store under `data` (an entry
 /// `<data>/store/<tool>/<version>/<entry>`) whose `bin` holds every one of `bins`, as its
 /// numeric version components and that `bin`, oldest first. Real-server tests use it to find
