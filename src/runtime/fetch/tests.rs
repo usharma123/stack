@@ -517,6 +517,33 @@ fn a_request_that_found_no_connection_in_time_is_made_once_more() {
     assert_eq!(proxy.served(), 2);
 }
 
+#[test]
+fn a_request_to_a_server_that_cannot_answer_for_now_is_made_once_more() {
+    let busy = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes();
+    for (first, again) in [("502 Bad Gateway", true), ("503 Busy", true), ("504 Gateway Timeout", true), ("500 Broken", false), ("404 Not Found", false)] {
+        let answer = busy(first);
+        let server = RedirectFixture::spawn(move |n, mut stream, _| {
+            let _ = stream.write_all(&if n == 0 { answer.clone() } else { ok(b"payload") });
+        });
+        let result = download_with(&format!("http://{}/tool", server.addr), plain_http());
+        assert_eq!((result.is_ok(), server.served()), (again, 1 + usize::from(again)), "{first}: {result:?}");
+    }
+}
+
+#[test]
+fn a_busy_server_is_not_asked_again_without_the_time_for_it() {
+    for scoped in [false, true] {
+        let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        let short = Duration::from_millis(400);
+        let _deadline = crate::process::deadline_scope(scoped.then(|| Instant::now() + short));
+        let config = if scoped { plain_http() } else { ureq::Agent::config_builder().timeout_global(Some(short)).build() };
+        let began = Instant::now();
+        let error = download_with(&format!("http://{}/tool", server.addr), config).unwrap_err().to_string();
+        assert!(error.contains("503") && began.elapsed() < short, "scoped {scoped}: {error} after {:?}", began.elapsed());
+        assert_eq!(server.served(), 1);
+    }
+}
+
 /// Finds no connection in time, counting the attempts and firing `cancel` during each.
 #[derive(Debug)]
 struct NoConnection {

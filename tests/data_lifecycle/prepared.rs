@@ -529,7 +529,7 @@ fn an_application_that_depends_on_the_database_cannot_seed_the_snapshot() {
 [services.app]
 depends_on = ["db"]
 setup = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo APP_ROW >> "$D/applied"'
-run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)''''
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)''''
 "#;
     let (f, dirs) = worktrees(&project, 2);
     for (dir, expected) in dirs.iter().zip(["built", "hit"]) {
@@ -873,7 +873,7 @@ run = 'D=$(psql "$DATABASE_URL" -Atc "show data_directory"); echo LOCAL_ROW >> "
 fn an_edit_during_readiness_is_used_for_the_completed_prefix_when_seed_fails() {
     let project = PROJECT.replace("init = [\"migrate\"]", "init = [\"migrate\", \"seed\"]") + r#"
 [services.barrier]
-run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)''''
+run = '''exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)''''
 ready_cmd = "touch waiting-ready; test -f ready"
 
 [tasks.seed]
@@ -1010,7 +1010,7 @@ ready_cmd = 'test -r "{{bundle_dir}}/bundle.toml"'
 run = '''
 test -r "{{bundle_dir}}/bundle.toml" || exit 4
 echo "$STACK_IDENTITY_APP" > app-instance
-exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)'
+exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(300)'
 '''
 [services.app.identity]
 command = 'test -r "{{bundle_dir}}/bundle.toml" && cat app-instance'
@@ -1879,7 +1879,7 @@ fn a_replacement_that_times_out_while_stopping_cannot_be_restarted_as_current() 
 run = '''exec python3 -c 'import pathlib,signal,time,socket,os
 if pathlib.Path("slow").exists(): signal.signal(signal.SIGTERM,signal.SIG_IGN)
 s=socket.socket()
-s.bind(("127.0.0.1",int(os.environ["PORT"])))
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",int(os.environ["PORT"])))
 s.listen()
 time.sleep(600)' '''
 "#;

@@ -668,7 +668,7 @@ fn zip_include_keeps_only_the_listed_subtrees_after_strip() {
 #[test]
 fn zip_names_are_checked_as_raw_bytes() {
     zip_refused(&[Z::raw(b"a\\..\\..\\x", Some(0o100644), b"x")], "backslash");
-    zip_refused(&[Z::raw(b"a\0b", Some(0o100644), b"x")], "NUL");
+    zip_refused(&[Z::raw(b"a\0b", Some(0o100644), b"x")], "byte");
     zip_refused(&[Z::file("/etc/x", 0o644, b"x")], "absolute or climbs out");
     zip_refused(&[Z::file("a/../../x", 0o644, b"x")], "absolute or climbs out");
     let (_dir, result) =
