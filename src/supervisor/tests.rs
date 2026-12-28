@@ -2559,7 +2559,12 @@ fn a_supervisor_directory_is_not_removed_while_its_lock_is_held() {
     let held = crate::state::FileLock::try_acquire(&supervisor.join("lock")).unwrap().unwrap();
     assert!(!forget(&supervisor) && supervisor.join("lock").exists(), "removed under the supervisor holding its lock");
     drop(held);
-    assert!(forget(&supervisor) && !supervisor.exists());
+    let until = Instant::now() + Duration::from_secs(5);
+    while !forget(&supervisor) {
+        assert!(Instant::now() < until, "a child another test starts holds a copy of the lock only until it runs its program");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!supervisor.exists());
 }
 
 /// Between the two looks a clean state is replaced by another clean one, or goes with its directory:
