@@ -242,13 +242,12 @@ fn a_process_found_only_by_the_last_rescan_is_still_stopped() {
     let mut worker = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let observed = crate::procinfo::process(worker.id()).unwrap();
     let rescan = || vec![(observed.clone(), crate::stopping::Known::Itself)];
-    let started = Instant::now();
     let survivors = stop_strays(&[], &[], Some(&rescan));
-    let elapsed = started.elapsed();
+    let ended = worker.try_wait().unwrap();
     let _ = worker.kill();
     let _ = worker.wait();
     assert!(survivors.is_empty(), "{survivors:?}");
-    assert!(elapsed < STOP_TIMEOUT, "waited {elapsed:?}: it was never sent SIGTERM");
+    assert_eq!(ended.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)), Some(libc::SIGTERM), "{ended:?}");
 }
 use std::cell::RefCell;
 

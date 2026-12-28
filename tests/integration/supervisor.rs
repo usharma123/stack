@@ -312,14 +312,18 @@ fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
 fn readiness_holds_a_service_starting_until_its_port_or_command_answers() {
     let sup = Supervisor::new();
     let port = native::ports::free_port();
-    let mut by_port = sup.service(&format!(r#"sleep 0.5; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
+    let mut by_port = sup.service(&format!(r#"until test -f listen; do sleep 0.05; done; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
     by_port["ready"] = json!({ "kind": "port", "port": port });
     let mut by_command = sup.service("exec sleep 600");
-    by_command["ready"] = json!({ "kind": "command", "command": "test -f ready" });
+    by_command["ready"] = json!({ "kind": "command", "command": "echo >>probes; test -f ready" });
     sup.spec(json!({ "by_port": by_port, "by_command": by_command }), false);
     sup.start();
-    let state = sup.until("spawned", |s| s["services"]["by_command"]["process"].is_object());
-    assert_eq!(state["services"]["by_command"]["status"], "starting", "{state}");
+    sup.until("both are probed", |s| {
+        s["services"]["by_port"]["process"].is_object() && fs::read_to_string(sup.dir.path().join("probes")).is_ok_and(|p| p.lines().count() > 2)
+    });
+    let state = sup.state();
+    assert!(["by_port", "by_command"].iter().all(|name| state["services"][name]["status"] == "starting"), "{state}");
+    fs::write(sup.dir.path().join("listen"), "").unwrap();
     sup.until("the port answers", |s| s["services"]["by_port"]["status"] == "running");
     assert_eq!(sup.state()["services"]["by_command"]["status"], "starting");
     fs::write(sup.dir.path().join("ready"), "").unwrap();

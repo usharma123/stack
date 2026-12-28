@@ -545,6 +545,20 @@ fn a_busy_server_is_not_asked_again_without_the_time_for_it() {
 }
 
 #[test]
+fn a_busy_server_is_not_asked_even_once_more_without_the_time_for_it() {
+    let answered = std::sync::Arc::new(std::sync::OnceLock::new());
+    let at = answered.clone();
+    let server = RedirectFixture::spawn(move |_, mut stream, _| {
+        let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = at.set(Instant::now());
+    });
+    let config = ureq::Agent::config_builder().timeout_global(Some(RETRY_PAUSES[0])).build();
+    assert!(download_with(&format!("http://{}/tool", server.addr), config).is_err());
+    let waited = answered.get().map(Instant::elapsed);
+    assert!(waited.is_none_or(|waited| waited < RETRY_PAUSES[0]), "{waited:?} after the answer");
+}
+
+#[test]
 fn a_busy_server_is_quoted_when_the_time_runs_out_on_the_next_request() {
     let server = RedirectFixture::spawn(|n, mut stream, _| {
         if n > 0 {
@@ -562,14 +576,14 @@ fn cancelling_ends_the_wait_for_a_busy_server() {
     let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     let cancel = crate::process::Cancel::new();
     let _scope = crate::process::cancellation_scope(Some(cancel.clone()));
+    let began = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while server.served() < 4 {
+            while server.served() < 4 && began.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(10));
             }
             cancel.cancel();
         });
-        let began = Instant::now();
         assert!(download_with(&format!("http://{}/tool", server.addr), plain_http()).is_err());
         assert!(began.elapsed() < Duration::from_secs(7), "waited {:?}", began.elapsed());
     });

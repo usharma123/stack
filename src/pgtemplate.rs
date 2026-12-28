@@ -713,6 +713,8 @@ impl From<LockError> for Failure {
 
 /// The lock serialising builds of one template; held until dropped.
 fn lock(root: &Path, key: &str, wait: Duration) -> Result<crate::state::FileLock, LockError> {
+    #[cfg(test)]
+    tests::LOCK_WAIT.set(Some(wait));
     let path = root.join(format!("{key}.lock"));
     let until = Instant::now() + wait;
     let mut pause = Duration::from_millis(2);

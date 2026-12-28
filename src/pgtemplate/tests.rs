@@ -7,6 +7,8 @@ thread_local! {
     pub(super) static INSTALLS_SETTLED: Cell<bool> = const { Cell::new(false) };
     /// Make the identity edit fail as a full disk would, where it would first write.
     pub(super) static EDIT_WRITE_FAILS: Cell<bool> = const { Cell::new(false) };
+    /// How long the last [`lock`] was allowed to wait.
+    pub(super) static LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
     /// Run once at one of three points: 0, just before the next look at a template directory's
     /// identity (`generation`'s first, when a start begins); 1, between `generation`'s first
     /// look and its read of the record; 2, between that read and its second look.
@@ -1701,12 +1703,11 @@ fn warm_does_not_wait_for_a_build_another_holds_the_lock_for() {
     fs::create_dir_all(&root).unwrap();
     let key = Recipe::new(&bin.join("initdb"), &path_env(&bin)).unwrap().key;
     let _held = lock(&root, &key, Duration::ZERO).ok().unwrap();
-    let started = Instant::now();
     match warm(&root, "postgres:17", &path_env(&bin)) {
         Ok(Warmed::Skipped { reason }) => assert!(reason.starts_with("another start or install holds") && reason.ends_with("it is building the template"), "{reason}"),
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < BUILD_WAIT / 2, "no wait for the lock");
+    assert_eq!(LOCK_WAIT.take(), Some(Duration::ZERO), "no wait for the lock");
     assert_eq!(dirs_in(&root), Vec::<String>::new(), "nothing built");
 }
 
