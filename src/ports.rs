@@ -11,8 +11,6 @@ use crate::hash::sha256_hex;
 use crate::state::{read_json, write_json, FileLock};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, not(target_os = "macos")))]
-use std::net::TcpListener;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -424,7 +422,19 @@ fn can_listen(port: u16) -> bool {
 
 #[cfg(not(target_os = "macos"))]
 fn can_listen(port: u16) -> bool {
-    TcpListener::bind(("127.0.0.1", port)).is_ok()
+    probe(port).is_ok()
+}
+
+/// A socket bound to `port`, which fails while another one listens there. It never listens itself:
+/// a server that binds with `SO_REUSEADDR` can start while it is open.
+#[cfg(not(target_os = "macos"))]
+fn probe(port: u16) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{bind, socket_with, sockopt::set_socket_reuseaddr, AddressFamily, SocketFlags, SocketType};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+    set_socket_reuseaddr(&fd, true)?;
+    bind(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+    Ok(fd)
 }
 
 /// A free port for `service` of `project`: in Stack's range, outside `ephemeral`, reserved by
@@ -448,11 +458,21 @@ fn find_free(reg: &Registry, project: &Path, service: &str, ephemeral: &RangeInc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
     #[test]
     fn a_wildcard_listener_already_owns_the_loopback_port() {
         let listening = TcpListener::bind(("0.0.0.0", 0)).unwrap();
         assert!(!can_listen(listening.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn a_server_starts_on_a_port_while_it_is_probed_and_is_found_from_then_on() {
+        let open = TcpListener::from(probe(0).unwrap());
+        let port = open.local_addr().unwrap().port();
+        let _server = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert!(!can_listen(port));
     }
 
     fn requests(services: &[(&str, Option<u16>)]) -> Vec<Request> {
