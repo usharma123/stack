@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn a_pid_another_user_has_now_means_the_process_observed_ended() {
         if unsafe { libc::geteuid() } != 0 {
-            assert!(Process { pid: 1, parent: 0, group: 0, started: 1 }.ended());
+            assert!(Process { pid: 1, parent: 0, group: 0, started: u64::MAX }.ended());
         }
     }
 
