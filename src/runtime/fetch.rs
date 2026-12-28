@@ -148,8 +148,8 @@ pub(crate) fn redirect_target(from: &url::Url, location: &[u8]) -> Option<url::U
         .then_some(to)
 }
 
-/// How long a server that cannot answer for now is left alone before it is asked again.
-const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// How long a server that cannot answer for now is left alone before each time it is asked again.
+const RETRY_PAUSES: [Duration; 4] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
 /// Each GET or HEAD has one deadline across all its redirects. Check the caller's deadline at each
 /// hop.
@@ -164,9 +164,9 @@ pub(super) fn hop_timeout(deadline: Option<Instant>) -> Result<Option<Duration>,
 
 /// The response to `request` at `url` and the URL that gave it, after up to `max` checked
 /// redirects, all by `deadline`; a redirect past those is returned as it is. A request that found
-/// no connection in time, or a server that cannot answer for now (502, 503 or 504), is made once
-/// more, the latter after [`RETRY_PAUSE`] if that much time is left. Each redirect response is dropped unread. `no_location` is the error for a redirect that
-/// names no target.
+/// no connection in time is made once more, and one to a server that cannot answer for now (502,
+/// 503 or 504) after each of [`RETRY_PAUSES`] that leaves time for it. Each redirect response is
+/// dropped unread. `no_location` is the error for a redirect that names no target.
 pub(super) fn follow(
     request: impl Fn(&str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody>,
     url: &str,
@@ -181,15 +181,19 @@ pub(super) fn follow(
             let remaining = hop_timeout(deadline)?;
             Ok::<_, String>(request(target.as_str()).config().max_redirects(0).http_status_as_error(false).timeout_global(remaining).build().call())
         };
-        let resp = match send()? {
-            Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send()?,
-            Ok(resp) if matches!(resp.status().as_u16(), 502..=504) && hop_timeout(deadline).is_ok_and(|left| left.is_none_or(|left| left > RETRY_PAUSE)) => {
-                std::thread::sleep(RETRY_PAUSE);
-                send()?
+        let connected = || match send()? {
+            Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => send(),
+            result => Ok(result),
+        };
+        let mut resp = connected()?.map_err(download_err)?;
+        for pause in RETRY_PAUSES {
+            let time = hop_timeout(deadline).is_ok_and(|left| left.is_none_or(|left| left > pause));
+            if !time || !matches!(resp.status().as_u16(), 502..=504) {
+                break;
             }
-            result => result,
+            std::thread::sleep(pause);
+            resp = connected()?.map_err(download_err)?;
         }
-        .map_err(download_err)?;
         let status = resp.status();
         if !status.is_redirection() || status == 304 || redirects == max {
             return Ok((resp, target));

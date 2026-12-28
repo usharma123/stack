@@ -518,15 +518,15 @@ fn a_request_that_found_no_connection_in_time_is_made_once_more() {
 }
 
 #[test]
-fn a_request_to_a_server_that_cannot_answer_for_now_is_made_once_more() {
+fn a_server_that_cannot_answer_for_now_is_asked_again() {
     let busy = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes();
-    for (first, again) in [("502 Bad Gateway", true), ("503 Busy", true), ("504 Gateway Timeout", true), ("500 Broken", false), ("404 Not Found", false)] {
+    for (first, times) in [("502 Bad Gateway", 1), ("503 Busy", 2), ("504 Gateway Timeout", 1), ("500 Broken", 0), ("404 Not Found", 0)] {
         let answer = busy(first);
         let server = RedirectFixture::spawn(move |n, mut stream, _| {
-            let _ = stream.write_all(&if n == 0 { answer.clone() } else { ok(b"payload") });
+            let _ = stream.write_all(&if n < times.max(1) { answer.clone() } else { ok(b"payload") });
         });
         let result = download_with(&format!("http://{}/tool", server.addr), plain_http());
-        assert_eq!((result.is_ok(), server.served()), (again, 1 + usize::from(again)), "{first}: {result:?}");
+        assert_eq!((result.is_ok(), server.served()), (times > 0, 1 + times), "{first}: {result:?}");
     }
 }
 
