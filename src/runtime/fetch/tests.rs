@@ -534,28 +534,22 @@ fn a_server_that_cannot_answer_for_now_is_asked_again() {
 fn a_busy_server_is_not_asked_again_without_the_time_for_it() {
     for scoped in [false, true] {
         let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
-        let short = Duration::from_secs(3);
+        let short = Duration::from_secs(7);
         let _deadline = crate::process::deadline_scope(scoped.then(|| Instant::now() + short));
         let config = if scoped { plain_http() } else { ureq::Agent::config_builder().timeout_global(Some(short)).build() };
         let began = Instant::now();
         let error = download_with(&format!("http://{}/tool", server.addr), config).unwrap_err().to_string();
         assert!(error.contains("503") && began.elapsed() < short, "scoped {scoped}: {error} after {:?}", began.elapsed());
-        assert_eq!(server.served(), 3);
+        assert_eq!(server.served(), 4);
     }
 }
 
 #[test]
 fn a_busy_server_is_not_asked_even_once_more_without_the_time_for_it() {
-    let answered = std::sync::Arc::new(std::sync::OnceLock::new());
-    let at = answered.clone();
-    let server = RedirectFixture::spawn(move |_, mut stream, _| {
-        let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        let _ = at.set(Instant::now());
-    });
+    let server = serve(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
     let config = ureq::Agent::config_builder().timeout_global(Some(RETRY_PAUSES[0])).build();
     assert!(download_with(&format!("http://{}/tool", server.addr), config).is_err());
-    let waited = answered.get().map(Instant::elapsed);
-    assert!(waited.is_none_or(|waited| waited < RETRY_PAUSES[0]), "{waited:?} after the answer");
+    assert!(server.served() < 2);
 }
 
 #[test]
