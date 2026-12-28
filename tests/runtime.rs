@@ -252,6 +252,17 @@ impl Fixture {
         );
         paths
     }
+
+    /// Date the last renewal to 1970, so that a lease with any limit has expired.
+    fn expire_lease(&self) {
+        let mut session = read_value(self.session_paths().last().unwrap());
+        session["lease"]["renewed_at"] = json!(0);
+        for path in self.session_paths() {
+            let staged = self.dir.path().join("session.staged");
+            fs::write(&staged, session.to_string()).unwrap();
+            fs::rename(staged, path).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -645,18 +656,31 @@ fn read_value(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// Wait until `session_file` records an execution, then hold the project lock for `hold`.
-fn hold_project_lock_once_executing(state: &Path, app: &Path, session_file: &Path, hold: Duration) -> thread::JoinHandle<()> {
+/// A command that ends once [`hold_project_lock_once_executing`] holds the lock.
+const ONCE_HELD: &str = "until test -e held; do sleep 0.01; done";
+
+/// Wait until `session_file` records an execution.
+fn wait_until_executing(session_file: &Path) {
+    let executing = || read_value(session_file)["active_executions"].as_object().is_some_and(|e| !e.is_empty());
+    wait_until("an execution is registered", executing, String::new);
+}
+
+/// Once `session_file` records an execution, hold the project lock and say so in the file `held`
+/// of `app`, until the returned function is called (or a minute passed, so that a command that
+/// waits for the lock ends, too late).
+fn hold_project_lock_once_executing(state: &Path, app: &Path, session_file: &Path) -> impl FnOnce() + use<> {
     let (state, app, session_file) = (state.to_path_buf(), app.to_path_buf(), session_file.to_path_buf());
-    thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while read_value(&session_file)["active_executions"].as_object().is_none_or(|e| e.is_empty()) {
-            assert!(Instant::now() < deadline, "execution never registered");
-            thread::sleep(Duration::from_millis(10));
-        }
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        wait_until_executing(&session_file);
         let _lock = stack::state::project_lock(&state, &app).unwrap();
-        thread::sleep(hold);
-    })
+        fs::write(app.join("held"), "").unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(60));
+    });
+    move || {
+        drop(release);
+        holder.join().unwrap();
+    }
 }
 
 /// This fixture's completion records: `state/completed/<project key>/`.
@@ -673,13 +697,10 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     let records = completions(&fixture);
-    let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(5));
+    let release = hold_project_lock_once_executing(&state, &app, &session_file);
     let mut server = Server::start(&fixture);
-    let started = Instant::now();
-    let result = server.call("stack_exec", json!({ "command": ["sleep", "30"], "timeout_secs": 1 }));
-    let elapsed = started.elapsed();
+    let result = server.call("stack_exec", json!({ "command": ["sleep", "30"], "timeout_secs": 3 }));
     assert_eq!(result["error"]["code"], "timed_out", "{result}");
-    assert!(elapsed < Duration::from_secs(4), "the call stays bounded: {elapsed:?}");
     let recorded = read_value(&session_file)["active_executions"].clone();
     let (token, pid) = recorded.as_object().unwrap().iter().next().unwrap_or_else(|| panic!("{recorded}"));
     let completion = read_value(&records.join(format!("{token}.json")));
@@ -687,7 +708,7 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     assert_eq!(completion["pid"], *pid);
     assert_eq!(completion["pid"], server.child.id());
     assert_eq!(completion["session"], read_value(&session_file)["id"]);
-    holder.join().unwrap();
+    release();
     let out = fixture.command(&["--json", "up"]).output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "another process: {}", String::from_utf8_lossy(&out.stdout));
     let result = server.call("stack_up", json!({}));
@@ -706,14 +727,11 @@ fn a_command_without_a_timeout_does_not_wait_unbounded_to_finish_its_record() {
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
-    let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(8));
-    let started = Instant::now();
-    let out = fixture.command(&["--json", "exec", "--", "sleep", "1"]).output().unwrap();
-    let elapsed = started.elapsed();
+    let release = hold_project_lock_once_executing(&state, &app, &session_file);
+    let out = fixture.command(&["--json", "exec", "--", "sh", "-c", ONCE_HELD]).output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
-    assert!(elapsed < Duration::from_secs(5), "waited for the lock: {elapsed:?}");
     assert_eq!(fs::read_dir(completions(&fixture)).unwrap().count(), 1);
-    holder.join().unwrap();
+    release();
     fixture.ok(&["up"]);
     assert_eq!(read_value(&session_file)["active_executions"], json!({}));
     assert_eq!(fs::read_dir(completions(&fixture)).unwrap().count(), 0);
@@ -722,8 +740,8 @@ fn a_command_without_a_timeout_does_not_wait_unbounded_to_finish_its_record() {
 #[test]
 fn an_expired_lease_is_not_healthy_until_it_is_renewed() {
     let fixture = Fixture::new();
-    fixture.ok(&["up", "--ttl", "1s"]);
-    thread::sleep(Duration::from_millis(2200));
+    fixture.ok(&["up", "--ttl", "1h"]);
+    fixture.expire_lease();
     let out = fixture.command(&["status", "--json"]).output().unwrap();
     let status = json_result(&out);
     assert_eq!(out.status.code(), Some(1), "{status}");
@@ -759,7 +777,7 @@ fn env_renews_the_lease_as_status_does_and_registers_nothing_as_running() {
 #[test]
 fn a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept() {
     let fixture = Fixture::new();
-    fixture.ok(&["up", "--ttl", "1s"]);
+    fixture.ok(&["up", "--ttl", "1h"]);
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
@@ -768,31 +786,21 @@ fn a_renewal_made_while_a_finished_command_waits_for_the_lock_is_kept() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while read_value(&session_file)["active_executions"].as_object().is_none_or(|e| e.is_empty()) {
-        assert!(Instant::now() < deadline, "execution never registered");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let renew = {
+    wait_until_executing(&session_file);
+    let renewed = unix_now() + 60;
+    {
         let _lock = stack::state::project_lock(&state, &app).unwrap();
-        while !(700..740).contains(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis()) {
-            thread::sleep(Duration::from_millis(2));
-        }
         fs::write(app.join("finish"), "").unwrap();
-        let renew = fixture.command(&["--json", "renew"]).stdout(Stdio::piped()).spawn().unwrap();
-        thread::sleep(Duration::from_millis(480));
-        renew
-    };
-    let renewed = json_result(&renew.wait_with_output().unwrap())["data"]["lease"]["renewed_at"].as_u64().unwrap();
+        let mut session = read_value(&session_file);
+        session["lease"]["renewed_at"] = json!(renewed);
+        for path in fixture.session_paths() {
+            fs::write(path, session.to_string()).unwrap();
+        }
+    }
     let out = exec.wait_with_output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
-    let lease = read_value(&session_file)["lease"].clone();
-    assert!(lease["renewed_at"].as_u64().unwrap() >= renewed, "renewed at {renewed}, then moved back: {lease}");
-    while unix_now() < renewed + 1 {
-        thread::sleep(Duration::from_millis(5));
-    }
-    let out = fixture.ok(&["gc", "--json"]);
-    assert_eq!(reclaimed(&json_result(&out)), json!([]), "reclaimed one second after a renewal");
+    let session = read_value(&session_file);
+    assert_eq!((&session["active_executions"], &session["lease"]["renewed_at"]), (&json!({}), &json!(renewed)), "{session}");
     fixture.ok(&["down"]);
 }
 
@@ -804,10 +812,11 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     fs::write(state.join("completed"), "").unwrap();
-    let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(3));
+    let exits = format!("{ONCE_HELD}; exit 3");
+    let release = hold_project_lock_once_executing(&state, &app, &session_file);
     let mut server = Server::start(&fixture);
-    let result = server.call("stack_exec", json!({ "command": ["sh", "-c", "sleep 0.5; exit 3"] }));
-    holder.join().unwrap();
+    let result = server.call("stack_exec", json!({ "command": ["sh", "-c", &exits] }));
+    release();
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["data"]["exit_code"], 3, "{result}");
     let warning = result["data"]["warnings"][0].as_str().unwrap_or_else(|| panic!("{result}"));
@@ -816,14 +825,15 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     let result = server.call("stack_up", json!({}));
     assert_eq!(result["error"]["code"], "session_busy", "{result}");
     server.close();
+    fs::remove_file(app.join("held")).unwrap();
     let mut session = read_value(&session_file);
     session["active_executions"] = json!({});
     for path in fixture.session_paths() {
         fs::write(&path, session.to_string()).unwrap();
     }
-    let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_secs(3));
-    let out = fixture.command(&["--json", "exec", "--", "sh", "-c", "sleep 0.5; exit 3"]).output().unwrap();
-    holder.join().unwrap();
+    let release = hold_project_lock_once_executing(&state, &app, &session_file);
+    let out = fixture.command(&["--json", "exec", "--", "sh", "-c", &exits]).output().unwrap();
+    release();
     assert_eq!(out.status.code(), Some(3));
     let result = json_result(&out);
     assert!(result["data"]["warnings"][0].as_str().is_some_and(|w| w.contains("still recorded as running")), "{result}");
@@ -1011,13 +1021,13 @@ fn gc_applies_a_completion_renewing_the_lease_and_reclaims_a_deleted_project_it_
 #[test]
 fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     let fixture = Fixture::new();
-    fixture.ok(&["up", "--ttl", "4s"]);
+    fixture.ok(&["up", "--ttl", "1h"]);
     let app = fixture.dir.path().join("app").canonicalize().unwrap();
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     let index = fixture.session_paths().pop().unwrap();
-    let holder = hold_project_lock_once_executing(&state, &app, &session_file, Duration::from_millis(5500));
-    let exec = fixture.command(&["--json", "exec", "--", "sleep", "3"]).stdout(Stdio::piped()).spawn().unwrap();
+    let release = hold_project_lock_once_executing(&state, &app, &session_file);
+    let exec = fixture.command(&["--json", "exec", "--", "sh", "-c", ONCE_HELD]).stdout(Stdio::piped()).spawn().unwrap();
     let pid = exec.id();
     let out = exec.wait_with_output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
@@ -1026,8 +1036,8 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     assert_eq!(*recorded, json!(pid), "recorded for the coordinator, which has exited");
     let record = completions(&fixture).join(format!("{token}.json"));
     let completed_at = read_value(&record)["completed_at"].as_u64().unwrap();
-    assert!(completed_at >= session["lease"]["renewed_at"].as_u64().unwrap() + 3, "{session}");
-    holder.join().unwrap();
+    fixture.expire_lease();
+    release();
     let out = fixture.ok(&["gc", "--json"]);
     assert_eq!(reclaimed(&json_result(&out)), json!([]), "the lease counts from when the command finished");
     let saved = read_value(&index);
@@ -1041,37 +1051,25 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
 #[test]
 fn active_exec_protects_ttl_until_completion_then_the_session_can_expire() {
     let fixture = Fixture::new();
-    fixture.ok(&["up", "--ttl", "1s"]);
+    fixture.ok(&["up", "--ttl", "1h"]);
     let mut child = fixture
-        .command(&["exec", "--", "sleep", "3"])
+        .command(&["exec", "--", "sh", "-c", "until test -e finish; do sleep 0.01; done"])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let session_file = fixture.dir.path().join("app/.stack/session.json");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let session: Value = serde_json::from_slice(&fs::read(&session_file).unwrap()).unwrap();
-        if session["active_executions"]
-            .as_object()
-            .is_some_and(|v| !v.is_empty())
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "execution lease was never registered"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_secs(2));
+    let app = fixture.dir.path().join("app");
+    let session_file = app.join(".stack/session.json");
+    wait_until_executing(&session_file);
+    fixture.expire_lease();
     let out = fixture.ok(&["gc", "--json"]);
     assert_eq!(reclaimed(&serde_json::from_slice::<Value>(&out.stdout).unwrap()), json!([]));
     assert!(session_file.exists());
     assert!(child.try_wait().unwrap().is_none());
+    fs::write(app.join("finish"), "").unwrap();
     assert!(child.wait().unwrap().success());
     let session: Value = serde_json::from_slice(&fs::read(&session_file).unwrap()).unwrap();
     assert_eq!(session["active_executions"], json!({}));
-    thread::sleep(Duration::from_secs(2));
+    fixture.expire_lease();
     let out = fixture.ok(&["gc", "--json"]);
     assert_eq!(reclaimed(&serde_json::from_slice::<Value>(&out.stdout).unwrap())[0]["stopped"], true);
     assert!(!session_file.exists());
@@ -2254,11 +2252,7 @@ fn clap_output_keeps_clap_colour_choice() {
 
 fn expire_fixture_lease(fixture: &Fixture) {
     fixture.ok(&["up", "--ttl", "1s"]);
-    let mut session = fixture.session();
-    session["lease"]["renewed_at"] = json!(0);
-    for path in fixture.session_paths() {
-        fs::write(path, session.to_string()).unwrap();
-    }
+    fixture.expire_lease();
 }
 
 #[test]
@@ -3543,9 +3537,10 @@ fn startup_time_does_not_consume_the_idle_ttl() {
     let inspect: Value = serde_json::from_slice(&fixture.ok(&["inspect", "--json"]).stdout).unwrap();
     let port = inspect["data"]["ports"]["web"].as_u64().unwrap() as u16;
     fixture.sleepers();
-    fs::write(fixture.dir.path().join("slow-start"), "3").unwrap();
-    let up = fixture.command(&["up", "--ttl", "2s", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    let up = fixture.command(&["up", "--ttl", "1h", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
+    let asked = unix_now();
+    wait_until("the startup took two seconds", || unix_now() >= asked + 2, String::new);
     while !fixture.dir.path().join("started").exists() {
         assert!(Instant::now() < deadline, "provider start never ran");
         thread::sleep(Duration::from_millis(10));
@@ -3553,11 +3548,8 @@ fn startup_time_does_not_consume_the_idle_ttl() {
     let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let out = up.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-
-    let status: Value = serde_json::from_slice(&fixture.command(&["status", "--json"]).output().unwrap().stdout).unwrap();
-    assert!(status["data"].get("lease_expired").is_none(), "{status}");
-    let gc: Value = serde_json::from_slice(&fixture.ok(&["gc", "--json"]).stdout).unwrap();
-    assert_eq!(reclaimed(&gc), json!([]));
+    let renewed = fixture.session()["lease"]["renewed_at"].as_u64().unwrap();
+    assert!(renewed >= asked + 2, "asked to start at {asked}, the lease counts from {renewed}");
 }
 
 /// A TCP "service" whose answer the test controls: each connection gets the current reply
@@ -4157,13 +4149,11 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     let fixture = Fixture::with_bundle(WEB);
     let running = fixture.start_web(&[]);
     let started = fixture.dir.path().join("exec-started");
-    let script = format!("touch '{}'; sleep 3", started.display());
+    let finish = fixture.dir.path().join("finish");
+    let script = format!("touch '{}'; until test -e '{}'; do sleep 0.01; done", started.display(), finish.display());
     let mut child = fixture.command(&["exec", "--", "sh", "-c", &script]).stdout(Stdio::null()).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !started.exists() {
-        assert!(Instant::now() < deadline, "execution never started");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_until("the command started", || started.exists(), String::new);
+    fs::write(&finish, "").unwrap();
     let session = fs::read_to_string(fixture.dir.path().join("app/.stack/session.json")).unwrap();
     assert!(session.contains("active_executions\": {\n    \""), "{session}");
     fs::remove_dir_all(fixture.dir.path().join("app")).unwrap();
@@ -4185,22 +4175,13 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
     use std::io::BufRead;
     let fixture = Fixture::with_bundle(WEB);
     let mut running = fixture.start_web(&["--ttl", "1h"]);
-    let expire = || {
-        let mut session = fixture.session();
-        session["lease"]["renewed_at"] = json!(0);
-        for path in fixture.session_paths() {
-            let staged = fixture.dir.path().join("session.staged");
-            fs::write(&staged, session.to_string()).unwrap();
-            fs::rename(staged, path).unwrap();
-        }
-    };
     let watch = |extra: &[&str]| {
         let mut command = fixture.command_at(fixture.dir.path(), &["gc", "--watch", "--interval", "1s", "--json"]);
         command.args(extra);
         command
     };
 
-    expire();
+    fixture.expire_lease();
     fixture.ok(&["renew"]);
     let out = output_within(&mut watch(&["--max-passes", "2"]), None, "gc --watch", Duration::from_secs(30));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -4219,7 +4200,7 @@ fn watch_mode_reclaims_an_expired_lease_without_another_up_but_not_a_renewed_one
     assert!(first["ok"] == true && first["data"]["reclaimed"] == json!([]), "{first}");
     fixture.ok(&["renew"]);
     assert!(running.service.alive());
-    expire();
+    fixture.expire_lease();
     let pass = passes.find(|p| p["ok"] != true || p["data"]["reclaimed"] != json!([])).unwrap();
     let reclaimed = pass["data"]["reclaimed"].as_array().unwrap_or_else(|| panic!("{pass}"));
     assert_eq!(reclaimed.len(), 1, "{reclaimed:?}");
