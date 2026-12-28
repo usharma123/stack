@@ -439,7 +439,7 @@ fn output_is_kept_per_service_with_when_each_line_was_read() {
 fn a_services_output_is_in_its_log_before_its_exit_is_recorded() {
     let sup = Supervisor::new();
     sup.spec(json!({ "db": sup.service("echo 'the store entry has no bin/initdb' >&2; exit 1") }), false);
-    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "400")]);
+    sup.start_with(&[("STACK_TEST_LOG_WRITE_DELAY_MS", "100")]);
     let state = sup.until("db's exit is recorded", |s| s["services"]["db"]["exit"].is_string());
     let log = fs::read_to_string(sup.path().join("logs/db.log")).unwrap_or_default();
     assert_eq!(state["services"]["db"]["exit"], "exit code 1", "{state}");

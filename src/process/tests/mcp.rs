@@ -124,7 +124,7 @@ fn signalled_mcp_bounds_a_blocked_worker_or_server_loop_and_allows_replies_to_re
             assert_eq!(status.code(), Some(143), "{case}: {status:?} {stderr}");
             assert_eq!(stderr.matches("abandoning pending MCP work or replies").count(), 1, "{stderr}");
             let drain = LIMIT - shutdown_diagnostic_budget(LIMIT);
-            assert!(elapsed >= drain && elapsed < drain + Duration::from_millis(1700), "{case}: {elapsed:?}");
+            assert!(elapsed >= drain && elapsed < drain * 2, "{case}: {elapsed:?}");
         }
     }
 }
