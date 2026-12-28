@@ -4,6 +4,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -11,7 +12,7 @@ import time
 
 from cases.lifecycle import ECHO_PY, service
 from cases.common import alive, compiled, kill, said, status, up
-from harness import PG, REDIS, WEB, case, check, wait_until
+from harness import LOCK, PG, REDIS, WEB, case, check, wait_until
 
 HOLD = ': >"$GO"; while [ ! -e "$DONE" ]; do sleep 0.01; done; '
 
@@ -23,6 +24,8 @@ def task(name, run, services="[]", extra=""):
 
 HELD = task("held", HOLD + "true") + task("held_fails", HOLD + "exit 3")
 PLAIN = task("good", "true") + task("bad", "exit 7")
+KNOWN = 'inputs = ["app.py"]\n'
+READ = task("read", 'valkey-cli -u "$REDIS_URL" get filled')
 QUERY = task("held", HOLD + 'psql -qAtX "$DATABASE_URL" -c "select 1"', '["postgres"]')
 
 
@@ -200,13 +203,93 @@ def _(box):
 @case("receipt.data_key_covers_what_runs")
 def _(box):
     """`--up` starts only the services a task needs: their data has a key, though another service never ran its init."""
-    toml = (PG + 'init = ["load"]\n' + REDIS + 'init = ["fill"]\n' + task("load", "true", '["postgres"]') + task("fill", "true", '["redis"]')
+    toml = (PG + 'init = ["load"]\n' + REDIS + 'init = ["fill"]\n' + task("load", "true", '["postgres"]', KNOWN) + task("fill", "true", '["redis"]', KNOWN)
             + task("good", "true", '["postgres"]') + task("both", "true", '["postgres", "redis"]'))
     path = project(box, toml)
     one, both = (said(box.stack("run", "--json", "--up", name, cwd=path, timeout=90))["data"] for name in ("good", "both"))
     check([c["service"] for c in one["checks"] if c["ready"]] == ["postgres"], f"{one['checks']}")
     keys = [receipt(data, "passed")["data"] for data in (one, both)]
     check(all(keys) and keys[0] != keys[1], f"the data keys: {keys}")
+
+
+def filled(box, path, *options):
+    """What a task reads in Redis, and the receipt of that run."""
+    data = said(box.stack("run", "--json", *options, "read", cwd=path, timeout=90))["data"]
+    return data["stdout"].strip(), receipt(data, "passed")
+
+
+def edit(box, path, toml):
+    """Replace a project's manifest, keeping its services as they run."""
+    (path / "stack.toml").write_text(LOCK + toml)
+    compiled(box, path)
+    box.commit(path)
+
+
+@case("receipt.data_key_says_what_init_ran_with")
+def _(box):
+    """Data that init filled under another configuration has another key, also in a snapshot, and the same configuration gives the same key."""
+    toml = (REDIS + 'init = ["fill"]\n' + task("fill", 'valkey-cli -u "$REDIS_URL" set filled "$COLOR"', '["redis"]', KNOWN) + READ + '[env]\nCOLOR = "red"\n')
+    old = project(box, toml)
+    copy, restored, fresh = (box.worktree(old, name) for name in ("copy", "restored", "fresh"))
+    up(box, old, "--prepared")
+    box.stack("snapshot", "save", "red", "--json", cwd=old).ok()
+    up(box, copy, "--from-snapshot", "red")
+    (value, first), (copied, second) = filled(box, old), filled(box, copy)
+    check(value == copied == "red" and first["data"] and first == second, f"{first} {second}")
+    for path in (old, restored, fresh):
+        edit(box, path, toml.replace('"red"', '"blue"'))
+    up(box, old)
+    up(box, restored, "--from-snapshot", "red")
+    up(box, fresh, "--prepared")
+    seen = [filled(box, path) for path in (old, restored, fresh)]
+    check([value for value, _ in seen] == ["red", "red", "blue"], f"{seen}")
+    (red, again, blue), environments = [found["data"] for _, found in seen], {found["environment"] for _, found in seen}
+    check(len(environments) == 1 and blue and blue not in (red, again), f"one key for red and blue data: {seen}")
+
+
+@case("receipt.data_key_covers_undeclared_init")
+def _(box):
+    """Data filled by an init that is no longer declared, also in a snapshot, never has the key of data without it."""
+    fill = 'init = ["fill"]\n'
+    toml = (PG + 'init = ["load"]\n' + REDIS + fill + task("load", "true", '["postgres"]', KNOWN)
+            + task("fill", 'valkey-cli -u "$REDIS_URL" set filled seeded', '["redis"]', KNOWN) + READ.replace("[]", '["postgres"]'))
+    old = project(box, toml)
+    up(box, old)
+    edit(box, old, toml.replace(fill, ""))
+    fresh, restored = box.worktree(old, "fresh"), box.worktree(old, "restored")
+    kept = filled(box, old), filled(box, old, "--up")
+    box.stack("snapshot", "save", "kept", "--json", cwd=old).ok()
+    up(box, restored, "--from-snapshot", "kept")
+    up(box, fresh)
+    without = filled(box, fresh, "--up")
+    seen = [*kept, filled(box, restored)]
+    check([value for value, _ in seen] == ["seeded"] * 3 and without[0] == "" and without[1]["data"], f"{seen} {without}")
+    check(all(found["data"] != without[1]["data"] for _, found in seen), f"one key for filled and empty data: {seen} {without}")
+
+
+@case("receipt.data_key_needs_known_init")
+def _(box):
+    """Data has no key when init ran on it twice, began and was killed, or reads files it does not declare."""
+    toml = (REDIS + 'init = ["fill"]\n' + task("fill", 'valkey-cli -u "$REDIS_URL" rpush list one; [ ! -e slow.log ] || { echo $$ >began.log; sleep 30; }', '["redis"]', KNOWN)
+            + task("good", "true"))
+    path = project(box, toml)
+    (path / "slow.log").touch()
+    child = box.popen("up", cwd=path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    init = wait_until(lambda: (path / "began.log").exists() and (path / "began.log").read_text().strip(), message="init never began")
+    child.kill()
+    child.wait()
+    os.killpg(int(init), signal.SIGKILL)
+    (path / "slow.log").unlink()
+    up(box, path)
+    check(receipt(run(box, path, "good"), "passed")["data"] is None, "a key for data that a killed init began to fill")
+    other = box.worktree(path, "other")
+    up(box, other)
+    check(receipt(run(box, other, "good"), "passed")["data"], "no key right after init")
+    up(box, other, "--reinit", "redis")
+    check(receipt(run(box, other, "good"), "passed")["data"] is None, "a key for data that init filled twice")
+    unknown = project(box, toml.replace(KNOWN, ""), name="unknown")
+    up(box, unknown)
+    check(receipt(run(box, unknown, "good"), "passed")["data"] is None, "a key for init that may read any file")
 
 
 @case("receipt.database_killed")
@@ -393,7 +476,7 @@ def _(box):
 
 @case("receipt.never_blocks_a_run")
 def _(box):
-    """Pipes where Stack or Git expects a file neither stop the command from starting nor hold its result for long, nor does a Git that never ends."""
+    """Pipes where Stack or Git expects a file neither stop the command from starting nor hold its result for long, nor does a Git that never ends or leaves a process behind."""
     path = project(box, task("good", "echo ran") + task("pipes", "mkdir fresh; mkfifo fresh/.gitignore; echo ran")
                    + task("manifest", "mv stack.toml old.log; mkfifo stack.toml; echo ran"))
     os.mkfifo(path / ".git/stack-receipt")
@@ -405,13 +488,51 @@ def _(box):
 
     for name in ("good", "pipes"):
         ran(name)
+    shutil.rmtree(path / "fresh")
     pids = box.root / "pids"
-    for fails in ("exec sleep 60", "exec 1>&-; exec sleep 60", "sleep 60 & exit 0"):
-        found = ran("good", {"PATH": git_that(box, f"echo $$ >>{pids}; {fails}")["PATH"]})
-        check(found["outcome"] is None, f"{fails}: {found}")
+    for does, outcome in (("exec sleep 60", None), ("exec 1>&-; exec sleep 60", None), ("sleep 60 &", "passed")):
+        (path / ".git/stack-receipt").unlink(missing_ok=True)
+        found = ran("good", {"PATH": git_that(box, f"echo $$ >>{pids}; {does}")["PATH"]})
+        check(found["outcome"] == outcome and (found["tree"] is None) == (outcome is None), f"{does}: {found}")
         left = [pid for pid in pids.read_text().split() if alive(int(pid))] + box.processes()
-        check(not left, f"{fails}: Git was left running: {left}")
+        check(not left, f"{does}: Git was left running: {left}")
     check(ran("manifest")["changed"]["configuration"], "a manifest that is a pipe has changed")
+
+
+@case("receipt.interrupted_before_the_command")
+def _(box):
+    """A signal while Git lists the code ends Stack and Git, starts nothing and leaves nothing for `down` to doubt."""
+    path, pids = project(box, task("good", "touch ran.log")), box.root / "pids"
+    for number in (signal.SIGTERM, signal.SIGINT):
+        pids.unlink(missing_ok=True)
+        child = box.popen("run", "--json", "good", cwd=path, env=git_that(box, f"echo $$ >>{pids}; exec sleep 30"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_until(lambda: pids.exists() and len(pids.read_text().split()) == 2, message="Git was not asked twice")
+        child.send_signal(number)
+        check(child.wait(timeout=5) == -number, f"{number}: exit {child.returncode}")
+        left = [pid for pid in pids.read_text().split() if alive(int(pid))]
+        check(not left and not (path / "ran.log").exists(), f"{number}: Git was left running {left}, or the task ran")
+        box.stack("down", "--json", cwd=path).ok()
+
+
+@case("receipt.cancelled_run_checks_nothing")
+def _(box):
+    """Once `stack_run` is cancelled no service is probed for a receipt nobody gets, and a probe under way ends: the slot is free at once."""
+    box.env["STACK_RUN_SLOTS"] = "1"
+    probe = "if [ -e slow.log ]; then echo $$ >>probing.log; sleep 8; fi; curl -s http://127.0.0.1:$A_PORT/"
+    toml = service("a", before="REPLY=$STACK_IDENTITY_A ") + f"[services.a.identity]\ncommand = {json.dumps(probe)}\ntimeout = \"9s\"\n"
+    path = project(box, toml + task("waits", ": >slow.log; sleep 30", '["a"]') + task("ends", ": >slow.log", '["a"]'), {"echo.py": ECHO_PY})
+    other = project(box, PLAIN, name="other")
+    up(box, path)
+    client = box.mcp(roots=[path])
+    for name, begun, probes in (("waits", "slow.log", 0), ("ends", "probing.log", 1)):
+        request = client.begin("tools/call", {"name": "stack_run", "arguments": {"dir": str(path), "task": name}})
+        wait_until((path / begun).exists, message=f"{name}: never got that far")
+        client.cancel(request)
+        box.stack("run", "--json", "--timeout", "2s", "good", cwd=other).ok()
+        probing = path / "probing.log"
+        check(len(probing.read_text().split() if probing.exists() else []) == probes, f"{name}: probed after it was cancelled")
+        for file in (path / "slow.log", probing):
+            file.unlink(missing_ok=True)
 
 
 @case("receipt.slow_checks_are_not_changes")
