@@ -369,7 +369,9 @@ pub fn replace_markers(state: &Path, root: &Path, services: IndexMap<String, Mar
 /// A checkout moved from `old` to `new` (`stack mv`): its markers, when it has any, replace those
 /// an earlier checkout left at `new`, and a marker whose data directory was moved (`moved` lists
 /// where each was and where it is now) names the new place. A rename keeps the directory's identity,
-/// so its init still counts as done. The markers of `old` stay until the caller removes them.
+/// so its init still counts as done. A marker at `new` that describes data there stays when `old` has
+/// none for the service, or one whose data is not found. The markers of `old` stay until the caller
+/// removes them.
 pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)]) -> Result<()> {
     let mut services = read_markers(state, old)?;
     if services.is_empty() {
@@ -380,6 +382,12 @@ pub fn rekey(state: &Path, old: &Path, new: &Path, moved: &[(PathBuf, PathBuf)])
             if let Some((_, now)) = moved.iter().find(|(was, _)| *was == dir.location) {
                 dir.location = crate::datadirs::locate(now).0.unwrap_or_else(|| now.clone());
             }
+        }
+    }
+    let describes = |m: &Marker| m.data_dir.as_ref().is_some_and(|dir| DirIdentity::of(&dir.location).is_some_and(|now| now.matches(dir)));
+    for (service, marker) in read_markers(state, new)? {
+        if describes(&marker) && !services.get(&service).is_some_and(|m| m.data_dir.is_none() || describes(m)) {
+            services.insert(service, marker);
         }
     }
     replace_markers(state, new, services)
@@ -711,11 +719,12 @@ mod tests {
         let dir = |path: &str| DirIdentity { location: path.into(), identity: [1, 2], created: None };
         set_marker(state.path(), old, "db", Some(marker(Some(dir("/data/old/db"))))).unwrap();
         set_marker(state.path(), old, "worker", Some(marker(None))).unwrap();
+        set_marker(state.path(), new, "worker", Some(marker(DirIdentity::of(state.path())))).unwrap();
         rekey(state.path(), old, new, &[(PathBuf::from("/data/old/db"), PathBuf::from("/data/new/db"))]).unwrap();
         assert_eq!(read_markers(state.path(), old).unwrap()["db"].data_dir, Some(dir("/data/old/db")), "kept until the move is complete");
         let moved = read_markers(state.path(), new).unwrap();
         assert_eq!(moved["db"].data_dir, Some(dir("/data/new/db")));
-        assert!(moved.contains_key("worker"));
+        assert_eq!(moved["worker"].data_dir, None, "an earlier checkout's data is not that of a service without any");
         forget(state.path(), new, &["db".to_string()]).unwrap();
         assert_eq!(read_markers(state.path(), new).unwrap().keys().collect::<Vec<_>>(), ["db"]);
         forget(state.path(), new, &[]).unwrap();

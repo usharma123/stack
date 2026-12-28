@@ -2000,7 +2000,7 @@ fn claim_each(
 
 /// The checkout token a data directory's marker names. An unreadable marker says no more than
 /// a missing one.
-fn data_owner(dir: &Path) -> Option<String> {
+pub(crate) fn data_owner(dir: &Path) -> Option<String> {
     fs::read(data_marker(dir)).ok().and_then(|bytes| marker_owner(&bytes))
 }
 

@@ -1289,7 +1289,8 @@ the very directory `up` recorded (where it resolved, no link on the way, the sam
 inode) and its marker must name the checkout. It is moved by renaming that directory, never
 copied, so a new path on another file system is refused. Data recorded for an earlier
 directory at the old path, or whose marker names another checkout, is left where it is (`gc`
-reports it); data that is already gone is dropped from the record.
+reports it). A `mv` that was interrupted is finished by running it again, and recorded data that is
+in neither place refuses the move; if it was deleted, `stack gc` drops its record.
 
 `mv` changes nothing unless everything checks out:
 
@@ -1301,7 +1302,7 @@ reports it); data that is already gone is dropped from the record.
 | `mv_source_exists` | The old path still exists, so nothing was moved. A copy needs no `mv`; it gets its own ports on `up` |
 | `mv_nothing_recorded` | Nothing is recorded for the old path; `stack ps` lists what is |
 | `mv_target_missing` | The new path is not an existing directory; move the checkout first |
-| `mv_data_unmovable` | A recorded data directory cannot be confirmed to be the checkout's (replaced, linked, never seen by `up`, or named only by a session older than the data record), or its place at the new path already holds data |
+| `mv_data_unmovable` | A recorded data directory cannot be confirmed to be the checkout's (replaced, linked, missing, never seen by `up`, or named only by a session older than the data record), or its place at the new path already holds data |
 
 Ports and tokens that a compile at the new path assigned (a worktree hook usually compiles
 first) are replaced by the old ones, and the result's `notes` say so. A compile anywhere

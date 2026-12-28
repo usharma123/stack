@@ -921,10 +921,11 @@ pub struct MovedData {
     pub to: PathBuf,
 }
 
-/// A recorded data directory of the moved checkout, checked and held open, and where it goes.
+/// A recorded data directory of the moved checkout, checked and held open, and where it goes: `None`
+/// when an earlier move that was not finished left it there.
 struct DataMove {
     entry: datadirs::Entry,
-    held: datadirs::Held,
+    held: Option<datadirs::Held>,
     to: PathBuf,
 }
 
@@ -991,8 +992,8 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
     let new_token = checkout::token(&new);
     let (own, earlier): (Vec<datadirs::Entry>, Vec<datadirs::Entry>) = datadirs::entries(state)?
         .into_iter()
-        .filter(|e| e.project == old)
-        .partition(|e| moved_token.as_deref() == Some(e.checkout.as_str()));
+        .filter(|e| e.project == old || (e.project == new && new_token.as_deref() == Some(e.checkout.as_str())))
+        .partition(|e| e.project == new || moved_token.as_deref() == Some(e.checkout.as_str()));
 
     let old_supervisor = crate::supervisor::dir(state, &old);
     let supervised = || {
@@ -1029,6 +1030,12 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             old.display()
         ));
     }
+    let (there, own): (Vec<_>, Vec<_>) = own.into_iter().partition(|e| e.project == new && e.dir.exists());
+    let there: Vec<(datadirs::Entry, PathBuf)> = there
+        .into_iter()
+        .filter(|e| e.supervisor.as_ref().is_none_or(|s| s.state_dir != crate::supervisor::dir(state, &new)))
+        .map(|e| (datadirs::Entry { dir: crate::supervisor::new_data_dir(state, &old, &e.service), ..e.clone() }, e.dir))
+        .collect();
     let (moves, settled) = plan_data_moves(state, session.as_ref(), own, &earlier, &old, &new, new_token.as_deref(), &mut notes)?;
 
     let markers_before = crate::init_tasks::read_markers(state, &new)?;
@@ -1052,7 +1059,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
             session.project_dir_id = session::dir_id(&new);
             session.project_dir_created = session::dir_created(&new);
             session.project_location = crate::checkout::location(&new);
-            for (entry, to) in &done {
+            for (entry, to) in done.iter().chain(&there) {
                 if let Some(record) = session.services.get_mut(&entry.service) {
                     record.data_dir = Some(to.to_string_lossy().into_owned());
                 }
@@ -1111,7 +1118,7 @@ pub fn mv(state: &Path, base: &Path, old: &Path, new: &Path) -> Result<MvReport>
         session: session.map(|s| s.id),
         ports: ports_moved,
         identity_tokens: tokens_moved,
-        data: done.into_iter().map(|(e, to)| MovedData { service: e.service, from: e.dir, to }).collect(),
+        data: there.into_iter().chain(done).map(|(e, to)| MovedData { service: e.service, from: e.dir, to }).collect(),
         notes,
     })
 }
@@ -1193,9 +1200,12 @@ fn unmovable(service: &str, why: String) -> StackError {
 
 /// Check each data directory `up` recorded for the moved checkout as `gc --reclaim-data` checks
 /// it (see [`datadirs::hold`]: where it resolved, no link, the same directory, its marker), and
-/// find where the provider will look for it at `new`. Returns what to move, and the records to
-/// drop: data already gone, or no longer carrying the checkout's marker (as `gc` settles them).
-/// Data that cannot be told to be the checkout's own, or placed, refuses the whole move.
+/// find where the provider will look for it at `new`. Returns what to move (or was moved there by a
+/// move that did not finish), and the records to drop: data never created, or marked as another
+/// checkout's. Data without a marker is still the checkout's, being the recorded directory: a move
+/// by 0.3.0 that failed on a full disk leaves it so. A record of `new` whose data was deleted is
+/// left as it is. Other data that cannot be found, told to be the checkout's own, or placed, refuses
+/// the whole move.
 #[allow(clippy::too_many_arguments)]
 fn plan_data_moves(
     state: &Path,
@@ -1224,13 +1234,19 @@ fn plan_data_moves(
     let mut settled = Vec::new();
     for entry in own {
         let shown = entry.dir.display().to_string();
+        let to = crate::supervisor::new_data_dir(state, new, &entry.service);
         if fs::symlink_metadata(&entry.dir).is_ok() {
             session::writable_natively_at(state, new, "mv_data_unmovable", &entry.service, &entry.dir, "it was not moved")?;
         }
         match datadirs::hold(&entry) {
+            Found::Gone if entry.identity == datadirs::dir_at(&to) => held.push((entry, None, to)),
+            Found::Gone if entry.project == new && entry.identity != datadirs::dir_at(&crate::supervisor::new_data_dir(state, old, &entry.service)) => {}
             Found::Gone => {
-                notes.push(format!("{}'s data directory {shown} no longer exists; its record is dropped", entry.service));
-                settled.push(entry);
+                return Err(unmovable(&entry.service, format!("it is not in {shown}")).hint(format!(
+                    "if an earlier `stack mv` did not finish, move the checkout to where it went then and finish that one first; if the \
+                     data was deleted, run `stack gc`, which drops its record, and `stack mv` again if `stack ps` still lists {}",
+                    old.display()
+                )))
             }
             Found::Unbound(_) if matches!(fs::symlink_metadata(&entry.dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
                 notes.push(format!("{}'s data directory {shown} was never created; its record is dropped", entry.service));
@@ -1238,43 +1254,48 @@ fn plan_data_moves(
             }
             Found::Unbound(why) | Found::Other(why) => return Err(unmovable(&entry.service, format!("{shown}: {why}"))),
             Found::Held(h) => {
-                if h.beside(session::MARKER_SUFFIX).as_deref().and_then(session::marker_owner).as_deref() != Some(entry.checkout.as_str()) {
+                let owner = h.beside(session::MARKER_SUFFIX).as_deref().and_then(session::marker_owner);
+                if owner.is_none() && fs::symlink_metadata(session::data_marker(&entry.dir)).is_ok() {
+                    return Err(unmovable(&entry.service, format!("the marker beside {shown} cannot be read, so whose data it is cannot be told")));
+                }
+                if owner.is_some_and(|owner| owner != entry.checkout) {
                     notes.push(format!("{}'s data in {shown} no longer carries this checkout's marker; left where it is", entry.service));
                     settled.push(entry);
                     continue;
                 }
-                held.push((entry, h));
+                held.push((entry, Some(h), to));
             }
         }
     }
     if held.is_empty() {
         return Ok((Vec::new(), settled));
     }
-    let Some(_) = new_token else {
+    let Some(token) = new_token else {
         return Err(StackError::new("mv_data_unmovable", format!("cannot tell which directory {} is, so its data cannot be marked as its own", new.display())));
     };
     let mut moves = Vec::new();
-    for (entry, h) in held {
-        let to = crate::supervisor::new_data_dir(state, new, &entry.service);
-        check_move_target(&to).map_err(|why| unmovable(&entry.service, format!("{} {why}", to.display())))?;
+    for (entry, held, to) in held {
+        check_move_target(&to, token, entry.identity).map_err(|why| unmovable(&entry.service, format!("{} {why}", to.display())))?;
         if session::in_legacy_state(&to) {
             return Err(unmovable(&entry.service, format!("{} leads into the old provider's state directory, which Stack does not write to", to.display())));
         }
-        moves.push(DataMove { entry, held: h, to });
+        moves.push(DataMove { entry, held, to });
     }
     Ok((moves, settled))
 }
 
-/// A data directory may be moved only to an absolute, normalized path where nothing is yet (an
-/// empty directory counts as nothing) and no checkout marker lies beside it.
-fn check_move_target(to: &Path) -> std::result::Result<(), String> {
+/// A data directory (`recorded`) may be moved only to an absolute, normalized path where nothing is
+/// yet (an empty directory counts as nothing, and so does that directory itself), or where what is
+/// there has no marker of another checkout than `token`'s beside it.
+fn check_move_target(to: &Path, token: &str, recorded: Option<[u64; 2]>) -> std::result::Result<(), String> {
     if !to.is_absolute() || to.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
         return Err("is not an absolute, normalized path".into());
     }
-    if fs::symlink_metadata(session::data_marker(to)).is_ok() {
+    if to.exists() && fs::symlink_metadata(session::data_marker(to)).is_ok() && session::data_owner(to).as_deref() != Some(token) {
         return Err("has another checkout's marker beside it".into());
     }
     match fs::symlink_metadata(to) {
+        Ok(_) if recorded.is_some() && recorded == datadirs::dir_at(to) => Ok(()),
         Ok(meta) if meta.file_type().is_symlink() => Err("is a symbolic link".into()),
         Ok(meta) if !meta.is_dir() => Err("exists and is not a directory".into()),
         Ok(_) if fs::read_dir(to).map_err(|e| e.to_string())?.next().is_some() => Err("already holds data".into()),
@@ -1284,18 +1305,17 @@ fn check_move_target(to: &Path) -> std::result::Result<(), String> {
     }
 }
 
-/// Move one held data directory to its place and mark it as the checkout's under its new token. Its
-/// old marker stays until the move is recorded (see [`undo_moves`]).
+/// Mark the place of one data directory as the checkout's under its new token, and move the directory
+/// there. Its old marker stays until the move is recorded (see [`undo_moves`]).
 fn move_data(m: DataMove, token: &str) -> Result<(datadirs::Entry, PathBuf)> {
     let DataMove { entry, held, to } = m;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| io_error(parent.display(), e))?;
     }
-    held.move_to(&to)
-        .map_err(|e| unmovable(&entry.service, format!("moving {} to {}: {e}", entry.dir.display(), to.display())))?;
-    if let Err(e) = write_json(&session::data_marker(&to), &json!({ "checkout": token })) {
-        undo_moves(&[(entry, to)]);
-        return Err(e);
+    write_json(&session::data_marker(&to), &json!({ "checkout": token }))?;
+    if let Some(Err(e)) = held.map(|held| held.move_to(&to)) {
+        let _ = fs::remove_file(session::data_marker(&to));
+        return Err(unmovable(&entry.service, format!("moving {} to {}: {e}", entry.dir.display(), to.display())));
     }
     Ok((entry, to))
 }
@@ -1417,6 +1437,10 @@ mod tests {
         crate::init_tasks::set_marker(state, root, service, Some(marker)).unwrap();
     }
 
+    fn init_file(state: &Path, root: &Path) -> PathBuf {
+        state.join("init").join(format!("{}.json", project_key(root)))
+    }
+
     /// The services with an init marker for the checkout at `root`, and where each one's data is.
     fn markers(state: &Path, root: &Path) -> Vec<(String, Option<PathBuf>)> {
         crate::init_tasks::read_markers(state, root).unwrap().into_iter().map(|(n, m)| (n, m.data_dir.map(|d| d.location))).collect()
@@ -1479,7 +1503,7 @@ mod tests {
             let before = fs::read_to_string(state.join("ports.json")).unwrap();
             let refused = mv(&state, dir.path(), &old, &new).map(|r| r.to).expect_err(cause);
             assert_eq!(session::session_record(&copy).unwrap().unwrap().id, "another", "{cause}: the copy in the checkout was replaced");
-            assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "mv_data_unmovable" }, "{refused:?}");
+            assert_eq!(refused.code, if cause == "endpoints" { "mv_services_running" } else { "io" }, "{refused:?}");
             assert_eq!(fs::read_to_string(state.join("ports.json")).unwrap(), before, "{cause}");
             assert!(log.exists(), "{cause}: the supervisor's logs were removed");
             if cause == "data" {
@@ -1551,6 +1575,69 @@ mod tests {
         }
     }
 
+    /// The place of `web`'s data for the checkout at `new`, and whether its marker there names that checkout.
+    fn placed(state: &Path, new: &Path) -> (PathBuf, impl Fn() -> bool) {
+        let to = crate::supervisor::new_data_dir(state, new, "web");
+        let (marker, token) = (session::data_marker(&to), checkout::token(new));
+        (to, move || fs::read(&marker).ok().and_then(|b| session::marker_owner(&b)) == token)
+    }
+
+    #[test]
+    fn a_move_killed_once_the_data_moved_leaves_it_marked_and_is_finished_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let data = recorded_data(&state, &old, &new);
+        initialised(&state, &old, "web", Some(&data));
+        let (to, marked) = placed(&state, &new);
+        datadirs::tests::RENAMED.with(|f| f.set(Some(Box::new(|| panic!("killed")))));
+        std::panic::catch_unwind(|| mv(&state, dir.path(), &old, &new).map(|r| r.to)).unwrap_err();
+        assert!(to.is_dir() && marked(), "without an owner");
+        let record = fs::read(init_file(&state, &old)).unwrap();
+        for killed in ["once the data moved", "once it was recorded"] {
+            let moved = mv(&state, dir.path(), &old, &new).unwrap();
+            assert_eq!(moved.data.iter().map(|d| &d.to).collect::<Vec<_>>(), [&to], "{killed}");
+            assert_eq!(markers(&state, &new), [("web".to_string(), Some(to.clone()))], "{killed}");
+            assert!(to.is_dir() && marked(), "{killed}");
+            fs::write(init_file(&state, &old), &record).unwrap();
+        }
+    }
+
+    /// As when undoing a move cannot rename the data back.
+    #[test]
+    fn data_a_failed_move_left_at_its_new_place_is_recorded_or_the_move_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let data = recorded_data(&state, &old, &new);
+        let (to, _) = placed(&state, &new);
+        ports::rekey(&state, &old, &new).unwrap();
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(&data, &to).unwrap();
+        fs::rename(&new, &old).unwrap();
+        assert_eq!(mv(&state, dir.path(), &new, &old).map(|r| r.data.len()).unwrap_err().code, "mv_data_unmovable", "moved back");
+        fs::rename(&old, &new).unwrap();
+        let aside = to.with_extension("aside");
+        fs::rename(&to, &aside).unwrap();
+        let nowhere = mv(&state, dir.path(), &old, &new).map(|r| r.data.len()).unwrap_err();
+        assert_eq!(nowhere.code, "mv_data_unmovable", "nowhere");
+        assert!(nowhere.hint.unwrap().contains("run `stack gc`"));
+        fs::rename(&aside, &to).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1);
+        write_json(&session::data_marker(&data), &json!({ "checkout": checkout::token_as(&old, &new) })).unwrap();
+        fs::rename(&new, &old).unwrap();
+        assert_eq!(mv(&state, dir.path(), &new, &old).unwrap().data.len(), 1, "back beside a marker of its own");
+    }
+
+    #[test]
+    fn data_whose_marker_cannot_be_understood_is_not_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, old, new) = reserved(dir.path());
+        let marker = session::data_marker(&recorded_data(&state, &old, &new));
+        fs::write(&marker, "{").unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).map(|r| r.data.len()).unwrap_err().code, "mv_data_unmovable");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(mv(&state, dir.path(), &old, &new).unwrap().data.len(), 1, "as 0.3.0 leaves it on a full disk");
+    }
+
     #[test]
     fn a_checkout_with_only_init_markers_left_is_moved() {
         let dir = tempfile::tempdir().unwrap();
@@ -1590,6 +1677,7 @@ mod tests {
     fn a_move_target_must_be_free() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let check_move_target = |to: &Path| check_move_target(to, "ours", None);
         assert_eq!(check_move_target(&root.join("new/data/db")), Ok(()));
         fs::create_dir_all(root.join("empty")).unwrap();
         assert_eq!(check_move_target(&root.join("empty")), Ok(()));
@@ -1600,7 +1688,11 @@ mod tests {
         std::os::unix::fs::symlink(root.join("new"), root.join("link")).unwrap();
         assert!(check_move_target(&root.join("link")).unwrap_err().contains("symbolic link"));
         fs::write(root.join("marked.stack-checkout"), "{}").unwrap();
+        assert_eq!(check_move_target(&root.join("marked")), Ok(()), "a move killed before its data came");
+        fs::create_dir(root.join("marked")).unwrap();
         assert!(check_move_target(&root.join("marked")).unwrap_err().contains("marker"));
+        fs::write(root.join("marked.stack-checkout"), json!({ "checkout": "ours" }).to_string()).unwrap();
+        assert_eq!(check_move_target(&root.join("marked")), Ok(()));
         assert!(check_move_target(Path::new("relative/db")).unwrap_err().contains("absolute"));
         assert!(check_move_target(&root.join("a/../b")).unwrap_err().contains("normalized"));
     }

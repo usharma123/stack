@@ -493,6 +493,8 @@ mod imp {
             }
             let target = cstring(to.as_os_str())?;
             renameat(&self.parent, &self.name, CWD, &target)?;
+            #[cfg(test)]
+            super::tests::RENAMED.with(|f| f.take()).into_iter().for_each(|f| f());
             if super::dir_at(to) != Some(self.identity) {
                 let _ = renameat(CWD, &target, &self.parent, &self.name);
                 return Err(io::Error::other(format!("{} changed while the data was moved there; the data was moved back", to.display())));
@@ -965,6 +967,11 @@ mod imp {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Run once by the next [`Held::move_to`] right after it renamed the directory.
+        pub(crate) static RENAMED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
 
     fn entry(project: &str, service: &str, dir: &str, checkout: &str) -> Entry {
         Entry { project: project.into(), service: service.into(), dir: dir.into(), checkout: checkout.into(), supervisor: None, location: None, identity: None, project_at: Default::default() }
