@@ -315,7 +315,7 @@ fn gc_dry_run_reports_what_would_be_reclaimed_and_changes_nothing() {
 
 const WEB: &str = "[bundle]\nname='test'\n[services.web]\nrun='true'\n";
 /// A service command for Stack's supervisor that listens on `$PORT` until stopped.
-const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)'"#;
+pub(crate) const LISTEN: &str = r#"exec "$REVIEW_PYTHON" -c 'import os,socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(os.environ["PORT"]))); s.listen(); time.sleep(600)'"#;
 /// [`WEB`], listening.
 fn listening_web() -> String {
     WEB.replace("run='true'", &format!("run='''{LISTEN}'''"))

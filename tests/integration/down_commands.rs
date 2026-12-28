@@ -89,7 +89,7 @@ impl Fixture {
 
     fn command_at(&self, dir: &Path, args: &[&str]) -> Command {
         let mut command = self.sandbox.command_of(bin(), &["-C", dir.to_str().unwrap()]);
-        command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).stdin(Stdio::null());
+        command.args(args).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.sandbox.bin().display())).stdin(Stdio::null()).env("REVIEW_PYTHON", crate::python::python());
         command
     }
 
@@ -1349,8 +1349,7 @@ fn down_lists_what_a_setup_started_also_once_only_the_setups_shell_was_killed() 
 #[test]
 fn a_setup_that_ended_leaves_no_entry_however_it_ended() {
     for (setup, code) in [("true", None), ("exit 4", Some("setup_failed")), ("echo $$ > setup-pid; sleep 60", Some("cancelled")), ("exec sleep 60", Some("timed_out"))] {
-        let web = format!("exec {} -m http.server $PORT --bind 127.0.0.1", crate::python::python().display());
-        let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='{web}'\nsetup='{setup}'\n"));
+        let fixture = Fixture::with_bundle(&format!("[bundle]\nname='test'\n[services.web]\nrun='''{}'''\nsetup='{setup}'\n", crate::parallel_safety::LISTEN));
         let timeout = if code == Some("timed_out") { "2s" } else { "30s" };
         let up = fixture.command(&["--json", "up", "--timeout", timeout]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         if code == Some("cancelled") {
