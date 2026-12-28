@@ -859,14 +859,17 @@ reported under `conflicts` and left alone. A service process the supervisor star
 checkout but lost track of (its environment carries the checkout's token) is stopped too,
 listed with `"unrecorded": true`.
 
-A session record that cannot be read (left empty by a machine crash, say) makes every other
+A session record that cannot be read (left empty by a machine crash, say, or written by Stack
+0.1.23 or earlier) makes every other
 command in the checkout fail `state_invalid`. `down` then stops what the checkout's supervisor
 recorded, with the same checks, and removes the record once that is confirmed
 (`removed_unreadable`). With no supervisor directory there is nothing to stop, and the record
 is cleared when there is no supervisor record, no port reserved for this checkout, and no
 process seen carrying its token (a process whose environment cannot be read is not seen); commands
 Stack started are looked for as in every `down` (see below). `down` reports exactly that (`recovery_checked`, and a `checked:` line). Without the supervisor's own record of this checkout, or with one that does not
-account for every service, it stops nothing, keeps everything and says so. A record that
+account for every service, or when the session record names a supervisor that is not Stack's (as
+Stack 0.1.23 and earlier wrote), it stops nothing, keeps everything and says so: stop what still
+runs yourself, then delete the records it names. A record that
 changes while `down` runs is kept and named.
 
 The checkout's supervisor (see [worktrees](worktrees.md#services-and-the-supervisor)) stops each
@@ -880,13 +883,6 @@ groups. If the supervisor exits before it can verify that a group stopped, `down
 again. A `stop_unconfirmed` error with a `probe_group` number means that check also failed.
 Retry `stack down` when Stack can read the process table again. Group numbers can be reused,
 so do not use the number to stop processes yourself.
-
-A session started by Stack 0.1.23 or earlier ran its services under a supervisor this Stack no
-longer runs, so `down` (like `up`, `restart`, `status`, `logs` and `snapshot restore`) refuses it with
-`session_stale`: the details name each recorded process and whether it is alive, and the hint
-says to stop them with the Stack release that started them (or end the processes), then gives
-the `rm` that removes the record. Sessions started by Stack 0.1.24 to 0.1.28 are stopped as
-usual.
 
 ### Commands still running
 
@@ -1091,7 +1087,8 @@ record it cannot read, the index's or the checkout's own copy, is reported (`gc_
 reason `session record unreadable`, naming the checkout where Stack can tell) and nothing of
 that checkout is stopped, reclaimed or released; the other checkouts are handled as usual.
 `--dry-run` lists it under `unreadable` and plans nothing for it; `ps` shows it as
-`unreadable`. Run `stack down` in it.
+`unreadable`. Run `stack down` in it; for a deleted checkout, stop what may still run of it
+yourself, then delete the record named.
 
 `--dry-run` reports what `gc` would do and changes nothing: no supervisor query, no record
 touched, no data directory opened, and no lock waited for (it takes and releases each Postgres
@@ -1207,13 +1204,10 @@ Stack 0.1](data.md#data-from-stack-01)); delete it by hand once you no longer ne
 
 A deleted checkout's services that Stack's own supervisor runs are stopped by `gc` through
 their recorded pid, process start time and group (never another process that took the pid).
-For services Stack 0.1.23 or earlier started under its retired supervisor, which this Stack
-does not ask, `gc` cannot confirm that a deleted checkout's service stopped: it fails with
+When `gc` cannot confirm that a deleted checkout's service stopped, it fails with
 `gc_incomplete` and keeps the record. A live process comes with `recovery.inspect`, a command
-that shows the recorded process, and sometimes `recovery.stop`. Run inspect first, stop only if
-the PID still matches, then run `gc` again. The two steps are not atomic, which is why Stack
-does not do this for you. (`gc --stop-orphans`, which once did, is accepted and ignored until
-0.3.0.)
+that shows the recorded process. Run it first, stop the process only if it is the service, then
+run `gc` again. The two steps are not atomic, which is why Stack does not do this for you.
 
 ## ps
 

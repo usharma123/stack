@@ -69,10 +69,9 @@ stops them the same way. A process Stack cannot show is the checkout's is not si
 [what Stack guarantees](guarantees.md)).
 
 Services started by Stack 0.1.24 to 0.1.28 run under this same supervisor, and this Stack
-stops them as its own. Services started by Stack 0.1.23 or earlier ran under a supervisor this
-Stack no longer runs: `up`, `restart`, `status`, `logs` and `down` refuse that session
-(`session_stale`), naming its processes. Stop them with the Stack release that started them
-(or end the processes), then remove the session record with the `rm` the hint gives.
+stops them as its own. A session of Stack 0.1.23 or earlier ran under another supervisor, and
+its record cannot be read (`state_invalid`): stop its services with the Stack release that
+started them, or end the processes yourself and delete the records `stack down` names.
 
 `stack down` keeps the checkout's service data, in case the checkout comes back. To remove it
 in the same step, use `stack down --purge` in the remove hook (see [`down`](commands.md#down)).

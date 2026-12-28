@@ -1351,10 +1351,8 @@ fn valkey_marks_redis_data_as_its_own_and_only_the_stack_marker_is_written() {
     assert!(e.contains("is version 8.1.12, but stack.lock pins 8.1.13") && e.contains("Run `stack install`, then `stack up`") && !e.contains(" where "), "{e}");
     assert!(!root.path().join("data/other").exists());
 
-    let argv = preset_argv("redis", &data, 6379, Some("8.1.12"), &Secondary::new(), None, None).unwrap();
-    assert!(!argv.iter().any(|a| a.starts_with("marker=")), "{argv:?}");
-    let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=other"].iter().map(Into::into).collect();
-    assert_eq!(main_preset(&args), 2);
+    let args: Vec<std::ffi::OsString> = ["redis", "/nonexistent/data", "6379", "-", "marker=stack"].iter().map(Into::into).collect();
+    assert_eq!(main_preset(&args), 2, "an argument Stack no longer knows");
     assert!(!Path::new("/nonexistent/data").exists());
 }
 

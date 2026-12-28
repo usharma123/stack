@@ -62,8 +62,8 @@ impl Entry {
 /// the daemon id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Supervisor {
-    /// The retired supervisor's binary; empty for Stack's own supervisor (older releases
-    /// require the field).
+    /// The retired supervisor's binary, for data Stack 0.1.23 or earlier recorded; empty for
+    /// Stack's own supervisor (0.1.23, which may share the ledger, requires the field).
     #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
     pub retired_binary: Option<PathBuf>,
     pub state_dir: PathBuf,

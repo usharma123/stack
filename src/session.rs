@@ -147,69 +147,25 @@ pub struct Session {
     pub labels: BTreeMap<String, String>,
 }
 
-/// The supervisor that runs a session's services: Stack's own (`supervisor: "stack"`, its
-/// directory in `state_dir`). A session Stack 0.1.23 or earlier started names the binary of a
-/// supervisor Stack no longer runs; it is still read, and refused (see [`require_current`]).
+/// The supervisor that runs a session's services: always Stack's own. A record that names
+/// another supervisor, or does not say, is unreadable (see [`session_record`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderRecord {
-    /// The retired supervisor's binary (sessions of Stack 0.1.23 and earlier); empty for Stack's
-    /// own supervisor. Always written, as Stack 0.1.24 to 0.1.28 require the field.
-    #[serde(default, rename = "pitchfork", with = "crate::state::required_path")]
-    pub retired_binary: Option<PathBuf>,
-    /// Stack's supervisor directory, or the retired supervisor's state directory.
+    /// Stack's supervisor directory.
     pub state_dir: PathBuf,
-    /// `stack` for Stack's own supervisor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supervisor: Option<String>,
+    supervisor: OwnSupervisor,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OwnSupervisor {
+    Stack,
 }
 
 impl ProviderRecord {
     pub fn native(dir: PathBuf) -> Self {
-        Self { retired_binary: None, state_dir: dir, supervisor: Some("stack".into()) }
+        Self { state_dir: dir, supervisor: OwnSupervisor::Stack }
     }
-
-    /// The retired supervisor's binary, for a session Stack 0.1.23 or earlier started.
-    pub fn legacy(&self) -> Option<&Path> {
-        self.retired_binary.as_deref()
-    }
-}
-
-/// Refuse a session Stack 0.1.23 or earlier started, whose services run under a supervisor this
-/// Stack no longer runs. The details name each recorded process, and the hint the records to
-/// remove once they are stopped.
-fn require_current(ctx: &Ctx, session: Option<&Session>) -> Result<()> {
-    let legacy = |s: &&Session| s.provider.as_ref().is_some_and(|p| p.legacy().is_some());
-    match session.filter(legacy) {
-        Some(session) => Err(retired_supervisor_at(&[ctx.index_file(), ctx.session_file()], session)),
-        None => Ok(()),
-    }
-}
-
-/// [`require_current`] of this checkout's session (one that can be read), which an older
-/// Stack may have started under its retired supervisor: for a command that reads the lock before it
-/// takes the session (`snapshot save` and `restore`), so that refusal still comes first.
-pub(crate) fn refuse_retired(ctx: &Ctx) -> Result<()> {
-    let _guard = project_lock(&ctx.state, &ctx.root)?;
-    require_current(ctx, load(ctx).ok().flatten().as_ref())
-}
-
-/// The refusal of [`require_current`], naming the records at `records`.
-pub(crate) fn retired_supervisor_at(records: &[PathBuf], session: &Session) -> StackError {
-    let processes: Vec<Value> = session
-        .services
-        .iter()
-        .filter_map(|(name, r)| r.pid.map(|pid| json!({ "service": name, "pid": pid, "alive": pid_alive(pid) })))
-        .collect();
-    let records: Vec<String> = records.iter().map(|p| sh_quote(&p.to_string_lossy())).collect();
-    StackError::new(
-        "session_stale",
-        format!("the session of {} was started by an older Stack under a retired supervisor, which this Stack does not control", session.project.display()),
-    )
-    .hint(format!(
-        "stop its processes yourself (`stack down` of the Stack release that started them does, or end the processes in the details), then remove the record: `rm -f {}`",
-        records.join(" ")
-    ))
-    .details(processes)
 }
 
 /// When a session may be reclaimed. With neither field set it lives until `stack down`.
@@ -1983,7 +1939,7 @@ fn claim_each(
         let running = data_in_use(daemon);
         let marker = data_marker(&dir);
         let owner = data_owner(&dir);
-        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: p.retired_binary.clone(), state_dir: p.state_dir.clone(), id: daemon.name.clone() });
+        let supervisor = provider.map(|p| crate::datadirs::Supervisor { retired_binary: None, state_dir: p.state_dir.clone(), id: daemon.name.clone() });
         let (location, identity) = crate::datadirs::locate(&dir);
         if !running && supervisor::fresh_data_dir(&dir).unwrap_or(false) {
             if let Some(location) = &location {
@@ -3596,7 +3552,6 @@ pub(crate) fn logs_since_with_project(ctx: &Ctx, service: &str, tail: usize, sin
         let started_ms = session.as_ref().and_then(|s| s.services.get(service)).and_then(|r| r.started_at_ms);
         (session, started_ms)
     };
-    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false)?;
     check_service(&report, service)?;
     let started_at = started_ms.map(|ms| ms / 1000);
@@ -3953,8 +3908,7 @@ fn down_unforgetting(ctx: &Ctx, purge: bool) -> Result<DownReport> {
 }
 
 /// Stop this checkout's services: everything Stack's supervisor runs for it (and the
-/// supervisor). A session an older Stack started under its retired supervisor is refused (see
-/// [`require_current`]).
+/// supervisor).
 fn down_locked(ctx: &Ctx) -> Result<DownReport> {
     let session = load(ctx)?;
     down_stopping(ctx, session, None, &commands::Exempt::load(&ctx.state, Some(&ctx.root)))
@@ -3979,7 +3933,6 @@ struct RecordRecovery<'a> {
 fn down_stopping(ctx: &Ctx, session: Option<Session>, recovery: Option<&RecordRecovery>, exempt: &commands::Exempt) -> Result<DownReport> {
     let reservations: Vec<_> = ports::all(&ctx.state)?.into_iter().filter(|r| r.project == ctx.root).collect();
     let owns_services = !reservations.is_empty() || session.as_ref().is_some_and(|s| !s.services.is_empty());
-    require_current(ctx, session.as_ref())?;
     let dir = supervisor_dir(ctx);
     let before = if owns_services { supervisor::daemons(&dir, &[]) } else { Vec::new() };
     let mut pids: Vec<(String, u32)> = before
@@ -4427,7 +4380,6 @@ fn init_states<'a>(ctx: &Ctx, report: &Report, checks: impl IntoIterator<Item = 
 fn status_with(ctx: &Ctx, renew: bool) -> Result<StatusReport> {
     let _guard = project_lock(&ctx.state, &ctx.root)?;
     let mut session = load(ctx)?;
-    require_current(ctx, session.as_ref())?;
     let report = ctx.compile_locked(false).map_err(|e| older_lock_with_session(e, session.as_ref()))?;
     let checks = if report.stack.services.is_empty() {
         Vec::new()
@@ -4759,9 +4711,6 @@ fn plan_locked(ctx: &Ctx, target: Target<'_>, mut prepare: Prepare, code: Option
             .map_err(|_| crate::snapshot::prepared::busy())?;
         scope = Some(parent);
         prepare.up = false;
-    }
-    if prepare.up {
-        require_current(ctx, session.as_ref())?;
     }
     let mut report = match target {
         Target::Command { .. } => ctx.compile_locked(true),
@@ -5535,7 +5484,7 @@ fn reclaim_gone(ctx: &Ctx, index: &Path, session: Session, reason: &str) -> GcEn
     let mut services = Vec::new();
     let mut problems = Vec::new();
     let mut before = None;
-    if let Some(provider) = session.provider.as_ref().filter(|p| p.legacy().is_none()) {
+    if let Some(provider) = &session.provider {
         before = Some(supervisor::state_lossy(&provider.state_dir));
         if let Err(e) = supervisor::shutdown(&provider.state_dir) {
             problems.push(e.to_string());
@@ -5663,7 +5612,7 @@ fn token_carriers(state: &Path, project: &Path, dir: &Path) -> Option<String> {
 fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor::State>, record: &ServiceRecord, launching: bool) -> std::result::Result<String, Unconfirmed> {
     let alive = record.pid.is_some_and(pid_alive);
     let listening = !record.uds && record.port != 0 && accepting(record.port);
-    if let Some(provider) = provider.filter(|p| p.legacy().is_none()) {
+    if let Some(provider) = provider {
         let state = supervisor::state_lossy(&provider.state_dir);
         let live: Vec<u32> = state.services.values().filter_map(|i| i.live()).map(|p| p.pid).collect();
         if !live.is_empty() || (launching && supervisor::alive(&state)) {
@@ -5685,17 +5634,6 @@ fn reconcile_gone(provider: Option<&ProviderRecord>, before: Option<&supervisor:
             _ if listening => Ok(format!("port {} is held by a process Stack's supervisor does not run; left alone", record.port)),
             _ => Ok("not running".into()),
         };
-    }
-    if provider.is_some_and(|p| p.legacy().is_some()) {
-        return Err(match record.pid {
-            Some(pid) if alive => Unconfirmed {
-                why: format!("pid {pid} is alive, and this session was started by an older Stack under a retired supervisor, which this Stack does not ask; not signalled"),
-                recovery: Some(process_recovery(pid, record)),
-            },
-            _ if listening => format!("port {} is open, and this session was started by an older Stack under a retired supervisor, which this Stack does not ask; record retained", record.port).into(),
-            _ if launching => String::from("startup under an older Stack's retired supervisor was interrupted or failed; record retained").into(),
-            _ => String::from("started by an older Stack under a retired supervisor; terminal state cannot be confirmed; record retained").into(),
-        });
     }
     Err(match record.pid {
         Some(pid) if alive => Unconfirmed {
@@ -5779,7 +5717,7 @@ pub fn gc_checked_in(state: &Path, data: &Path, remove_data: bool) -> Result<GcR
 
 fn gc_hint(entries: &[GcEntry]) -> String {
     if entries.iter().any(|e| e.reason == gc_pass::UNREADABLE) {
-        return "a checkout's session record cannot be read: nothing of it was stopped, reclaimed or released; run `stack down` in that checkout, then `stack gc` again".into();
+        return "a checkout's session record cannot be read: nothing of it was stopped, reclaimed or released; run `stack down` in that checkout (if it is gone, stop what may still run of it yourself and delete the record named), then `stack gc` again".into();
     }
     let steps = recovery_steps(entries);
     if steps.is_empty() {
@@ -5794,8 +5732,8 @@ fn gc_hint(entries: &[GcEntry]) -> String {
 }
 
 /// A session record, the machine index's or the project copy: `None` when there is none. One
-/// that exists but cannot be read or parsed (left empty or partial by a machine crash, say) is
-/// unreadable, a state of its own: never taken as no session, an expired or a stale one, and
+/// that exists but cannot be read or parsed (left empty or partial by a machine crash, say, or
+/// naming a supervisor that is not Stack's) is unreadable, a state of its own: never taken as no session, an expired or a stale one, and
 /// never overridden by the other copy. Every command that would use it fails `state_invalid`;
 /// `gc` reports it and leaves that checkout alone; only `stack down` recovers it (see
 /// [`recover_unreadable`]).
@@ -5840,6 +5778,12 @@ impl RecordCopy {
             Err(e) => Captured::Failed(e.to_string()),
         };
         Self { path: path.to_path_buf(), captured }
+    }
+
+    /// Whether this is a session record naming a supervisor that is not Stack's.
+    fn foreign(&self) -> bool {
+        let Captured::Read(bytes, ..) = &self.captured else { return false };
+        serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["provider"].is_object() && v["provider"]["supervisor"] != "stack")
     }
 
     /// Whether what was read is an unreadable record (see [`session_record`]).
@@ -5986,7 +5930,8 @@ pub const TOOLS_ONLY_CHECKED: &str = "no supervisor record, no port reserved for
 /// unconfirmed. The report says what was checked ([`TOOLS_ONLY_CHECKED`]).
 ///
 /// Either way each record is then removed only while it is still what was read; anything else
-/// (no evidence, evidence that is not this checkout's, a stop that is not confirmed) fails
+/// (a record naming a supervisor that is not Stack's, no evidence, evidence that is not this
+/// checkout's, a stop that is not confirmed) fails
 /// `state_invalid` and keeps every record, reservation and data directory.
 fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Result<DownReport> {
     let records: Vec<String> = copies.iter().filter(|c| c.unreadable()).map(|c| c.path.display().to_string()).collect();
@@ -5995,6 +5940,9 @@ fn recover_unreadable(ctx: &Ctx, copies: &[RecordCopy; 2], purge: bool) -> Resul
             .hint("check what may still run for this checkout (`stack ps`, the processes on its ports) and stop it yourself; then delete the unreadable record by hand")
             .details(records.iter().map(|p| json!({ "record": p, "unreadable": true, "checkout": ctx.root })).collect()))
     };
+    if copies.iter().any(RecordCopy::foreign) {
+        return refuse("it names a supervisor that is not Stack's".into());
+    }
     let removed = || copies.iter().filter(|c| c.captured != Captured::Absent).map(|c| c.path.clone()).collect();
     let dir = supervisor_dir(ctx);
     let token = crate::checkout::token(&ctx.root);
@@ -6244,7 +6192,7 @@ fn forget_completions(consumed: &[PathBuf]) {
 
 /// [`reconcile_executions`] for a decision that may not save otherwise: the record is saved
 /// when a completion applied, then the completions are removed. `operation` is refused while a
-/// command still runs in the session, and on one from Stack 0.1.23 or earlier.
+/// command still runs in the session.
 fn settle_executions(ctx: &Ctx, session: &mut Session, operation: &str) -> Result<()> {
     let consumed = reconcile_executions(&ctx.state, &ctx.root, session);
     if !consumed.is_empty() {
@@ -6254,7 +6202,7 @@ fn settle_executions(ctx: &Ctx, session: &mut Session, operation: &str) -> Resul
     if has_active_executions(session) {
         return Err(busy(session, operation));
     }
-    require_current(ctx, Some(session))
+    Ok(())
 }
 
 /// After [`reconcile_executions`], whose liveness observation this keeps: every execution still

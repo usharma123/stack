@@ -104,10 +104,9 @@ the lease is kept and `owner_unknown` says
   is at the path, and `gc` updates a record only from the very mount it names (see
   [gc](commands.md#gc)). For a deleted
   checkout, `gc` stops what Stack's supervisor recorded for it, each process only while its pid
-  and process start time still match the record, and drops the record once they are gone.
-  Services Stack 0.1.23 or earlier started under its retired supervisor are never stopped: that
-  supervisor is not asked, and `gc` reports `gc_incomplete` with commands to inspect and stop
-  them yourself.
+  and process start time still match the record, and drops the record once they are gone. A
+  session record that cannot be read, such as one Stack 0.1.23 or earlier wrote, is kept, and
+  nothing of it is stopped.
 - **Stack stops only what it can show is the checkout's.** A process is the checkout's when
   Stack's supervisor started it and it is still the process recorded (pid, process start time
   and boot), when it is in the process group of a recorded service whose leader is still the

@@ -1163,7 +1163,7 @@ fn still_running(session: Option<&Session>, own: &[datadirs::Entry], token: Opti
             }
             if let Some(provider) = &session.provider {
                 let id = record.provider_id.clone().unwrap_or_else(|| name.clone());
-                let supervisor = datadirs::Supervisor { retired_binary: provider.retired_binary.clone(), state_dir: provider.state_dir.clone(), id };
+                let supervisor = datadirs::Supervisor { retired_binary: None, state_dir: provider.state_dir.clone(), id };
                 reasons.extend(stopped(&supervisor).map(|why| format!("{name}: {why}")));
             }
         }

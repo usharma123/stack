@@ -608,7 +608,7 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     let listeners = f.up(&["web"]);
     for record in session_records(&f) {
         let v: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
-        assert_eq!((v["provider"]["pitchfork"].clone(), v["provider"]["supervisor"].clone()), (json!(""), json!("stack")), "{}: {v}", record.display());
+        assert_eq!(v["provider"]["supervisor"], "stack", "{}: {v}", record.display());
     }
     fs::write(f.app().join("stack.lock"), "version = 3\n\n[[tool]]\nname = \"demo\"\nrequested = \"1.0.0\"\nresolved = \"1.0.0\"\n\n[provider_lock]\nprovider = \"mise\"\n").unwrap();
     let cli = f.error(&["--json", "status"]);
@@ -632,54 +632,52 @@ fn a_session_of_stack_0_1_24_to_0_1_28_on_a_version_3_lock_is_stopped_by_down() 
     f.assert_untouched();
 }
 
-/// A session Stack 0.1.23 or earlier started under the retired supervisor is still read, and
-/// every command that would control it refuses with the same clear message on the CLI and over
-/// MCP: nothing is asked of that supervisor and no program is run. `gc` keeps the record, even once the checkout is
-/// gone.
+/// A session record naming a supervisor that is not Stack's, as Stack 0.1.23 and earlier wrote,
+/// is unreadable: every command that would use it refuses, on the CLI and over MCP, even beside a
+/// supervisor directory of the checkout's own. Nothing is stopped, and both copies and the ports
+/// stay as they were.
 #[test]
-fn a_session_under_the_retired_supervisor_is_read_and_refused_and_its_record_kept() {
+fn a_session_under_another_supervisor_is_refused_and_everything_of_it_kept() {
     let f = Fixture::new(&sleeper("web"));
     f.ok(&["--json", "compile"]);
     let listeners = f.up(&["web"]);
     let records = session_records(&f);
     let originals: Vec<String> = records.iter().map(|r| fs::read_to_string(r).unwrap()).collect();
-    for (record, text) in records.iter().zip(&originals) {
-        let mut v: Value = serde_json::from_str(text).unwrap();
-        v["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
-        fs::write(record, v.to_string()).unwrap();
+    let mut old: Value = serde_json::from_str(&originals[0]).unwrap();
+    old["provider"] = json!({ "pitchfork": "/opt/pf/bin/pitchfork", "state_dir": f.work().join("pf-state") });
+    let pid = old["services"]["web"]["pid"].as_u64().unwrap() as u32;
+    let old = old.to_string();
+    for record in &records {
+        fs::write(record, &old).unwrap();
     }
-    let calls: [(&[&str], (&str, Value)); 6] = [
-        (&["--json", "snapshot", "save", "s1"], ("stack_snapshot_save", json!({ "name": "s1" }))),
+    let ports = f.work().join("state/ports.json");
+    let reserved = fs::read(&ports).unwrap();
+    let calls: [(&[&str], (&str, Value)); 7] = [
         (&["--json", "down"], ("stack_down", json!({}))),
+        (&["--json", "down", "--purge"], ("stack_down", json!({ "purge": true }))),
         (&["--json", "up"], ("stack_up", json!({}))),
         (&["--json", "status"], ("stack_status", json!({}))),
         (&["--json", "logs", "web"], ("stack_logs", json!({ "service": "web" }))),
         (&["--json", "restart", "web"], ("stack_restart", json!({ "services": ["web"] }))),
+        (&["--json", "exec", "--", "true"], ("stack_exec", json!({ "command": ["true"] }))),
     ];
-    let current = fs::read_to_string(f.app().join("stack.lock")).unwrap();
-    let [.., (_, v3)] = older_locks();
-    let v3 = v3.as_str();
-    for ((cli, mcp), lock) in calls.iter().flat_map(|call| [(call, current.as_str()), (call, v3)]) {
-        let (cli, mcp) = (*cli, mcp.clone());
-        fs::write(f.app().join("stack.lock"), lock).unwrap();
+    for (cli, mcp) in calls {
         let error = f.error(cli);
-        assert_eq!(error["code"], "session_stale", "{cli:?} {lock:?}: {error}");
-        assert!(error["message"].as_str().unwrap().contains("retired supervisor, which this Stack does not control"), "{cli:?}: {error}");
-        let hint = error["hint"].as_str().unwrap();
-        assert!(hint.contains("rm -f") && records.iter().all(|r| hint.contains(r.to_str().unwrap())), "{cli:?}: {hint}");
-        let mcp_error = f.mcp(std::slice::from_ref(&mcp)).remove(0)["error"].clone();
-        assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&error["code"], &error["message"]), "{}: {mcp_error}", mcp.0);
-        for (record, text) in records.iter().zip(&originals) {
-            assert_ne!(&fs::read_to_string(record).unwrap(), text, "{cli:?}");
-            assert!(record.exists(), "{cli:?} dropped {}", record.display());
+        assert_eq!(error["code"], "state_invalid", "{cli:?}: {error}");
+        assert!(error["message"].as_str().unwrap().contains(records[0].to_str().unwrap()), "{cli:?}: {error}");
+        if cli.contains(&"down") {
+            assert!(error["message"].as_str().unwrap().contains("names a supervisor that is not Stack's: nothing was stopped"), "{error}");
+            assert!(error["hint"].as_str().unwrap().contains("delete the unreadable record by hand"), "{error}");
         }
+        let tool = mcp.0;
+        let mcp_error = f.mcp(&[mcp]).remove(0)["error"].clone();
+        assert_eq!((&mcp_error["code"], &mcp_error["message"]), (&error["code"], &error["message"]), "{tool}: {mcp_error}");
+        for record in &records {
+            assert_eq!(fs::read_to_string(record).unwrap(), old, "{tool}: {}", record.display());
+        }
+        assert_eq!(fs::read(&ports).unwrap(), reserved, "{tool}");
+        assert!(stack::state::pid_alive(pid), "{tool} stopped the service");
     }
-    fs::write(f.app().join("stack.lock"), &current).unwrap();
-    let moved = f.work().join("app-moved");
-    fs::rename(f.app(), &moved).unwrap();
-    let gc = f.command_at(&f.work(), &["--json", "gc"]).output().unwrap();
-    assert!(records[0].exists(), "gc dropped the record: {}", String::from_utf8_lossy(&gc.stdout));
-    fs::rename(&moved, f.app()).unwrap();
     for (record, text) in records.iter().zip(&originals) {
         fs::write(record, text).unwrap();
     }
