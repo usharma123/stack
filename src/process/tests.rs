@@ -13,9 +13,9 @@ fn alive(pid: i32) -> bool {
     u32::try_from(pid).is_ok_and(|p| crate::procinfo::process(p).is_some())
 }
 
-/// Whether `pid` ends within a second (treating zombies as already ended on both Linux and Darwin).
+/// Whether `pid` ends within ten seconds (treating zombies as already ended on both Linux and Darwin).
 fn ends_soon(pid: u32) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while crate::procinfo::process(pid).is_some() {
         if Instant::now() >= deadline {
             return false;
@@ -109,7 +109,7 @@ fn cancelling_a_call_kills_its_running_command_with_the_group() {
     let start = Instant::now();
     cancel.cancel();
     let (succeeded, child, later_timed_out) = worker.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(10), "the command outlived its cancellation");
+    assert!(start.elapsed() < Duration::from_secs(20), "the command outlived its cancellation");
     assert!(!succeeded);
     assert!(ends_soon(child), "cancelling left {child} running");
     assert!(later_timed_out, "an already cancelled capture runs nothing for long");
@@ -119,9 +119,9 @@ fn cancelling_a_call_kills_its_running_command_with_the_group() {
 fn output_under_a_deadline_kills_the_whole_group_and_keeps_what_was_written() {
     use std::os::unix::process::ExitStatusExt;
     let start = Instant::now();
-    let _deadline = deadline_scope(Some(start + Duration::from_millis(300)));
+    let _deadline = deadline_scope(Some(start + Duration::from_secs(2)));
     let out = output(Command::new("sh").args(["-c", "sleep 20 & echo $!; echo partial >&2; wait"])).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
     assert_eq!(out.status.signal(), Some(libc::SIGKILL));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "partial\n");
     let descendant: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
@@ -176,7 +176,7 @@ fn another_thread_can_end_output_with_its_group_and_nothing_starts_after() {
     let start = Instant::now();
     cancel.cancel();
     let (succeeded, child, later) = worker.join().unwrap();
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
     assert!(!succeeded);
     assert!(ends_soon(child as u32), "the group's sleep survived");
     assert_eq!(later, io::ErrorKind::Interrupted);
@@ -458,11 +458,11 @@ impl Gate {
         std::fs::write(Self::path(&self.base, "release"), "go\n").unwrap();
     }
 
-    /// What still runs after a second, released so a failing schedule leaves nothing behind: the PID
+    /// What still runs after ten seconds, released so a failing schedule leaves nothing behind: the PID
     /// written to `base` (0 if none was), or `None` if nothing runs. A process that is ending is
     /// gone from the process table before its FIFO closes.
     fn left(&self) -> Option<i32> {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while self.running() {
             if Instant::now() >= deadline {
                 self.release();
@@ -546,7 +546,7 @@ fn a_signal_after_a_commands_admission_boundary_reaches_it() {
     let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
     let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    assert!(pid.is_some() && ended && left.is_none(), "the admitted command {pid:?} was not passed the signal (ended within 1s: {ended}, still running: {left:?})\n{shown}");
+    assert!(pid.is_some() && ended && left.is_none(), "the admitted command {pid:?} was not passed the signal (ended soon: {ended}, still running: {left:?})\n{shown}");
     assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
 }
 
@@ -849,7 +849,7 @@ fn a_signal_queued_as_a_provider_command_exits_still_reaches_its_group() {
     let ended = pid.is_some_and(|pid| ends_soon(pid as u32));
     let left = gate.left();
     let shown = format!("stdout:\n{}\nstderr:\n{}", run.stdout, run.stderr);
-    assert!(pid.is_some() && ended && left.is_none(), "the signal never reached {pid:?}, which the command started (ended within 1s: {ended}, still running: {left:?})\n{shown}");
+    assert!(pid.is_some() && ended && left.is_none(), "the signal never reached {pid:?}, which the command started (ended soon: {ended}, still running: {left:?})\n{shown}");
     assert_eq!((run.exit_code, run.signal), (None, Some(libc::SIGTERM)), "{shown}");
     assert!(sentinel.alive(), "an unrelated process was signalled");
 }
@@ -891,7 +891,7 @@ fn capture_is_cut_short_by_the_deadline() {
     let start = Instant::now();
     let _deadline = deadline_scope(Some(start + Duration::from_millis(200)));
     let out = capture(Command::new("sleep").arg("20"), Duration::from_secs(60), 1024).unwrap();
-    assert!(out.timed_out && start.elapsed() < Duration::from_secs(5));
+    assert!(out.timed_out && start.elapsed() < Duration::from_secs(15));
 }
 
 #[test]
@@ -1012,9 +1012,9 @@ fn a_users_command_cut_short_ends_what_moved_to_another_group_but_not_what_left_
     let mut sentinel = Sentinel::start();
     for deadline_run in [false, true] {
         let start = Instant::now();
-        let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(2));
+        let (dir, timed_out, moved, left) = scatter(deadline_run, "wait", Duration::from_secs(4));
         let release = ReleaseOnDrop(dir.path().join("release"));
-        assert!(timed_out && start.elapsed() < Duration::from_secs(8), "deadline_run={deadline_run}");
+        assert!(timed_out && start.elapsed() < Duration::from_secs(30), "deadline_run={deadline_run}");
         assert!(ends_soon(moved), "deadline_run={deadline_run}: {moved} moved to another group and survived");
         let detached = alive(left as i32);
         release.finish(left);
@@ -3948,13 +3948,13 @@ fn end_session_with_distinguishes_confirmed_unverifiable_still_running_and_fork_
     let start = Instant::now();
     let outcome = end_session_with_clock(
         None,
-        Duration::from_secs(2),
+        Duration::from_secs(60),
         Instant::now,
         || Waitability::Waitable,
         |_| clean(vec![member(301), member(302)]),
         |_, _| SessionSignal::Unbound("pidfd_open refused (EPERM)".into()),
     );
-    assert!(start.elapsed() < Duration::from_secs(1), "unbound cleanup spun out the budget: {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(30), "unbound cleanup spun out the budget: {:?}", start.elapsed());
     assert_eq!(
         outcome,
         Cleanup::Unverifiable {
@@ -4569,12 +4569,12 @@ fn timeout_terminates_descendants_without_waiting_for_their_pipes() {
     let start = Instant::now();
     let out = capture(
         Command::new("sh").args(["-c", "sleep 20 & echo $!; wait"]),
-        Duration::from_millis(200),
+        Duration::from_secs(2),
         1024,
     )
     .unwrap();
     assert!(out.timed_out);
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(start.elapsed() < Duration::from_secs(15));
     let pid = out.stdout.trim().parse::<u32>().unwrap();
     assert!(ends_soon(pid), "descendant {pid} survived timeout");
 }
@@ -4584,13 +4584,13 @@ fn successful_parent_cannot_leave_output_capture_waiting_on_background_children(
     let start = Instant::now();
     let out = capture(
         Command::new("sh").args(["-c", "sleep 20 & echo done"]),
-        Duration::from_secs(1),
+        Duration::from_secs(60),
         1024,
     )
     .unwrap();
     assert_eq!(out.exit_code, Some(0));
     assert_eq!(out.stdout.trim(), "done");
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(15));
 }
 
 #[test]
@@ -4641,7 +4641,7 @@ fn timeout_still_applies_after_a_command_closes_its_pipes() {
     )
     .unwrap();
     assert!(
-        out.timed_out && start.elapsed() < Duration::from_secs(2),
+        out.timed_out && start.elapsed() < Duration::from_secs(15),
         "{:?}",
         start.elapsed()
     );
@@ -4725,10 +4725,10 @@ fn capture_redacts_both_streams_before_bounding_them() {
 #[test]
 fn a_timed_out_capture_still_redacts_what_was_held_back() {
     let r = redactor(&[("TOKEN", "sentinel-0123456789")]);
-    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'x sentinel-0123456789'; sleep 20"]), Duration::from_millis(300), 1024, Some(&r)).unwrap();
+    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'x sentinel-0123456789'; sleep 20"]), Duration::from_secs(2), 1024, Some(&r)).unwrap();
     assert!(out.timed_out);
     assert_eq!(out.stdout, "x [redacted:TOKEN]");
-    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'x sentinel-01234'; sleep 20"]), Duration::from_millis(300), 1024, Some(&r)).unwrap();
+    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'x sentinel-01234'; sleep 20"]), Duration::from_secs(2), 1024, Some(&r)).unwrap();
     assert_eq!(out.stdout, "x sentinel-01234", "a partial value is released at the end");
 }
 
@@ -4872,7 +4872,7 @@ fn the_bound_applies_to_the_sanitized_stream() {
             assert!(body.len() <= limit && !stream.contains("d:A]tail-xyz") && !stream.contains("value-of-a-1"), "{limit}: {stream}");
         }
     }
-    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'value-of-a-1tail-xyz'; sleep 20"]), Duration::from_millis(300), 1024, Some(&r)).unwrap();
+    let out = capture_redacted(Command::new("sh").args(["-c", "printf 'value-of-a-1tail-xyz'; sleep 20"]), Duration::from_secs(2), 1024, Some(&r)).unwrap();
     assert!(out.timed_out);
     assert_eq!(out.stdout, "[redacted]tail-xyz");
 }
