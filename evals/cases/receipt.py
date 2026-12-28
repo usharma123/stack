@@ -1,4 +1,5 @@
 """Run receipts: what `stack run --json` and `stack_run` say produced a result."""
+import hashlib
 import json
 import os
 import random
@@ -61,13 +62,13 @@ def run(box, path, name="held", *args, during=None):
     return said(result)["data"]
 
 
-def receipt(data, outcome, services=(), configuration=False, code=()):
+def receipt(data, outcome, services=(), configuration=False, code=(), tree=True):
     """The receipt in a result, required to have this outcome and to name exactly these changes."""
     check("receipt" in data, f"no receipt: {data}")
     found = data["receipt"]
     wanted = {"services": list(services), "configuration": configuration, "code": None if code is None else list(code)}
     check((found["outcome"], found["changed"]) == (outcome, wanted), f"wanted {outcome} {wanted}: {found}")
-    check((found["tree"] is None) == (code is None or bool(code)), f"a tree that cannot be named, or none: {found}")
+    check((found["tree"] is None) == (code is None or bool(code) or not tree), f"a tree that cannot be named, or none: {found}")
     return found
 
 
@@ -171,125 +172,92 @@ def _(box):
 
 @case("receipt.same_inputs_same_receipt")
 def _(box):
-    """Two worktrees of one commit agree on tree, environment and data, and each edit moves only its own key."""
-    toml = PG + 'init = ["load"]\n' + task("load", "psql -qX -f seed.sql", '["postgres"]', 'inputs = ["seed.sql"]\n') + task("good", "true")
-    path = project(box, toml, {"seed.sql": "create table t (n int);\n"})
+    """Two worktrees of one commit agree on tree and environment, and each edit moves only its own key."""
+    path = project(box, PLAIN)
     other = box.worktree(path, "w")
-    for checkout in (path, other):
-        up(box, checkout)
     one, two = (receipt(run(box, checkout, "good"), "passed") for checkout in (path, other))
-    check(one == two and re.fullmatch(r"[0-9a-f]{64}", one["data"]), f"{one} {two}")
-    (other / "seed.sql").write_text("create table t (n text);\n")
-    up(box, other, "--prepared", "--replace-stale")
+    check(one == two, f"{one} {two}")
+    (other / "app.py").write_text("x = 2\n")
     moved = receipt(run(box, other, "good"), "passed")
-    check(moved["data"] != one["data"] and moved["environment"] == one["environment"] and moved["tree"] != one["tree"], f"another seed: {moved}")
-    toml = (other / "stack.toml").read_text() + '[env]\nMODE = "b"\n'
-    (other / "stack.toml").write_text(toml)
-    box.stack("up", cwd=other).ok()
+    check(moved["environment"] == one["environment"] and moved["tree"] != one["tree"], f"other code: {moved}")
+    (other / "stack.toml").write_text((other / "stack.toml").read_text() + '[env]\nMODE = "b"\n')
     check(receipt(run(box, other, "good"), "passed")["environment"] != one["environment"], "a new variable kept the environment key")
 
 
-@case("receipt.data_key_needs_finished_init")
+def filled(box, path):
+    """What a task reads in Redis, and the data key of its receipt."""
+    data = run(box, path, "read")
+    return data["stdout"].strip(), receipt(data, "passed")["data"]
+
+
+@case("receipt.ordinary_data_has_no_key")
 def _(box):
-    """Data whose init has not run has no key."""
-    toml = PG + 'init = ["load"]\n' + task("load", "true", '["postgres"]', 'inputs = ["app.py"]\n') + task("good", "true")
-    path = project(box, toml)
-    up(box, path, "--no-init")
-    check(receipt(run(box, path, "good"), "passed")["data"] is None, "pending init has a data key")
-    up(box, path)
-    check(receipt(run(box, path, "good"), "passed")["data"], "finished init has no data key")
+    """Data that a plain start filled has no key: what filled it can depend on more than init declares."""
+    get, to = 'valkey-cli -u "$REDIS_URL" get', 'valkey-cli -u "$REDIS_URL" set filled'
+    order = (PG + 'init = ["load"]\n' + REDIS + 'init = ["fill"]\n' + task("fill", f"{to} blue", '["redis"]', KNOWN) + task("first", "true", '["redis"]')
+             + task("load", f'psql -qX "$DATABASE_URL" -c "create table t as select \'$({get} filled)\'::text as v"', '["postgres", "redis"]', KNOWN)
+             + task("read", 'psql -qAtX "$DATABASE_URL" -c "select v from t"'))
+    one = project(box, order, name="order")
+    two = box.worktree(one, "order-too")
+    box.stack("run", "--up", "first", cwd=two).ok()
+    nested = REDIS + 'init = ["fill"]\n' + task("fill", f"{box.binary} run helper", '["redis"]', KNOWN) + task("helper", f"{to} red", '["redis"]') + READ
+    three = project(box, nested, name="nested")
+    during = (REDIS + 'init = ["red"]\n' + service("a", extra='setup = "cp later.toml stack.toml"\n') + task("red", f"{to} red", '["redis"]', KNOWN)
+              + task("blue", f"{to} blue", '["redis"]', KNOWN) + READ)
+    four = project(box, during, {"echo.py": ECHO_PY, "later.toml": LOCK + during.replace('init = ["red"]', 'init = ["blue"]')}, name="during")
+    for path in (one, two, three, four):
+        up(box, path)
+    seen = [filled(box, path) for path in (one, two, three, four)]
+    check(seen == [("", None), ("blue", None), ("red", None), ("red", None)], f"{seen}")
 
 
-@case("receipt.data_key_covers_what_runs")
+@case("receipt.prepared_data_has_a_key")
 def _(box):
-    """`--up` starts only the services a task needs: their data has a key, though another service never ran its init."""
-    toml = (PG + 'init = ["load"]\n' + REDIS + 'init = ["fill"]\n' + task("load", "true", '["postgres"]', KNOWN) + task("fill", "true", '["redis"]', KNOWN)
-            + task("good", "true", '["postgres"]') + task("both", "true", '["postgres", "redis"]'))
-    path = project(box, toml)
-    one, both = (said(box.stack("run", "--json", "--up", name, cwd=path, timeout=90))["data"] for name in ("good", "both"))
-    check([c["service"] for c in one["checks"] if c["ready"]] == ["postgres"], f"{one['checks']}")
-    keys = [receipt(data, "passed")["data"] for data in (one, both)]
-    check(all(keys) and keys[0] != keys[1], f"the data keys: {keys}")
+    """Data from a prepared build has one key, built, copied or replaced, until an init, a restore or a purge gives it another origin."""
+    fill = '[ ! -e fail.log ] && valkey-cli -u "$REDIS_URL" rpush list "$(cat app.py)"'
+    toml = REDIS + 'init = ["fill"]\n' + task("fill", fill, '["redis"]', KNOWN) + task("good", "true")
+    built = project(box, toml)
+    copied, restored, resumed, added = (box.worktree(built, name) for name in ("copied", "restored", "resumed", "added"))
 
+    def key(path, *options, outcome=None):
+        """The data key after `up` with these options, if any."""
+        steps = up(box, path, *options)["steps"] if options else []
+        found = [step["detail"]["outcome"] for step in steps if step["step"] == "prepared"]
+        check(outcome is None or found == [outcome], f"{outcome}: {steps}")
+        return receipt(run(box, path, "good"), "passed")["data"]
 
-def filled(box, path, *options):
-    """What a task reads in Redis, and the receipt of that run."""
-    data = said(box.stack("run", "--json", *options, "read", cwd=path, timeout=90))["data"]
-    return data["stdout"].strip(), receipt(data, "passed")
+    first = key(built, "--prepared", outcome="built")
+    check(re.fullmatch(r"[0-9a-f]{64}", first or ""), f"the key: {first}")
+    check(key(copied, "--prepared", outcome="hit") == key(built, "--prepared", outcome="existing") == first, "one build, two keys")
+    (copied / "app.py").write_text("x = 2\n")
+    check(key(copied) == first, "an edit alone changed what filled the data")
+    second = key(copied, "--prepared", "--replace-stale", outcome="built")
+    check(second and second != first and key(built) == first, f"other data: {second}")
+    box.git(copied, "checkout", "-q", "app.py")
+    check(key(copied, "--prepared", "--replace-stale", outcome="hit") == first, "the first data again has another key")
 
-
-def edit(box, path, toml):
-    """Replace a project's manifest, keeping its services as they run."""
-    (path / "stack.toml").write_text(LOCK + toml)
-    compiled(box, path)
-    box.commit(path)
-
-
-@case("receipt.data_key_says_what_init_ran_with")
-def _(box):
-    """Data that init filled under another configuration has another key, also in a snapshot, and the same configuration gives the same key."""
-    toml = (REDIS + 'init = ["fill"]\n' + task("fill", 'valkey-cli -u "$REDIS_URL" set filled "$COLOR"', '["redis"]', KNOWN) + READ + '[env]\nCOLOR = "red"\n')
-    old = project(box, toml)
-    copy, restored, fresh = (box.worktree(old, name) for name in ("copy", "restored", "fresh"))
-    up(box, old, "--prepared")
-    box.stack("snapshot", "save", "red", "--json", cwd=old).ok()
-    up(box, copy, "--from-snapshot", "red")
-    (value, first), (copied, second) = filled(box, old), filled(box, copy)
-    check(value == copied == "red" and first["data"] and first == second, f"{first} {second}")
-    for path in (old, restored, fresh):
-        edit(box, path, toml.replace('"red"', '"blue"'))
-    up(box, old)
-    up(box, restored, "--from-snapshot", "red")
-    up(box, fresh, "--prepared")
-    seen = [filled(box, path) for path in (old, restored, fresh)]
-    check([value for value, _ in seen] == ["red", "red", "blue"], f"{seen}")
-    (red, again, blue), environments = [found["data"] for _, found in seen], {found["environment"] for _, found in seen}
-    check(len(environments) == 1 and blue and blue not in (red, again), f"one key for red and blue data: {seen}")
-
-
-@case("receipt.data_key_covers_undeclared_init")
-def _(box):
-    """Data filled by an init that is no longer declared, also in a snapshot, never has the key of data without it."""
-    fill = 'init = ["fill"]\n'
-    toml = (PG + 'init = ["load"]\n' + REDIS + fill + task("load", "true", '["postgres"]', KNOWN)
-            + task("fill", 'valkey-cli -u "$REDIS_URL" set filled seeded', '["redis"]', KNOWN) + READ.replace("[]", '["postgres"]'))
-    old = project(box, toml)
-    up(box, old)
-    edit(box, old, toml.replace(fill, ""))
-    fresh, restored = box.worktree(old, "fresh"), box.worktree(old, "restored")
-    kept = filled(box, old), filled(box, old, "--up")
-    box.stack("snapshot", "save", "kept", "--json", cwd=old).ok()
-    up(box, restored, "--from-snapshot", "kept")
-    up(box, fresh)
-    without = filled(box, fresh, "--up")
-    seen = [*kept, filled(box, restored)]
-    check([value for value, _ in seen] == ["seeded"] * 3 and without[0] == "" and without[1]["data"], f"{seen} {without}")
-    check(all(found["data"] != without[1]["data"] for _, found in seen), f"one key for filled and empty data: {seen} {without}")
-
-
-@case("receipt.data_key_needs_known_init")
-def _(box):
-    """Data has no key when init ran on it twice, began and was killed, or reads files it does not declare."""
-    toml = (REDIS + 'init = ["fill"]\n' + task("fill", 'valkey-cli -u "$REDIS_URL" rpush list one; [ ! -e slow.log ] || { echo $$ >began.log; sleep 30; }', '["redis"]', KNOWN)
-            + task("good", "true"))
-    path = project(box, toml)
-    (path / "slow.log").touch()
-    child = box.popen("up", cwd=path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    init = wait_until(lambda: (path / "began.log").exists() and (path / "began.log").read_text().strip(), message="init never began")
-    child.kill()
-    child.wait()
-    os.killpg(int(init), signal.SIGKILL)
-    (path / "slow.log").unlink()
-    up(box, path)
-    check(receipt(run(box, path, "good"), "passed")["data"] is None, "a key for data that a killed init began to fill")
-    other = box.worktree(path, "other")
-    up(box, other)
-    check(receipt(run(box, other, "good"), "passed")["data"], "no key right after init")
-    up(box, other, "--reinit", "redis")
-    check(receipt(run(box, other, "good"), "passed")["data"] is None, "a key for data that init filled twice")
-    unknown = project(box, toml.replace(KNOWN, ""), name="unknown")
-    up(box, unknown)
-    check(receipt(run(box, unknown, "good"), "passed")["data"] is None, "a key for init that may read any file")
+    box.stack("snapshot", "save", "mine", "--json", cwd=copied).ok()
+    check(key(copied) == first, "saving a snapshot changed the key")
+    check(key(restored, "--from-snapshot", "mine") is None, "a key for a named snapshot")
+    check(key(copied, "--reinit", "redis") is None, "a key for data that init filled twice")
+    box.write(resumed, {"app.py": "x = 3\n", "fail.log": ""})
+    box.stack("up", "--prepared", "--json", cwd=resumed).fails("init_failed")
+    (resumed / "fail.log").unlink()
+    check(key(resumed, "--prepared", outcome="existing") is None, "a key for a build that failed and went on")
+    check(key(added, "--prepared", outcome="hit") == first, "no key for a copy")
+    (added / "stack.toml").write_text(LOCK + toml + PG + 'init = ["load"]\n' + task("load", "true", '["postgres"]', KNOWN))
+    compiled(box, added)
+    check(key(added, "--no-init") is None, "a key for a database that nothing filled")
+    up(box, added)
+    check(key(added) is None, "a key after a new init list ran")
+    for path in (built, copied):
+        box.stack("down", "--json", cwd=path).ok()
+    box.stack("snapshot", "restore", "mine", "--json", cwd=built).ok()
+    up(box, built)
+    check(key(built) is None, "a key after a named snapshot replaced the data")
+    box.stack("down", "--purge", "--json", cwd=copied).ok()
+    up(box, copied)
+    check(key(copied) is None, "a key after a purge and a plain start")
 
 
 @case("receipt.database_killed")
@@ -448,10 +416,10 @@ def _(box):
     receipt(run(box, app, during=write(top / "beside/shared.py", "s3\n")), "passed")
 
 
-def git_that(box, fails):
-    """Put a Git first on PATH that fails or hangs when asked for `ls-files`; `fails` is what it does then."""
+def git_that(box, fails, hashing=":"):
+    """Put a Git first on PATH that fails or hangs when asked for `ls-files`; `fails` is what it does then, and `hashing` before `hash-object`."""
     folder = box.root / f"git{time.monotonic_ns()}"
-    box.write(folder, {"git.sh": f"#!/bin/sh\ncase \" $* \" in *\" ls-files \"*) {fails};; esac\nexec {shutil.which('git', path=box.env['PATH'])} \"$@\"\n"})
+    box.write(folder, {"git.sh": f"#!/bin/sh\ncase \" $* \" in *\" ls-files \"*) {fails};; *\" hash-object \"*) {hashing};; esac\nexec {shutil.which('git', path=box.env['PATH'])} \"$@\"\n"})
     (folder / "git.sh").rename(folder / "git")
     return {**box.env, "PATH": f"{folder}:{box.env['PATH']}"}
 
@@ -499,9 +467,20 @@ def _(box):
     check(ran("manifest")["changed"]["configuration"], "a manifest that is a pipe has changed")
 
 
+@case("receipt.leaves_the_command_its_time")
+def _(box):
+    """Listing and hashing the code together take at most a quarter of the time a command has."""
+    path, calls = project(box, task("good", "touch ran.log")), box.root / "calls"
+    (path / "app.py").write_text("x = 2\n")
+    slow = git_that(box, f"[ -e {calls} ] || : >{calls}; sleep 1.6", hashing="sleep 3")
+    found = receipt(said(box.stack("run", "--json", "--timeout", "8s", "good", cwd=path, env=slow))["data"], "passed", tree=False)
+    took = (path / "ran.log").stat().st_mtime - calls.stat().st_mtime
+    check(1.6 < took < 2.4, f"the command started after {took:.2f} s: {found}")
+
+
 @case("receipt.interrupted_before_the_command")
 def _(box):
-    """A signal while Git lists the code ends Stack and Git, starts nothing and leaves nothing for `down` to doubt."""
+    """A signal while Stack reads for the receipt ends it and its Git, starts nothing and leaves nothing for `down` to doubt."""
     path, pids = project(box, task("good", "touch ran.log")), box.root / "pids"
     for number in (signal.SIGTERM, signal.SIGINT):
         pids.unlink(missing_ok=True)
@@ -512,6 +491,24 @@ def _(box):
         left = [pid for pid in pids.read_text().split() if alive(int(pid))]
         check(not left and not (path / "ran.log").exists(), f"{number}: Git was left running {left}, or the task ran")
         box.stack("down", "--json", cwd=path).ok()
+    markers = box.root / "s/init" / f"{hashlib.sha256(str(path).encode()).hexdigest()[:16]}.json"
+    markers.parent.mkdir(exist_ok=True)
+    os.mkfifo(markers)
+    child = box.popen("run", "--json", "good", cwd=path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def read():
+        try:
+            return os.open(markers, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return None
+
+    pipe = wait_until(read, message="the init markers were not read")
+    child.terminate()
+    check(child.wait(timeout=5) == -signal.SIGTERM, f"exit {child.returncode}")
+    os.close(pipe)
+    markers.unlink()
+    check(not (path / "ran.log").exists(), "the task ran")
+    box.stack("down", "--json", cwd=path).ok()
 
 
 @case("receipt.cancelled_run_checks_nothing")
