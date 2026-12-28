@@ -1,6 +1,5 @@
 use super::*;
 use std::cell::Cell;
-use std::net::TcpListener;
 
 thread_local! {
     /// Treat every install as settled (fake installs are made seconds before they are keyed).
@@ -191,14 +190,14 @@ fn tool(bin: &Path, name: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[path = "../../tests/support/child.rs"]
-mod child;
+pub(crate) mod child;
 #[path = "../../tests/support/postmaster.rs"]
 mod postmaster;
 use postmaster::{psql, Server};
 
 impl Server {
     fn start(bin: &Path, data: &Path) -> (Self, u16) {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = child::free_port();
         let mut command = std::process::Command::new(bin.join("postgres"));
         command.args(["-D", data.to_str().unwrap(), "-p", &port.to_string(), "-h", "127.0.0.1", "-k", ""]);
         let log = data.with_extension("postmaster.log");

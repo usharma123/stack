@@ -8921,7 +8921,7 @@ fn a_supervisor_record_of_a_newer_stack_is_refused_and_left_as_it_is() {
 #[test]
 fn a_reassigned_preset_port_reaches_a_service_that_only_reads_it() {
     let (fixture, client, monitor) = queue_with_pinned_client();
-    let web = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let web = child::free_port();
     let path = fixture.dir.path().join("app/stack.toml");
     let mut manifest = fs::read_to_string(&path).unwrap();
     manifest += &format!("[services.web]\nport={web}\nrun='''echo \"$NATS_MONITOR_PORT\" > monitor; {LISTEN}'''\n[tasks.read]\nrun='cat monitor'\nservices=['web']\n");

@@ -9,7 +9,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::python;
+use crate::{child, python};
 
 struct Supervisor {
     dir: tempfile::TempDir,
@@ -307,9 +307,7 @@ fn a_service_that_exits_is_restarted_only_as_its_policy_allows_or_when_asked() {
 #[test]
 fn readiness_holds_a_service_starting_until_its_port_or_command_answers() {
     let sup = Supervisor::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = child::free_port();
     let mut by_port = sup.service(&format!(r#"sleep 0.5; exec "$PY" -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", {port})); s.listen(); time.sleep(600)'"#));
     by_port["ready"] = json!({ "kind": "port", "port": port });
     let mut by_command = sup.service("exec sleep 600");

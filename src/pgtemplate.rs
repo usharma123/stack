@@ -1384,4 +1384,4 @@ pub fn collect(state: &Path, dry_run: bool) -> Vec<Unused> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
