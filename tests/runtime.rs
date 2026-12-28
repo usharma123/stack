@@ -5963,14 +5963,14 @@ fn up_gives_up_at_its_timeout_and_keeps_a_never_ready_service_recorded_until_dow
     let fixture = Fixture::with_bundle(WEB);
     supervise_never_ready(&fixture);
     let start = Instant::now();
-    let out = fixture.command(&["up", "--timeout", "2s", "--json"]).output().unwrap();
+    let out = fixture.command(&["up", "--timeout", "5s", "--json"]).output().unwrap();
     let took = start.elapsed();
-    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(20), "{took:?} {out:?}");
+    assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(20), "{took:?} {out:?}");
     assert_eq!(out.status.code(), Some(124));
     let result = json_result(&out);
     let error = &result["error"];
     assert_eq!(error["code"], "timed_out", "{result}");
-    assert_eq!(error["message"], "`stack up` did not finish within 2s");
+    assert_eq!(error["message"], "`stack up` did not finish within 5s");
     assert!(error["hint"].as_str().unwrap().contains("`stack down` stops them"), "{result}");
     assert_cut_short_verifying(error, "web");
 
@@ -6005,7 +6005,7 @@ fn an_implicit_up_shares_the_command_deadline_but_the_next_queued_up_gets_its_ow
     );
     let results = fixture.mcp(&[
         ("stack_exec", json!({ "command": ["touch", "ran"], "up": true, "timeout_secs": 3 })),
-        ("stack_up", json!({ "timeout": "2s" })),
+        ("stack_up", json!({ "timeout": "30s" })),
         ("stack_down", json!({})),
     ], &[]);
     let command = &results[0]["structuredContent"]["error"];
@@ -6030,16 +6030,15 @@ fn mcp_up_reports_its_timeout_as_an_error_and_down_still_stops_what_launched() {
     mcp_up_times_out_and_down_stops(&fixture);
 }
 
-/// `stack_up` of `service` (supervised, never ready) with a 2s timeout, then `stack_status` and
+/// `stack_up` of `service` (supervised, never ready) with a 5s timeout, then `stack_status` and
 /// `stack_down` from the same server: the timeout is a tool error that leaves the launch
-/// recorded and unhealthy, and `down` stops it. Returns the timeout's cause. On a loaded
-/// machine 1s can pass before the start, when nothing was launched yet.
+/// recorded and unhealthy, and `down` stops it. Returns the timeout's cause.
 fn mcp_up_times_out_and_down_stops(fixture: &Fixture) -> Value {
-    let results = fixture.mcp(&[("stack_up", json!({ "timeout_secs": 2 })), ("stack_status", json!({})), ("stack_down", json!({}))], &[]);
+    let results = fixture.mcp(&[("stack_up", json!({ "timeout_secs": 5 })), ("stack_status", json!({})), ("stack_down", json!({}))], &[]);
     assert_eq!(results[0]["isError"], true, "{}", results[0]);
     let error = &results[0]["structuredContent"]["error"];
     assert_eq!(error["code"], "timed_out", "{error}");
-    assert_eq!(error["message"], "`stack up` did not finish within 2s");
+    assert_eq!(error["message"], "`stack up` did not finish within 5s");
     assert!(error["hint"].as_str().unwrap().contains("`stack down` stops them"), "{error}");
     assert_cut_short_verifying(error, "web");
     let service = service_pid(fixture);
