@@ -35,7 +35,7 @@ tempfile = { version = "3", default-features = false }
 toml = { version = "1.2", features = ["preserve_order"] }
 ureq = "~3.6.0"
 url = "2"
-zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "~9.10.0", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 codegen-units = 1
