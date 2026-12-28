@@ -29,6 +29,17 @@ const TITLE: &str = "title";
 /// Move the end of its last argument back to where it was, from inside that argument.
 const SHIFTED: &str = "shifted";
 
+/// Whether macOS hides the environment of its own programs, which it does not with System
+/// Integrity Protection off, as on GitHub's runners: a test of what is hidden needs it to.
+static HIDES: LazyLock<bool> = LazyLock::new(|| {
+    let mut shell = Command::new("/bin/sh").args(["-c", "printf '!'; read line"]).env("SHOWN", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    shell.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let shown = procinfo::environ_has(shell.id(), "SHOWN", "1") == Some(true);
+    drop(shell.stdin.take());
+    shell.wait().unwrap();
+    !shown
+});
+
 thread_local! { static CASE: RefCell<Option<Case>> = const { RefCell::new(None) }; }
 
 /// One checkout with its processes, and the change made after a given listing.
@@ -250,7 +261,7 @@ fn a_command_started_after_the_first_listing_is_found() {
 
 #[test]
 fn a_command_that_a_process_already_read_becomes_is_found() {
-    for (after, shell) in [(1, false), (1, true), (2, false), (2, true)] {
+    for (after, shell) in [(1, false), (1, true), (2, false), (2, true)].into_iter().filter(|(_, shell)| !shell || *HIDES) {
         let mut case = Case::new(after, hand_over);
         case.spawn(&[COMMAND_VAR], "");
         if shell {
@@ -278,6 +289,9 @@ fn a_command_whose_title_hid_its_mark_is_found() {
 
 #[test]
 fn nothing_read_before_a_long_listing_is_relied_on_after_it() {
+    if !*HIDES {
+        return;
+    }
     let mut case = Case::new(2, |case| {
         case.tell(0);
         assert!(case.carries(0).1);
@@ -312,7 +326,7 @@ fn a_command_missing_from_the_first_listing_is_found() {
 
 #[test]
 fn a_command_that_drops_or_hides_its_mark_is_never_signalled() {
-    for then in [BARE, HIDDEN] {
+    for then in [BARE, HIDDEN].into_iter().filter(|then| *then != HIDDEN || *HIDES) {
         for after in 1..=3 {
             let mut case = Case::new(after, |case| {
                 case.tell(0);
