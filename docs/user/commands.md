@@ -887,9 +887,9 @@ account for every service, it stops nothing, keeps everything and says so. A rec
 changes while `down` runs is kept and named.
 
 The checkout's supervisor (see [worktrees](worktrees.md#services-and-the-supervisor)) stops each
-service's process group (Postgres with `SIGINT`, the rest with `SIGTERM`, `SIGKILL` 10 seconds
-later) and exits; `supervisor` is then `{"stopped": true, "state_dir": "<its directory>"}`. A
-supervisor that was killed is not needed: `down` stops what it left by the recorded pid, start
+service's process group (Postgres with `SIGINT`, and `SIGQUIT` 9 seconds later; the rest with
+`SIGTERM`; `SIGKILL` after 10 seconds) and exits; `supervisor` is then
+`{"stopped": true, "state_dir": "<its directory>"}`. A supervisor that was killed is not needed: `down` stops what it left by the recorded pid, start
 time and process group. A checkout without services gets no `supervisor` field.
 
 The supervisor also stops readiness commands and waits for live children in their process
