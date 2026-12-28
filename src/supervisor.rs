@@ -68,7 +68,7 @@ pub const HTTP_PROBE: &str = "__http-probe";
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// What a group that still runs is sent after the signal `sent`, and how long after its stop
-/// signal. Postgres can lose a fast shutdown while it recovers from a crash; it answers an
+/// signal; one sent late moves the next by as much. Postgres can lose a fast shutdown while it recovers from a crash; it answers an
 /// immediate one, and unlike a killed one gives its shared memory back.
 fn next_signal(sent: i32) -> Option<(i32, Duration)> {
     match sent {
@@ -1924,7 +1924,7 @@ struct Live {
     env: IndexMap<String, String>,
     cwd: PathBuf,
     spawned: Instant,
-    /// When the stop signal was sent, and the last signal sent since.
+    /// When the stop signal was sent, later by as much as one after it was late, and the last signal sent since.
     stopping: Option<(Instant, i32)>,
     /// A readiness command running now, by pid and when it must end.
     probe: Option<(u32, Instant)>,
@@ -2124,9 +2124,9 @@ fn supervise(dir: &Path) -> std::io::Result<()> {
                     }
                 }
                 Some((since, sent)) => {
-                    if let Some((signal, _)) = next_signal(sent).filter(|(_, after)| since.elapsed() >= *after) {
+                    if let Some((signal, after)) = next_signal(sent).filter(|(_, after)| since.elapsed() >= *after) {
                         signal_group(l.process.pid, signal);
-                        l.stopping = Some((since, signal));
+                        l.stopping = Some((Instant::now() - after, signal));
                     }
                 }
                 None => {}
