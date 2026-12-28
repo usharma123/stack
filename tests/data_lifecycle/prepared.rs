@@ -1756,7 +1756,7 @@ fn a_prepared_start_that_starts_over_keeps_its_deadline() {
     f.ok(c, &["down"]);
     f.ok(b, &["down"]);
     assert_eq!(reply["error"]["code"], "timed_out", "{reply}");
-    assert!(elapsed < Duration::from_millis(7500), "{elapsed:?} {reply}");
+    assert!(elapsed >= Duration::from_secs(5) && elapsed < Duration::from_millis(7500), "{elapsed:?} {reply}");
     assert!(!f.data_dir(b).exists() && !f.journal(b).exists());
 }
 

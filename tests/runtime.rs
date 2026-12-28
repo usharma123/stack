@@ -253,10 +253,10 @@ impl Fixture {
         paths
     }
 
-    /// Date the last renewal to 1970, so that a lease with any limit has expired.
+    /// Date the last renewal back until the lease has been expired for two seconds.
     fn expire_lease(&self) {
         let mut session = read_value(self.session_paths().last().unwrap());
-        session["lease"]["renewed_at"] = json!(0);
+        session["lease"]["renewed_at"] = json!(unix_now() - session["lease"]["ttl_secs"].as_u64().unwrap() - 2);
         for path in self.session_paths() {
             let staged = self.dir.path().join("session.staged");
             fs::write(&staged, session.to_string()).unwrap();
@@ -656,8 +656,10 @@ fn read_value(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// A command that ends once [`hold_project_lock_once_executing`] holds the lock.
-const ONCE_HELD: &str = "until test -e held; do sleep 0.01; done";
+/// A command that ends once `file` exists, or the fixture's directory `dir` is gone.
+fn until_exists(file: &str, dir: &Path) -> String {
+    format!("until test -e '{file}' || ! test -d '{}'; do sleep 0.01; done", dir.display())
+}
 
 /// Wait until `session_file` records an execution.
 fn wait_until_executing(session_file: &Path) {
@@ -699,8 +701,11 @@ fn a_timed_out_command_whose_release_outwaits_its_grace_still_frees_the_session(
     let records = completions(&fixture);
     let release = hold_project_lock_once_executing(&state, &app, &session_file);
     let mut server = Server::start(&fixture);
+    let started = Instant::now();
     let result = server.call("stack_exec", json!({ "command": ["sleep", "30"], "timeout_secs": 3 }));
+    let elapsed = started.elapsed();
     assert_eq!(result["error"]["code"], "timed_out", "{result}");
+    assert!(elapsed < Duration::from_secs(8), "waited for the lock: {elapsed:?}");
     let recorded = read_value(&session_file)["active_executions"].clone();
     let (token, pid) = recorded.as_object().unwrap().iter().next().unwrap_or_else(|| panic!("{recorded}"));
     let completion = read_value(&records.join(format!("{token}.json")));
@@ -728,8 +733,10 @@ fn a_command_without_a_timeout_does_not_wait_unbounded_to_finish_its_record() {
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     let release = hold_project_lock_once_executing(&state, &app, &session_file);
-    let out = fixture.command(&["--json", "exec", "--", "sh", "-c", ONCE_HELD]).output().unwrap();
+    let out = fixture.command(&["--json", "exec", "--", "sh", "-c", &until_exists("held", &app)]).output().unwrap();
+    let waited = fs::metadata(app.join("held")).unwrap().modified().unwrap().elapsed().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(waited < Duration::from_secs(5), "waited for the lock: {waited:?}");
     assert_eq!(fs::read_dir(completions(&fixture)).unwrap().count(), 1);
     release();
     fixture.ok(&["up"]);
@@ -812,7 +819,7 @@ fn a_finished_command_that_cannot_be_recorded_says_so_and_keeps_the_session_busy
     let state = fixture.dir.path().join("state");
     let session_file = app.join(".stack/session.json");
     fs::write(state.join("completed"), "").unwrap();
-    let exits = format!("{ONCE_HELD}; exit 3");
+    let exits = format!("{}; exit 3", until_exists("held", &app));
     let release = hold_project_lock_once_executing(&state, &app, &session_file);
     let mut server = Server::start(&fixture);
     let result = server.call("stack_exec", json!({ "command": ["sh", "-c", &exits] }));
@@ -1027,7 +1034,8 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     let session_file = app.join(".stack/session.json");
     let index = fixture.session_paths().pop().unwrap();
     let release = hold_project_lock_once_executing(&state, &app, &session_file);
-    let exec = fixture.command(&["--json", "exec", "--", "sh", "-c", ONCE_HELD]).stdout(Stdio::piped()).spawn().unwrap();
+    let command = format!("{}; sleep 2; date +%s > ended", until_exists("held", &app));
+    let exec = fixture.command(&["--json", "exec", "--", "sh", "-c", &command]).stdout(Stdio::piped()).spawn().unwrap();
     let pid = exec.id();
     let out = exec.wait_with_output().unwrap();
     assert_eq!(json_result(&out)["ok"], true, "{}", String::from_utf8_lossy(&out.stdout));
@@ -1036,6 +1044,8 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
     assert_eq!(*recorded, json!(pid), "recorded for the coordinator, which has exited");
     let record = completions(&fixture).join(format!("{token}.json"));
     let completed_at = read_value(&record)["completed_at"].as_u64().unwrap();
+    let ended: u64 = fs::read_to_string(app.join("ended")).unwrap().trim().parse().unwrap();
+    assert!(completed_at >= ended, "{completed_at} is before the command ended, {ended}");
     fixture.expire_lease();
     release();
     let out = fixture.ok(&["gc", "--json"]);
@@ -1052,12 +1062,12 @@ fn a_completion_left_by_a_command_that_has_exited_still_renews_the_lease() {
 fn active_exec_protects_ttl_until_completion_then_the_session_can_expire() {
     let fixture = Fixture::new();
     fixture.ok(&["up", "--ttl", "1h"]);
+    let app = fixture.dir.path().join("app");
     let mut child = fixture
-        .command(&["exec", "--", "sh", "-c", "until test -e finish; do sleep 0.01; done"])
+        .command(&["exec", "--", "sh", "-c", &until_exists("finish", &app)])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let app = fixture.dir.path().join("app");
     let session_file = app.join(".stack/session.json");
     wait_until_executing(&session_file);
     fixture.expire_lease();
@@ -4143,7 +4153,7 @@ fn an_active_command_protects_a_deleted_projects_services_until_it_finishes() {
     let running = fixture.start_web(&[]);
     let started = fixture.dir.path().join("exec-started");
     let finish = fixture.dir.path().join("finish");
-    let script = format!("touch '{}'; until test -e '{}'; do sleep 0.01; done", started.display(), finish.display());
+    let script = format!("touch '{}'; {}", started.display(), until_exists(finish.to_str().unwrap(), fixture.dir.path()));
     let mut child = fixture.command(&["exec", "--", "sh", "-c", &script]).stdout(Stdio::null()).spawn().unwrap();
     wait_until("the command started", || started.exists(), String::new);
     let session = fs::read_to_string(fixture.dir.path().join("app/.stack/session.json")).unwrap();
@@ -6004,8 +6014,8 @@ fn an_implicit_up_shares_the_command_deadline_but_the_next_queued_up_gets_its_ow
          [services.api]\nrun='true'\ndepends_on=['db']\nready_cmd='touch api-probed; exit 1'\n",
     );
     let results = fixture.mcp(&[
-        ("stack_exec", json!({ "command": ["touch", "ran"], "up": true, "timeout_secs": 3 })),
-        ("stack_up", json!({ "timeout": "30s" })),
+        ("stack_exec", json!({ "command": ["touch", "ran"], "up": true, "timeout_secs": 6 })),
+        ("stack_up", json!({ "timeout": "5s" })),
         ("stack_down", json!({})),
     ], &[]);
     let command = &results[0]["structuredContent"]["error"];
