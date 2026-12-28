@@ -262,10 +262,11 @@ def _(box):
 
 @case("receipt.data_key_names_its_services")
 def _(box):
-    """The key speaks for the services that init filled: a plain cache beside them is not listed, whatever happens to it, and a removed build has no key."""
+    """The key speaks for the services that init filled: a plain cache beside them is not listed, whatever happens to it."""
     path = project(box, PG + 'init = ["load"]\n' + REDIS + task("load", "true", '["postgres"]', KNOWN) + task("good", "true"))
     other = box.worktree(path, "other")
-    built, _ = (up(box, checkout, "--prepared") for checkout in (path, other))
+    for checkout in (path, other):
+        up(box, checkout, "--prepared")
     first, second = (receipt(run(box, checkout, "good"), "passed")["data"] for checkout in (path, other))
     check(first and first["services"] == ["postgres"] and first == second, f"{first} {second}")
     box.stack("snapshot", "save", "cache", "--service", "redis", "--json", cwd=other).ok()
@@ -273,9 +274,39 @@ def _(box):
     box.stack("snapshot", "restore", "cache", "--json", cwd=other).ok()
     up(box, other)
     check(receipt(run(box, other, "good"), "passed")["data"] == first, "restoring the cache changed the database's key")
-    build = next(step["detail"]["snapshot"] for step in built["steps"] if step["step"] == "prepared")
-    box.stack("snapshot", "rm", build, "--json", cwd=path).ok()
-    check(receipt(run(box, path, "good"), "passed")["data"] is None, "a key for a build that is gone")
+
+
+@case("receipt.data_key_stays_with_its_data")
+def _(box):
+    """The key is recorded with the data: it outlives the build, and other data restored under the build's name never gets it."""
+    path = project(box, REDIS + 'init = ["fill"]\n' + task("fill", 'valkey-cli -u "$REDIS_URL" set filled "$(cat app.py)"', '["redis"]', KNOWN) + READ)
+    blue, copy, again = (box.worktree(path, name) for name in ("blue", "copy", "again"))
+    build = lambda checkout: next(step["detail"]["snapshot"] for step in up(box, checkout, "--prepared")["steps"] if step["step"] == "prepared")
+    name = build(path)
+    kept = filled(box, path)
+    (blue / "app.py").write_text("blue\n")
+    up(box, blue)
+    box.stack("snapshot", "save", name, "--force", "--json", cwd=blue).ok()
+    up(box, copy, "--from-snapshot", name)
+    box.stack("snapshot", "rm", name, "--json", cwd=path).ok()
+    check(build(again) == name and filled(box, again) == kept, "the same build has another name or key")
+    check(filled(box, copy) == ("blue", None), f"other data has a key: {filled(box, copy)}")
+    box.stack("snapshot", "rm", name, "--json", cwd=path).ok()
+    check(kept[1] and filled(box, path) == kept, f"the key went with the build: {kept}")
+
+
+@case("receipt.data_key_after_a_rename")
+def _(box):
+    """What a service that is no longer declared once held does not take the key from those that are."""
+    toml = REDIS + 'init = ["fill"]\n' + task("fill", "true", '["redis"]', KNOWN) + task("good", "true")
+    path = project(box, toml)
+    up(box, path, "--prepared")
+    box.stack("down", "--json", cwd=path).ok()
+    (path / "stack.toml").write_text(LOCK + toml.replace("services.redis", "services.cache").replace('["redis"]', '["cache"]'))
+    compiled(box, path)
+    up(box, path, "--prepared")
+    data = receipt(run(box, path, "good"), "passed")["data"]
+    check(data and data["services"] == ["cache"], f"after the rename: {data}")
 
 
 @case("receipt.database_killed")
@@ -494,6 +525,16 @@ def _(box):
     found = receipt(said(box.stack("run", "--json", "--timeout", "8s", "good", cwd=path, env=slow))["data"], "passed", tree=False)
     took = (path / "ran.log").stat().st_mtime - calls.stat().st_mtime
     check(1.6 < took < 2.4, f"the command started after {took:.2f} s: {found}")
+
+
+@case("receipt.counts_every_read_of_the_code")
+def _(box):
+    """Starting a service first makes Stack read the code again; all of it together takes at most a quarter of the time."""
+    path, ticks = project(box, REDIS + task("good", "true", '["redis"]')), box.root / "ticks"
+    slow = git_that(box, f'case "$*" in *--stage*) while :; do sleep 0.1; echo >>{ticks}; done;; esac; sleep 30')
+    data = said(box.stack("run", "--up", "--json", "--timeout", "12s", "good", cwd=path, env=slow))["data"]
+    count = len(ticks.read_text().splitlines())
+    check(data["receipt"]["outcome"] is None and 0 < count <= 30, f"Git was given {count / 10} s of 12 s: {data}")
 
 
 @case("receipt.interrupted_before_the_command")
