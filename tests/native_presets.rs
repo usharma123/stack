@@ -530,6 +530,7 @@ fn redis_data_is_refused_untouched_until_purged() {
     assert!(human.contains("written by Redis 7"), "a person sees why too: {human}");
 
     f.ok(&["--json", "down", "--purge"]);
+    f.ports.compile(&f.sandbox.state(), || f.ok(&["--json", "compile"])["data"].take());
     f.ok(&["--json", "up"]);
     assert_eq!(names(&data), vec![".stack-daemon-version"]);
     assert_eq!(fs::read_to_string(data.join(".stack-daemon-version")).unwrap(), "redis:valkey-8");

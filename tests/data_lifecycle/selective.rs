@@ -206,6 +206,7 @@ fn run_up_starts_what_init_requires_and_runs_only_the_init_of_what_the_task_need
     assert!(f.tasks_log().is_empty() && !f.data_dir(&at).exists());
     let cache = pids(&f, &at)["cache"];
     f.ok(&at, &["down", "--purge"]);
+    f.compile(&at);
     let db = run(&f, &at, &["db"]);
     assert_eq!(db["data"]["exit_code"], 0, "{db}");
     assert_eq!(f.applied(&at), "migrate\nseed\n");

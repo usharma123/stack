@@ -963,6 +963,7 @@ fn both_restore_paths_accept_unindexed_snapshots_and_refuse_future_formats() {
         assert!(!f.data_dir(&a).exists() && !f.journal(&a).exists());
     }
     fs::write(&meta, old).unwrap();
+    f.compile(&a);
     f.ok(&a, &["up", "--from-snapshot", "base"]);
     assert_eq!(f.applied(&a), "migrate\nseed\n");
     fs::write(f.data_dir(&a).join("applied"), "new").unwrap();
@@ -1326,6 +1327,7 @@ fn edited_migration_makes_live_and_restored_init_stale_until_reinit() {
             assert_eq!(f.ok(&b, &["status"])["init"]["db"], "stale");
         }
         f.ok(&b, &["down", "--purge"]);
+        f.compile(&b);
     }
 }
 

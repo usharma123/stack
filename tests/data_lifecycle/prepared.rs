@@ -238,6 +238,7 @@ fn purge_finishes_a_committed_replacement_and_reports_old_data_it_cannot_remove(
             assert!(kept.is_empty() && !old.exists(), "{down}");
         }
         assert!(!journal.exists() && !f.data_dir(at).exists() && !f.data_of(at, "cache").exists(), "{down}");
+        f.compile(at);
         assert_eq!(f.ok(at, &["up"])["init"]["db"]["ran"], json!(["migrate"]));
         assert_eq!(f.applied(at), "schema v2\n");
     }
@@ -1210,6 +1211,7 @@ fn two_starts_in_one_checkout_build_once_and_only_purge_discards_current_edits()
     assert_eq!(prepared(&f.ok(a, REPLACE))["outcome"], "existing");
     assert_eq!(f.applied(a), "schema v1\nLOCAL_ROW\n");
     f.ok(a, &["down", "--purge"]);
+    f.compile(a);
     assert_eq!(prepared(&f.ok(a, &["up", "--prepared"]))["outcome"], "hit");
     assert_eq!(f.applied(a), "schema v1\n");
     assert_eq!(f.tasks_log().lines().count(), 1);
@@ -1415,6 +1417,7 @@ fn purge_and_gc_remove_only_the_copies_of_a_restore_killed_while_copying() {
     use std::os::unix::fs::PermissionsExt;
     let (f, dirs) = worktrees(PROJECT, 4);
     let killed = |at: &Path| {
+        f.compile(at);
         f.ok(at, &["up"]);
         f.ok(at, &["down"]);
         let target = f.data_dir(at).canonicalize().unwrap();
@@ -2210,7 +2213,7 @@ fn a_start_repeated_with_other_ports_says_a_service_was_stopped() {
     let pid = f.ok(at, &["up"])["checks"][0]["pid"].as_u64().unwrap() as u32;
     f.rewrite_stack(at, &(PROJECT.to_owned() + "\n[services.app]\nrun = 'sleep 99'\n"));
     edit(at);
-    let port = f.ok(at, &["compile"])["ports"]["app"].as_u64().unwrap() as u16;
+    let port = f.compile(at)["ports"]["app"].as_u64().unwrap() as u16;
     let _occupied = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let failed = f.json(at, &["up", "--prepared", "--reassign-ports"]);
     let stopped = !stack::state::pid_alive(pid);
