@@ -31,7 +31,7 @@ They exclude installation and service startup.
 ## Direct host command entry
 
 Historical results comparing the released 0.1.4 with a candidate on the previous runtime
-are in [archive/PERFORMANCE.md](archive/PERFORMANCE.md) and [archive/evidence](archive/evidence/).
+are in [PERFORMANCE.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/PERFORMANCE.md) and [evidence](https://github.com/usharma123/stack/tree/v0.3.1/eval/archive/evidence), at the v0.3.1 tag.
 
 `harness/paired-host.py` compares two Stack binaries, a baseline and a candidate, both 0.2.0
 or later. It launches both directly on the same host, without Docker transport. Run it once
@@ -115,12 +115,12 @@ service lifecycle. No comparison of Stack 0.2.0 has been run with them.
 against this checkout: the scripted pilot and lock checks, the CLI failure contracts, and the
 end-to-end scenarios in a container. Use a new results directory for each run.
 
-The comparisons recorded on Stack 0.1.x are kept unedited: the competitor stress test in
-[`archive/REPORT.md`](archive/REPORT.md), the October 5 comparison in
-[`archive/legacy-eval-20261005/`](archive/legacy-eval-20261005/README.md), with
-[`archive/evidence/released-0.1.4-context.json`](archive/evidence/released-0.1.4-context.json)
+The comparisons recorded on Stack 0.1.x are kept unedited under `eval/archive/` at the v0.3.1 tag: the competitor stress test in
+[`REPORT.md`](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/REPORT.md), the October 5 comparison in
+[`legacy-eval-20261005/`](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/legacy-eval-20261005/README.md), with
+[`evidence/released-0.1.4-context.json`](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/evidence/released-0.1.4-context.json)
 as a small extract, and the retired benchmark in
-[`archive/competitor-20261006/`](archive/competitor-20261006/README.md).
-`archive/legacy-eval-20261005/harness/verify-comparison.py` checks saved historical claims
+[`competitor-20261006/`](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/competitor-20261006/README.md).
+At that tag, `eval/archive/legacy-eval-20261005/harness/verify-comparison.py` checks saved historical claims
 read-only. Raw receipts and binaries remain under ignored `eval/results/`; do not commit that
 directory or downloaded binaries.

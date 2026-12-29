@@ -1,6 +1,6 @@
 # Design
 
-Evidence for these decisions is in [eval/archive/REPORT.md](../eval/archive/REPORT.md), an evaluation
+Evidence for these decisions is in [the competitor evaluation](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/REPORT.md), an evaluation
 made with Stack 0.1.x; its findings and numbers have not been measured again for 0.2.0.
 
 ## What stack owns

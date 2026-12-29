@@ -24,8 +24,8 @@ HTTP services. This skips a reverse DNS lookup that can exhaust the readiness ti
 Run `node --test --test-name-pattern="loopback HTTP" tests/harness.test.mjs` to check the
 generated services offline with reverse lookups disabled.
 
-`eval/archive/` holds the competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design,
-made with Stack 0.1.x: [eval/archive/REPORT.md](../../eval/archive/REPORT.md).
+The competitor evaluation (Flox, devbox, devenv and other tool managers) that shaped this design was
+made with Stack 0.1.x. It was removed from `main` after 0.3.1: [read it at the v0.3.1 tag](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/REPORT.md).
 
 ## Architecture and releases
 

@@ -1,6 +1,0 @@
-[tools]
-jq = "latest"
-
-[env]
-LOG_LEVEL = "debug"
-OTEL_SERVICE_NAME = "from-obs-bundle"

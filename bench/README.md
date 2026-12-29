@@ -5,8 +5,8 @@ uses Stack than when it uses the project's existing setup? This benchmark runs m
 to measure that, plus scripted regression checks for the Stack defects that block agents.
 
 The method is in [AGENTDX-PROTOCOL.md](AGENTDX-PROTOCOL.md). The findings that shaped it are in
-[eval/archive/agentdx-20261020/SYNTHESIS.md](../eval/archive/agentdx-20261020/SYNTHESIS.md). The former 26-tool
-competitor benchmark is retired to [eval/archive/competitor-20261006](../eval/archive/competitor-20261006/README.md).
+[agentdx-20261020/SYNTHESIS.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/agentdx-20261020/SYNTHESIS.md). The former 26-tool
+competitor benchmark is retired to [competitor-20261006](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/competitor-20261006/README.md).
 
 ## What is implemented
 
@@ -33,7 +33,7 @@ cache, local macOS.
 - The report is not publishable, and six trials support no comparison between the arms.
 
 The plan, receipts and report are described in
-[eval/archive/agentdx-20261020/REMEDIATION.md](../eval/archive/agentdx-20261020/REMEDIATION.md#real-agent-pilot).
+[agentdx-20261020/REMEDIATION.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/agentdx-20261020/REMEDIATION.md#real-agent-pilot).
 A larger study, other models and hosted runs are not configured. All other numbers come from
 scripted validation, self-tests or regression checks.
 
@@ -366,10 +366,10 @@ These are 0.1.22 results, kept as a record. The benchmark has not been validated
 On the remediation branch, all eight cells validate. That includes ledger/Stack under
 `LC_ALL=C`, and `stack run test` now passes in the Stack arm, so the R1 and R3 notes below
 describe 0.1.22 only. See
-[eval/archive/agentdx-20261020/REMEDIATION.md](../eval/archive/agentdx-20261020/REMEDIATION.md). The
+[agentdx-20261020/REMEDIATION.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/agentdx-20261020/REMEDIATION.md). The
 documented task loop still does not gate grading, because the benchmark files are unchanged.
 
-See [eval/archive/agentdx-20261020/SYNTHESIS.md](../eval/archive/agentdx-20261020/SYNTHESIS.md#benchmark-validation)
+See [agentdx-20261020/SYNTHESIS.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/agentdx-20261020/SYNTHESIS.md#benchmark-validation)
 for the exact runs. In short, every cell is gradeable. In the Stack arm, the project's
 documented test command `stack run test` fails for both service apps because of finding R1.
 That is the product defect the agent will meet, so it is part of what the benchmark measures,

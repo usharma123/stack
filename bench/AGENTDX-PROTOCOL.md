@@ -136,7 +136,7 @@ enough for product-wide claims. **Not implemented as agent tasks:**
 
 Where the hands-on sessions found defects in those areas, `regressions.py` covers them as
 scripted product checks instead. The full coverage table is in
-[SYNTHESIS.md](../eval/archive/agentdx-20261020/SYNTHESIS.md#coverage).
+[SYNTHESIS.md](https://github.com/usharma123/stack/blob/v0.3.1/eval/archive/agentdx-20261020/SYNTHESIS.md#coverage).
 
 ## Trials, transcripts and review
 
