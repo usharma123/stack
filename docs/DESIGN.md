@@ -195,6 +195,22 @@ to listen on so that the port is reached; and `{out}`.
 The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
 not count. Mounts are read-only where the backend can enforce it.
 
+If `Site` says `idle`, the backend also ends an engine that serves once it had no request for `place.idle_seconds`, or for `place.yield_seconds` while another launch waits for its
+GPU. The reason is then `idle`, and each request before was answered to its end. An experiment with these fields is refused if `Site` does not say `idle`, or if it is no `serve`, and
+so is a policy. Without them, `idle` is no good end, and neither is it before the run has noted that the engine is ready and what was asked for: then the
+run has failed, with what the check of the engine said, or because the time was over too early. The driver looks once more before it notes that, so it notes no engine that has ended. If the backend started the program again after the check,
+and that one ended as `idle`, the run has failed too, and the end of the launch says so. Either way it starts no other engine. The adapter of the engine is told neither of
+these fields nor of `idle` in `Site`.
+
+While a program runs, `reason` in `Seen` says why the backend is ending it. `stack status` tells the weights of an engine under `active` only without that, and only while `generation`
+is that of the program which was checked. A backend that gives no `generation` has no `active`.
+
+On this machine the holder of the program then stands in front of the engine, which has a port of its own: `urls.http` is where the holder listens. It passes on every byte in both
+directions and reads none, so `probe` and `identity` still ask the engine. A request is a connection, from when the holder takes it until the engine has said all or the connection of the client breaks.
+A client that has only said all still gets its answer. The holder takes
+connections and ends the engine under one lock: it either passes a request on and lets it be answered, or turns it away. Without these fields the engine is reached directly.
+Who waits for the GPU has a lock on `~/.cache/stack-gpu-wanted`, which ends with the process that waits. One that cannot have it waits all the same, but no engine gives way to it.
+
 **A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
 its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint, writes its name down as the note of
 the run, and only then ends the launch and starts the next one, which mounts it. The step is in the name of that launch, so each checkpoint is gone on from once, whichever driver does it.

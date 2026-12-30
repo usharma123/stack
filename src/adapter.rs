@@ -78,6 +78,9 @@ pub struct Site {
     /// Whether `network` of a launch reaches the Hugging Face Hub and `keep` gives what such a launch wrote to the next one.
     #[serde(default)]
     pub hub: bool,
+    /// Whether it can tell that nobody asks an engine, and ends it as `place.idle_seconds` and `place.yield_seconds` say.
+    #[serde(default)]
+    pub idle: bool,
     /// What keeps a program from outliving its stop: `kernel`, `container` or `none`.
     pub containment: String,
     /// What it holds a program to, of `network` and `mounts`.
@@ -115,7 +118,7 @@ pub struct Seen {
     /// The exit code, if the program ended by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
-    /// Why it is not running, such as `time_limit`, `stopped` or `queued behind r4`.
+    /// Why it is not running, such as `time_limit`, `stopped` or `queued behind r4`, or why it is being ended while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The device it really got.

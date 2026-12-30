@@ -55,7 +55,8 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
 - **Using the commands of the owner.** `init`, `seal`, `grant`, `revert` and `export` are for the person who owns the project. If the policy or the grant stops
   you, ask them.
 - **Changing more than `free` allows.** The answer is then `not_comparable`, and it names what differs.
-- **Leaving a server running.** A `serve` run keeps the GPU, and everyone waits. Stop it with `stack stop r7`.
+- **Leaving a server running.** A `serve` run keeps the GPU, and everyone waits. Stop it with `stack stop r7`, and give it `"idle_seconds": 1800, "yield_seconds": 60` in its `place`
+  for when you forget: it then ends if nobody asked it for half an hour, or for a minute while another run waits for the GPU. Only on this machine.
 - **Forgetting the recipe when you talk to a server.** It does not add `system` and `sampling`. `stack status` shows under `send` what to send.
 
 ## Good to know

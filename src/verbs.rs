@@ -111,6 +111,11 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64, BTreeMap
     }
     let backend = backend(home, &place.backend)?;
     let site = (*backend).describe()?;
+    if place.patience().is_some() && !site.idle {
+        let why = format!("{} cannot tell whether anybody asks an engine", place.backend);
+        return Err(StackError::new("experiment_invalid", why)
+            .hint("leave out place.idle_seconds and place.yield_seconds: place.max_seconds and stack stop end it"));
+    }
     let quote = |launch: &Launch| (*backend).quote(launch, place);
     let brief = |mut launch: Launch| {
         for text in launch.roles.iter_mut().flat_map(|role| role.env.values_mut()).filter(|text| text.len() > 200) {
@@ -268,6 +273,7 @@ fn state(run: &Run) -> Value {
 
 /// One run, waiting up to `wait` seconds for its end and starting a driver if its own dies, or all runs and Lines at a glance.
 /// `name` is that of a run or its key, here and in what follows.
+/// `active` is the model that answers now: the program that was seen to be what was asked for still runs, and is not being ended.
 /// It does not tell where an engine that takes an exam is reached: whoever asked it too would disturb the exam.
 pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
     let Some(name) = name else {
@@ -331,6 +337,13 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
             let mut seen = seen.map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
             if run.experiment.job.is_some() && (seen["phase"] == "ended" || seen["phase"] == "lost") {
                 told["doing"] = "copying the output".into();
+            }
+            let of = json!({ "launch": name, "generation": seen["generation"] });
+            let known = seen["generation"].is_string() && run.note.as_ref().is_some_and(|note| note["of"] == of);
+            let stays = seen["phase"] == "running" && seen["reason"].is_null();
+            if let Some(recipe) = run.experiment.recipe().filter(|_| known && stays) {
+                told["active"] = json!({ "weights": recipe.weights });
+                recipe.lora.iter().for_each(|lora| told["active"]["lora"] = json!(lora));
             }
             if run.experiment.submit.is_some() {
                 seen.as_object_mut().map(|seen| seen.remove("urls"));

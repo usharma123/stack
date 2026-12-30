@@ -313,6 +313,64 @@ fn launches_that_need_the_gpu_run_one_after_the_other_and_others_beside_them() {
     site.stop(last).unwrap();
 }
 
+/// The fake engine with a `fault`, which takes `token_us` for each letter of an answer.
+fn engine(site: &Site, key: &str, fault: &str, token_us: u32, place: Value) -> String {
+    let weights = site.dir.path().join("weights");
+    fs::write(&weights, "1000").unwrap();
+    let (fake, us) = (concat!(env!("CARGO_MANIFEST_DIR"), "/adapters/tests/fakes/engine.py"), token_us.to_string());
+    let argv = ["python3", "-S", "-E", fake, "serve", "--weights", weights.to_str().unwrap(), "--port", "{port:http}"];
+    let mut asked = order(key, &[&argv[..], &["--ctx", "9", "--fault", fault, "--token_us", &us]].concat(), place);
+    asked.launch.roles[0].ports.push("http".into());
+    site.submit(&asked).unwrap();
+    site.until(key, Phase::Running).urls["http"].clone()
+}
+
+/// The whole answer of an engine to `word`, or nothing if it broke off or never began.
+fn said(url: &str, word: &str) -> Option<String> {
+    let body = json!({ "messages": [{ "role": "user", "content": word }] }).to_string();
+    let mut answer = ureq::post(format!("{url}/v1/chat/completions")).send(body).ok()?;
+    answer.body_mut().read_to_string().ok().filter(|text| text.ends_with("data: [DONE]\n\n"))
+}
+
+#[test]
+fn an_engine_that_nobody_asks_gives_way_to_a_run_that_waits_but_not_while_a_worker_answers() {
+    let site = Site::new("local");
+    let [a, b] = &["a", "b"].map(|name| site.key(name));
+    let url = engine(&site, a, "forks", 180_000, json!({ "yield_seconds": 1 }));
+    wait("the engine", || answers(&format!("{url}/identity")).then_some(()));
+    let asking = thread::spawn(move || said(&url, "patient"));
+    let program = fs::read(site.dir.path().join("runs").join(a).join("running.json")).unwrap();
+    let pid = &serde_json::from_slice::<Value>(&program).unwrap()["program"]["pid"];
+    site.submit(&sh(b, &format!("kill -0 {pid} 2> /dev/null; echo $? > {{out}}/gone"))).unwrap();
+    site.until(b, Phase::Queued);
+    assert!(asking.join().unwrap().is_some(), "its answer was cut off");
+    assert_eq!(site.output(b, "gone"), "1\n");
+    assert_eq!(ending(&site.observe(a).unwrap()), (Phase::Ended, None, "idle"));
+}
+
+#[test]
+fn an_engine_goes_on_while_short_requests_come_and_ends_once_they_do_not() {
+    let site = Site::new("local");
+    let key = &site.key("k");
+    let url = engine(&site, key, "none", 0, json!({ "gpus": 0, "idle_seconds": 1 }));
+    wait("the engine", || said(&url, "a"));
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(1300) {
+        assert!(said(&url, "a").is_some(), "it ended although it was asked");
+        thread::sleep(Duration::from_millis(190));
+    }
+    assert_eq!(ending(&site.until(key, Phase::Ended)), (Phase::Ended, None, "idle"));
+}
+
+#[test]
+fn a_launch_that_cannot_say_that_it_waits_for_the_gpu_goes_on_all_the_same() {
+    let site = Site::new("local");
+    let key = &site.key("k");
+    fs::create_dir_all(site.dir.path().join(".cache/stack-gpu-wanted")).unwrap();
+    site.submit(&sh(key, "true")).unwrap();
+    assert_eq!(ending(&site.until(key, Phase::Ended)), (Phase::Ended, Some(0), "exit 0"));
+}
+
 /// Kill the holder of a launch whose program wrote the number of its parent to `{out}/holder`.
 fn kill_holder(site: &Site, handle: &str) {
     let holder = site.process(handle, "holder");

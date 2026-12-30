@@ -61,6 +61,9 @@ fn plays(name: &str, role: &str) -> bool {
     name.rsplit_once('-').is_some_and(|(r, _)| r == role)
 }
 
+/// Why a program ended that nobody asked, but that was not the one that was checked: the backend had started it again.
+const UNCHECKED: &str = "idle, but started again since it was checked";
+
 /// An engine that was started and may not answer yet.
 pub struct Started {
     launch: String,
@@ -241,14 +244,17 @@ fn checkpoint(dir: &Path, step: Option<u64>) -> Option<(u64, PathBuf)> {
 }
 
 /// How the engine of `recipe` would be started at a place. Starts nothing. A plan that leaves out something of
-/// the recipe is an error: what would be kept is not what would have run.
+/// the recipe is an error: what would be kept is not what would have run. When an engine ends for want of requests, and how
+/// files come to a backend, is between Stack and the backend: an engine is not told, and may refuse what it does not know.
 pub fn plan(home: &Home, site: &Site, place: &Place, recipe: &Recipe) -> Result<Plan> {
     let mut files = BTreeMap::new();
     for id in std::iter::once(&recipe.weights).chain(&recipe.lora) {
         let listed = home.files("artifacts", id)?;
         files.insert(id, listed.iter().map(|f| json!({ "path": f.path, "size": f.size })).collect::<Vec<_>>());
     }
-    let question = json!({ "recipe": recipe, "place": place, "site": site, "files": files });
+    let place = Place { idle_seconds: None, yield_seconds: None, ..place.clone() };
+    let mut question = json!({ "recipe": recipe, "place": place, "site": site, "files": files });
+    question["site"].as_object_mut().unwrap().retain(|name, _| !["hub", "idle"].contains(&name.as_str()));
     let plan: Plan = engine(home, recipe)?.ask("plan", question)?;
     let mounted: Vec<&Id> = plan.launch.roles.iter().flat_map(|role| role.mounts.values()).collect();
     let mut wanted = recipe.record();
@@ -469,7 +475,7 @@ impl<'a> Drive<'a> {
                     }
                     let code = seen.exit.map(|code| format!("exit {code}"));
                     let usd = u64::saturating_add(usd, seen.usd_micro);
-                    Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd, n + 1))
+                    Ok((self.reason(launch, &seen)?.or(code).unwrap_or_else(|| "stopped".into()), usd, n + 1))
                 },
             )
         };
@@ -587,6 +593,9 @@ impl<'a> Drive<'a> {
 
     /// Start the engine of `recipe`, or take over the one that an earlier driver left in this role.
     pub fn start(&self, role: &str, recipe: &Recipe) -> Result<Started> {
+        for (name, launch) in &self.home.work().read()?.run(&self.run)?.launches {
+            self.idled(name, launch.ended.as_deref())?;
+        }
         let id = digest(recipe)?;
         let known = self.plans.borrow().get(&id).cloned();
         let new = || plan(self.home, &self.site()?, &self.place, recipe);
@@ -597,7 +606,8 @@ impl<'a> Drive<'a> {
             if fresh || !matches!(self.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
                 return Ok(Started { launch, handle, plan });
             }
-            self.down(&launch)?;
+            let (_, reason) = self.down(&launch)?;
+            self.idled(&launch, Some(&reason))?;
         }
     }
 
@@ -609,7 +619,10 @@ impl<'a> Drive<'a> {
             let seen = self.observe(&handle)?;
             let url = seen.urls.get("http").cloned();
             match (seen.phase, url) {
-                (Phase::Ended | Phase::Lost, _) => Err(self.failure(&handle, "the engine did not start")),
+                (Phase::Ended | Phase::Lost, _) => {
+                    self.idled(&launch, self.reason(&launch, &seen)?.as_deref())?;
+                    Err(self.failure(&handle, "the engine did not start"))
+                }
                 (Phase::Running, Some(url)) if listens(&url) => {
                     let reach = json!({ "url": url, "request": plan.request });
                     Ok(adapter.ask::<bool>("probe", reach.clone())?.then_some((seen, url, reach)))
@@ -680,7 +693,37 @@ impl<'a> Drive<'a> {
         Ok((answers, Observed { record, doubts, timed_out }))
     }
 
+    /// An error if `launch` ended because nobody asked it, as its place allows. It is `idle` if the run had noted that this
+    /// engine was ready and what was asked for.
+    fn idled(&self, launch: &str, reason: Option<&str>) -> Result<()> {
+        if self.place.patience().is_none() || ![Some("idle"), Some(UNCHECKED)].contains(&reason) {
+            return Ok(());
+        }
+        if reason == Some(UNCHECKED) {
+            return Err(StackError::new("program_ended", format!("the engine ended: {UNCHECKED}")));
+        }
+        let work = self.home.work().read()?;
+        Err(match &work.run(&self.run)?.note {
+            Some(note) if note["of"]["launch"] == launch => StackError::new("idle", "nobody asked the engine"),
+            _ => StackError::new("program_ended", "idle_seconds or yield_seconds was over before the engine was ready"),
+        })
+    }
+
+    /// Why `launch` ended. If the backend says which program it saw, `idle` is only said of the one that was checked.
+    fn reason(&self, launch: &str, seen: &Seen) -> Result<Option<String>> {
+        let work = self.home.work().read()?;
+        let of = work.run(&self.run)?.note.as_ref().map(|note| &note["of"]).filter(|of| of["launch"] == launch);
+        let checked = of.and_then(|of| of["generation"].as_str()).zip(seen.generation.as_deref());
+        let other = checked.is_some_and(|(checked, ended)| checked != ended);
+        Ok(seen.reason.clone().map(|why| if other && why == "idle" { UNCHECKED.into() } else { why }))
+    }
+
+    /// Serve until the engine ends. One that nobody asked is not started again, whichever driver sees that first.
     fn serve(&self, recipe: &Recipe) -> Result<End> {
+        self.serving(recipe).or_else(|e| if e.code == "idle" { Ok(ended(Some("idle".into()))) } else { Err(e) })
+    }
+
+    fn serving(&self, recipe: &Recipe) -> Result<End> {
         let up = self.up(self.start("main", recipe)?, recipe)?;
         let unlike = self.unlike(&up, &up.seen);
         if !unlike.is_empty() {
@@ -690,8 +733,18 @@ impl<'a> Drive<'a> {
             ));
         }
         let send = json!({ "system": recipe.system, "request": up.target.settings() });
-        self.note(json!({ "url": up.target.url, "send": send, "record": up.identity.record }))?;
+        let (url, record) = (&up.target.url, &up.identity.record);
+        let of = json!({ "launch": up.launch, "generation": up.seen.generation });
+        let now = self.observe(&up.handle)?;
+        let ends = now.reason.is_some() || matches!(now.phase, Phase::Ended | Phase::Lost);
+        if !ends && (now.phase, &now.generation) != (Phase::Running, &up.seen.generation) {
+            return Err(StackError::new("unverified", "the engine was started again while it was checked"));
+        }
+        if !ends {
+            self.note(json!({ "of": of, "url": url, "send": send, "record": record }))?;
+        }
         let seen = self.gone(&up.handle)?;
+        self.idled(&up.launch, self.reason(&up.launch, &seen)?.as_deref())?;
         match seen.reason.as_deref() {
             Some("time_limit") => Ok(ended(seen.reason)),
             _ => Err(self.failure(&up.handle, "the engine ended")),
@@ -701,7 +754,9 @@ impl<'a> Drive<'a> {
     fn measure(&self, measure: &Measure) -> Result<End> {
         let items = read_items(&self.path(&measure.items)?)?;
         let up = self.up(self.start("main", &measure.recipe)?, &measure.recipe)?;
-        self.note(json!({ "asking": items.len() }))?;
+        let of = self.unlike(&up, &up.seen).is_empty();
+        let of = of.then(|| json!({ "launch": up.launch, "generation": up.seen.generation }));
+        self.note(json!({ "of": of, "asking": items.len() }))?;
         let (mut answers, observed) = self.ask(&up, &measure.recipe, &items, &measure.load, false)?;
         let scorer = measure.scorer.program().map(|id| self.path(id)).transpose()?;
         mark(&measure.scorer, scorer.as_deref(), &items, &mut answers)?;
@@ -739,6 +794,9 @@ mod tests {
         fn call(&self, op: &str, _: Value) -> Result<Value> {
             Ok(match op {
                 "quote" => json!(5),
+                "describe" => json!({
+                    "devices": [], "max_gpus": 1, "max_seconds": 9, "images": false, "containment": "none", "enforces": [],
+                }),
                 "submit" => json!("one"),
                 "find" => json!(["one", "two"]),
                 "observe" => self.0.borrow_mut().remove(0),
@@ -773,6 +831,41 @@ mod tests {
             let (name, ..) = drive.launch("main", &launch, &drive.place, false).unwrap();
             assert_eq!(drive.down(&name).unwrap().0, 2);
             assert_eq!(home.work().read().unwrap().runs[0].launches[&name].usd_micro, cost);
+        }
+    }
+
+    #[test]
+    fn an_engine_that_nobody_asked_is_not_started_again_if_its_place_let_it_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::init(dir.path()).unwrap();
+        let (mut drive, _) = drive(&home, u64::MAX, vec![]);
+        let (run, launch) = (drive.run.clone(), "main-1".to_string());
+        drive
+            .write(Event::LaunchArmed { run: run.clone(), launch: launch.clone(), order: "o".into(), usd_micro: 0 })
+            .unwrap();
+        drive.write(Event::LaunchEnded { run, launch, reason: "idle".into(), usd_micro: 0 }).unwrap();
+        let recipe = json!({ "weights": "none", "engine": { "adapter": "mlx" } });
+        let recipe: Recipe = serde_json::from_value(recipe).unwrap();
+        assert!(drive.serve(&recipe).is_err(), "it starts another, for which there are no weights");
+        drive.place.idle_seconds = Some(1);
+        let early = |ended: Result<End>| {
+            let e = ended.unwrap_err();
+            assert!(e.code == "program_ended" && e.message.contains("before the engine was ready"), "{e}");
+        };
+        early(drive.serve(&recipe));
+        drive.backend =
+            Box::new(Says(RefCell::new(vec![json!({ "phase": "ended", "reason": "idle", "usd_micro": 0 })])));
+        let plan = json!({ "launch": { "grace_s": 1, "roles": [] }, "request": {}, "expect": {} });
+        let plan = serde_json::from_value(plan).unwrap();
+        early(drive.up(Started { launch: "main-1".into(), handle: "one".into(), plan }, &recipe).map(|_| ended(None)));
+        drive.note(json!({ "of": { "launch": "main-1" } })).unwrap();
+        assert_eq!(drive.serve(&recipe).unwrap(), ended(Some("idle".into())));
+        drive.note(json!({ "of": { "launch": "main-1", "generation": "1" } })).unwrap();
+        for (generation, why) in [(json!("1"), "idle"), (Value::Null, "idle"), (json!("2"), UNCHECKED)] {
+            let seen = json!({ "phase": "ended", "reason": "idle", "generation": generation, "usd_micro": 0 });
+            drive.backend = Box::new(Says(RefCell::new(vec![seen.clone(), seen])));
+            assert_eq!(drive.down("main-1").unwrap().1, why);
+            assert_eq!(drive.serve(&recipe).is_ok(), why == "idle", "the next driver has only the reason");
         }
     }
 

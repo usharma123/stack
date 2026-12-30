@@ -38,6 +38,7 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 |---|---|
 | `backend` | `local` is this machine, and `modal` is a [rented one](#on-a-rented-machine). Any other name is a [backend of your own](adapters.md) |
 | `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
+| `idle_seconds`, `yield_seconds` | Only for `serve`, and not on `modal`: when an engine that nobody asks [ends before that](#an-engine-that-nobody-asks). Optional |
 | `gpus` | 1 if you leave it out. With 0, the program runs beside others. More than 1 are only on a [rented machine](#on-a-rented-machine) |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
 | `image` | The container image of a job, with its digest: `"name@sha256:…"`. Only on `modal`, see [there](#on-a-rented-machine). Optional |
@@ -238,7 +239,7 @@ names the checkpoint. It is an artifact, so another experiment can begin from it
 ```json serve.json
 {
   "hypothesis": "The model says hello",
-  "place": { "backend": "local", "max_seconds": 600 },
+  "place": { "backend": "local", "max_seconds": 7200, "idle_seconds": 900, "yield_seconds": 60 },
   "serve": {
     "weights": "model",
     "engine": { "adapter": "mlx", "options": { "ctx": 2048 } }
@@ -260,6 +261,31 @@ It answers in the form of the chat API of OpenAI.
 - The engine gets exactly what you send. Stack does not add `system` and `sampling` of the recipe. `note` shows under `send` what a
   request needs so that the answers are those of the recipe: the system prompt, and the fields beside `messages`.
 - It has the GPU until it ends. Measurements and exams wait that long. Stop it when you are done, with `stack stop` and the name of the run.
+- `stack status` with the name of a run shows under `active` which weights answer now, by the name of their artifact. Once the engine is being ended, or its program was started again, there is no `active`.
+
+### An engine that nobody asks
+
+A server that you forget keeps the GPU until `max_seconds` are over. So the `place` above says when it may end before that:
+
+| Field | The engine ends once nobody has asked it for so many seconds |
+|---|---|
+| `idle_seconds` | in any case |
+| `yield_seconds` | and another run waits for the GPU, of any project on this machine |
+
+You can set one of them, or both. A run whose engine ended because of one of them has `succeeded` with the reason `idle`. To serve again, run the same file with another `--key`.
+
+Without these two fields the engine runs until `max_seconds`, whoever waits, and the reason is `time_limit`.
+
+- No answer is cut off by this. As long as a client has a connection to the engine, the engine counts as asked, also if the answer takes longer than these limits. A request is
+  answered to its end, or it is turned away because the engine has ended.
+- A client that keeps a connection open keeps the engine, but `mlx` closes it after each answer, and `llamacpp` after about 5 seconds.
+- A client that closes its connection in the normal way before the answer looks like one that still waits for it. If the engine then never says anything, because it hangs, it
+  keeps the GPU until `max_seconds`. End such a run with `stack stop`.
+- Choose more than the longest pause between your requests. While you think, nobody asks. Choose more than a tenth of the time that the engine takes to start, too. If the time
+  is over before the engine is ready, the run has failed and says so. It has also failed if one of the two ends an engine that the backend had started again after Stack
+  had checked it.
+- Jobs, measurements and exams never give way. A file that asks for that is refused. So is one for `modal`, which cannot tell whether somebody asks: choose a short
+  `max_seconds` there, and use `stack stop`. A [backend of your own](adapters.md#a-backend) can take these fields.
 
 ## Measuring
 

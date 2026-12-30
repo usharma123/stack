@@ -70,6 +70,14 @@ pub fn launch(home: &Home, id: &str, origin: &str, backend: &str) -> Result<(Lau
     let role = Role { name: "main".into(), argv, env: BTreeMap::new(), ports: vec![], mounts: BTreeMap::new() };
     let network = HOSTS.map(String::from).into();
     let max_seconds = BEGIN_S + bytes / SLOWEST;
-    let place = Place { backend: backend.into(), device: None, gpus: 0, max_seconds, image: None };
+    let place = Place {
+        backend: backend.into(),
+        device: None,
+        gpus: 0,
+        max_seconds,
+        idle_seconds: None,
+        yield_seconds: None,
+        image: None,
+    };
     Ok((Launch { image: None, network, grace_s: 10, roles: vec![role] }, place))
 }

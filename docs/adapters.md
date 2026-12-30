@@ -174,6 +174,9 @@ These are the promises that Stack builds on, and how the example keeps them:
 | `stop` answers only when nothing of the launch runs, and `observe` says `ended` or `lost` only then, with what it cost. If `stop` is not sure, it fails | The keeper and the program hold a lock. Both look whether it is free |
 | `quote` says the most that a launch can cost | 0 |
 
+If your backend can tell that nobody asks an engine, let `describe` say `"idle": true`. It then gets `idle_seconds` and `yield_seconds` of a [`serve`](experiments.md#an-engine-that-nobody-asks),
+and must end the engine as they say, with the reason `idle`, but never during an answer. If `describe` does not say so, Stack refuses these fields, as it does for the example.
+
 If the keeper itself is killed, nobody ends the program in time. The backend `local` sets an alarm in the program for this case. The example leaves it out.
 
 [`modal.py`](../adapters/modal.py) is a backend for machines far away. Its state is at Modal, and each promise holds even if the network fails in the middle. The

@@ -962,6 +962,34 @@ fn a_driver_that_cannot_reach_its_backend_ends_only_when_the_project_is_deleted(
 }
 
 #[test]
+fn an_engine_that_was_started_again_since_its_check_has_no_active_weights_and_no_good_end() {
+    let p = Project::new();
+    fs::write(p.path("idle"), "").unwrap();
+    let mut place = Project::place("restarts");
+    place["idle_seconds"] = 1.into();
+    let serve = json!({ "hypothesis": "it serves", "place": place, "serve": Project::recipe(900, "none") });
+    p.ok(&["run", &p.write("serve.json", serve)]);
+    let until = Instant::now() + Duration::from_secs(30);
+    let wait = |found: &dyn Fn(&Value) -> bool| loop {
+        let run = p.ok(&["status", "r1"]);
+        if found(&run) {
+            return run;
+        }
+        assert!(Instant::now() < until, "{run:#}");
+        sleep(Duration::from_millis(10));
+    };
+    let generation = |run: &Value| run["launches"]["main-1"]["seen"]["generation"].as_str().unwrap_or("").to_string();
+    let first = generation(&wait(&|run| run["active"]["weights"].is_string()));
+    let pid = first.split('-').next().unwrap();
+    assert!(Command::new("kill").args(["-9", pid]).status().unwrap().success());
+    let run = wait(&|run| !["", &first].contains(&&generation(run)[..]));
+    assert_eq!((&run["launches"]["main-1"]["seen"]["phase"], run.get("active")), (&json!("running"), None), "{run:#}");
+    let run = p.ok(&["status", "r1", "--wait", "20"]);
+    let why = run["end"]["reason"].as_str().unwrap();
+    assert!(run["state"] == "failed" && why.contains("started again since it was checked"), "{run:#}");
+}
+
+#[test]
 fn an_engine_goes_on_when_its_driver_is_replaced_even_if_it_has_the_mark_of_that() {
     let p = Project::new();
     let recipe = Project::recipe(900, "copies_mark");

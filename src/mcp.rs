@@ -57,7 +57,7 @@ fn tools() -> Value {
     let text = |what: &str| json!({ "type": "string", "description": what });
     let written = |what: &str| json!({ "type": ["object", "string"], "description": what });
     let experiment = written(
-        "the experiment, or the path of a JSON file that holds it: hypothesis, place (backend, max_seconds), optionally parent, and one of job (argv, inputs, env), serve (a recipe), measure (recipe, items, scorer, load) and submit (line, recipe). A recipe has weights and engine (adapter, options), optionally system, sampling and lora. Files are paths, runs such as r7, names of artifacts, or hf://ORG/REPO@COMMIT",
+        "the experiment, or the path of a JSON file that holds it: hypothesis, place (backend, max_seconds, for serve on this machine also idle_seconds and yield_seconds: it ends after so long without a request, the second only if another run waits for the GPU), optionally parent, and one of job (argv, inputs, env), serve (a recipe), measure (recipe, items, scorer, load) and submit (line, recipe). A recipe has weights and engine (adapter, options), optionally system, sampling and lora. Files are paths, runs such as r7, names of artifacts, or hf://ORG/REPO@COMMIT",
     );
     let key = text("a name for this request: asking again with it is the same run, so it is safe to repeat");
     let run = text("a run, such as r7, or its key");
