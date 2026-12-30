@@ -29,6 +29,8 @@ FAULTS = {
     "mutable": "lets a request change its weights",
     "swaps": "changes its weights after 20 answers",
     "dies": "ends itself after 20 answers",
+    "tires": "ends itself a moment after it was asked for the second time what it is",
+    "wakes": "takes a second longer for its first question that has a system prompt, and for those that come meanwhile",
     "hangs": "stops answering after 20 answers",
     "cuts": "ends every tenth answer in the middle",
     "no_usage": "never says how many tokens it wrote",
@@ -92,7 +94,7 @@ def identity(asked):
 
 
 class Engine(BaseHTTPRequestHandler):
-    answered = identified = 0
+    answered = identified = awake = 0
 
     def log_message(self, *args):
         pass
@@ -115,6 +117,9 @@ class Engine(BaseHTTPRequestHandler):
         if o.fault == "decimal":
             record["engine.version"] = 1.5
         self.reply(200, json.dumps({"record": record, "mutable": o.fault == "mutable"}).encode())
+        if o.fault == "tires" and Engine.identified == 2:
+            time.sleep(0.2)
+            os._exit(3)
 
     def reply(self, status, body):
         self.send_response(status)
@@ -145,6 +150,9 @@ class Engine(BaseHTTPRequestHandler):
             os._exit(9)
         if (o.fault == "hangs" and after) or (o.fault == "late" and tenth):
             time.sleep(3600)
+        if o.fault == "wakes" and ask["messages"][0]["role"] == "system":
+            Engine.awake = Engine.awake or time.monotonic() + 1
+            time.sleep(max(0, Engine.awake - time.monotonic()))
         roll = int(hashlib.sha256(question.encode()).hexdigest(), 16) % 1000
         word = question.split(" ")[-1]
         answer = word if roll < o.skill or question == "say ready" else "wrong"

@@ -71,6 +71,9 @@ pub struct Site {
     pub max_seconds: u64,
     /// Whether launches may name an image.
     pub images: bool,
+    /// Whether two programs with a GPU can run at the same time without a wait or a disturbance.
+    #[serde(default)]
+    pub together: bool,
     /// What keeps a program from outliving its stop: `kernel`, `container` or `none`.
     pub containment: String,
     /// What it holds a program to, of `network` and `mounts`.

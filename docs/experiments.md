@@ -394,7 +394,7 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
   - More GPUs make room for a larger model. They make a small one hardly faster: with 1 GB of weights, half of the answers came within 0.35 to 0.41 seconds on two
     `L4`, and within 0.4 to 0.5 seconds on one. That is not worth the price of the second.
 - **Time to start.** The first run with an engine or a model takes longer, because Modal has to fetch the image, for which we saw five to six minutes, and the model is
-  uploaded. That cost us less than a cent. After it, on an `L4` and with a model of 1 GB, `vllm` answered after about two and a half minutes and `sglang` after three.
+  uploaded. That cost us less than a cent. After it, on an `L4`, `vllm` answered after about two minutes with a model of 3 GB, and `sglang` after three with one of 1 GB.
   That counts towards `max_seconds`, and costs money. A measurement with 40 questions cost 6 cents with `vllm` and 7 cents with `sglang`.
 - **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. For other programs name a public image with its digest in `place`: `"image": "name@sha256:…"`.
 - **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35

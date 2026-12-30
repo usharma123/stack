@@ -229,10 +229,12 @@ stack submit orders recipe.json --hypothesis "One example is enough" --wait 600
 
 1. Stack compares the candidate with the best version. If something differs that is not `free`, it is refused with
    `not_comparable`. If nothing differs, it is refused with `nothing_new`.
-2. Both versions are started once, asked one harmless question, and checked. If one does not start, does not answer or is not what its recipe says, the
+2. Both versions are started, asked one harmless question, and checked. If one does not start, does not answer or is not what its recipe says, the
    run fails. Until here the family was not charged, and stopping the run costs no allowance. If the backend takes money, the time of these starts is paid.
 3. The family is charged, and new questions are taken. From now on they count as used, whatever happens.
-4. Both versions answer the questions, one after the other. Chance decides which one goes first.
+4. Both versions answer the questions, one after the other. Chance decides which one goes first. At Modal, both engines are started once and run at the same time, so `max_seconds`
+   of the policy must be enough for one start and the questions of both, or else the exam is void. On your own machine, only one engine runs at a time, and one of the two is started a second time.
+   For an exam that costs money, Stack also holds the price of one more start of both versions, in case it is interrupted before the questions. What is not needed is free again after the exam.
 5. The verdict is written down. After a pass, the candidate is the best version and the one in use.
 
 One exam of a family runs at a time. While its questions are being asked, another submission is refused with `family_busy`. Try again later. The one who submitted sees the numbers of the verdict, and never a question or an answer.

@@ -116,7 +116,7 @@ def plan(asked):
     argv += ["-cc.mode=none", "-cc.cudagraph_mode=full_decode_only", "--gpu-memory-utilization", "0.9"]
     argv += ["--load-format", "safetensors", "--dtype", "auto", "--tensor-parallel-size", str(gpus)]
     argv += ["--generation-config", "vllm", "--seed", "0", "--enable-prompt-tokens-details"]
-    argv += ["--uvicorn-log-level", "warning"]
+    argv += ["--uvicorn-log-level", "warning", "--kernel-config.enable_jit_warmup=false"]
     text = base64.b64encode(pathlib.Path(__file__).read_bytes()).decode()
     env = {"STACK_ADAPTER": text, "HF_HUB_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1"}
     env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
