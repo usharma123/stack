@@ -253,7 +253,7 @@ run in connections of at most 50 seconds. A connection that ends without an answ
 `run` and `submit` give the same run again, and `put` the same artifact.
 
 The tests use a stand-in for `ssh` that starts the door (`tests/door.rs`). What SSH itself must refuse, which is a shell, a tunnel,
-a terminal and `scp`, is tried with a real server by `scripts/ci/door.sh`. CI does not run it, so run it after a change to the door.
+a terminal and `scp`, is tried with a real server by `scripts/ci/door.sh`. The Linux job of CI runs it.
 
 ## Files
 

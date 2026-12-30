@@ -114,7 +114,7 @@ for step in "${steps[@]}"; do
     dependencies) rust; deny ;;
     advisories) rust; deny; uv ;;
     python) uv ;;
-    clippy | build) rust; musl ;;
+    clippy | build | door) rust; musl ;;
     rust) rust; musl; nextest ;;
     *) echo "unknown step: $step" >&2; exit 2 ;;
   esac

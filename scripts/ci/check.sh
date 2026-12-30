@@ -10,6 +10,7 @@
 #   format        rustfmt, without changing a file
 #   clippy        lints of all Rust code
 #   rust          every Rust test
+#   door          the door of a project behind a real sshd, only on Linux
 #   python        ruff on the adapters and every Python test, on the oldest Python they support
 #
 # On Linux the Rust steps use the static musl target that is released.
@@ -36,6 +37,9 @@ run() {
     format) cargo fmt --check ;;
     clippy) cargo clippy --locked --all-targets ${target[@]+"${target[@]}"} -- -D warnings ;;
     rust) cargo nextest run --locked ${target[@]+"${target[@]}"} ;;
+    door)
+      cargo build --locked ${target[@]+"${target[@]}"} &&
+        scripts/ci/door.sh "target/${target[1]:-}/debug/stack" ;;
     python)
       cd adapters
       uv run --locked ruff check || status=1
