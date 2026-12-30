@@ -425,6 +425,15 @@ mod tests {
     }
 
     #[test]
+    fn json_is_read_as_the_vectors_say() {
+        let vectors: Vec<(String, Value, bool)> =
+            serde_json::from_str(include_str!("../tests/vectors/json.json")).unwrap();
+        for (answer, reference, right) in vectors {
+            assert_eq!(marked(&Scorer::Json, None, reference, &[&answer]), [right], "{answer}");
+        }
+    }
+
+    #[test]
     fn a_program_marks_all_answers_in_one_call() {
         let scorer = Scorer::Program("longer".into());
         let dir = script("a = asked['answers']\nprint(json.dumps({'ok': [len(a) == 3 and x['answer'] > x['reference'] for x in a]}))");
