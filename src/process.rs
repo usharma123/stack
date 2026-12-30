@@ -1,83 +1,119 @@
 //! Running short programs with bounded time and output, and stopping processes for certain.
 
-use crate::procinfo::Process;
+use crate::procinfo::{self, Process};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// What a program answered. Output past the limit is read and dropped.
+/// What a program answered.
 #[derive(Debug)]
 pub struct Captured {
     /// `None` when it was killed at the time limit.
     pub status: Option<ExitStatus>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Whether output past the limit was dropped.
+    pub cut: bool,
 }
 
-/// Run `command` in a process group of its own with `input` on stdin, keeping at most `limit`
-/// bytes of each output. The whole group is killed when the program ends or after `timeout`,
-/// so a child it left behind can neither outlive it nor hold its output open.
-pub fn capture(command: &mut Command, input: &[u8], timeout: Duration, limit: usize) -> io::Result<Captured> {
-    let mut child =
-        command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let end = Instant::now() + timeout;
-    let (mut stdin, stdout, stderr) =
-        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    thread::scope(|scope| {
-        scope.spawn(move || stdin.write_all(input));
-        let stdout = scope.spawn(move || keep(stdout, limit));
-        let stderr = scope.spawn(move || keep(stderr, limit));
-        let mut ended = exited(child.id())?;
-        while !ended && Instant::now() < end {
-            thread::sleep(Duration::from_millis(5));
-            ended = exited(child.id())?;
+/// How long output that was already written may take to arrive once the program is gone.
+const DRAIN: Duration = Duration::from_millis(500);
+
+/// Run `command` in a session of its own with `input` on stdin, keeping at most `limit` bytes of
+/// each output. The program and its group are killed when it ends or after `timeout`. A child that
+/// left the group may live on, but never holds up the answer.
+pub fn capture(command: &mut Command, input: Vec<u8>, timeout: Duration, limit: usize) -> io::Result<Captured> {
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let began = Instant::now();
+    let mut stdin = child.stdin.take().unwrap();
+    thread::spawn(move || stdin.write_all(&input));
+    let (stdout, stderr) = (keep(child.stdout.take().unwrap(), limit), keep(child.stderr.take().unwrap(), limit));
+    let mut ended = exited(child.id());
+    while matches!(ended, Ok(false)) && began.elapsed() < timeout {
+        thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(began.elapsed())));
+        ended = exited(child.id());
+    }
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    child.kill()?;
+    let status = child.wait()?;
+    let end = Instant::now() + DRAIN;
+    let ((stdout, cut), (stderr, _)) = (stdout(end), stderr(end));
+    Ok(Captured { status: ended?.then_some(status), stdout, stderr, cut })
+}
+
+/// Read `from` to its end on another thread. The answer is what had come by a given time, and
+/// whether that was more than `limit` bytes.
+fn keep(mut from: impl Read + Send + 'static, limit: usize) -> impl FnOnce(Instant) -> (Vec<u8>, bool) {
+    let (send, pieces) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = vec![0; 1 << 16];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            if send.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
         }
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-        let status = child.wait()?;
-        Ok(Captured {
-            status: ended.then_some(status),
-            stdout: stdout.join().unwrap()?,
-            stderr: stderr.join().unwrap()?,
-        })
-    })
-}
-
-fn keep(mut from: impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut kept = Vec::new();
-    from.by_ref().take(limit as u64).read_to_end(&mut kept)?;
-    io::copy(&mut from, &mut io::sink())?;
-    Ok(kept)
+    });
+    move |end| {
+        let mut kept = Vec::new();
+        while let Ok(piece) = pieces.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if kept.len() + piece.len() > limit {
+                kept.extend_from_slice(&piece[..limit - kept.len()]);
+                return (kept, true);
+            }
+            kept.extend(piece);
+        }
+        (kept, false)
+    }
 }
 
 /// Whether the child `pid` has exited. It is not reaped, so its number still names its group.
 fn exited(pid: u32) -> io::Result<bool> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    match unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } {
-        0 => Ok(unsafe { info.si_pid() } != 0),
-        _ => Err(io::Error::last_os_error()),
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
-/// Stop everything `find` lists, asking again until it lists nothing: `SIGTERM` first, `SIGKILL`
-/// once `grace` has passed. Returns what is still there two seconds after that.
-pub fn stop(find: impl Fn() -> Vec<Process>, grace: Duration) -> Vec<Process> {
-    let kill_at = Instant::now() + grace;
-    let mut asked: Vec<Process> = Vec::new();
+/// Stop every process `ours` recognises, and every one it once recognised: `SIGTERM` first,
+/// `SIGKILL` once `grace` has passed. Returns what is still there two seconds after that, or an
+/// error when the processes could not be listed. Gone means that two searches in a row found nothing.
+pub fn stop(ours: impl Fn(&Process) -> bool, grace: Duration) -> io::Result<Vec<Process>> {
+    let began = Instant::now();
+    let (mut known, mut empty): (Vec<Process>, u8) = (Vec::new(), 0);
     loop {
-        let left = find();
-        let now = Instant::now();
-        if left.is_empty() || now > kill_at + Duration::from_secs(2) {
-            return left;
+        let listed = procinfo::all();
+        let late = began.elapsed() > grace;
+        known.retain(Process::alive);
+        if late {
+            known.iter().for_each(|p| p.signal(libc::SIGKILL));
         }
-        for process in left {
-            if now >= kill_at {
-                process.signal(libc::SIGKILL);
-            } else if !asked.contains(&process) {
-                process.signal(libc::SIGTERM);
-                asked.push(process);
+        for process in listed.iter().flatten().filter(|p| ours(p)) {
+            if !known.contains(process) {
+                process.signal(if late { libc::SIGKILL } else { libc::SIGTERM });
+                known.push(process.clone());
             }
+        }
+        empty = if known.is_empty() && listed.is_ok() { empty + 1 } else { 0 };
+        if empty == 2 {
+            return Ok(known);
+        }
+        if began.elapsed() > grace + Duration::from_secs(2) {
+            return listed.map(|_| known);
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -86,16 +122,25 @@ pub fn stop(find: impl Fn() -> Vec<Process>, grace: Duration) -> Vec<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::procinfo;
 
     fn sh(script: &str, input: &[u8], timeout: u64, limit: usize) -> Captured {
-        capture(Command::new("sh").args(["-c", script]), input, Duration::from_millis(timeout), limit).unwrap()
+        capture(Command::new("sh").args(["-c", script]), input.to_vec(), Duration::from_millis(timeout), limit).unwrap()
     }
 
     #[test]
-    fn a_program_gets_its_input_and_answers_within_the_limit() {
-        let ran = sh("cat; echo oops >&2; exit 3", b"hello", 10_000, 3);
-        assert_eq!((ran.status.unwrap().code(), &ran.stdout[..], &ran.stderr[..]), (Some(3), &b"hel"[..], &b"oop"[..]));
+    fn a_program_gets_its_input_and_answers() {
+        let ran = sh("cat; echo oops >&2; exit 3", b"hello", 10_000, 100);
+        assert_eq!(
+            (ran.status.unwrap().code(), &ran.stdout[..], &ran.stderr[..], ran.cut),
+            (Some(3), &b"hello"[..], &b"oops\n"[..], false)
+        );
+    }
+
+    #[test]
+    fn output_past_the_limit_is_dropped_and_said_to_be() {
+        let ran = sh("printf '{}{}'", b"", 10_000, 2);
+        assert_eq!((&ran.stdout[..], ran.cut), (&b"{}"[..], true));
+        assert!(!sh("printf '{}'", b"", 10_000, 2).cut);
     }
 
     #[test]
@@ -105,18 +150,27 @@ mod tests {
 
     #[test]
     fn a_child_left_behind_ends_with_the_program() {
-        let started = Instant::now();
         let ran = sh("sleep 60 & echo $!", b"", 10_000, 100);
-        assert!(started.elapsed() < Duration::from_secs(9));
         let child: u32 = String::from_utf8(ran.stdout).unwrap().trim().parse().unwrap();
-        assert!(stop(|| procinfo::process(child).into_iter().collect(), Duration::from_secs(5)).is_empty());
+        assert!(stop(|p| p.pid == child, Duration::from_secs(5)).unwrap().is_empty());
     }
 
     #[test]
     fn a_program_that_hangs_is_killed_at_its_time_limit() {
-        let started = Instant::now();
+        let began = Instant::now();
         assert!(sh("trap '' TERM; echo first; sleep 60", b"", 300, 100).status.is_none());
-        assert!(started.elapsed() < Duration::from_secs(9));
+        assert!(began.elapsed() < Duration::from_secs(9));
+        assert!(capture(&mut Command::new("true"), Vec::new(), Duration::MAX, 1).unwrap().status.unwrap().success());
+    }
+
+    #[test]
+    fn a_child_that_escaped_with_the_output_open_does_not_hold_up_the_answer() {
+        let began = Instant::now();
+        let script = "import os,sys,time\nif os.fork() == 0:\n os.setsid(); time.sleep(20); os._exit(0)\nprint('answer', flush=True)";
+        let ran =
+            capture(Command::new("python3").args(["-c", script]), Vec::new(), Duration::from_secs(15), 100).unwrap();
+        assert_eq!(ran.stdout, b"answer\n");
+        assert!(began.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
@@ -129,11 +183,17 @@ mod tests {
         let group = deaf.id();
         thread::sleep(Duration::from_millis(200));
         let reaper = thread::spawn(move || deaf.wait());
-        assert!(stop(
-            || procinfo::all().into_iter().filter(|p| p.group == group).collect(),
-            Duration::from_millis(300)
-        )
-        .is_empty());
+        assert!(stop(|p| p.group == group, Duration::from_millis(300)).unwrap().is_empty());
+        reaper.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_process_no_longer_recognised_is_still_stopped() {
+        let mut deaf = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 0.05; done"]).spawn().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let (pid, seen) = (deaf.id(), std::cell::Cell::new(false));
+        let reaper = thread::spawn(move || deaf.wait());
+        assert!(stop(|p| p.pid == pid && !seen.replace(true), Duration::from_millis(300)).unwrap().is_empty());
         reaper.join().unwrap().unwrap();
     }
 }

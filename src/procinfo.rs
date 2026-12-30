@@ -1,5 +1,7 @@
 //! What can be learned about the processes of this user without privileges.
 
+use std::io;
+
 /// One observation of a process. `started` tells it from a later one with the same number.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Process {
@@ -14,11 +16,10 @@ impl Process {
         process(self.pid).is_some_and(|now| now.started == self.started)
     }
 
-    /// Send `signal` to the process observed, never to another that took its number.
+    /// Send `signal` to the process observed. Linux binds the signal to it. On macOS another process
+    /// could get it, if this one ended and its number was given out again since the last look.
     pub fn signal(&self, signal: i32) {
-        if self.alive() {
-            unsafe { libc::kill(self.pid as i32, signal) };
-        }
+        imp::signal(self, signal);
     }
 
     pub fn session(&self) -> u32 {
@@ -37,9 +38,15 @@ pub fn process(pid: u32) -> Option<Process> {
     imp::process(pid)
 }
 
-/// Every process of this user but this one.
-pub fn all() -> Vec<Process> {
-    imp::pids().into_iter().filter(|pid| *pid > 1 && *pid != std::process::id()).filter_map(process).collect()
+/// Every process of this user but this one. An error when the list is not whole.
+pub fn all() -> io::Result<Vec<Process>> {
+    let (me, mut pids) = (std::process::id(), imp::pids()?);
+    let whole = pids.contains(&me);
+    pids.retain(|pid| *pid != me);
+    match whole {
+        true => Ok(pids.into_iter().filter_map(process).collect()),
+        false => Err(io::Error::other("the list of processes lacks this one")),
+    }
 }
 
 /// This boot of the machine. A process recorded in another boot names nothing that runs now.
@@ -50,6 +57,7 @@ pub fn boot() -> String {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::Process;
+    use std::io;
 
     pub fn boot() -> Option<String> {
         let mut buf = [0u8; 64];
@@ -66,24 +74,31 @@ mod imp {
         (rc == 0).then(|| String::from_utf8_lossy(&buf[..size]).trim_end_matches('\0').to_string())
     }
 
-    pub fn pids() -> Vec<u32> {
+    pub fn pids() -> io::Result<Vec<u32>> {
         const PROC_UID_ONLY: u32 = 4;
-        let list = |buf: &mut [u32]| {
-            unsafe {
-                libc::proc_listpids(
-                    PROC_UID_ONLY,
-                    libc::geteuid(),
-                    buf.as_mut_ptr().cast(),
-                    std::mem::size_of_val(buf) as i32,
-                )
-            }
-            .max(0) as usize
+        let list = |buf: *mut u32, len: usize| {
+            unsafe { libc::proc_listpids(PROC_UID_ONLY, libc::geteuid(), buf.cast(), len as i32 * 4) }.max(0) as usize
                 / 4
         };
-        let mut pids = vec![0; list(&mut []) * 2 + 256];
-        let n = list(&mut pids);
-        pids.truncate(n);
-        pids
+        let mut room = list(std::ptr::null_mut(), 0);
+        loop {
+            room = (room * 2).max(64);
+            let mut pids = vec![0; room];
+            let n = list(pids.as_mut_ptr(), room);
+            pids.truncate(n);
+            if pids.is_empty() {
+                return Err(io::Error::last_os_error());
+            }
+            if pids.len() < room {
+                return Ok(pids);
+            }
+        }
+    }
+
+    pub fn signal(process: &Process, signal: i32) {
+        if process.alive() {
+            unsafe { libc::kill(process.pid as i32, signal) };
+        }
     }
 
     pub fn process(pid: u32) -> Option<Process> {
@@ -121,19 +136,35 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::Process;
-    use std::fs;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+    use std::{fs, io};
 
     pub fn boot() -> Option<String> {
         Some(fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_string())
     }
 
-    pub fn pids() -> Vec<u32> {
-        fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse().ok())
-            .collect()
+    pub fn pids() -> io::Result<Vec<u32>> {
+        let user = unsafe { libc::geteuid() };
+        let mut pids = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let pid = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok());
+            pids.extend(pid.filter(|_| entry.metadata().is_ok_and(|m| m.uid() == user)));
+        }
+        Ok(pids)
+    }
+
+    pub fn signal(process: &Process, signal: i32) {
+        unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, process.pid, 0) as i32;
+            if fd >= 0 {
+                let fd = OwnedFd::from_raw_fd(fd);
+                if process.alive() {
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, 0, 0);
+                }
+            }
+        }
     }
 
     /// The command name in `/proc/<pid>/stat` may hold anything, so fields are counted after its last `)`.
@@ -165,7 +196,7 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let found = all().into_iter().find(|p| p.pid == child.id()).expect("listed");
+        let found = all().unwrap().into_iter().find(|p| p.pid == child.id()).expect("listed");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !found.carries(&mark) {
             assert!(std::time::Instant::now() < until, "its environment never showed the mark");
