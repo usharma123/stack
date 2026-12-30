@@ -418,6 +418,40 @@ Runs show who asked for them under `by`. Set the variable `STACK_AGENT` to a nam
 Every command but `stack mcp` takes `--json`. Then an answer is `{"ok": true, "data": …}`, or `{"ok": false, "error": …}` with a `code`, a `message` and often a `hint`. If
 `retryable` is true, the same command can succeed later. The exit code is then 2 for a command written wrongly, and 70 for any other error.
 
+## In MLflow
+
+If your team looks at experiments in [MLflow](https://mlflow.org), `examples/export/mlflow.py` shows the runs of Stack there too. It needs Python 3.10 or newer and `stack` in `PATH`.
+To try it, start a server on your machine, in a directory where it can keep its files:
+
+```sh
+uvx --python 3.12 mlflow@3.19.0 server --port 5001
+```
+
+Then, in the project's directory:
+
+```sh
+../stack/examples/export/mlflow.py --server http://127.0.0.1:5001 --experiment orders
+```
+
+Do that again whenever you like. It sends what is new, and completes the runs that were open. What it has completed it does not touch
+again, so your own notes stay, and a run that you deleted in MLflow stays deleted. If it cannot reach the server, or is killed, the next time sends what is missing. Stack never waits for it.
+It works the same if `STACK_HOME` is [on another machine](controller.md).
+
+| In MLflow | What it is |
+|---|---|
+| Name, tags `stack.run` and `stack.body` | `r7`, and the hash of its experiment. Search for ``tags.`stack.run` = 'r7'`` |
+| Description, user, status, times | The hypothesis, `by`, and the state. A stopped run is `KILLED`. The duration is the time from when the run was accepted until it ended |
+| Parameters | The recipe, `place`, `load`, `scorer`, and the names of the artifacts: `recipe.weights`, `items`, `inputs.…`. A text of more than 5000 characters is cut. MLflow takes only letters, digits, spaces and `_ . / -` in a name, so `inputs.a+b` becomes `inputs.a_b-` and 8 characters of a hash. So does a name that would stand for two settings |
+| Metrics | All numbers of the [result](#what-the-result-means) with the names they have in Stack, how many `doubts` there were, and once the run has ended what it cost as `usd_micro` |
+| Of an exam | Tags `stack.line`, `stack.verdict`, `stack.reason`, `stack.policy` and `stack.trust`, metrics `verdict.…`, and `kept_as` if it became a version |
+| `stack.output` | The artifact that a job made |
+
+- **What is left out.** No question, no answer, and nothing that a program printed, because that can hold questions. So the reason why a run failed is only in `stack why`, and so are `argv`
+  and `env` of a job. The system prompt and the hypothesis are sent as you wrote them. With `--with-questions` the file `answers` of each measurement is sent too, but nothing of an exam.
+- **A login.** The variables `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD`, or `MLFLOW_TRACKING_TOKEN`, work as in MLflow itself, and `MLFLOW_TRACKING_URI` can replace `--server`.
+- **One at a time.** Two that are started from the same file on one machine take turns. A run can get there twice if two machines send it at once, or if one is killed while MLflow
+  makes a run and the next one is quicker. The export after that keeps one of them, a complete one if there is one, deletes the other in MLflow with the tag `stack.twice`, and says so.
+
 ## From a coding agent
 
 `stack mcp` offers `plan`, `put`, `run`, `status`, `logs`, `submit`, `audit`, `stop` and `why` as tools, over standard input and output. The

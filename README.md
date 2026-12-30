@@ -150,7 +150,7 @@ codex mcp add stack -- stack mcp
 
 ## More
 
-- [Experiments](https://github.com/usharma123/stack/blob/main/docs/experiments.md): the experiment file, results, and what happens when something stops or dies
+- [Experiments](https://github.com/usharma123/stack/blob/main/docs/experiments.md): the experiment file, results, what happens when something stops or dies, and how to see it all in MLflow
 - [Exams](https://github.com/usharma123/stack/blob/main/docs/exams.md): how to choose the rules, and what a verdict means
 - [Training](https://github.com/usharma123/stack/blob/main/docs/training.md): teach a model your task, on a Mac or a rented GPU
 - [Adapters](https://github.com/usharma123/stack/blob/main/docs/adapters.md): your own engine, backend, scorer or question maker
