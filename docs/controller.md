@@ -4,17 +4,19 @@ On one machine, an agent can read the questions of an exam and change the record
 machine, the **host**, and let agents reach it over SSH. Each agent has a key, and all that its key opens is the **door**: a program
 that answers one request at a time, such as "start this experiment" or "how did `r7` do".
 
-We tried the door with OpenSSH 9.6 on a Linux computer that was host and agent in one. A host with a login of Modal has not been tried yet.
+We tried this on 2026-12-30 with a small rented Linux computer as the host, which had a login of Modal of its own, and a Mac as the agent. An exam with 39
+questions took 69 seconds. Nothing that we tried with the agent's key opened more than the door, and a job at Modal found no login there.
 
 ## For the owner: set up the host
 
 The host is a small Linux computer that is always on. It scores the answers and measures the time, and the programs of agents run
 elsewhere, for example at [Modal](experiments.md#on-a-rented-machine). It needs an SSH server, `stack`, `python3`, and `uv` for Modal.
 
-1. Make a user that no agent has another key or a password for, here `stack`. As this user, make the project, seal the policy and
-   allow the money. [Exams](exams.md) says how. The `place` of the policy must not be `local`.
+1. Make a user that no agent has another key or a password for, here `stack`. As this user, log in to Modal, make the project, seal the policy
+   and allow the money. [Exams](exams.md) says how. The `place` of the policy must not be `local`.
 
    ```sh
+   uvx modal token new
    stack init
    stack seal policy.json
    stack grant 20 --for-exams 5
@@ -87,5 +89,5 @@ codes. What is different:
 - **Many files.** One `stack put` takes about 30,000 files. Put more of them into an archive.
 - **Agents of one project** see each other's runs, files and answers, and can stop each other's runs.
 - **An agent can keep the host busy,** with many connections or a measurement that asks very many questions at once.
-- **Who can log in as `stack` can do everything.** The results still say `self-judged`.
+- **Who can log in as `stack` can do everything,** also at Modal in the workspace of its login. The results still say `self-judged`.
 - **Speed.** The host measures it over the internet. Do not seal a goal of speed for an engine that is far away.

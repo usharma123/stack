@@ -8,7 +8,7 @@ use crate::contract::envelope;
 use crate::drive::{lock, revive};
 use crate::error::{io_error, Result, StackError};
 use crate::hash::{is_name, tree, tree_digest, Entry};
-use crate::home::{is_run, keep, make_dir, put_paths, Home};
+use crate::home::{is_run, keep, make_dir, put_path, Home};
 use crate::judge::Judge;
 use crate::ledger::now_ms;
 use crate::process;
@@ -381,15 +381,15 @@ impl Far {
             return self.put(Path::new(path));
         }
         if let Some(experiment) = input.get_mut("experiment") {
-            *experiment = self.with_files::<Experiment>(experiment)?;
+            *experiment = self.with_files(experiment, Experiment::check)?;
         }
         if let Some(recipe) = input.get_mut("recipe").filter(|recipe| !recipe.as_str().is_some_and(is_run)) {
-            *recipe = self.with_files::<Recipe>(recipe)?;
+            *recipe = self.with_files(recipe, |_: &Recipe| Ok(()))?;
         }
         let mut told = self.ask(op, input)?.hear()?;
         let run = told["run"].as_str().unwrap_or_default().to_string();
         if let Some(answers) = told.pointer_mut("/end/result/answers") {
-            *answers = self.answers(&run).unwrap_or_else(|e| e.to_string()).into();
+            *answers = self.answers(&run)?.into();
         }
         for before in told.get_mut("came_from").and_then(Value::as_array_mut).into_iter().flatten() {
             let result = before.pointer_mut("/end/result").and_then(Value::as_object_mut);
@@ -408,12 +408,17 @@ impl Far {
         Ok(told)
     }
 
-    /// What someone wrote, once the files it names are stored there.
-    fn with_files<T: Names + Serialize + DeserializeOwned>(&self, written: &Value) -> Result<Value> {
+    /// What someone wrote, once it passed `check` and the files it names are stored there.
+    fn with_files<T>(&self, written: &Value, check: impl Fn(&T) -> Result<()>) -> Result<Value>
+    where
+        T: Names + Serialize + DeserializeOwned,
+    {
         let path = written.as_str().map(|path| Written::Path(path.into()));
         let (text, dir) = path.unwrap_or_else(|| Written::Json(written.clone())).text()?;
         let mut written: T = spec::read(&text)?;
-        put_paths(&dir, &mut written, |path| Ok(self.put(path)?["artifact"].as_str().unwrap_or_default().into()))?;
+        check(&written)?;
+        let put = |path: &Path| Ok(self.put(path)?["artifact"].as_str().unwrap_or_default().into());
+        written.names().into_iter().try_for_each(|name| put_path(&dir, name, put))?;
         Ok(json!(written))
     }
 

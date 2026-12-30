@@ -218,7 +218,11 @@ fn what_is_written_wrongly_gets_the_same_answer_through_the_door() {
         wall.agent.join("nothing.json"),
         json!({ "hypothesis": " ", "place": { "backend": "modal", "max_seconds": 1 } }),
     );
+    let mut blank = job("true");
+    (blank["hypothesis"], blank["job"]["inputs"]) = (" ".into(), json!({ "a": "missing" }));
+    write(wall.agent.join("blank.json"), blank);
     for args in [
+        vec!["plan", "blank.json"],
         vec!["plan", "typo.json"],
         vec!["plan", "extra.json"],
         vec!["plan", "nothing.json"],
@@ -630,9 +634,7 @@ fn a_host_puts_no_file_outside_the_cache_of_the_agent() {
         wall.ssh(&format!(
             "#!/bin/sh\nread -r line\ncase $line in *read*) printf '%s\\n%s' '{files}' {bytes};; *) echo '{told}';; esac\n"
         ));
-        let told = wall.ok(&["status", "r1"])["end"]["result"]["answers"].clone();
-        let refusal = told.as_str().unwrap().split(':').next().unwrap();
-        assert_eq!(refusal, if path == "answers" { "bytes_wrong" } else { "files_refused" }, "{told}");
+        assert_eq!(wall.code(&["status", "r1"]), if path == "answers" { "bytes_wrong" } else { "files_refused" });
         let left = |dir: &str| fs::read_dir(wall.agent.join(dir)).map_or(0, |entries| entries.count());
         assert_eq!((left("home/.cache/stack/artifacts"), wall.agent.join("evil").exists()), (0, false));
     }

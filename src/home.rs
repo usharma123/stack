@@ -58,20 +58,21 @@ pub fn is_run(name: &str) -> bool {
     !is_name(name) && name.strip_prefix('r').is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
-/// Replace each path from `dir` that `written` refers to by the name that `put` gives it.
-pub fn put_paths(dir: &Path, written: &mut impl Names, put: impl Fn(&Path) -> Result<Id>) -> Result<()> {
-    for name in written.names().into_iter().filter(|name| !is_name(name) && !is_run(name)) {
-        let path = dir.join(&*name);
-        if !path.exists() {
-            let hint = format!(
-                "a name is a path from {}, a run or an artifact; the built-in engines are {}",
-                dir.display(),
-                BUILT_IN.join(", ")
-            );
-            return Err(StackError::new("path_unknown", format!("there is no file or directory {name}")).hint(hint));
-        }
-        *name = put(&path)?;
+/// Replace `name` by what `put` calls the file, if it is a path from `dir`.
+pub fn put_path(dir: &Path, name: &mut Id, put: impl Fn(&Path) -> Result<Id>) -> Result<()> {
+    if is_name(name) || is_run(name) {
+        return Ok(());
     }
+    let path = dir.join(&*name);
+    if !path.exists() {
+        let hint = format!(
+            "a name is a path from {}, a run or an artifact; the built-in engines are {}",
+            dir.display(),
+            BUILT_IN.join(", ")
+        );
+        return Err(StackError::new("path_unknown", format!("there is no file or directory {name}")).hint(hint));
+    }
+    *name = put(&path)?;
     Ok(())
 }
 
@@ -173,9 +174,9 @@ impl Home {
     /// Turn what a file in `dir` refers to into artifacts of `store`: a name stands for itself, `r7`
     /// for what that run made, and anything else is a path, which is stored.
     pub fn resolve(&self, store: &str, dir: &Path, written: &mut impl Names) -> Result<()> {
-        put_paths(dir, written, |path| self.put(store, path))?;
         let runs = self.work().read()?;
         for name in written.names() {
+            put_path(dir, name, |path| self.put(store, path))?;
             if is_run(name) {
                 let output = runs.run(name)?.end.as_ref().and_then(|end| end.output.clone());
                 *name = output.ok_or_else(|| StackError::new("no_output", format!("{name} has made no artifact")))?;
