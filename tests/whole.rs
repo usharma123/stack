@@ -1511,7 +1511,61 @@ fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
     let attempts = ended.each_ref().map(|run| run["end"]["result"]["attempt"].as_u64().unwrap());
     assert_eq!(attempts.iter().sum::<u64>(), 3, "{ended:#?}");
     assert!(ended.iter().any(|run| verdict(run).0 == "pass"), "{ended:#?}");
+    let measure = |parent: Value| {
+        let recipe = json!({ "weights": kept, "engine": Project::recipe(0, "none")["engine"] });
+        let (measure, place) = (json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" }), "fake");
+        let experiment =
+            json!({ "hypothesis": "h", "parent": parent, "place": Project::place(place), "measure": measure });
+        p.end(p.ok(&["run", &p.write("named.json", experiment)])["run"].as_str().unwrap());
+    };
+    let came_from = |run: &str| {
+        let told = p.ok(&["why", run])["came_from"].take();
+        told.as_array().unwrap().iter().map(|run| run["run"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    measure(Value::Null);
+    measure(json!("r4"));
+    assert_eq!(came_from("r4"), ["r1"], "the job made its weights, though only their name says so");
+    assert_eq!(came_from("r5"), ["r4", "r1"], "each once");
+    assert_eq!((came_from("r1"), came_from("r2")), (vec![], vec!["r1".to_string()]));
     p.quiet();
+}
+
+/// Two jobs make the same files, and what they made has one name.
+#[test]
+fn a_run_that_was_named_is_the_one_that_made_the_files() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 200_000);
+    let made = ["first", "second"].map(|why| {
+        let job = json!({ "argv": ["sh", "-c", "echo 900 > {out}/w900"] });
+        let job = json!({ "hypothesis": why, "place": Project::place("fake"), "job": job });
+        p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap())["end"]["output"].clone()
+    });
+    assert_eq!(made[0], made[1]);
+    let measure = |weights: &Value| {
+        let recipe = json!({ "weights": weights, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" });
+        let experiment = json!({ "hypothesis": weights, "place": Project::place("fake"), "measure": measure });
+        p.end(p.ok(&["run", &p.write("m.json", experiment)])["run"].as_str().unwrap());
+    };
+    measure(&json!("r1"));
+    measure(&made[0]);
+    assert_eq!(verdict(&p.ok(&["submit", "words", "r3", "--wait", "60"])).0, "pass");
+    p.ok(&["audit", "words", "--wait", "60"]);
+    let came_from = |run: &str| {
+        let told = p.ok(&["why", run])["came_from"].take();
+        told.as_array().unwrap().iter().map(|run| run["run"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((came_from("r3"), came_from("r4")), (vec!["r1".to_string()], vec!["r2".to_string()]));
+    assert_eq!(
+        (came_from("r5"), came_from("r6")),
+        (vec!["r3".into(), "r1".into()], vec!["r5".into(), "r1".into(), "r3".into()])
+    );
+    let origins = |name: &str| p.ok(&["why", name])["origins"].clone();
+    assert_eq!((origins("words"), origins("r3")), (Value::Null, Value::Null), "nothing came from the Hub");
+    let job = json!({ "argv": ["true"], "inputs": { "x": "r1", "y": "r2" } });
+    let job = json!({ "hypothesis": "both", "place": Project::place("fake"), "job": job });
+    p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap());
+    assert_eq!(came_from("r7"), ["r1", "r2"], "one name does not hide the other");
 }
 
 #[test]
@@ -1955,6 +2009,31 @@ fn questions_that_are_gone_come_again_from_where_the_run_was_accepted_with_them(
     let asked = p.asked();
     assert!(asked.iter().any(|path| path.contains("/first/")), "{asked:?}");
     assert!(!asked.iter().any(|path| path.contains("/later/")), "{asked:?}");
+}
+
+/// The files that a run made are at the Hub too. Who names the run gets them from where it was accepted with them.
+#[test]
+fn a_run_that_was_named_changes_nothing_about_where_its_files_come_from() {
+    let p = Project::new();
+    let at = p.hub(&[("first/w", "900"), ("later/w", "900")]);
+    let job = json!({ "argv": ["sh", "-c", "printf 900 > {out}/w"] });
+    let job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job });
+    let made = p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap())["end"]["output"].clone();
+    assert_eq!(p.ok(&["put", &at("first")])["artifact"], made);
+    let waits = held(&p, "r2");
+    let job = json!({ "argv": ["cat", "{mount:w}/w"], "inputs": { "w": "r1" } });
+    let job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job });
+    p.ok(&["run", &p.write("job.json", job)]);
+    p.ok(&["put", &at("later")]);
+    fs::rename(p.path(".stack/artifacts").join(made.as_str().unwrap()), p.path("gone")).unwrap();
+    p.asked();
+    drop(waits);
+    assert_eq!(p.end("r2")["state"], "succeeded");
+    let asked = p.asked();
+    assert!(asked.iter().any(|path| path.contains("/first/")), "{asked:?}");
+    assert!(!asked.iter().any(|path| path.contains("/later/")), "{asked:?}");
+    let told = p.ok(&["why", "r2"]);
+    assert_eq!((&told["came_from"][0]["run"], &told["named"]), (&json!("r1"), &json!({ "r1": made })));
 }
 
 #[test]

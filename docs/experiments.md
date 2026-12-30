@@ -344,7 +344,9 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
 `stack status r2` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
-itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
+itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it:
+its parent, the jobs that made its files, also if it names them by their artifact, and those that these came from. If several jobs made the same files, it is each that the
+experiment named, such as `r1`, which `named` tells, or else the last one before it.
 
 `stack status r2` also says how long the run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`. While the run is open, `launches` has each start of a
 program, and once that has `ended` the reason and what it cost. `so_far_usd_micro` is what all of them have cost until now, and is left out while that is not known of one. `doing` says what goes on while no program

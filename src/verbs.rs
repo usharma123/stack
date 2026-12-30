@@ -11,7 +11,7 @@ use crate::items::{program, read_items};
 use crate::judge::{Judge, Version};
 use crate::ledger::now_ms;
 use crate::spec::{self, Exam, Experiment, Id, Names, Policy, Recipe, Record, Submit, BUILT_IN};
-use crate::work::{Run, Work};
+use crate::work::{Named, Run, Work};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,23 +66,24 @@ impl Written {
         }
     }
 
-    fn experiment(&self, home: &Home) -> Result<Experiment> {
+    fn experiment(&self, home: &Home) -> Result<(Experiment, Named)> {
         let (text, dir) = self.text()?;
         let mut experiment: Experiment = spec::read(&text)?;
         experiment.check()?;
-        home.resolve("artifacts", &dir, &mut experiment)?;
-        Ok(experiment)
+        let named = home.resolve("artifacts", &dir, &mut experiment)?;
+        Ok((experiment, named))
     }
 }
 
 /// The experiment that asks for the exam of `line` for what a run measured or a file describes.
-pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String>) -> Result<Experiment> {
+pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String>) -> Result<(Experiment, Named)> {
     let state = home.judge().read()?;
     let place = state.policies[&state.line(line)?.policy].place.clone();
     let run = match what {
         Written::Path(name) => home.work().read()?.runs.into_iter().find(|run| run.run == *name),
         Written::Json(_) | Written::Stdin => None,
     };
+    let mut named = Named::new();
     let (recipe, parent, said) = match run {
         Some(run) => {
             let none = || StackError::new("no_recipe", format!("{} is a job and has no recipe", run.run));
@@ -92,13 +93,13 @@ pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<St
         None => {
             let (text, dir) = what.text()?;
             let mut recipe: Recipe = spec::read(&text)?;
-            home.resolve("artifacts", &dir, &mut recipe)?;
+            named = home.resolve("artifacts", &dir, &mut recipe)?;
             (recipe, None, None)
         }
     };
     let hypothesis = hypothesis.or(said).unwrap_or_else(|| format!("better than the best version of {line}"));
     let submit = Some(Submit { line: line.into(), recipe, audit: None });
-    Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
+    Ok((Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit }, named))
 }
 
 /// What `experiment` would start, and the most it can cost. An exam starts both versions for each round, and one of them once
@@ -194,14 +195,14 @@ pub fn plan_only(home: &Home, experiment: &Experiment) -> Result<Value> {
 
 /// Start `experiment`, or find the run that the same request already has. Another who asks the same may get there
 /// first while this one plans.
-pub fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<Value> {
+pub fn start(home: &Home, (experiment, named): (Experiment, Named), key: Option<&str>) -> Result<Value> {
     let body = digest(&experiment)?;
     let same = || Ok::<_, StackError>(home.work().read()?.same(key, &body)?.map(|run| run.run.clone()));
     let run = match same()? {
         Some(run) => run,
         None => match foresee(home, &experiment) {
             Ok((_, usd, origins)) => {
-                home.work().update(&me(), |work| work.accept(key, experiment, origins, usd, now_ms() / 1000))?
+                home.work().update(&me(), |work| work.accept(key, experiment, origins, named, usd, now_ms() / 1000))?
             }
             Err(e) => same()?.ok_or(e)?,
         },
@@ -211,7 +212,7 @@ pub fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<V
 }
 
 pub fn plan_file(home: &Home, experiment: &Written) -> Result<Value> {
-    plan_only(home, &experiment.experiment(home)?)
+    plan_only(home, &experiment.experiment(home)?.0)
 }
 
 pub fn put(home: &Home, path: &str) -> Result<Value> {
@@ -240,7 +241,7 @@ pub fn submit(
 ) -> Result<Value> {
     let experiment = submission(home, line, what, why)?;
     if plan {
-        plan_only(home, &experiment)
+        plan_only(home, &experiment.0)
     } else {
         start(home, experiment, key)
     }
@@ -252,7 +253,7 @@ pub fn audit(home: &Home, line: &str, key: Option<&str>) -> Result<Value> {
     let runs = home.work().read()?.runs;
     let same = |run: &Run| run.experiment.submit.as_ref().is_some_and(|s| s.line == line && s.audit.is_some());
     if let Some(run) = runs.into_iter().find(|run| Some(&*run.key) == key && same(run)) {
-        return start(home, *run.experiment, key);
+        return start(home, (*run.experiment, run.named), key);
     }
     let state = home.judge().read()?;
     let found = state.line(line)?;
@@ -263,7 +264,8 @@ pub fn audit(home: &Home, line: &str, key: Option<&str>) -> Result<Value> {
     let hypothesis = format!("version {} of {line} is better than its anchor", found.best);
     let (parent, place) = (best.run.clone(), state.policies[&found.policy].place.clone());
     let submit = Some(Submit { line: line.into(), recipe: best.recipe.clone(), audit: Some(found.revision) });
-    start(home, Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit }, key)
+    let experiment = Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit };
+    start(home, (experiment, Named::new()), key)
 }
 
 fn state(run: &Run) -> Value {
@@ -409,9 +411,16 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
         let run = work.named(name).map_err(unknown)?;
         let mut told = json!(run);
         (told["state"], told["changed"]) = (state(run), changed(&work, &judge, run));
-        let parent = |run: &&Run| run.experiment.parent.as_ref().and_then(|parent| work.run(parent).ok());
-        let before = std::iter::successors(parent(&run), parent).take(100).map(|run| story(&work, &judge, run));
-        told["came_from"] = before.collect();
+        let mut before = vec![run];
+        for n in 0..100 {
+            let Some(run) = before.get(n).copied() else { break };
+            for run in sources(&work, run) {
+                if before.iter().all(|known| known.run != run.run) {
+                    before.push(run);
+                }
+            }
+        }
+        told["came_from"] = before[1..].iter().map(|run| story(&work, &judge, run)).collect();
         return Ok(told);
     };
     let version = |(n, version): (usize, &Version)| json!({ "version": n, "run": version.run, "beat": version.beat });
@@ -432,6 +441,24 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
         origin.into_iter().for_each(|origin| told["origins"][&*id] = origin.into());
     }
     Ok(told)
+}
+
+/// The parent of a run, and for each of its artifacts the runs that were named for it, by the run or else by the nearest one
+/// that it has as parent, or else the job that last made it before this one was asked for.
+fn sources<'a>(work: &'a Work, run: &'a Run) -> Vec<&'a Run> {
+    let parent = |run: &&'a Run| run.experiment.parent.as_ref().and_then(|parent| work.run(parent).ok());
+    let earlier = || work.runs.iter().take_while(|by| by.run != run.run).filter(|by| by.ended_at <= Some(run.at));
+    let mut before: Vec<&Run> = parent(&run).into_iter().collect();
+    for id in run.experiment.clone().names() {
+        let named = |by: &&Run| by.named.values().any(|made| made == id);
+        match std::iter::successors(Some(run), parent).find(named) {
+            Some(by) => before.extend(by.named.iter().filter(|(_, made)| *made == id).flat_map(|(by, _)| work.run(by))),
+            None => before.extend(
+                earlier().filter(|by| by.end.as_ref().is_some_and(|end| end.output.as_ref() == Some(id))).last(),
+            ),
+        }
+    }
+    before
 }
 
 /// A sum as JSON can hold it, or the largest number there.

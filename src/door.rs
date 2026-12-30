@@ -16,6 +16,7 @@ use crate::process;
 use crate::procinfo;
 use crate::spec::{self, Experiment, Id, Names, Recipe, BUILT_IN};
 use crate::verbs::{self, Written};
+use crate::work::Named;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -89,12 +90,13 @@ fn answer(request: Request, most: u64, input: &mut impl Read) -> Result<Value> {
     let home = &Home::find(&std::env::current_dir().map_err(|e| io_error("the current directory", e))?)?;
     revive(home)?;
     let experiment = |written: &Value| {
-        let experiment: Experiment = known(home, written)?;
+        let mut experiment: Experiment = known(written)?;
         experiment.check()?;
-        allowed(home, experiment)
+        let named = home.resolve("artifacts", &home.root, &mut experiment)?;
+        allowed(home, (experiment, named))
     };
     match request {
-        Request::Plan { experiment: written } => verbs::plan_only(home, &experiment(&written)?),
+        Request::Plan { experiment: written } => verbs::plan_only(home, &experiment(&written)?.0),
         Request::Run { experiment: written, key } => {
             room(home, most, 0)?;
             verbs::start(home, experiment(&written)?, key.as_deref())
@@ -104,11 +106,11 @@ fn answer(request: Request, most: u64, input: &mut impl Read) -> Result<Value> {
         Request::Submit { line, recipe, hypothesis, key, plan } => {
             let what = match recipe.as_str().filter(|name| is_run(name)) {
                 Some(run) => Written::Path(home.work().read()?.run(run)?.run.clone()),
-                None => Written::Json(json!(known::<Recipe>(home, &recipe)?)),
+                None => Written::Json(json!(known::<Recipe>(&recipe)?)),
             };
             let experiment = allowed(home, verbs::submission(home, &line, &what, hypothesis)?)?;
             if plan == Some(true) {
-                return verbs::plan_only(home, &experiment);
+                return verbs::plan_only(home, &experiment.0);
             }
             room(home, most, 0)?;
             verbs::start(home, experiment, key.as_deref())
@@ -160,10 +162,9 @@ fn named(name: &str) -> Result<()> {
 }
 
 /// What an agent wrote, with the artifacts that it refers to. A path in it is refused, not looked for.
-fn known<T: Names + DeserializeOwned>(home: &Home, written: &Value) -> Result<T> {
+fn known<T: Names + DeserializeOwned>(written: &Value) -> Result<T> {
     let mut written: T = spec::read(&written.to_string())?;
     written.names().into_iter().try_for_each(|name| named(name))?;
-    home.resolve("artifacts", &home.root, &mut written)?;
     Ok(written)
 }
 
@@ -176,7 +177,7 @@ fn hidden(judge: &Judge, name: &str) -> Result<()> {
 }
 
 /// `experiment`, unless something in it would run on this machine that its owner did not seal.
-fn allowed(home: &Home, mut experiment: Experiment) -> Result<Experiment> {
+fn allowed(home: &Home, (mut experiment, named): (Experiment, Named)) -> Result<(Experiment, Named)> {
     let judge = home.judge().read()?;
     let (backend, mut policies) = (&experiment.place.backend, judge.policies.values());
     if backend == "local" || backend != "modal" && !policies.any(|policy| policy.place.backend == *backend) {
@@ -195,7 +196,7 @@ fn allowed(home: &Home, mut experiment: Experiment) -> Result<Experiment> {
             .hint("the engines and scorers for an agent on another machine are the built-in ones and those of a sealed policy or exam"));
     }
     experiment.names().into_iter().try_for_each(|name| hidden(&judge, name))?;
-    Ok(experiment)
+    Ok((experiment, named))
 }
 
 /// The name of an artifact with these files. They are in byte order, so none is there twice, and none is outside.

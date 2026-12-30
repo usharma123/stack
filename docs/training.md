@@ -1,7 +1,7 @@
 # Training
 
 Training is a [job](experiments.md#jobs): a program reads a model and examples, and writes new weights. The next experiment names that run as its
-`weights`. So `stack why` can say later what a model was made of, and a [sealed exam](exams.md) decides whether it is better.
+`weights`. So `stack why` can say later what a model was made of, also if you named it by its artifact, and a [sealed exam](exams.md) decides whether it is better.
 
 Stack brings two trainers as examples, both with [TRL](https://huggingface.co/docs/trl) and LoRA. `sft.py` teaches a model to give the answers of your
 items. [`grpo.py`](#learn-from-rewards) lets it answer by itself and rewards what is right. Any other program can be a trainer too, see [below](#a-trainer-of-your-own).

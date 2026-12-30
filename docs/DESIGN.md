@@ -39,7 +39,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 
 | Rule | |
 |---|---|
-| Accepted before any effect | A run's experiment, key and highest cost, and the origins of its artifacts, are written first |
+| Accepted before any effect | A run's experiment, key and highest cost, the origins of its artifacts and the runs that it named, are written first |
 | Same request, same run | The key is the caller's; the same key with another experiment is refused. Without a key, the same experiment is the same run until that run fails or is stopped |
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |

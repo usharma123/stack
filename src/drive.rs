@@ -858,7 +858,10 @@ mod tests {
         let launch = Launch::of(experiment.job.as_ref().unwrap(), &experiment.place, None);
         let granted = Event::GrantSet { usd_micro: 5, for_exams_usd_micro: 0, expires_unix };
         home.work().update("owner", |_| Ok((vec![granted], ()))).unwrap();
-        let run = home.work().update("agent", |work| work.accept(None, experiment, BTreeMap::new(), 5, 0)).unwrap();
+        let run = home
+            .work()
+            .update("agent", |work| work.accept(None, experiment, BTreeMap::new(), BTreeMap::new(), 5, 0))
+            .unwrap();
         let run = home.work().read().unwrap().run(&run).unwrap().clone();
         let backend = Box::new(Says(RefCell::new(says)));
         (Drive { backend, ..Drive::new(home, &run).unwrap() }, launch)

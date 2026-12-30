@@ -6,7 +6,7 @@ use crate::hub;
 use crate::judge::Judge;
 use crate::ledger::Ledger;
 use crate::spec::{Id, Names, BUILT_IN};
-use crate::work::Work;
+use crate::work::{Named, Work};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Read};
@@ -186,20 +186,22 @@ impl Home {
     }
 
     /// Turn what a file in `dir` refers to into artifacts of `store`: a name stands for itself, `r7`
-    /// for what that run made, and anything else is a path, which is stored.
-    pub fn resolve(&self, store: &str, dir: &Path, written: &mut impl Names) -> Result<()> {
-        let runs = self.work().read()?;
+    /// for what that run made, and anything else is a path, which is stored. Returns the runs that were named.
+    pub fn resolve(&self, store: &str, dir: &Path, written: &mut impl Names) -> Result<Named> {
+        let (runs, mut named) = (self.work().read()?, Named::new());
         for name in written.names() {
             put_path(dir, name, |path| self.put(store, path))?;
             if is_run(name) {
                 let output = runs.run(name)?.end.as_ref().and_then(|end| end.output.clone());
-                *name = output.ok_or_else(|| StackError::new("no_output", format!("{name} has made no artifact")))?;
+                let output =
+                    output.ok_or_else(|| StackError::new("no_output", format!("{name} has made no artifact")))?;
+                named.insert(std::mem::replace(name, output.clone()), output);
             }
             if self.files(store, name).is_err() {
                 *name = self.put(store, &self.path("artifacts", name)?)?;
             }
         }
-        Ok(())
+        Ok(named)
     }
 
     /// Where the files of the artifact `id` of `store` are, unless they are only at the Hub.
@@ -290,7 +292,7 @@ mod tests {
         let read = |weights: &str| {
             let text = format!(r#"{{"weights": "{weights}", "engine": {{"adapter": "mlx"}}}}"#);
             let mut recipe: crate::spec::Recipe = crate::spec::read(&text).unwrap();
-            home.resolve("artifacts", dir.path(), &mut recipe).map(|()| recipe.weights)
+            home.resolve("artifacts", dir.path(), &mut recipe).map(|_| recipe.weights)
         };
         let id = read("w").unwrap();
         assert_eq!((read("./w").unwrap(), read(&id).unwrap()), (id.clone(), id.clone()));
