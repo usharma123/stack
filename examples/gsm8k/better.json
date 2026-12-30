@@ -1,0 +1,16 @@
+{
+  "hypothesis": "A worked example shows it the form of the last line",
+  "parent": "r1",
+  "place": { "backend": "local", "max_seconds": 1800 },
+  "measure": {
+    "recipe": {
+      "weights": "model",
+      "system": "Solve the problem step by step. Then write a last line with #### and the number that answers it. Example: \"A pen costs $2 and a book $5 more. What do 3 books cost?\" gives \"A book costs 2 + 5 = 7 dollars. 3 books cost 3 * 7 = 21 dollars.\\n#### 21\"",
+      "engine": { "adapter": "mlx" },
+      "sampling": { "temperature": 0, "max_tokens": 400 }
+    },
+    "items": "practice.jsonl",
+    "scorer": { "program": "score.py" },
+    "load": { "concurrency": 4 }
+  }
+}

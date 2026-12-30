@@ -315,6 +315,33 @@ compete with the best version, unless you add `--best`. After the next pass, the
 own, `recipe.json`, which names these, and `why.json` with the history. The directory works in any other project: write its `recipe.json`
 into an experiment or a policy beside it.
 
+## A public benchmark as the exam
+
+[`examples/gsm8k`](../examples/gsm8k) makes an exam of GSM8K: 1319 problems of school maths, each with a number as its answer. With the model of the
+README, in an empty directory:
+
+```sh
+cp ../stack/examples/extract/fetch.py ../stack/examples/gsm8k/* .
+./fetch.py mlx-community/Qwen2.5-0.5B-Instruct-4bit a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3 model
+./questions.py
+stack init
+stack run start.json --wait 600
+stack run better.json --wait 600
+stack seal policy.json
+stack submit maths r2 --wait 1200
+```
+
+- `questions.py` downloads the problems of one commit and checks that they are the right ones. It takes 100 from the training part to practise on,
+  and the whole test part for the exam. That is enough for four exams of this policy, even if nobody passes.
+- `score.py` marks as `strict-match` of the tool lm-eval does: only the first `####` with a number right after it counts, so `#### 1,234` is right for 1234, and
+  `#### $42` is wrong for 42.
+
+On a Mac with an M5 Pro, one worked example in the system prompt took the model from 6 to 19 of the 100 practice problems. In the exam it was 34 against 13 of 212,
+and the version was kept. The exam took two and a half minutes.
+
+Two things are weaker here than with questions of your own. Everyone can read the problems and the answers, and a model may have been trained on them. And
+do not compare the share of right answers with published ones: those ask all problems, and usually show the model several worked examples first.
+
 ## What a pass does not say
 
 - Someone on the same machine could have read the questions or changed the records. Every result says `self-judged` for this reason. See the

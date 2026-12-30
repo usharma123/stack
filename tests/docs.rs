@@ -103,6 +103,8 @@ fn project(example: &str) -> tempfile::TempDir {
         ("gguf/model.gguf", ""),
         ("held-out.jsonl", r#"{"input": "2 + 3", "reference": "5"}"#),
         ("dev.jsonl", r#"{"input": "4 + 4", "reference": "8"}"#),
+        ("practice.jsonl", r#"{"input": "4 + 4", "reference": "8"}"#),
+        ("exam.jsonl", r#"{"input": "2 + 3", "reference": "5"}"#),
     ] {
         fs::create_dir_all(dir.path().join(file).parent().unwrap()).unwrap();
         fs::write(dir.path().join(file), text).unwrap();
@@ -147,7 +149,7 @@ fn every_json_example_is_accepted() {
             }
         }
     }
-    for example in ["extract", "parity"] {
+    for example in ["extract", "parity", "gsm8k"] {
         let dir = project(example);
         for file in fs::read_dir(format!("{REPO}/examples/{example}")).unwrap() {
             let path = file.unwrap().path();

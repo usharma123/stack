@@ -1,0 +1,5 @@
+{
+  "pool": { "items": "exam.jsonl" },
+  "scorer": { "program": "score.py" },
+  "load": { "concurrency": 4 }
+}
