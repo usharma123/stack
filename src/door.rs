@@ -9,6 +9,7 @@ use crate::drive::{lock, revive};
 use crate::error::{io_error, Result, StackError};
 use crate::hash::{is_name, tree, tree_digest, Entry};
 use crate::home::{is_run, keep, make_dir, put_path, Home};
+use crate::hub;
 use crate::judge::Judge;
 use crate::ledger::now_ms;
 use crate::process;
@@ -120,7 +121,7 @@ fn answer(request: Request, most: u64, input: &mut impl Read) -> Result<Value> {
         Request::Why { name } => verbs::why(home, &name),
         Request::Put { files } => {
             let id = listed(&files)?;
-            if home.path("artifacts", &id).is_err() {
+            if home.files("artifacts", &id).is_err() {
                 let part = reserve(home, most, &files)?;
                 say("put", Ok(json!({ "send": id })))?;
                 part.fill(&files, input)?;
@@ -138,7 +139,10 @@ fn answer(request: Request, most: u64, input: &mut impl Read) -> Result<Value> {
             } else {
                 named(&name)?;
                 hidden(&home.judge().read()?, &name)?;
-                (home.path("artifacts", &name)?, home.files("artifacts", &name)?)
+                let files = home.files("artifacts", &name)?;
+                let away =
+                    || StackError::new("only_at_hub", format!("the files of {name} are not here but at the Hub"));
+                (home.here("artifacts", &name).ok_or_else(away)?, files)
             };
             say("read", Ok(json!({ "files": files })))?;
             send(&dir, &files, &mut stdout().lock()).map(|()| Value::Null)
@@ -423,6 +427,10 @@ impl Far {
     }
 
     fn put(&self, path: &Path) -> Result<Value> {
+        if path.to_str().is_some_and(hub::is_origin) {
+            return Err(StackError::new("hub_refused", "the machine of a project asks the Hub only for its owner")
+                .hint("the owner can use stack put with it there: then the name of the artifact works from here"));
+        }
         let files = tree(path)?;
         let mut talk = self.ask("put", json!({ "files": files }))?;
         let told = talk.hear()?;

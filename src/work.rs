@@ -17,6 +17,9 @@ pub enum Event {
         key: String,
         body: Id,
         experiment: Box<Experiment>,
+        /// Where at the Hub the artifacts are from that it needs, whatever is put later.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        origins: BTreeMap<Id, String>,
         usd_micro: u64,
     },
     /// Written before the launch is sent. From here on it may exist. `usd_micro` is the most it can cost, at the highest
@@ -102,6 +105,8 @@ pub struct Run {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     pub experiment: Box<Experiment>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<Id, String>,
     pub reserved_usd_micro: u64,
     pub launches: BTreeMap<String, Launched>,
     pub stop: bool,
@@ -141,7 +146,7 @@ impl State for Work {
 
     fn apply(&mut self, event: Event, by: &str, at: u64) -> Option<()> {
         match event {
-            Event::RunAccepted { run, key, body, experiment, usd_micro } => self.runs.push(Run {
+            Event::RunAccepted { run, key, body, experiment, origins, usd_micro } => self.runs.push(Run {
                 run,
                 key,
                 body,
@@ -149,6 +154,7 @@ impl State for Work {
                 at,
                 ended_at: None,
                 experiment,
+                origins,
                 reserved_usd_micro: usd_micro,
                 launches: BTreeMap::new(),
                 stop: false,
@@ -249,8 +255,15 @@ impl Work {
         self.runs.iter().filter(move |r| r.key.split_once('#').is_some_and(|(name, _)| name == body))
     }
 
-    /// Accept an experiment, or find the run that the same request already has.
-    pub fn accept(&self, key: Option<&str>, experiment: Experiment, usd: u64, now_unix: u64) -> Decision<String> {
+    /// Accept an experiment with the `origins` of what it needs, or find the run that the same request already has.
+    pub fn accept(
+        &self,
+        key: Option<&str>,
+        experiment: Experiment,
+        origins: BTreeMap<Id, String>,
+        usd: u64,
+        now_unix: u64,
+    ) -> Decision<String> {
         experiment.parent.as_ref().map(|parent| self.run(parent)).transpose()?;
         let body = digest(&experiment)?;
         if let Some(run) = self.same(key, &body)? {
@@ -261,7 +274,7 @@ impl Work {
         self.afford(&experiment, usd.into(), usd > 0, now_unix)?;
         let run = format!("r{}", self.runs.len() + 1);
         let experiment = Box::new(experiment);
-        let event = Event::RunAccepted { run: run.clone(), key, body, experiment, usd_micro: usd };
+        let event = Event::RunAccepted { run: run.clone(), key, body, experiment, origins, usd_micro: usd };
         Ok((vec![event], run))
     }
 
@@ -333,7 +346,7 @@ mod tests {
     }
 
     fn accept(work: &mut Work, key: &str, name: &str, usd: u64) -> Result<String> {
-        let decision = work.accept(Some(key), job(name), usd, 100);
+        let decision = work.accept(Some(key), job(name), BTreeMap::new(), usd, 100);
         take(work, decision)
     }
 
@@ -360,7 +373,7 @@ mod tests {
     fn without_a_key_an_experiment_is_run_again_only_after_it_failed() {
         let work = &mut Work::default();
         let mut again = |outcome: Option<Outcome>| {
-            let decision = work.accept(None, job("a"), 0, 100);
+            let decision = work.accept(None, job("a"), BTreeMap::new(), 0, 100);
             let run = take(work, decision).unwrap();
             if let Some(outcome) = outcome {
                 let decision = work.finish(&run, end(outcome));
@@ -398,7 +411,7 @@ mod tests {
         take(work, decision).unwrap();
         accept(work, "b", "b", 8).unwrap();
         assert_eq!(accept(work, "c", "c", 1).unwrap_err().code, "grant_spent");
-        assert_eq!(work.accept(Some("late"), job("d"), 0, 100).unwrap().1, "r3");
+        assert_eq!(work.accept(Some("late"), job("d"), BTreeMap::new(), 0, 100).unwrap().1, "r3");
         grant(work, 1000, 0, 100);
         assert_eq!(accept(work, "c", "c", 1).unwrap_err().code, "grant_spent", "expired");
     }
@@ -431,7 +444,7 @@ mod tests {
         let place = json!({ "backend": "local", "max_seconds": 5 });
         let text = json!({ "hypothesis": "h", "place": place, "serve": recipe }).to_string();
         let experiment: Experiment = crate::spec::read(&text).unwrap();
-        let refused = ledger.update("agent", |work| work.accept(None, experiment, 0, 100));
+        let refused = ledger.update("agent", |work| work.accept(None, experiment, BTreeMap::new(), 0, 100));
         assert_eq!(refused.unwrap_err().code, "unreadable");
         assert!(ledger.read().unwrap().runs.is_empty());
     }
@@ -446,8 +459,8 @@ mod tests {
         assert_eq!(accept(work, "a", "a", 16).unwrap_err().code, "grant_spent");
         accept(work, "a", "a", 15).unwrap();
         assert_eq!(accept(work, "b", "b", 1).unwrap_err().code, "grant_spent");
-        assert_eq!(work.accept(Some("e"), exam.clone(), 6, 100).unwrap_err().code, "grant_spent");
-        let decision = work.accept(Some("e"), exam, 5, 100);
+        assert_eq!(work.accept(Some("e"), exam.clone(), BTreeMap::new(), 6, 100).unwrap_err().code, "grant_spent");
+        let decision = work.accept(Some("e"), exam, BTreeMap::new(), 5, 100);
         take(work, decision).unwrap();
         grant(work, u64::MAX, u64::MAX, 101);
         assert_eq!(accept(work, "b", "b", 1).unwrap_err().code, "grant_spent", "all of it is kept");

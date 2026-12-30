@@ -74,6 +74,8 @@ codes. What is different:
 | What the programs of an exam print | `exam_hidden` |
 | Files that are not what their list says, or that would lie outside their directory. Nothing of them is kept | `bytes_wrong`, `files_refused` |
 | Files and runs once the project is full | `over_limit` |
+| `hf://…`. The host asks the Hub only for its owner, who can use `stack put` with it there. Its name then works for every agent | `hub_refused` |
+| Reading such an artifact while its files are not on the host | `only_at_hub` |
 
 `stack status` does not say where the engine of an exam is reached, with or without a door.
 
@@ -84,7 +86,9 @@ codes. What is different:
 - **Keep the questions of an exam out of runs and out of `stack put`,** or do that only after they are sealed. Until an exam is sealed, nobody knows
   that a file has its questions. A copy with other files beside it has another name, and the door does not know it.
 - **Space.** The whole project may take 2 GB, or what `--most-bytes` says: files, models, results and what jobs made. When it is full, the door takes
-  no more files and runs. A job that is running can still go over it with what it writes. Models are on the host too, so they must fit.
+  no more files and runs. A job that is running can still go over it with what it writes. Models are on the host too, so they must fit. Those that the owner
+  [put from the Hub](experiments.md#weights-from-the-hugging-face-hub) go to Modal directly, and come to the host only if something there needs them, such as the questions of a
+  measurement. The limit does not keep them out then, but they count from then on.
   One agent can use up the space of all.
 - **Many files.** One `stack put` takes about 30,000 files. Put more of them into an archive.
 - **Agents of one project** see each other's runs, files and answers, and can stop each other's runs.

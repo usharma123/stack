@@ -214,6 +214,7 @@ impl Backend for Local {
                 max_seconds: MAX_SECONDS,
                 images: false,
                 together: false,
+                hub: false,
                 containment: "none".into(),
                 enforces: Vec::new(),
             }),

@@ -10,6 +10,8 @@ What the parts of Stack promise each other. A change here is a change of version
 - An **artifact** is a file or a directory tree. Its name is the name of the record `{"v":1,"files":[…]}` with
   `path`, `sha256`, `size` and `exec` of each file, in byte order of the path. Links to files are followed; links to directories
   inside the tree and names that are not UTF-8 are refused.
+- An artifact can have an **origin**: `hf://ORG/REPO@COMMIT`, a public repository of the Hugging Face Hub at one commit, or one file or directory (`…/DIR/`) of it. It has the name that these files would
+  get from a directory, and none can be executed. The origin is not part of the name.
 - An **item** of an exam is named by its input alone, as chat messages. Two that ask the same are one item, whatever pool
   they come from.
 - A setting has a **path**, such as `engine.options.ctx`. A dot inside a name is written `\.`.
@@ -37,7 +39,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 
 | Rule | |
 |---|---|
-| Accepted before any effect | A run's experiment, key and highest cost are written first |
+| Accepted before any effect | A run's experiment, key and highest cost, and the origins of its artifacts, are written first |
 | Same request, same run | The key is the caller's; the same key with another experiment is refused. Without a key, the same experiment is the same run until that run fails or is stopped |
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
@@ -48,6 +50,21 @@ A **driver** process carries each run forward and holds its lock. It keeps nothi
 `stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short
 programs that a driver runs carry `STACK_DRIVER=<home>-<run>`: the next driver ends what a dead one left of them, and so does `stack stop`,
 except what hides its environment. Each has an end of its own at its time limit.
+
+### Files from the Hub
+
+`adapters/hub.py` asks the Hub, without a login. Only it does.
+
+| | |
+|---|---|
+| `stack put` | It asks for the commit, which must be one and not a name for another, and for the list of its files. The Hub has the SHA-256 of large ones. Small ones are read and hashed, and not stored. The record and the origin are written, and the files are not here. A later origin of the same artifact takes the place of the one before |
+| A run is accepted | It remembers the origins that its artifacts have at that moment. Only these it gets from the Hub at its price, whatever is put later. If the best version of a Line has changed since, the files of the new one are taken as the backend has them, or go there from here. `stack why` tells the origins. For a Line it tells those of the run that made the best version, and for version 0 those of the store |
+| Something here needs the files | They are brought to a new directory, and that becomes the artifact only if it has its name. A download that breaks off goes on from there |
+| A new launch needs them, at a backend with a `hub` | If the run was accepted with an origin and the backend does not `hold` the artifact, a launch of its own brings it: the same program, on a machine without a GPU, with a `network` of `huggingface.co`, `*.huggingface.co` and `*.hf.co`. It reads the list again, compares the SHA-256 of all files with the name, and ends with 0 only if they are right. Then `keep` gives its output the name. It is done before the launch that needs it, which gets no network by this. What a job of the run made, such as a checkpoint, goes there from here, also if the Hub has the same files |
+| It is refused or fails, `keep` is refused, or the backend loses the files later | If the files are here too, they go to the backend from here. If not, the run fails with what the program said, or with `files_lost`. A run brings an artifact once at most |
+| Money | That launch counts like any other. The run is accepted with its highest price for each such artifact, whether or not the backend has it. It may take 600 seconds and one more for each 20 MB |
+| The exam | Files that were not here when its first round began, at a backend with a `hub`, are not hashed again after it: those at the backend were mounted read-only. All others are, and a directory that has vanished counts against the version. A driver that comes back to an exam before it is open ends its engines, and goes on with what brings files |
+| Refused | A branch or tag, a commit that is not there, a private or gated repository, no connection. All have the code `refused` and a reason. Stack does not look at what the files are, as with any `put`: whether an engine takes them is for its adapter |
 
 ### Exams
 
@@ -165,7 +182,8 @@ engine does not know in a recipe or a place, because it would run something else
 | `stop` | `{handle}` | `null`, once nothing of the launch runs. A failure if that is not certain |
 | `logs` | `{handle, bytes}` | the last bytes it printed, as text |
 | `fetch` | `{handle, into}` | `null`, once a new directory `into` holds what the program wrote to `{out}` |
-| `keep` | `{handle, artifact, files}` | `null`. This launch had ended, and what `fetch` gave from it after that is the artifact, with `path`, `sha256`, `size` and `exec` of each file. The backend may mount it from where it is, if it still has these files. A failure is no harm: the next launch that needs the artifact brings it again |
+| `keep` | `{handle, artifact, files}` | `null`. This launch had ended, and what `fetch` gave from it after that, or what it brought from the Hub, is the artifact, with `path`, `sha256`, `size` and `exec` of each file. The backend may mount it from where it is, if it still has these files. The answer promises that the backend `holds` it now. After a failure the next launch that needs the artifact brings it from here, if the files are here |
+| `holds` | `{artifact}` | whether a launch can mount the artifact without its files from here. Only a backend whose `Site` has `hub` is asked, which says that `network` reaches the Hub and that `keep` works |
 
 In `argv` and `env` of a launch the backend fills in `{mount:NAME}`, the directory of an artifact; `{port:NAME}`; `{host}`, the address
 to listen on so that the port is reached; and `{out}`.
@@ -203,7 +221,7 @@ The numbers asked for are `hmac(seed, "item:<counter>")`, its first eight bytes 
 goes up. So neighbouring numbers may give items that are alike. Before an exam is sealed, each of its programs is asked once. When a
 policy is sealed, the items of its next exam are drawn to see that there are enough, and used for nothing.
 
-`adapters/tests/fakes/` holds a backend and an engine that keep these contracts and, when told to, break them in the ways that
+`adapters/tests/fakes/` holds a stand-in for the Hub, whose address the tests put into `STACK_HUB`, and a backend and an engine that keep these contracts and, when told to, break them in the ways that
 Stack has to survive.
 
 ### Modal
@@ -218,7 +236,7 @@ its launches, so there every question fails. A launch is one Sandbox. What a key
 | A sandbox that comes too late | Who made the sandbox looks at the clock and then writes it down. Whoever looks 60 s or more after the entry can only write down that the launch gets none. What was written first counts, and who made a sandbox in vain ends it. Such a launch is lost, never starts, and is charged for those 60 s |
 | A `submit` that dies | Before the entry it made nothing but volumes. After it, the next `submit` or `observe` tells the sandbox to go, if it was written down |
 | The files | Each upload goes to a new volume. That gets the name of the artifact only if the files here have that name afterwards and none of them was touched since before the upload, not even to be changed back. A volume with such a name is never written to |
-| What a job made | A launch that names `{out}` writes there to a volume of its own. The artifact has the name of the files that came here. `keep` gives this name to the volume, once Modal says that the sandbox has terminated, and only if paths and sizes there are those of the files here. So the next launch uploads nothing. A checkpoint is a part of a volume and is uploaded. What failed, was stopped or made files that Modal had already keeps the volume of its own, until someone deletes it |
+| What a job made | A launch that names `{out}` writes there to a volume of its own. The artifact has the name of the files that came here, or that the program which brought them from the Hub has hashed. `keep` gives this name to the volume, once Modal says that the sandbox has terminated, and only if paths and sizes there are those of the files here. If there is no volume of this name in the end, `keep` is refused. So the next launch uploads nothing. A checkpoint is a part of a volume and is uploaded. What failed, was stopped or made files that Modal had already keeps the volume of its own, until someone deletes it |
 | The limit | `timeout` in the sandbox, counted from the go. If it ends the program it writes that down beside the log, and only that counts as `time_limit`. The sandbox itself ends 60 s and `grace_s` later, counted by Modal from when it has a machine |
 | The device | Every GPU is asked for its name, whether or not the place names one. The launch is `starting` until they have answered. The device is the one ordered only if there are as many as ordered |
 | `stop` | A launch that has no sandbox yet gets none any more, whatever the clocks say. Otherwise it is done when Modal says `terminated`. An answer that does not come is a failure of the call, never an end |
@@ -259,6 +277,7 @@ A request is one line, at most 4 MiB, and each answer is the line that `--json` 
 | The agent is who its key says | The name is the argument of `stack door`. No field and no variable changes it |
 | Only names reach the store | A name is 64 hex digits or a run. Anything else is refused before a file is looked for |
 | Nothing of an agent runs on the host | The place is `modal` or a backend that a policy names, and never `local`. An engine or scorer is built in, or is one that a sealed policy or exam names. This is checked on the experiment that is then started, after runs in it became artifacts. An audit starts the anchor and the best version, which were both on the host before |
+| Agents bring nothing from the Hub | The client refuses `hf://…`, and the door knows no such request, because the host would download for whoever has a key. An artifact that its owner put from there can be used by its name, and is refused in `read` while its files are not on the host |
 | Nobody sees questions of an exam | `judge/` is reached by no request. An artifact that is the pool of a sealed exam is refused in `read` and everywhere in an experiment |
 | A `put` is whole or nothing | The list is checked first. The files are made in a new directory, each as long as it will be, and that becomes the artifact only if it then holds exactly what the list says. What a killed door left is removed by the next `put` |
 | The disk does not fill up | Before a `put`, `run` or `submit` all of `.stack` is measured, with 4 KiB for each file and directory. Files on their way count in full, and only one `put` at a time is given its room. What a job writes is not limited, but no run starts after it |
@@ -277,7 +296,7 @@ worktree in the main one. `STACK_HOME` names another.
 
 ```
 work.jsonl, judge.jsonl      the two histories
-artifacts/<name>/            files, with one record in artifacts/<name>.json
+artifacts/<name>/            files, with one record in artifacts/<name>.json and their origin in artifacts/<name>.origin
 runs/<home>-<run>-<launch>/  what a launch on this machine wrote
 runs/<run>.log               what the driver of a run had to say
 judge/                       seeds, exam items with their answers, evidence

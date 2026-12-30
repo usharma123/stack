@@ -2,6 +2,7 @@
 
 use crate::error::{io_error, Result, StackError};
 use crate::hash::{canon, hex, is_name, sha256, tree, tree_digest, Entry};
+use crate::hub;
 use crate::judge::Judge;
 use crate::ledger::Ledger;
 use crate::spec::{Id, Names, BUILT_IN};
@@ -58,15 +59,16 @@ pub fn is_run(name: &str) -> bool {
     !is_name(name) && name.strip_prefix('r').is_some_and(|n| n.parse::<u64>().is_ok())
 }
 
-/// Replace `name` by what `put` calls the file, if it is a path from `dir`.
+/// Replace `name` by what `put` calls the file, if it is a path from `dir` or stands for files at the Hub.
 pub fn put_path(dir: &Path, name: &mut Id, put: impl Fn(&Path) -> Result<Id>) -> Result<()> {
     if is_name(name) || is_run(name) {
         return Ok(());
     }
-    let path = dir.join(&*name);
-    if !path.exists() {
+    let there = hub::is_origin(name);
+    let path = if there { PathBuf::from(&*name) } else { dir.join(&*name) };
+    if !there && !path.exists() {
         let hint = format!(
-            "a name is a path from {}, a run or an artifact; the built-in engines are {}",
+            "a name is a path from {}, a run, an artifact or hf://ORG/REPO@COMMIT; the built-in engines are {}",
             dir.display(),
             BUILT_IN.join(", ")
         );
@@ -74,6 +76,10 @@ pub fn put_path(dir: &Path, name: &mut Id, put: impl Fn(&Path) -> Result<Id>) ->
     }
     *name = put(&path)?;
     Ok(())
+}
+
+fn unknown(id: &str) -> StackError {
+    StackError::new("artifact_unknown", format!("there is no artifact {id}")).hint("store it with stack put")
 }
 
 /// Give the directory `part` of a store the name of its `files`, unless there is one already.
@@ -155,18 +161,22 @@ impl Home {
     }
 
     /// Store the file or directory `path` in `store` and return its name. What is stored is what is
-    /// named, even if `path` changes meanwhile.
+    /// named, even if `path` changes meanwhile. Files at the Hub, as `hf://…`, stay there for now.
     pub fn put(&self, store: &str, path: &Path) -> Result<Id> {
-        let store = self.root.join(store);
-        make_dir(&store)?;
+        if let Some(origin) = path.to_str().filter(|path| hub::is_origin(path)) {
+            return hub::put(self, store, origin);
+        }
         let io = |e: io::Error| io_error(path.display(), e);
-        let part = store.join(format!("part-{}-{}", std::process::id(), crate::ledger::now_ms()));
         let path = &path.canonicalize().map_err(io)?;
-        let target = if path.is_file() { part.join(path.file_name().unwrap()) } else { part.clone() };
-        let stored = make_dir(&part).and_then(|()| {
-            copy(path, &target).map_err(io)?;
-            keep(&part, &tree(&part)?)
-        });
+        self.fill(store, |part| {
+            copy(path, &if path.is_file() { part.join(path.file_name().unwrap()) } else { part.into() }).map_err(io)
+        })
+    }
+
+    /// Store the files that `bring` writes to a new directory and return their name.
+    pub fn fill(&self, store: &str, bring: impl FnOnce(&Path) -> Result<()>) -> Result<Id> {
+        let part = self.root.join(store).join(format!("part-{}-{}", std::process::id(), crate::ledger::now_ms()));
+        let stored = make_dir(&part).and_then(|()| bring(&part)).and_then(|()| keep(&part, &tree(&part)?));
         _ = fs::remove_dir_all(&part);
         stored
     }
@@ -181,20 +191,31 @@ impl Home {
                 let output = runs.run(name)?.end.as_ref().and_then(|end| end.output.clone());
                 *name = output.ok_or_else(|| StackError::new("no_output", format!("{name} has made no artifact")))?;
             }
-            if self.path(store, name).is_err() {
+            if self.files(store, name).is_err() {
                 *name = self.put(store, &self.path("artifacts", name)?)?;
             }
         }
         Ok(())
     }
 
-    /// Where the artifact `id` of `store` is.
+    /// Where the files of the artifact `id` of `store` are, unless they are only at the Hub.
+    pub fn here(&self, store: &str, id: &str) -> Option<PathBuf> {
+        Some(self.root.join(store).join(id)).filter(|path| is_name(id) && path.is_dir())
+    }
+
+    /// What at the Hub the artifact `id` of `store` was made of.
+    pub fn origin(&self, store: &str, id: &str) -> Option<String> {
+        let path = self.root.join(store).join(id).with_extension("origin");
+        fs::read_to_string(path).ok().filter(|_| is_name(id))
+    }
+
+    /// Where the artifact `id` of `store` is. If its files are only at the Hub, they are brought here first.
     pub fn path(&self, store: &str, id: &str) -> Result<PathBuf> {
-        let path = self.root.join(store).join(id);
-        if is_name(id) && path.is_dir() {
-            return Ok(path);
+        match (self.here(store, id), self.origin(store, id)) {
+            (Some(path), _) => Ok(path),
+            (None, Some(origin)) => hub::bring(self, store, id, &origin),
+            (None, None) => Err(unknown(id)),
         }
-        Err(StackError::new("artifact_unknown", format!("there is no artifact {id}")).hint("store it with stack put"))
     }
 
     /// The files of an artifact as they were when it was stored.
@@ -203,7 +224,10 @@ impl Home {
         struct Record {
             files: Vec<Entry>,
         }
-        let path = self.path(store, id)?.with_extension("json");
+        if self.origin(store, id).is_none() {
+            self.path(store, id)?;
+        }
+        let path = self.root.join(store).join(id).with_extension("json");
         let text = fs::read(&path).map_err(|e| io_error(path.display(), e))?;
         let record: Record = serde_json::from_slice(&text)
             .map_err(|e| StackError::new("artifact_changed", format!("{}: {e}", path.display())))?;
@@ -212,7 +236,7 @@ impl Home {
 
     /// The files of an artifact as they are now. An error if they are not what its name says.
     pub fn verify(&self, store: &str, id: &str) -> Result<Vec<Entry>> {
-        let files = tree(&self.path(store, id)?)?;
+        let files = tree(&self.here(store, id).ok_or_else(|| unknown(id))?)?;
         if tree_digest(&files) != id {
             return Err(StackError::new("artifact_changed", format!("the files of {id} are not what they were"))
                 .hint("something wrote to .stack/artifacts; remove the directory and store it again"));

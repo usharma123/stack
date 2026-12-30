@@ -436,6 +436,32 @@ fn nothing_of_an_agent_runs_on_the_host() {
 }
 
 #[test]
+fn only_the_owner_brings_files_from_the_hub_and_an_agent_uses_their_name() {
+    let wall = Wall::new();
+    let uv = wall.agent.join("bin/uv");
+    write(uv.clone(), "#!/bin/sh\n[ \"$1 $2 $3\" = \"run --quiet --script\" ] && exec python3 -I \"$4\"\n");
+    fs::set_permissions(uv, Permissions::from_mode(0o755)).unwrap();
+    let origin = format!("hf://org/good@{}", "c".repeat(40));
+    let place = json!({ "backend": "modal", "gpus": 0, "max_seconds": 20 });
+    let with = |model: &str| {
+        let job = json!({ "argv": ["ls"], "inputs": { "model": model } });
+        write(wall.agent.join("try.json"), json!({ "hypothesis": "h", "place": place, "job": job }));
+        wall.call(&["plan", "try.json"]).1
+    };
+    assert_eq!(
+        [wall.code(&["put", &origin]).as_str(), with(&origin)["error"]["code"].as_str().unwrap()],
+        ["hub_refused"; 2]
+    );
+    let files = json!([entry("model.gguf", "large")]);
+    let model = tree_digest(&serde_json::from_value::<Vec<Entry>>(files.clone()).unwrap());
+    let store = wall.host.join(".stack/artifacts");
+    write(store.join(format!("{model}.json")), json!({ "v": 1, "files": files }));
+    fs::write(store.join(format!("{model}.origin")), &origin).unwrap();
+    assert!(with(&model)["data"]["starts"]["from_hub"][&model].is_u64());
+    assert_eq!(wall.refused("read", json!({ "name": model })), "only_at_hub");
+}
+
+#[test]
 fn nobody_can_say_that_they_are_somebody_else() {
     let wall = Wall::new();
     let run = wall.ask("run", json!({ "experiment": job("true") }));

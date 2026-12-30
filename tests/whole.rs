@@ -103,10 +103,57 @@ impl Project {
         assert!(Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
     }
 
+    /// Let the fake backend do `script` with the question `$asked` before it answers.
+    fn first_at_the_fake(&self, script: &str) {
+        let backend = fs::read_to_string(self.path(".stack/backends/fake")).unwrap();
+        self.script(".stack/backends/fake", &backend.replace("exec 3<>", &format!("{script}\nexec 3<>")));
+    }
+
     fn stack(&self, args: &[&str]) -> Command {
         let mut stack = Command::new(env!("CARGO_BIN_EXE_stack"));
         stack.args(args).current_dir(self.dir.path()).env_remove("STACK_HOME").env_remove("STACK_AGENT");
+        stack.env(
+            "STACK_HUB",
+            format!("http://127.0.0.1:{}", fs::read_to_string(self.path("hub-port")).unwrap_or("1".into())),
+        );
         stack
+    }
+
+    /// Start a Hub with these files, by repository and path, and say how an origin in it begins.
+    fn hub(&self, files: &[(&str, &str)]) -> impl Fn(&str) -> String {
+        for (path, text) in files {
+            let path = self.path("at-hub/org").join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut hub = Command::new("python3");
+        hub.arg(format!("{REPO}/adapters/tests/fakes/hub.py")).arg(self.path("at-hub")).stdout(Stdio::piped());
+        let mut port = String::new();
+        BufReader::new(hub.spawn().unwrap().stdout.unwrap()).read_line(&mut port).unwrap();
+        fs::write(self.path("hub-port"), port.trim()).unwrap();
+        |repo| format!("hf://org/{repo}@{}", "c".repeat(40))
+    }
+
+    /// The paths that the Hub was asked for since the last time, which had no login.
+    fn asked(&self) -> Vec<String> {
+        let asked = fs::read_to_string(self.path("at-hub/asked")).unwrap_or_default();
+        _ = fs::remove_file(self.path("at-hub/asked"));
+        asked.lines().map(|line| line.strip_suffix(" None").expect("no login").to_string()).collect()
+    }
+
+    /// Whether the files of an artifact are on this machine.
+    fn has(&self, artifact: &Value) -> bool {
+        self.path(".stack/artifacts").join(artifact.as_str().unwrap()).is_dir()
+    }
+
+    /// A job that reads the input `model`.
+    fn reads(&self, backend: &str, model: &Value, script: &str) -> Value {
+        let job =
+            json!({ "argv": ["sh", "-c", format!("cd {{mount:model}} && {script}")], "inputs": { "model": model } });
+        let place = json!({ "backend": backend, "gpus": 0, "max_seconds": 20 });
+        let run =
+            self.ok(&["run", &self.write("reads.json", json!({ "hypothesis": script, "place": place, "job": job }))]);
+        self.end(run["run"].as_str().unwrap())
     }
 
     fn call(&self, args: &[&str]) -> Value {
@@ -1332,4 +1379,410 @@ fn the_same_commands_work_over_mcp() {
     }
     drop(to);
     assert!(server.wait().unwrap().success());
+}
+
+const MODEL: [(&str, &str); 4] = [
+    ("good/config.json", "{}"),
+    ("good/model.safetensors", "large"),
+    ("good/more/a b.gguf", "one"),
+    ("good/more/deep/\u{e9}.txt", "two"),
+];
+
+/// Accept a job as `r1` on the backend that has a `hub`, do `meanwhile`, and wait for its end.
+fn accepted(p: &Project, job: Value, seconds: u64, meanwhile: impl FnOnce()) -> Value {
+    fs::write(p.path("hub"), "").unwrap();
+    let lock = held(p, "r1");
+    let place = json!({ "backend": "fake", "gpus": 0, "max_seconds": seconds });
+    p.ok(&["run", &p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }))]);
+    meanwhile();
+    drop(lock);
+    p.end("r1")
+}
+
+/// The launches of a run by their names.
+fn launches(p: &Project, run: &str) -> Vec<String> {
+    p.ok(&["why", run])["launches"].as_object().unwrap().keys().cloned().collect()
+}
+
+#[test]
+fn a_run_gets_its_files_from_where_they_were_when_it_was_accepted_and_says_so_ever_after() {
+    let p = Project::new();
+    let at = p.hub(&[("good/m.gguf", "1"), ("moreover/m.gguf", "1")]);
+    let model = p.ok(&["put", "at-hub/org/good"])["artifact"].clone();
+    let origins = |run: &str| p.ok(&["why", run])["origins"].clone();
+    let put = |repo: &str| assert_eq!(p.ok(&["put", &at(repo)])["origin"], json!(at(repo)));
+    let job = json!({ "argv": ["ls", "{mount:m}/m.gguf"], "inputs": { "m": model } });
+    let run = accepted(&p, job.clone(), 20, || put("good"));
+    assert_eq!((&run["state"], launches(&p, "r1")), (&json!("succeeded"), vec!["main-1".into()]), "{run:#}");
+    fs::rename(p.path(".stack/artifacts").join(model.as_str().unwrap()), p.path("gone")).unwrap();
+    for (run, backend) in [("r2", "fake"), ("r3", "local")] {
+        put("good");
+        let lock = held(&p, run);
+        let place = json!({ "backend": backend, "gpus": 0, "max_seconds": 21 });
+        p.ok(&["run", &p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }))]);
+        put("moreover");
+        drop(lock);
+        assert_eq!((&p.end(run)["state"], p.has(&model)), (&json!("succeeded"), backend == "local"));
+        let bring = p.asked().into_iter().filter(|path| path.contains("/large/")).collect::<Vec<_>>();
+        assert!(bring.len() == 1 && bring[0].contains("/good/"), "{bring:?}");
+        assert_eq!(origins(run), json!({ (model.as_str().unwrap()): at("good") }));
+    }
+    assert!(origins("r1").is_null());
+}
+
+#[test]
+fn a_checkpoint_from_the_hub_that_a_job_only_copied_is_no_progress() {
+    let p = Project::new();
+    let done = format!("{}  state\n", stack::hash::sha256(b"whole\n"));
+    let at = p.hub(&[("good/old/state", "whole\n"), ("good/old/DONE", &done), ("good/new/note", "none")]);
+    let seed = p.ok(&["put", &at("good")])["artifact"].clone();
+    let script = "mkdir -p {out}/ckpt; cp -R $STACK_RESUME {out}/ckpt/5; sleep 9";
+    let env = json!({ "STACK_RESUME": "{mount:seed}/./new/../old/" });
+    let job = json!({ "argv": ["sh", "-ec", script], "inputs": { "seed": seed }, "env": env, "starts": 2 });
+    let run = accepted(&p, job, 1, || ());
+    assert!(run["end"]["reason"].as_str().unwrap().contains("left no new checkpoint"), "{run:#}");
+    assert_eq!(launches(&p, "r1").len(), 2);
+}
+
+#[test]
+fn files_that_a_backend_lost_go_there_from_here_or_the_run_says_so_and_nothing_is_paid_twice() {
+    for here in [true, false] {
+        let p = Project::new();
+        let at = p.hub(&[("good/m.gguf", "1")]);
+        let model = p.ok(&["put", &at("good")])["artifact"].clone();
+        if here {
+            p.ok(&["put", "at-hub/org/good"]);
+        }
+        let done = format!("{}  state", stack::hash::sha256(b"1"));
+        let lose = format!("rm -r {}/*-hub-*/0/kept {0}/*-hub-*/0/out", p.path("started").display());
+        let script = format!(
+            "[ $(cat {{mount:model}}/m.gguf) = 1 ]; [ -z \"$STACK_RESUME\" ] || exit 0; {lose}; mkdir -p {{out}}/ckpt/1; \
+             cd {{out}}/ckpt/1; printf 1 > state; echo '{done}' > DONE; sleep 9"
+        );
+        let job = json!({ "argv": ["sh", "-ec", script], "inputs": { "model": model }, "starts": 2 });
+        let run = accepted(&p, job, 1, || ());
+        assert_eq!(run["state"], if here { "succeeded" } else { "failed" }, "{run:#}");
+        assert!(here || run["end"]["reason"].as_str().unwrap().starts_with("files_lost"), "{run:#}");
+        let brought = launches(&p, "r1").iter().filter(|name| name.starts_with("hub-")).count();
+        assert_eq!((brought, launches(&p, "r1").len()), (1, if here { 3 } else { 2 }));
+    }
+}
+
+#[test]
+fn a_checkpoint_that_a_job_made_goes_to_the_backend_from_here_also_if_the_hub_has_it() {
+    let p = Project::new();
+    let done = format!("{}  state\n", stack::hash::sha256(b"whole\n"));
+    let at = p.hub(&[("good/state", "whole\n"), ("good/DONE", &done)]);
+    let same = p.ok(&["put", &at("good")])["artifact"].clone();
+    let script = format!(
+        "if [ -n \"$STACK_RESUME\" ]; then grep whole $STACK_RESUME/state; exit; fi
+         mkdir -p {{out}}/ckpt/5; cd {{out}}/ckpt/5; echo whole > state; printf '{done}' > DONE; sleep 9"
+    );
+    let run = accepted(&p, json!({ "argv": ["sh", "-ec", script], "starts": 2 }), 1, || ());
+    assert_eq!((&run["state"], p.has(&same)), (&json!("succeeded"), true), "{run:#}");
+    assert_eq!(launches(&p, "r1"), ["main-1", "main-from-5-1"]);
+}
+
+#[test]
+fn files_that_are_here_go_to_a_backend_that_refuses_the_launch_for_the_hub() {
+    for here in [true, false] {
+        let p = Project::new();
+        let at = p.hub(&[("good/m.gguf", "1")]);
+        let model = p.ok(&["put", &at("good")])["artifact"].clone();
+        if here {
+            p.ok(&["put", "at-hub/org/good"]);
+        }
+        p.first_at_the_fake(
+            r#"case "$asked" in *'"op":"submit"'*) case "$asked" in *-hub-*)
+            echo '{"refuse":{"code":"no_capacity","why":"no CPU is free"}}'; exit;; esac;; esac"#,
+        );
+        let job = json!({ "argv": ["cat", "{mount:m}/m.gguf"], "inputs": { "m": model } });
+        let run = accepted(&p, job, 20, || ());
+        assert_eq!(run["state"], if here { "succeeded" } else { "failed" }, "{run:#}");
+        assert!(here || run["end"]["reason"].as_str().unwrap().contains("no CPU is free"), "{run:#}");
+    }
+}
+
+#[test]
+fn what_a_job_made_is_copied_by_the_next_driver_also_if_its_input_is_lost_meanwhile() {
+    let p = Project::new();
+    let at = p.hub(&[("good/m.gguf", "1")]);
+    let model = p.ok(&["put", &at("good")])["artifact"].clone();
+    let paused = p.path("paused");
+    let mark = paused.display();
+    let pause =
+        format!(r#"case "$asked" in *'"op":"fetch"'*) [ -e '{mark}' ] || {{ touch '{mark}'; sleep 10; }};; esac"#);
+    p.first_at_the_fake(&pause);
+    fs::write(p.path("hub"), "").unwrap();
+    let lock = held(&p, "r1");
+    let job = json!({ "argv": ["sh", "-ec", "cat {mount:m}/m.gguf > {out}/made"], "inputs": { "m": model } });
+    let place = json!({ "backend": "fake", "gpus": 0, "max_seconds": 20 });
+    p.ok(&["run", &p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }))]);
+    drop(lock);
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    until("the question for the output", || paused.exists());
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let handle =
+        p.ok(&["why", "r1"])["launches"].as_object().unwrap().iter().find_map(|(name, launch)| {
+            name.starts_with("hub-").then(|| launch["handle"].as_str().unwrap().to_string())
+        });
+    let brought = p.path("started").join(handle.unwrap());
+    fs::remove_file(brought.join("kept")).unwrap();
+    fs::remove_dir_all(brought.join("out")).unwrap();
+    let run = p.end("r1");
+    assert_eq!((&run["state"], launches(&p, "r1").len()), (&json!("succeeded"), 2), "{run:#}");
+}
+
+#[test]
+fn an_exam_goes_on_with_what_a_dead_driver_had_begun_to_bring_from_the_hub() {
+    let p = Project::new();
+    p.together(true);
+    let at = p.hub(&[("breaks/w900.gguf", "900")]);
+    fs::write(p.path("hub"), "").unwrap();
+    p.seal("good", Project::recipe(500, "none"), 100000);
+    let mut recipe = Project::recipe(900, "none");
+    recipe["weights"] = p.ok(&["put", &at("breaks")])["artifact"].clone();
+    let lock = held(&p, "r1");
+    p.submit(recipe);
+    drop(lock);
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    let asked = || fs::read_to_string(p.path("at-hub/asked")).unwrap_or_default();
+    until("a download that broke off", || asked().contains("/large/"));
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let run = p.end("r1");
+    assert_eq!(verdict(&run).0, "pass", "{run:#}");
+}
+
+#[test]
+fn a_candidate_whose_files_vanish_during_its_exam_does_not_pass() {
+    for (hold, at) in [("hold-items", "2"), ("hold-score", "1")] {
+        let p = Project::new();
+        p.together(true);
+        fs::write(p.path("hub"), "").unwrap();
+        p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 100000);
+        let model = p.ok(&["put", "w900"])["artifact"].clone();
+        fs::write(p.path("calls-items"), "").unwrap();
+        fs::write(p.path(hold), at).unwrap();
+        let run = p.submit(Project::recipe(900, "none"));
+        p.hanging();
+        fs::rename(p.path(".stack/artifacts").join(model.as_str().unwrap()), p.path("gone")).unwrap();
+        fs::remove_file(p.path(hold)).unwrap();
+        assert_eq!(verdict(&p.end(&run)), ("fail", "unverified"), "{hold}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn files_that_a_disk_cannot_tell_apart_do_not_run_under_the_name_of_others() {
+    let p = Project::new();
+    let at = p.hub(&[("folded/Base/a", "1"), ("folded/Base/b", "2")]);
+    let model = p.ok(&["put", &at("folded")])["artifact"].clone();
+    let run = p.reads("local", &model, "ls");
+    assert!(run["state"] == "failed" && run["end"]["reason"].as_str().unwrap().contains("on this disk"), "{run:#}");
+}
+
+#[test]
+fn files_at_the_hub_have_the_name_they_would_get_from_a_directory_and_large_ones_stay_there() {
+    let p = Project::new();
+    let plain = [("plain/a", "a"), ("plain/b", "b"), ("plain/c", "c")];
+    let at = p.hub(&[&MODEL[..], &plain].concat());
+    let good = at("good");
+    for (origin, path, large) in [
+        (good.clone(), "at-hub/org/good", 2),
+        (good.clone() + "/more/", "at-hub/org/good/more", 1),
+        (good.clone() + "/more/a b.gguf", "at-hub/org/good/more/a b.gguf", 1),
+        (at("plain"), "at-hub/org/plain", 0),
+    ] {
+        let there = p.ok(&["put", &origin]);
+        assert_eq!((&there["origin"], p.has(&there["artifact"])), (&json!(origin), false));
+        let read = p.asked().into_iter().filter(|path| path.contains("gguf") || path.contains("safetensors")).count();
+        assert_eq!(read, 0, "of {large} large files the Hub knows the sha256");
+        let here = p.ok(&["put", path]);
+        assert_eq!((&here["artifact"], &here["bytes"]), (&there["artifact"], &there["bytes"]), "{origin}");
+    }
+}
+
+#[test]
+fn files_at_the_hub_come_here_when_something_here_needs_them_and_only_once() {
+    let p = Project::new();
+    let at = p.hub(&[&MODEL[..], &[("breaks/model.gguf", "it goes on from here")]].concat());
+    for (repo, script) in
+        [("good", "[ $(cat model.safetensors) = large ]"), ("breaks", "grep 'on from here' model.gguf")]
+    {
+        let model = p.ok(&["put", &at(repo)])["artifact"].clone();
+        assert!(!p.has(&model));
+        let run = p.reads("local", &at(repo).into(), script);
+        assert_eq!((&run["state"], p.has(&model)), (&json!("succeeded"), true), "{run:#}");
+        let why = p.ok(&["why", run["run"].as_str().unwrap()]);
+        assert_eq!(why["origins"], json!({ (model.as_str().unwrap()): at(repo) }));
+        p.asked();
+        assert_eq!(p.reads("local", &model, "ls")["state"], "succeeded");
+        assert_eq!(p.asked(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_backend_gets_files_from_the_hub_by_a_launch_of_their_own_and_they_never_come_here() {
+    let p = Project::new();
+    let at = p.hub(&MODEL);
+    fs::write(p.path("hub"), "").unwrap();
+    let model = p.ok(&["put", &at("good")])["artifact"].clone();
+    let bring = format!("hub-{}-1", &model.as_str().unwrap()[..8]);
+    let run = p.reads("fake", &model, "[ $(cat model.safetensors) = large ]");
+    assert_eq!((&run["state"], &run["usd_micro"]), (&json!("succeeded"), &json!(20)), "{run:#}");
+    let why = p.ok(&["why", run["run"].as_str().unwrap()]);
+    assert_eq!((why["launches"][&bring]["ended"].clone(), &why["reserved_usd_micro"]), (json!("exit 0"), &json!(6200)));
+    p.asked();
+    let again = p.reads("fake", &model, "ls");
+    assert_eq!((&again["state"], &again["usd_micro"]), (&json!("succeeded"), &json!(10)), "it has them now");
+    assert_eq!((p.asked(), p.has(&model)), (vec![], false));
+}
+
+#[test]
+fn what_brings_files_from_the_hub_to_modal_is_in_the_price_and_fits_into_a_launch_there() {
+    let p = Project::new();
+    let at = p.hub(&MODEL);
+    let model = p.ok(&["put", &at("good")])["artifact"].clone();
+    let job = json!({ "argv": ["ls"], "inputs": { "model": model } });
+    let place = json!({ "backend": "modal", "gpus": 0, "max_seconds": 100 });
+    p.script("bin/uv", "#!/bin/sh\n[ \"$1 $2 $3\" = \"run --quiet --script\" ] && exec python3 -I \"$4\"\n");
+    let path = format!("{}:{}", p.path("bin").display(), std::env::var("PATH").unwrap());
+    let file = p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }));
+    let plan = p.stack(&["--json", "plan", &file]).env("PATH", path).output().unwrap();
+    let plan = answer(&plan.stdout)["data"].take();
+    let price = |seconds: u64| (seconds * (2 * 3942 + 4 * 667)).div_ceil(100);
+    assert_eq!(plan["starts"]["from_hub"], json!({ (model.as_str().unwrap()): price(670) }));
+    assert_eq!(plan["usd_micro"], price(670) + price(170));
+    let program = fs::metadata(format!("{REPO}/adapters/hub.py")).unwrap().len();
+    assert!(program < 60_000, "Modal takes 65536 bytes of arguments");
+}
+
+#[test]
+fn a_driver_that_dies_while_files_come_from_the_hub_is_followed_by_one_that_brings_them_once() {
+    let p = Project::new();
+    let at = p.hub(&MODEL);
+    fs::write(p.path("hub"), "").unwrap();
+    let model = p.ok(&["put", &at("good")])["artifact"].clone();
+    let lock = held(&p, "r1");
+    let job = json!({ "argv": ["ls", "{mount:model}/model.safetensors"], "inputs": { "model": model } });
+    let place = json!({ "backend": "fake", "gpus": 0, "max_seconds": 20 });
+    p.ok(&["run", &p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }))]);
+    drop(lock);
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    until("the launch that brings the files", || p.ok(&["why", "r1"])["launches"].to_string().contains("handle"));
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let run = p.end("r1");
+    let launches = p.ok(&["why", "r1"])["launches"].as_object().unwrap().len();
+    assert_eq!((&run["state"], launches), (&json!("succeeded"), 2), "{run:#}");
+}
+
+#[test]
+fn files_that_are_not_what_the_hub_listed_get_no_name() {
+    let p = Project::new();
+    let at = p.hub(&[("wrong/model.gguf", "weights")]);
+    let model = p.ok(&["put", &at("wrong")])["artifact"].clone();
+    for backend in ["local", "fake"] {
+        if backend == "fake" {
+            fs::write(p.path("hub"), "").unwrap();
+        }
+        let run = p.reads(backend, &model, "ls");
+        let why = run["end"]["reason"].as_str().unwrap();
+        assert!(run["state"] == "failed" && why.contains("model.gguf is not what the Hub lists"), "{why}");
+        assert!(!p.has(&model));
+    }
+    let left = fs::read_dir(p.path(".stack/artifacts")).unwrap().flatten().filter(|file| file.path().is_dir()).count();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn what_the_hub_does_not_give_to_everybody_is_refused_with_the_reason() {
+    let p = Project::new();
+    let at = p.hub(&[("good/a", "1"), ("gated/a.gguf", "1"), ("private/a", "1"), ("moved/a", "1")]);
+    let refused = |origin: &str, why: &str| {
+        let told = p.call(&["put", origin]);
+        let said = told["error"]["message"].as_str().unwrap_or_default();
+        assert!(told["error"]["code"] == "refused" && said.contains(why), "{origin}: {told:#}");
+    };
+    for branch in
+        ["hf://org/good", "hf://org/good@main", "hf://org/good@ccccccc", "hf://good@main", "hf://../good@main"]
+    {
+        refused(branch, "all 40 digits of the commit");
+    }
+    refused(&at("good").replace('c', "0"), "does not have this commit");
+    refused(&at("moved"), "is not a commit");
+    refused(&at("gated"), "is gated");
+    refused(&at("private"), "private, gated or not there");
+    refused(&at("nowhere"), "private, gated or not there");
+    refused(&(at("good") + "/b"), "has no b");
+    fs::write(p.path("hub-port"), "1").unwrap();
+    refused(&at("good"), "could not be read from the Hub");
+}
+
+#[test]
+fn a_candidate_from_the_hub_has_its_exam_without_its_files_here() {
+    let p = Project::new();
+    let at = p.hub(&[("good/w900.gguf", "900")]);
+    fs::write(p.path("hub"), "").unwrap();
+    p.seal("good", Project::recipe(500, "none"), 100000);
+    let model = p.ok(&["put", &at("good")])["artifact"].clone();
+    let mut recipe = Project::recipe(900, "none");
+    recipe["weights"] = model.clone();
+    let run = p.end(&p.submit(recipe));
+    assert_eq!((verdict(&run).0, p.has(&model)), ("pass", false), "{run:#}");
+    assert_eq!(p.ok(&["why", "words"])["origins"], json!({ (model.as_str().unwrap()): at("good") }));
+}
+
+#[test]
+fn an_exam_whose_rival_changed_takes_what_the_backend_has_and_brings_nothing_here() {
+    let p = Project::new();
+    let at = p.hub(&[("good/w900.gguf", "900")]);
+    fs::write(p.path("hub"), "").unwrap();
+    p.seal("good", Project::recipe(500, "none"), 100_000);
+    let waits = held(&p, "r1");
+    p.submit(Project::recipe(600, "none"));
+    let mut better = Project::recipe(900, "none");
+    better["weights"] = p.ok(&["put", &at("good")])["artifact"].clone();
+    let won = p.end(&p.submit(better));
+    assert_eq!(won["end"]["result"]["kept_as"], 1, "{won:#}");
+    p.asked();
+    drop(waits);
+    assert_eq!(verdict(&p.end("r1")).0, "fail");
+    assert_eq!(p.asked(), [""; 0]);
+}
+
+#[test]
+fn questions_that_are_gone_come_again_from_where_the_run_was_accepted_with_them() {
+    let p = Project::new();
+    let questions = fs::read_to_string(p.path("dev.jsonl")).unwrap();
+    let at = p.hub(&[("first/dev.jsonl", &questions), ("later/dev.jsonl", &questions)]);
+    let items = p.ok(&["put", &at("first")])["artifact"].clone();
+    let waits = held(&p, "r1");
+    let measure = json!({ "recipe": Project::recipe(900, "none"), "items": items, "scorer": "exact" });
+    let asked = json!({ "hypothesis": "h", "place": Project::place("fake"), "measure": measure });
+    p.ok(&["run", &p.write("run.json", asked)]);
+    p.ok(&["put", &at("later")]);
+    fs::rename(p.path(".stack/artifacts").join(items.as_str().unwrap()), p.path("gone")).unwrap();
+    p.asked();
+    drop(waits);
+    assert_eq!(p.end("r1")["state"], "succeeded");
+    let asked = p.asked();
+    assert!(asked.iter().any(|path| path.contains("/first/")), "{asked:?}");
+    assert!(!asked.iter().any(|path| path.contains("/later/")), "{asked:?}");
+}
+
+#[test]
+#[ignore = "it asks the real Hub for 13 MB"]
+fn the_real_hub_gives_what_it_lists() {
+    let p = Project::new();
+    let origin = "hf://hf-internal-testing/tiny-random-gpt2@71034c5d8bde858ff824298bdedc65515b97d2b9";
+    let mut put = p.stack(&["--json", "put", origin]);
+    let model = answer(&put.env_remove("STACK_HUB").output().unwrap().stdout)["data"]["artifact"].clone();
+    let job = json!({ "argv": ["ls", "{mount:model}/model.safetensors"], "inputs": { "model": model } });
+    let place = json!({ "backend": "local", "gpus": 0, "max_seconds": 20 });
+    let name = p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }));
+    assert!(p.stack(&["run", &name]).env_remove("STACK_HUB").status().unwrap().success());
+    assert_eq!((&p.end("r1")["state"], p.has(&model)), (&json!("succeeded"), true));
 }

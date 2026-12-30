@@ -57,7 +57,7 @@ fn tools() -> Value {
     let text = |what: &str| json!({ "type": "string", "description": what });
     let written = |what: &str| json!({ "type": ["object", "string"], "description": what });
     let experiment = written(
-        "the experiment, or the path of a JSON file that holds it: hypothesis, place (backend, max_seconds), optionally parent, and one of job (argv, inputs, env), serve (a recipe), measure (recipe, items, scorer, load) and submit (line, recipe). A recipe has weights and engine (adapter, options), optionally system, sampling and lora. Files are paths, runs such as r7, or names of artifacts",
+        "the experiment, or the path of a JSON file that holds it: hypothesis, place (backend, max_seconds), optionally parent, and one of job (argv, inputs, env), serve (a recipe), measure (recipe, items, scorer, load) and submit (line, recipe). A recipe has weights and engine (adapter, options), optionally system, sampling and lora. Files are paths, runs such as r7, names of artifacts, or hf://ORG/REPO@COMMIT",
     );
     let key = text("a name for this request: asking again with it is the same run, so it is safe to repeat");
     let run = text("a run, such as r7, or its key");
@@ -67,7 +67,7 @@ fn tools() -> Value {
     };
     json!([
         tool("plan", "Check an experiment: what it would start and the most it can cost, without starting it.", json!({ "experiment": experiment }), json!(["experiment"])),
-        tool("put", "Store a file or directory and get the name of its bytes.", json!({ "path": text("a file or directory") }), json!(["path"])),
+        tool("put", "Store a file or directory and get the name of its bytes.", json!({ "path": text("a file or directory, or a public model at the Hugging Face Hub as hf://ORG/REPO@COMMIT, with /FILE for one file") }), json!(["path"])),
         tool("run", "Start an experiment: a job, an engine that serves, a measurement on your own items, or an exam. Answers at once; ask for the result with status. It goes on when you leave.", json!({ "experiment": experiment, "key": key }), json!(["experiment"])),
         tool("status", "One run with its result, in short, or without a name all Lines and the last 50 runs, each with its parent and how it did.", json!({ "name": run, "wait": { "type": "integer", "minimum": 0, "maximum": 50, "description": "seconds to wait for its end; ask again if it is still open" } }), json!([])),
         tool("logs", "The last 4000 bytes of what each program of a run printed, while it runs or after. Not for an exam.", json!({ "name": run }), json!(["name"])),

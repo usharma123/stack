@@ -87,7 +87,8 @@ def hold(home):
     order = json.loads((home / "order.json").read_text())
     (role,) = order["launch"]["roles"]
     values = {"{out}": str(home / "out"), "{host}": "127.0.0.1"}
-    values |= {f"{{mount:{name}}}": order["paths"][artifact] for name, artifact in role.get("mounts", {}).items()}
+    for name, artifact in role.get("mounts", {}).items():
+        values[f"{{mount:{name}}}"] = str(next(outputs(home.parents[1], artifact), order["paths"][artifact]))
     urls, held = {}, []
     for name in role.get("ports", []):
         held.append(reserve())
@@ -113,6 +114,17 @@ def hold(home):
             ended = {"reason": "time_limit"}
     (home / "ended").write_text(json.dumps(ended))
     os.killpg(0, signal.SIGKILL)
+
+
+def outputs(root, artifact):
+    """What launches left that was given the name of this artifact."""
+    return (mark.with_name("out") for mark in root.glob("*/*/kept") if mark.read_text() == artifact)
+
+
+def keep(home, artifact):
+    if not (home / "out").is_dir():
+        refuse("conflict", "what it left is gone")
+    (home / "kept").write_text(artifact)
 
 
 def submit(root, order):
@@ -203,7 +215,9 @@ def main():
     stammer(root, op, asked)
     site = {"devices": list(DEVICES), "max_gpus": 1, "max_seconds": 3600, "images": False, "containment": "none"}
     ops = {
-        "describe": lambda: site | {"enforces": [], "together": root.with_name("together").exists()},
+        "describe": lambda: (
+            site | {"enforces": []} | {name: root.with_name(name).exists() for name in ("together", "hub")}
+        ),
         "quote": lambda: 10 * asked["place"]["max_seconds"],
         "submit": lambda: submit(root, asked),
         "find": lambda: find(root, asked["key"]),
@@ -211,7 +225,8 @@ def main():
         "stop": lambda: stop(home),
         "logs": lambda: (home / "log").read_bytes()[-asked["bytes"] :].decode(errors="replace"),
         "fetch": lambda: shutil.copytree(home / "out", asked["into"]) and None,
-        "keep": lambda: (home / "kept").write_text(asked["artifact"]) and None,
+        "keep": lambda: keep(home, asked["artifact"]),
+        "holds": lambda: any(outputs(root, asked["artifact"])),
     }
     if op not in ops:
         refuse("unsupported", f"there is no {op}")

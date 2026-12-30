@@ -604,6 +604,20 @@ def test_what_a_job_left_is_the_input_of_the_next_without_an_upload_and_can_stil
     assert (tmp_path / "again/a").read_bytes() == b"w"
 
 
+def test_what_a_launch_brought_from_the_hub_is_an_input_that_is_nowhere_on_this_machine(modal, model):
+    asked, hosts = left(modal, model), ["huggingface.co", "*.hf.co"]
+    assert modal.ask("holds", artifact=model[1]) is False
+    assert modal.ask("keep", **asked) is None
+    assert modal.ask("holds", artifact=model[1]) is True
+    assert modal.ask("submit", **mounted((pathlib.Path("/nowhere"), model[1]), "l")) == "l"
+    assert modal.uploads == 0
+    modal.ask("submit", **order("m", launch={"network": hosts}))
+    policies = [sandbox.asked["outbound_policy"] for sandbox in modal.sandboxes[1:]]
+    del modal.volumes[f"stack-in-{model[1][:55]}"]
+    assert modal.ask("keep", **asked) == "conflict", "it was lost since, and is not there because it once was"
+    assert policies == [["nothing else"], [hosts, "nothing else"]], "only what brings files has a network"
+
+
 @pytest.mark.parametrize("change", [{"/a": b"longer"}, {"/more": b""}])
 def test_what_is_not_what_was_fetched_does_not_get_the_name(modal, model, change):
     assert "did not leave the files" in modal.ask("keep", **left(modal, model, change))

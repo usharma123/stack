@@ -8,6 +8,7 @@ pub mod error;
 pub mod exam;
 pub mod hash;
 pub mod home;
+pub mod hub;
 pub mod items;
 pub mod judge;
 pub mod ledger;

@@ -84,7 +84,7 @@ impl Drive<'_> {
         match state.sittings.get(&self.run) {
             Some(sitting) if sitting.verdict.is_some() => return Ok(()),
             Some(_) => return Err(StackError::new("broken_off", "its driver died while the exam was open")),
-            None => self.stop_all(None)?,
+            None => ["anchor", "best", "candidate"].iter().try_for_each(|name| self.stop_all(Some(name)))?,
         }
         let family =
             |state: &Judge| Ok::<_, StackError>(state.policies[&state.line(&submit.line)?.policy].family.clone());
@@ -120,7 +120,7 @@ impl Drive<'_> {
             let coin = hmac(&seed, format!("order:{}:{round}", self.run).as_bytes());
             usize::from(coin.as_bytes()[0].is_multiple_of(2))
         };
-        let (seen, stay) = self.rehearse(exam, &sides, first(0), self.together()?)?;
+        let (seen, stay) = self.rehearse(exam, &sides, first(0), self.site()?.together)?;
         if submit.audit.is_none() {
             compare(policy, &seen[0], &seen[1])?;
         }
@@ -224,6 +224,12 @@ impl Drive<'_> {
         sides: &mut [Side; 2],
     ) -> Result<()> {
         let scorer = exam.scorer.program().map(|id| self.home.path(STORE, id)).transpose()?;
+        let mut away = Vec::new();
+        for id in sides.iter_mut().flat_map(|side| side.recipe.names()) {
+            if self.away(id)? {
+                away.push(id.clone());
+            }
+        }
         for (n, items) in drawn.rounds.iter().enumerate() {
             for i in [first(n), 1 - first(n)] {
                 let (side, stayed) = (&mut sides[i], stay[i].is_some());
@@ -259,7 +265,7 @@ impl Drive<'_> {
         }
         let mut looked = BTreeMap::new();
         for side in sides {
-            for id in side.recipe.names() {
+            for id in side.recipe.names().into_iter().filter(|id| !away.contains(id)) {
                 let changed = looked.entry(id.clone()).or_insert_with(|| self.home.verify("artifacts", id).err());
                 side.doubts.extend(changed.as_ref().map(ToString::to_string));
             }
