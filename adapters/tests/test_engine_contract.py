@@ -1,7 +1,9 @@
 """What the engine adapters promise before anything is started."""
 
+import asyncio
 import base64
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -14,11 +16,13 @@ import subprocess
 import sys
 import tarfile
 import threading
+import types
 
 import pytest
 
 ADAPTERS = pathlib.Path(__file__).parents[1]
 FILES = {"mlx": ["config.json", "model.safetensors"], "llamacpp": ["README.md", "model-q8_0.gguf"]}
+FILES["vllm"] = FILES["mlx"]
 LORA = ["adapter_config.json", "adapters.safetensors"]
 
 
@@ -114,6 +118,20 @@ def test_every_option_has_a_default_and_is_expected_back(name):
             {"options": {"kv_type": "q8_0", "flash_attention": False}},
             {"code": "unsupported", "field": "kv_type"},
         ),
+        ("vllm", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
+        ("vllm", {"files": ["config.json", "old/model.safetensors"]}, {"code": "wrong_format", "needs": "safetensors"}),
+        ("vllm", {"lora": LORA}, {"code": "unsupported", "field": "lora"}),
+        *[("vllm", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 2)],
+        *[
+            ("vllm", {"sampling": {"temperature": t}}, {"field": "temperature"})
+            for t in ("0.005", 3, None, "hot", True)
+        ],
+        *[("vllm", {"sampling": {"seed": n}}, {"field": "seed"}) for n in (-1, 2**63, "1")],
+        *[("vllm", {"sampling": {"logit_bias": b}}, {"field": "logit_bias"}) for b in ({"5": 101}, {"5": "no"}, [5])],
+        *[("vllm", {"sampling": {"max_tokens": n}}, {"field": "max_tokens"}) for n in (0, 4097)],
+        *[("vllm", {"sampling": s}, {"field": f}) for f, s in [("top_p", {"top_p": "0.9"}), ("top_k", {"top_k": 9})]],
+        ("vllm", {"sampling": {"temperature": 0, "min_p": "0.1"}}, {"code": "unsupported", "field": "min_p"}),
+        ("vllm", {"sampling": {"tools": []}}, {"code": "unsupported", "field": "tools"}),
     ],
 )
 def test_what_an_engine_cannot_do_as_asked_is_refused(name, change, refusal):
@@ -179,3 +197,118 @@ def test_a_build_that_is_not_the_pinned_one_is_not_unpacked(llamacpp, tmp_path):
     with pytest.raises(SystemExit, match="not the file that was pinned"):
         llamacpp.fetch()
     assert list((tmp_path / "home/.cache/stack").iterdir()) == []
+
+
+def test_vllm_takes_the_settings_that_it_would_follow():
+    sampling = {"temperature": "0.7", "top_p": "0.9", "top_k": 40, "min_p": "0.05", "seed": 7, "max_tokens": 4096}
+    for settings in (sampling, {"top_p": 1, "top_k": -1, "logit_bias": {"5": "-100"}}):
+        assert "ok" in json.loads(ask(adapter("vllm"), "plan", question("vllm", sampling=settings)))
+
+
+class Vllm:
+    """As much of vLLM as `serve` uses, with the weights and settings of a worker. It serves no port, but keeps its app."""
+
+    def __init__(self, room=8.0, quantization=None):
+        tensors = [("torch.bfloat16", 200, 100), ("torch.float32", 40, 10)]
+        self.weights = [types.SimpleNamespace(dtype=d, nbytes=b, numel=lambda n=n: n) for d, b, n in tensors]
+        self.vllm_config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(max_model_len=2048, quantization=quantization),
+            scheduler_config=types.SimpleNamespace(max_num_seqs=3),
+            cache_config=types.SimpleNamespace(enable_prefix_caching=True, kv_cache_max_concurrency=room),
+        )
+        self.router, self.state, self.__version__ = self, types.SimpleNamespace(), "1.2.3"
+        paths = ["/v1/chat/completions", "/v1/load_lora_adapter", "/reset_prefix_cache", "/scale_elastic_ep"]
+        self.routes = [types.SimpleNamespace(path=path) for path in paths]
+        self.entry = types.SimpleNamespace(build_app=lambda *_: self, init_app_state=self.keep, main=self.main)
+
+    def get_model(self):
+        return types.SimpleNamespace(parameters=lambda: iter(self.weights))
+
+    def get(self, path):
+        return lambda answer: self.routes.append(types.SimpleNamespace(path=path, answer=answer))
+
+    async def collective_rpc(self, method):
+        return [method(self)]
+
+    async def keep(self, client, state, *_):
+        state.engine_client = client
+
+    def main(self):
+        words = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
+        args = types.SimpleNamespace(max_num_seqs=int(words["--max-num-seqs"]), max_model_len=4096)
+        asyncio.run(self.entry.init_app_state(self, self.entry.build_app(args, (), None).state, args, ()))
+
+
+@pytest.fixture
+def serve(tmp_path, monkeypatch):
+    """Start the server of the adapter `vllm` with a stand-in for vLLM."""
+
+    def start(engine, config="{}"):
+        (tmp_path / "config.json").write_text(config)
+        api_server = types.SimpleNamespace(entry=engine.entry)
+        names = {"vllm": engine, "vllm.entrypoints.launchers.api_server": api_server}
+        names["cloudpickle"] = types.SimpleNamespace(dumps=lambda method: method)
+        for name, module in names.items():
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(sys, "argv", ["any"])
+        runpy.run_path(str(adapter("vllm")))["serve"](["--model", str(tmp_path), "--max-num-seqs", "4"])
+
+    return start
+
+
+@pytest.mark.parametrize(
+    ("quantization", "weights"),
+    [
+        (None, {"type": "bfloat16+float32", "parameters": 110}),
+        ("gptq", {"type": "bfloat16+float32+gptq"}),
+    ],
+)
+def test_vllm_says_what_the_process_with_the_weights_runs_and_serves_nothing_that_changes_it(
+    serve, quantization, weights
+):
+    engine = Vllm(quantization=quantization)
+    serve(engine)
+    chat, identity = engine.routes
+    assert (chat.path, identity.path) == ("/v1/chat/completions", "/identity")
+    options = {"ctx": 2048, "parallel": 3, "prompt_cache": True}
+    record = {"engine.build": "vllm 1.2.3"} | {f"engine.options.{name}": value for name, value in options.items()}
+    record |= {f"subject.weights.{name}": value for name, value in (weights | {"bytes": 240}).items()}
+    assert asyncio.run(identity.answer()) == {"record": record, "mutable": False}
+
+
+def test_vllm_does_not_start_with_less_room_than_was_asked_for(serve):
+    serve(Vllm(room=4.0))
+    serve(Vllm(room=None))
+    with pytest.raises(SystemExit, match="parallel is 4 .* room for 3.90 questions"):
+        serve(Vllm(room=3.9))
+
+
+def test_vllm_says_that_it_cannot_load_a_model_quantized_for_mlx(serve):
+    with pytest.raises(SystemExit, match="quantized for MLX"):
+        serve(Vllm(), config='{"quantization": {"group_size": 64, "bits": 4}}')
+
+
+@pytest.mark.parametrize(
+    ("lines", "ready"),
+    [
+        (['data: {"usage": {"completion_tokens": 4}}', "data: [DONE]"], True),
+        (['data: {"usage": {"completion_tokens": 4}}'], False),
+        (['data: {"error": {"message": "the engine died"}}', "data: [DONE]"], False),
+    ],
+)
+@pytest.mark.parametrize("name", FILES)
+def test_an_engine_is_ready_once_it_has_ended_an_answer(name, lines, ready):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write("\n\n".join(lines).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.handle_request).start()
+        asked = {"url": f"http://127.0.0.1:{server.server_port}", "request": {}}
+        assert json.loads(ask(adapter(name), "probe", asked)) == {"ok": ready}

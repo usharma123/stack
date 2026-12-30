@@ -1,4 +1,8 @@
-"""The real engines keep their contract. Needs a Mac, and STACK_MODELS: a directory with the models named below."""
+"""The real engines keep their contract. Needs a Mac, and STACK_MODELS: a directory with the models named below.
+
+Those of `vllm` need STACK_GPU=1 instead of a Mac: Linux with an NVIDIA GPU, where `python3` has vLLM.
+Run them with `-k vllm`.
+"""
 
 import json
 import os
@@ -16,6 +20,7 @@ from test_engine_contract import adapter, ask, question
 
 MODELS = os.environ.get("STACK_MODELS")
 pytestmark = pytest.mark.skipif(not MODELS, reason="STACK_MODELS names no directory with models")
+GPU = pytest.mark.skipif(os.environ.get("STACK_GPU") != "1", reason="STACK_GPU=1 does not say that vLLM can run here")
 STORY = [{"role": "user", "content": "Write a story about a ship."}]
 
 
@@ -127,6 +132,7 @@ def test_an_engine_is_what_its_plan_says_until_it_is_stopped(start, monkeypatch,
         ("mlx", "qwen2.5-0.5b-mlx4", {}),
         ("llamacpp", "qwen2.5-0.5b-gguf", {"gpu_layers": 7, "kv_type": "q8_0"}),
         ("llamacpp", "qwen2.5-0.5b-gguf", {"gpu_layers": 0, "flash_attention": False}),
+        pytest.param("vllm", "qwen2.5-0.5b", {}, marks=GPU),
     ],
 )
 def test_other_options_are_in_effect_too(start, name, model, options):
@@ -137,6 +143,26 @@ def test_other_options_are_in_effect_too(start, name, model, options):
     assert engine.answer(max_tokens=1)[2]["prompt_tokens_details"]["cached_tokens"] > 0
     with pytest.raises(urllib.error.HTTPError):
         engine.answer(messages=[{"role": "user", "content": "word " * 300}])
+
+
+@GPU
+def test_vllm_is_what_its_plan_says_and_offers_no_way_to_change_it_until_it_is_stopped(start):
+    engine = start("vllm", "qwen2.5-0.5b")
+    before = engine.ask("identity")
+    assert engine.plan["expect"].items() <= before["record"].items()
+    assert (before["mutable"], before["record"]["subject.weights.type"]) == (False, "bfloat16")
+    for path in ("/v1/load_lora_adapter", "/reset_prefix_cache", "/collective_rpc", "/scale_elastic_ep", "/v1/models"):
+        with pytest.raises(urllib.error.HTTPError, match="404"):
+            urllib.request.urlopen(engine.url + path, b"{}", timeout=5)
+    (first, why, _), (again, _, usage) = engine.answer(max_tokens=24), engine.answer(max_tokens=24)
+    assert ("".join(first), why, usage["completion_tokens"]) == ("".join(again), "length", 24)
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    streaming = engine.open(max_tokens=4000)
+    assert next(line for line in streaming if line.startswith(b"data: "))
+    engine.program.terminate()
+    engine.program.wait(engine.plan["launch"]["grace_s"])
+    with pytest.raises(ProcessLookupError):
+        os.killpg(engine.program.pid, 0)
 
 
 @pytest.mark.parametrize(("name", "model"), [("mlx", "qwen2.5-0.5b-mlx4"), ("llamacpp", "qwen2.5-0.5b-gguf")])

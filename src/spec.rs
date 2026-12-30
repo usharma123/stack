@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 /// Engines whose adapter comes with Stack.
-pub const BUILT_IN: [&str; 2] = ["mlx", "llamacpp"];
+pub const BUILT_IN: [&str; 3] = ["mlx", "llamacpp", "vllm"];
 
 /// The name of a record or artifact: 64 lowercase hex digits.
 pub type Id = String;

@@ -13,7 +13,7 @@ This page explains them with an example that needs no model and no GPU. The ques
 model but a list of rules, which is also a good way to find out how far you get without one.
 
 The exact contract, with every operation and every field, is in the [design](DESIGN.md#adapters). The built-in engines are
-[`mlx.py`](../adapters/mlx.py) and [`llamacpp.py`](../adapters/llamacpp.py).
+[`mlx.py`](../adapters/mlx.py), [`llamacpp.py`](../adapters/llamacpp.py) and [`vllm.py`](../adapters/vllm.py).
 
 ## Try it
 

@@ -82,7 +82,7 @@ fn a_mistake_is_named_before_anything_starts() {
     let first = fs::read_to_string(p.0.path().join("first.json")).unwrap();
     p.write("typo.json", first.replace("rules.py", "mxl"));
     let (_, code, why) = p.refused(&["run", "typo.json"]);
-    assert!(code == "path_unknown" && why.contains("mxl") && why.contains("mlx and llamacpp"), "{code}: {why}");
+    assert!(code == "path_unknown" && why.contains("mxl") && why.contains("mlx, llamacpp"), "{code}: {why}");
 
     let mut orphan = job(&["true"]);
     orphan["parent"] = "r9".into();

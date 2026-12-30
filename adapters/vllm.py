@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""The engine `vllm`: the server of vLLM, on one NVIDIA GPU of a Linux machine.
+
+As an adapter it follows docs/DESIGN.md. Its launch names the image that vLLM publishes and carries the text of
+this file. In the image `serve` starts the stock server with two routes only: the one that answers questions, and
+`/identity`, which says what the process that holds the weights really runs.
+"""
+
+import base64
+import fnmatch
+import http.client
+import json
+import math
+import pathlib
+import sys
+import urllib.request
+
+VLLM = "0.36.0"
+IMAGE = "vllm/vllm-openai@sha256:c2e25b009b8319d13555ef770547208444d6d5d8ab6eed6ef407871863a32ec1"
+"""v0.36.0 for amd64."""
+THIS_FILE = "import base64, os; exec(base64.b64decode(os.environ['STACK_ADAPTER']))"
+OPTIONS = {"ctx": 4096, "parallel": 4, "prompt_cache": False}
+SAMPLING = ["temperature", "top_p", "top_k", "min_p", "logit_bias", "seed", "stop", "max_tokens"]
+SAMPLING += ["max_completion_tokens", "repetition_penalty", "presence_penalty", "frequency_penalty"]
+SAMPLING += ["chat_template_kwargs", "response_format"]
+OFF = {"top_p": [1], "top_k": [0, -1], "min_p": [0]}
+"""What these are when they do nothing. At temperature 0 vLLM sets them to that."""
+
+
+def refuse(code, why, **more):
+    print(json.dumps({"refuse": {"code": code, "why": why, **more}}))
+    sys.exit()
+
+
+def only(where, value, names):
+    for name in sorted(value.keys() - names):
+        refuse("unsupported", f"{where} has a field {name}, which this adapter does not know", field=name)
+
+
+def number(value):
+    """A setting as a number. A decimal comes as its text. What is no number compares as false with everything."""
+    try:
+        return math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def checked(asked):
+    """The recipe and its options, once vLLM would do all of it as it is written."""
+    recipe, sampling = asked["recipe"], asked["recipe"].get("sampling", {})
+    only("the question", asked, {"recipe", "place", "site", "files"})
+    only("the recipe", recipe, {"weights", "lora", "system", "engine", "sampling"})
+    only("the engine", recipe["engine"], {"adapter", "options"})
+    only("the place", asked["place"], {"backend", "device", "gpus", "max_seconds"})
+    options = OPTIONS | recipe["engine"].get("options", {})
+    for name, value in options.items():
+        if name not in OPTIONS:
+            refuse("unknown_option", f"there is no option {name}", field=name)
+        if type(value) is not type(OPTIONS[name]) or (name != "prompt_cache" and value < 1):
+            refuse("unsupported", f"{name} is a value like {json.dumps(OPTIONS[name])}", field=name)
+    for name, value in sorted(sampling.items()):
+        if name not in SAMPLING:
+            refuse("unsupported", f"vLLM, as it is started here, does not take {name}", field=name)
+        if value is None:
+            refuse("unsupported", f"{name} has no value, and vLLM would take one of its own", field=name)
+    heat, seed, bias = number(sampling.get("temperature", 0)), sampling.get("seed", 0), sampling.get("logit_bias", {})
+    idle = [name for name, off in OFF.items() if heat == 0 and number(sampling.get(name, off[0])) not in off]
+    most = [name for name in ("max_tokens", "max_completion_tokens") if name in sampling]
+    wrong = [
+        ("temperature", not (heat == 0 or 0.01 <= heat <= 2), "is 0, or a number from 0.01 to 2"),
+        *[(name, True, "does nothing at temperature 0") for name in idle],
+        ("seed", type(seed) is not int or not 0 <= seed < 2**63, "is a whole number from 0 to 2^63 - 1"),
+        (
+            "logit_bias",
+            type(bias) is not dict or not all(-100 <= number(value) <= 100 for value in bias.values()),
+            "gives each token a number from -100 to 100",
+        ),
+        ("max_tokens", len(most) > 1, "and max_completion_tokens are one setting"),
+        *[(name, not 1 <= number(sampling[name]) <= options["ctx"], "is a number from 1 to ctx") for name in most],
+        ("gpus", asked["place"].get("gpus", 1) != 1, "is 1 for vllm"),
+        ("lora", recipe.get("lora"), "cannot be used: a request could leave it out. Merge it into the model"),
+    ]
+    for name, applies, rule in wrong:
+        if applies:
+            refuse("unsupported", f"{name} {rule}", field=name)
+    return recipe, options
+
+
+def plan(asked):
+    recipe, options = checked(asked)
+    paths = [file["path"] for file in asked["files"][recipe["weights"]]]
+    for name in ("config.json", "*.safetensors"):
+        if not [path for path in fnmatch.filter(paths, name) if "/" not in path]:
+            refuse("wrong_format", f"the model has no {name}", needs="safetensors")
+    argv = ["python3", "-I", "-c", THIS_FILE, "serve", "--model", "{mount:weights}"]
+    argv += ["--served-model-name", "default_model", "--host", "{host}", "--port", "{port:http}"]
+    argv += ["--max-model-len", str(options["ctx"]), "--max-num-seqs", str(options["parallel"])]
+    argv += ["--enable-prefix-caching" if options["prompt_cache"] else "--no-enable-prefix-caching"]
+    argv += ["-cc.mode=none", "-cc.cudagraph_mode=full_decode_only", "--gpu-memory-utilization", "0.9"]
+    argv += ["--load-format", "safetensors", "--dtype", "auto"]
+    argv += ["--generation-config", "vllm", "--seed", "0", "--enable-prompt-tokens-details"]
+    argv += ["--uvicorn-log-level", "warning"]
+    text = base64.b64encode(pathlib.Path(__file__).read_bytes()).decode()
+    env = {"STACK_ADAPTER": text, "HF_HUB_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1"}
+    mounts = {"weights": recipe["weights"]}
+    role = {"name": "engine", "argv": argv, "env": env, "ports": ["http"], "mounts": mounts}
+    expect = {f"engine.options.{name}": value for name, value in options.items()}
+    return {
+        "launch": {"image": IMAGE, "grace_s": 10, "roles": [role]},
+        "request": {"model": "default_model", "stream_options": {"include_usage": True}, "temperature": 0},
+        "expect": expect | {"engine.build": f"vllm {VLLM}"},
+    }
+
+
+def probe(asked):
+    ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, "max_tokens": 4, **asked["request"]}
+    headers = {"content-type": "application/json"}
+    request = urllib.request.Request(asked["url"] + "/v1/chat/completions", json.dumps(ask).encode(), headers)
+    try:
+        lines = urllib.request.urlopen(request, timeout=5).read().decode().splitlines()
+    except (OSError, http.client.HTTPException):
+        return False
+    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
+    wrote = any((event.get("usage") or {}).get("completion_tokens") for event in events)
+    return wrote and "data: [DONE]" in lines
+
+
+def identity(asked):
+    return json.load(urllib.request.urlopen(asked["url"] + "/identity", timeout=5))
+
+
+def loaded(worker):
+    """What the process that holds the weights says of them and of its settings. It runs in there.
+
+    The number of parameters is left out for a quantized model, whose tensors hold several in one element."""
+    config, weights = worker.vllm_config, list(worker.get_model().parameters())
+    method = config.model_config.quantization
+    kinds = {str(tensor.dtype).split(".")[-1] for tensor in weights} | ({str(method)} if method else set())
+    record = {
+        "engine.options.ctx": config.model_config.max_model_len,
+        "engine.options.parallel": config.scheduler_config.max_num_seqs,
+        "engine.options.prompt_cache": config.cache_config.enable_prefix_caching,
+        "subject.weights.bytes": sum(tensor.nbytes for tensor in weights),
+        "subject.weights.type": "+".join(sorted(kinds)),
+    }
+    return record if method else record | {"subject.weights.parameters": sum(tensor.numel() for tensor in weights)}
+
+
+def serve(argv):
+    """The stock server, with its routes cut down and `/identity` added. `argv` starts with `--model` and its path."""
+    config = json.loads(pathlib.Path(argv[1], "config.json").read_text())
+    if {"group_size", "bits"} <= set(config.get("quantization") or ()):
+        sys.exit("the weights are quantized for MLX, which vLLM cannot load: use the model they were made from")
+    import cloudpickle
+    from vllm.entrypoints.launchers.api_server import entry
+
+    import vllm
+
+    stock_app, stock_state = entry.build_app, entry.init_app_state
+
+    def build_app(*asked):
+        """Stock routes can load adapters, empty caches and resize the engine, so none is kept but the one needed."""
+        app = stock_app(*asked)
+        app.router.routes[:] = [r for r in app.routes if getattr(r, "path", None) == "/v1/chat/completions"]
+
+        @app.get("/identity")
+        async def identity():
+            (record,) = await app.state.engine_client.collective_rpc(cloudpickle.dumps(loaded))
+            return {"record": {"engine.build": f"vllm {vllm.__version__}", **record}, "mutable": False}
+
+        return app
+
+    async def init_app_state(client, state, args, tasks):
+        """vLLM would start with less room than was asked for, and let questions wait for each other."""
+        room = client.vllm_config.cache_config.kv_cache_max_concurrency
+        if room is not None and room < args.max_num_seqs:
+            asked = f"parallel is {args.max_num_seqs} and ctx {args.max_model_len}"
+            sys.exit(f"{asked}, but the memory of the GPU has room for {room:.2f} questions of that length")
+        await stock_state(client, state, args, tasks)
+
+    entry.build_app, entry.init_app_state = build_app, init_app_state
+    sys.argv = ["vllm", *argv]
+    entry.main()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:
+        sys.exit(serve(sys.argv[2:]))
+    asked = json.load(sys.stdin)
+    ops = {"plan": plan, "probe": probe, "identity": identity}
+    if asked["op"] not in ops:
+        refuse("unsupported", f"there is no {asked['op']}")
+    only("the question", asked, {"v", "op", "in"})
+    print(json.dumps({"ok": ops[asked["op"]](asked["in"])}))

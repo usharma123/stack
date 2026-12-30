@@ -72,6 +72,10 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 - `llamacpp` needs one GGUF file, or all parts of one that was split. At its first start it downloads a fixed build of llama.cpp to
   `~/.cache/stack`. It takes no `lora`: merge the adapter into the model first.
 - On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
+- `vllm` is vLLM on one NVIDIA GPU of a [rented machine](#on-a-rented-machine). **It is new, and no model has been run with it yet.** It needs a
+  directory with `config.json` and `*.safetensors`, but not a model that was quantized for MLX. Its options are `ctx`, `parallel` and `prompt_cache`,
+  with the meaning and the defaults that they have for `mlx`. It takes no `lora` and no `tools`. The temperature is 0 if you do not set it. At
+  temperature 0 it refuses `top_p`, `top_k` and `min_p`, because they would do nothing. It does not start if the GPU has no room for `parallel` questions of `ctx` tokens.
 
 This measures a GGUF model on the CPU:
 
@@ -311,7 +315,7 @@ stack grant 5 --days 7
 The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`, `RTX-PRO-6000`, `H100`, `H200` and `B200`.
 
 - **Engines.** `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0. It does not use a GPU there, and `mlx` needs a Mac.
-  An engine of your own can use a GPU.
+  `vllm` is made for one GPU there, but has not been tried yet. An engine of your own can use a GPU.
 - **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. It cannot name another image yet.
 - **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35
   and 400 milliseconds to each answer, the same for all answers of one program. So do not seal a policy with a goal of speed there.
