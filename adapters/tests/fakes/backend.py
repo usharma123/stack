@@ -24,6 +24,7 @@ DEVICES = {
     "restarts": "starts the program again, once, when it has ended",
     "forgets": "no longer knows a program two seconds after its start",
     "stops_late": "cannot say for certain that a program stopped, the first two times",
+    "stammers": "fails to answer every second question of a driver, except to start, find or stop a program",
 }
 
 
@@ -169,6 +170,21 @@ def stop(home):
         sys.exit("something it started still runs")
 
 
+def stammer(root, op, asked):
+    """`describe` does not say for which device, so once it was named, all counts that a driver asks: it works in .stack."""
+    if asked.get("place", {}).get("device") == "stammers":
+        (root / "stammers").touch()
+    if (
+        (root / "stammers").exists()
+        and pathlib.Path.cwd().name == ".stack"
+        and op in ("describe", "quote", "observe", "fetch")
+    ):
+        times = root / f"times-{op}"
+        times.write_text((read(times) or "") + ".")
+        if len(times.read_text()) % 2:
+            sys.exit("the provider did not answer")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).absolute()
     if sys.argv[2:] == ["hold"]:
@@ -180,6 +196,7 @@ def main():
     if op in ("submit", "find"):
         fcntl.flock(one_at_a_time, fcntl.LOCK_EX)
     home = root / asked.get("handle", "none")
+    stammer(root, op, asked)
     site = {"devices": list(DEVICES), "max_gpus": 1, "max_seconds": 3600, "images": False, "containment": "none"}
     ops = {
         "describe": lambda: site | {"enforces": []},

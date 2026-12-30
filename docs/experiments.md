@@ -279,6 +279,7 @@ Each run has a driver, a process in the background that carries it from step to 
 | The driver, while an exam is open | The exam is [void](exams.md#void-exams), because its questions may have been seen |
 | The engine, before it answers | The run fails and shows the last lines that the engine printed |
 | The engine, while it answers questions | The measurement ends with a doubt. In an exam, the candidate fails; if it was the best version, the exam is void |
+| A backend's program, or the network to it | What it started goes on, and it is asked again. The run fails if the backend cannot say for ten minutes how a program is doing. Whether a program was started at all, and whether it has ended, is asked until there is an answer, however long that takes: before that the run does not end |
 | The machine | A job that was running fails. A measurement starts its engine again |
 
 ## Money
