@@ -318,10 +318,9 @@ def project(tmp_path_factory):
     made.job("fails.json", f"echo {PRACTICE[0]} >&2; exit 3", env={"WORD": PRACTICE[1]}, inputs={"rules": "rules.txt"})
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
-        port = closed.getsockname()[1]
-    made.away = made.start(f"http://127.0.0.1:{port}", "away")
-    made.exam = made.stack("submit", "words", "r1", "--wait", "60")
-    made.away_said = made.away.communicate(timeout=20)
+        made.away = made.start(f"http://127.0.0.1:{closed.getsockname()[1]}", "away")
+        made.exam = made.stack("submit", "words", "r1", "--wait", "60")
+        made.away_said = made.away.communicate(timeout=20)
     for run in ("r1", "r2"):
         made.stack("status", run, "--wait", "60")
     return made

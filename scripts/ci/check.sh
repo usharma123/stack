@@ -44,7 +44,7 @@ run() {
       cd adapters
       uv run --locked ruff check . ../examples || status=1
       uv run --locked ruff format --check . ../examples || status=1
-      uv run --locked pytest || status=1
+      uv run --locked pytest -n 4 || status=1
       cd ..
       return "$status" ;;
     *) echo "unknown step: $1" >&2; return 2 ;;
