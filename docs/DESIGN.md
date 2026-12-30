@@ -79,6 +79,8 @@ of its best version, in the place of the candidate, against the anchor, in the p
 - It accepts nothing, so its level is 0, and by that it is known in the history and in its evidence. The family is charged nothing and earns nothing. Its size is that of the
   family's first exam. In all else it is opened, shown, paid, recorded and void like any other.
 - A fail makes the best version give way as if it had missed its own record twice. A pass changes no version.
+- The judge records the number of the audited version, and whether the verdict counted: it does not if it is void, or if the Line moved or got new rules meanwhile.
+  `stack audit` with the key of an audit of the Line finds that one, whatever the best version is now.
 - A version has one audit. Only after a void one, or one during which the Line moved or got new rules, there can be another.
 - With `audit_every` in the policy, no candidate has its exam once that many versions were kept since an audit last passed, unless the best version has had its audit. The anchor needs none.
 - An anchor that misses its own record makes the audit void. That record is dropped at once, because no exam would replace it.
@@ -93,7 +95,7 @@ of its best version, in the place of the candidate, against the anchor, in the p
 | The best version was not verified | void, `best_unverified` |
 | The best version misses its own record | void, `best_drifted` |
 | The candidate was not verified | fail, `unverified`. In an audit void, because there it is the best version |
-| The two differ in something the policy does not free | fail, `not_comparable` |
+| The two differ in something the policy does not free | fail, `not_comparable`. In an audit void, and only if the goal is speed and they differ in `place` or `load` |
 | A floor is not shown | fail, `below_floor` |
 | The gain is not shown | fail, `no_gain_shown` |
 | Otherwise | pass, `gain_shown` |
@@ -104,7 +106,7 @@ of its best version, in the place of the candidate, against the anchor, in the p
   never got its whole answer took forever, and the time spent on it counts.
 - **Floor**: the chance that a version at exactly the floor gets at least this many good answers.
 - **Audit**, which is an exam at level 0: a floor is not shown if the share of good answers is below it, and the gain is not shown if the goal's metric is not better than the
-  anchor's, for speed in the middle round. No chance is asked for: every version between the two has passed an exam. What the policy does not free may differ, because the rules may have changed since the anchor.
+  anchor's, for speed in the middle round. No chance is asked for: every version between the two has passed an exam. The recipes may differ in what the policy does not free, because the rules may have changed since the anchor.
 - Each chance must be at most the exam's **level**. With allowance `w` and bet `b` the level is `b·w/(1+w)`, and the
   charge is `level/(1−level)`. A family starts with `α(1−α)`. A pass that moves its main Line gives back the charge and `α`;
   any other pass gives back nothing. So of the versions that bring nothing, a family keeps on average at most `α` times

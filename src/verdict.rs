@@ -401,6 +401,8 @@ pub fn verdict(e: &Evidence) -> Result<Verdict> {
         None => false,
     };
     let audit = e.level_ppb == 0;
+    let lost = if audit { Outcome::Void } else { Outcome::Fail };
+    let apart = differs.iter().any(|path| !audit || path.starts_with("place.") || path.starts_with("load."));
     let below = policy.floors.iter().any(|f| match audit {
         true => good(&candidate) * PPM < f.min_ppm * items,
         false => tail_ppb(items, good(&candidate), f.min_ppm) > e.level_ppb,
@@ -414,9 +416,9 @@ pub fn verdict(e: &Evidence) -> Result<Verdict> {
     } else if drifted {
         (Outcome::Void, "best_drifted".into())
     } else if !e.candidate.verified {
-        (if audit { Outcome::Void } else { Outcome::Fail }, "unverified".into())
-    } else if !differs.is_empty() && !audit {
-        (Outcome::Fail, "not_comparable".into())
+        (lost, "unverified".into())
+    } else if apart {
+        (lost, "not_comparable".into())
     } else if below {
         (Outcome::Fail, "below_floor".into())
     } else if !gain {
@@ -491,7 +493,7 @@ mod tests {
         let audits = reasons.iter().filter(|(audit, ..)| *audit).count();
         assert_eq!(
             (reasons.len() - audits, audits),
-            (16, 14),
+            (16, 15),
             "every rule decides at least once on quality and on speed: {reasons:?}"
         );
     }

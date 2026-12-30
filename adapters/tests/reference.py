@@ -165,6 +165,8 @@ def verdict(e):
         outcome = ("void", "best_drifted")
     elif not e["candidate"]["verified"]:
         outcome = ("void" if audit else "fail", "unverified")
+    elif audit and any(q.split(".")[0] in ("place", "load") for q in differs):
+        outcome = ("void", "not_comparable")
     elif differs and not audit:
         outcome = ("fail", "not_comparable")
     elif below:
@@ -284,12 +286,19 @@ def vectors():
     audits = {}
     for e in (e | {"level_ppb": 0} for e in exams):
         audits.setdefault((e["policy"]["goal"]["metric"] == "good", verdict(e)["reason"]), e)
+    apart = audits.pop((False, "not_comparable"))
     exams += audits.values()
     won = next(e for e in exams if e["policy"]["goal"]["metric"] == "good" and verdict(e)["outcome"] == "pass")
     for change in ({"subject.weights.type": "FP16"}, {"subject.weights": "b" * 64}):
         record = won["best"]["record"] | {"engine.adapter": "sglang"} | change
         policy = won["policy"] | {"free": ["engine"]}
         exams.append(won | {"policy": policy, "candidate": won["candidate"] | {"record": record}})
+    exams.append(apart)
+    for reason in ("gain_shown", "no_gain_shown"):
+        audit = audits[False, reason]
+        for change in ({"place.device": "B"}, {"load.concurrency": 2}, {"engine.options.ctx": 1}):
+            record = audit["candidate"]["record"] | change
+            exams.append(audit | {"candidate": audit["candidate"] | {"record": record}})
     return {
         "canon": [{"value": v, "bytes": canon(v).decode(), "digest": digest(v)} for v in values],
         "hmac": [

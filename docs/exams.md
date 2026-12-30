@@ -318,6 +318,8 @@ audit:
     good: 21
   best:
     good: 39
+  counted: true
+  version: 1
 kept_as: 1
 verdict:
   items: 39
@@ -327,7 +329,8 @@ verdict:
   wins: 18
 ```
 
-`audit` holds what both have reached: the good answers and, if the goal is speed, the metric of the goal in the middle round. `wins` and `losses` count as in any exam. The verdict needs no
+`audit` holds what both have reached: the good answers and, if the goal is speed, the metric of the goal in the middle round. `version` is the number of the audited version.
+`counted` is false if the audit is void, or if the Line moved or got new rules meanwhile. Then it changes nothing, `kept_as` is empty, and you can ask for another. `wins` and `losses` count as in any exam. The verdict needs no
 chance and no level, because each version between the two has passed an exam of its own:
 
 | Outcome and reason | Meaning |
@@ -335,12 +338,13 @@ chance and no level, because each version between the two has passed an exam of 
 | pass, `gain_shown` | The best version is better than the anchor. `kept_as` is its number |
 | fail, `no_gain_shown` | It is not better: it lost as many answers as it won, or more. For speed: it is not faster in the middle round |
 | fail, `below_floor` | Its share of good answers is below a floor |
+| void, `not_comparable` | The goal is speed, and the two ran on different devices or under different load |
 | void, `unverified` | Its engine stopped, changed, or was not what its recipe says. That may be the fault of the machine, so it does not lose its place |
 | void | As in any exam. `best_unverified` and `best_drifted` are about the anchor here |
 
 - **After a fail**, the version that the best one had beaten becomes the best again, and the family loses what that pass had earned.
 - **A void audit** changes nothing, and you can ask for it again. Only if the anchor missed its own record, that record is dropped, and the next audit makes a new one.
-- **Every version has one audit.** Another one is refused with `audited`, unless the first was void. Otherwise someone could repeat it until chance speaks against a good version.
+- **Every version has one audit.** Another one is refused with `audited`, unless the first did not count. Otherwise someone could repeat it until chance speaks against a good version.
 - An audit takes nothing from the allowance and earns nothing. It takes new questions, as many as the first exam of the family, and time. If the backend takes money, it can use what the owner
   has kept for exams.
 

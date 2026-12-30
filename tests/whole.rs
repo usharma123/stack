@@ -4,7 +4,8 @@
 use serde_json::{json, Value};
 use stack::procinfo::{process, Process};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -297,6 +298,7 @@ fn after_so_many_keeps_the_best_version_is_measured_against_the_first_before_the
     assert_eq!((verdict(&audit), &result["kept_as"]), (("pass", "gain_shown"), &json!(2)), "{audit:#}");
     assert_eq!(out.status.code(), Some(0), "a script can go by it");
     let number = |path: &str| result.pointer(path).and_then(Value::as_i64).unwrap_or_else(|| panic!("{result:#}"));
+    assert_eq!((number("/audit/version"), &result["audit"]["counted"]), (2, &json!(true)));
     let gain = number("/audit/best/good") - number("/audit/anchor/good");
     assert_eq!(gain, number("/verdict/wins") - number("/verdict/losses"));
     let shown: Vec<&String> = result["verdict"].as_object().unwrap().keys().collect();
@@ -334,7 +336,8 @@ fn an_audit_whose_driver_dies_is_void_and_can_be_asked_for_again() {
     let scorer = p.killed("r2", &["audit", "words"]);
     let run = p.end("r2");
     assert_eq!((verdict(&run), &run["state"]), (("void", "broken_off"), &json!("failed")), "{run:#}");
-    assert!(!scorer.alive() && run["end"]["result"].get("audit").is_none(), "nothing was counted: {run:#}");
+    assert!(!scorer.alive());
+    assert_eq!(run["end"]["result"]["audit"], json!({ "version": 1, "counted": false }), "{run:#}");
     let after = p.ok(&["why", "words"]);
     assert_eq!(
         ["best", "serving", "versions"].map(|field| &after[field]),
@@ -578,7 +581,44 @@ fn until(what: &str, there: impl Fn() -> bool) {
 }
 
 #[test]
-fn a_driver_that_cannot_reach_its_backend_ends_when_the_project_is_deleted() {
+fn an_audit_is_found_by_its_key_after_it_has_moved_the_line() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 100_000);
+    assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
+    p.reseal(json!({ "anchor": Project::recipe(900, "none") }));
+    let audit = ["audit", "words", "--key", "one"];
+    let done = p.ok(&[&audit[..], &["--wait", "60"]].concat());
+    assert_eq!((verdict(&done), &p.ok(&["why", "words"])["best"]), (("fail", "no_gain_shown"), &json!(0)));
+    assert_eq!(p.ok(&audit)["run"], done["run"]);
+    let other = p.write("other.json", Project::recipe(600, "none"));
+    assert_eq!(p.call(&["submit", "words", &other, "--key", "one"])["error"]["code"], "key_conflict");
+    p.ok(&["submit", "words", &other, "--key", "two"]);
+    assert_eq!(p.call(&["audit", "words", "--key", "two"])["error"]["code"], "key_conflict");
+}
+
+#[test]
+fn an_audit_of_a_line_that_gets_new_rules_meanwhile_does_not_count_and_says_so() {
+    let p = Project::new();
+    p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 100_000);
+    p.reseal(json!({ "audit_every": 1 }));
+    assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
+    fs::write(p.path("hold-score"), "1").unwrap();
+    let mut audit = p.stack(&["audit", "words", "--wait", "60", "--json"]);
+    let audit = audit.stdout(Stdio::piped()).spawn().unwrap();
+    p.hanging();
+    p.reseal(json!({ "audit_every": 1, "drift": { "z_milli": 4500, "speed_ppm": 300_000 } }));
+    fs::remove_file(p.path("hold-score")).unwrap();
+    let out = audit.wait_with_output().unwrap();
+    let run = answer(&out.stdout)["data"].take();
+    let result = &run["end"]["result"];
+    assert_eq!((verdict(&run).0, &result["kept_as"], out.status.code()), ("pass", &Value::Null, Some(1)), "{run:#}");
+    assert_eq!((&result["audit"]["version"], &result["audit"]["counted"]), (&json!(1), &json!(false)), "{run:#}");
+    let other = p.write("other.json", Project::recipe(600, "none"));
+    assert_eq!(p.call(&["submit", "words", &other, "--plan"])["error"]["code"], "audit_due");
+}
+
+#[test]
+fn a_driver_that_cannot_reach_its_backend_ends_only_when_the_project_is_deleted() {
     let p = Project::new();
     let job = json!({ "hypothesis": "it waits", "place": Project::place("fake"), "job": { "argv": ["sleep", "15"] } });
     p.ok(&["run", &p.write("job.json", job)]);
@@ -588,7 +628,18 @@ fn a_driver_that_cannot_reach_its_backend_ends_when_the_project_is_deleted() {
     p.script(".stack/backends/fake", "#!/bin/sh\nexit 9\n");
     assert_eq!(p.call(&["stop", "r1"])["error"]["code"], "adapter_failed");
     until("the driver tries to end the job", || p.log("r1").contains("find: exit status: 9"));
-    assert!(driver.alive());
+    let (project, mut log) = (p.path(""), File::open(p.path(".stack/runs/r1.log")).unwrap());
+    log.seek(SeekFrom::End(0)).unwrap();
+    let mode = fs::metadata(&project).unwrap().permissions();
+    fs::set_permissions(&project, PermissionsExt::from_mode(0o600)).unwrap();
+    let (mut said, began) = (String::new(), Instant::now());
+    while said.matches("r1: ").count() < 2 && began.elapsed() < Duration::from_secs(10) {
+        log.read_to_string(&mut said).unwrap();
+        sleep(Duration::from_millis(5));
+    }
+    let alive = driver.alive();
+    fs::set_permissions(&project, mode).unwrap();
+    assert!(alive, "it tries again while nobody may look into the project: {said}");
     fs::remove_dir_all(p.path(".stack")).unwrap();
     until("the driver ends", || !driver.alive());
 }

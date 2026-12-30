@@ -423,6 +423,9 @@ mod tests {
         assert_eq!(work.accept(Some("e"), exam.clone(), 6, 100).unwrap_err().code, "grant_spent");
         let decision = work.accept(Some("e"), exam, 4, 100);
         take(work, decision).unwrap();
+        grant(work, u64::MAX, u64::MAX, 101);
+        assert_eq!(accept(work, "b", "b", 1).unwrap_err().code, "grant_spent", "all of it is kept");
+        grant(work, 20, 5, 101);
         assert!(work.arm("r2", "main", "o".into(), 5, 100).is_ok());
         assert_eq!(work.arm("r2", "main", "o".into(), 6, 100).unwrap_err().code, "grant_spent");
     }

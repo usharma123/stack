@@ -202,8 +202,14 @@ pub fn submit(
     }
 }
 
-/// Measure the best version of `line` against its anchor. Without a key, one that has had its audit is refused.
+/// Measure the best version of `line` against its anchor. Without a key, one that has had its audit is refused. With the
+/// key of an audit of this Line it is that one, whatever the best version is now.
 pub fn audit(home: &Home, line: &str, key: Option<&str>) -> Result<Value> {
+    let runs = home.work().read()?.runs;
+    let same = |run: &Run| run.experiment.submit.as_ref().is_some_and(|s| s.line == line && s.audit.is_some());
+    if let Some(run) = runs.into_iter().find(|run| Some(&*run.key) == key && same(run)) {
+        return start(home, *run.experiment, key);
+    }
     let state = home.judge().read()?;
     let found = state.line(line)?;
     let best = &found.versions[found.best];

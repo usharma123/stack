@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::thread::{self, sleep};
@@ -350,23 +350,27 @@ impl<'a> Drive<'a> {
         self.patient(|| self.backend.observe(handle))
     }
 
-    /// End a launch for certain and write down what it cost, however long that takes. Returns how many
-    /// programs the backend had started for it.
+    /// End a launch for certain and write down what it cost, however long that takes, unless the project is deleted.
+    /// Returns how many programs the backend had started for it.
     fn down(&self, launch: &str) -> Result<usize> {
-        let key = self.key(launch)?;
         let end = || {
-            self.backend.find(&key)?.iter().try_fold(("never started".to_string(), 0, 0), |(_, usd, n), handle| {
-                self.backend.stop(handle)?;
-                let seen = self.backend.observe(handle)?;
-                let code = seen.exit.map(|code| format!("exit {code}"));
-                Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd + seen.usd_micro, n + 1))
-            })
+            self.backend.find(&self.key(launch)?)?.iter().try_fold(
+                ("never started".to_string(), 0, 0),
+                |(_, usd, n), handle| {
+                    self.backend.stop(handle)?;
+                    let seen = self.backend.observe(handle)?;
+                    let code = seen.exit.map(|code| format!("exit {code}"));
+                    Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd + seen.usd_micro, n + 1))
+                },
+            )
         };
         let (reason, usd_micro, programs) = loop {
             if let Some(ended) = self.answered(end()) {
                 break ended;
             }
-            fs::metadata(&self.home.root).map_err(|e| io_error("the project", e))?;
+            if let Some(e) = fs::metadata(&self.home.root).err().filter(|e| e.kind() == ErrorKind::NotFound) {
+                return Err(io_error("the project", e));
+            }
         };
         self.write(Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason, usd_micro })?;
         Ok(programs)

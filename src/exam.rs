@@ -241,19 +241,23 @@ pub fn settle(home: &Home, run: &str, end: End) -> Result<End> {
     }
     let state = home.judge().read()?;
     let (sitting, name) = (&state.sittings[run], &state.policies[&sitting.policy].line);
-    let audit = sitting.verdict.as_ref().filter(|_| sitting.level_ppb == 0);
-    let kept = state.line(name)?.versions.iter().rposition(|version| match audit {
-        Some(verdict) => verdict.outcome == verdict::Outcome::Pass && version.recipe == sitting.candidate,
-        None => version.run.as_deref() == Some(run),
-    });
-    let void = sitting.verdict.as_ref().filter(|verdict| verdict.outcome == verdict::Outcome::Void);
+    let audit = sitting.level_ppb == 0;
+    let came = |outcome| sitting.verdict.as_ref().filter(|verdict| verdict.outcome == outcome);
+    let kept = match audit {
+        true => came(verdict::Outcome::Pass).filter(|_| sitting.counted).map(|_| sitting.version),
+        false => state.line(name)?.versions.iter().position(|version| version.run.as_deref() == Some(run)),
+    };
+    let void = came(verdict::Outcome::Void);
     let verdict = sitting.verdict.as_ref().map(told);
     let mut result =
         json!({ "line": name, "verdict": verdict, "attempt": sitting.attempt, "kept_as": kept, "trust": TRUST });
-    if let (Some(Verdict { fault: None, .. }), Some(scored)) = (audit, &sitting.scored) {
+    if audit {
         let metric = json!(state.policies[&sitting.policy].goal.metric);
         let score = |side: &Accepted| json!({ "good": side.good, (metric.as_str().unwrap()): side.median() });
-        result["audit"] = json!({ "anchor": score(&scored[0]), "best": score(&scored[1]) });
+        result["audit"] = json!({ "version": sitting.version, "counted": sitting.counted });
+        if let (Some(Verdict { fault: None, .. }), Some([anchor, best])) = (&sitting.verdict, &sitting.scored) {
+            (result["audit"]["anchor"], result["audit"]["best"]) = (score(anchor), score(best));
+        }
         result["verdict"]
             .as_object_mut()
             .unwrap()

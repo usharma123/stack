@@ -121,6 +121,10 @@ pub struct Sitting {
     /// The Line as it stood when the exam began.
     pub revision: u64,
     pub best: Recipe,
+    /// The number of the best version when the exam began, which is the one that an audit is about.
+    pub version: usize,
+    /// Whether the verdict says something of the Line: it is not void, and the Line had not moved or got new rules since.
+    pub counted: bool,
     #[serde(skip)]
     best_accepted: Option<Accepted>,
     #[serde(skip)]
@@ -226,6 +230,8 @@ impl State for Judge {
                     main: family.main.as_ref() == Some(&body.line),
                     revision,
                     best: rival.recipe.clone(),
+                    version: line.best,
+                    counted: false,
                     best_accepted: rival.accepted.clone(),
                     draw,
                     verdict: None,
@@ -242,6 +248,7 @@ impl State for Judge {
                 family.open = None;
                 if line.revision == sitting.revision {
                     let (audit, void) = (sitting.level_ppb == 0, verdict.outcome == Outcome::Void);
+                    sitting.counted = !void;
                     let drifted = verdict.reason == "best_drifted";
                     line.drifted = if audit { line.drifted } else { drifted };
                     line.versions.get_mut(line.best)?.audited |= audit && !void;
@@ -814,7 +821,24 @@ mod tests {
         let decision = judge.record("r4", &taken);
         assert_eq!(take(judge, decision).unwrap().outcome, Outcome::Fail);
         assert_eq!((judge.lines["main"].best, judge.terms("main", false).unwrap_err().code), (1, "audit_due"));
+        assert_eq!(["r2", "r3", "r4"].map(|run| judge.sittings[run].counted), [false; 3]);
         assert_eq!(audit(judge, "r5", 20, 80).unwrap().outcome, Outcome::Pass, "the anchor is measured anew");
+    }
+
+    #[test]
+    fn an_audit_is_about_the_best_version_even_if_a_later_one_has_the_same_recipe() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({})).unwrap();
+        for (run, best) in [("r1", 0), ("r2", 1)] {
+            open_for(judge, run, "main", recipe("same"), false).unwrap();
+            let decision = judge.record(run, &evidence(judge, run, 60, 80));
+            assert_eq!(take(judge, decision).unwrap().outcome, Outcome::Pass);
+            let decision = judge.revert("main", best, true);
+            take(judge, decision).unwrap();
+        }
+        assert_eq!(audit(judge, "r3", 60, 80).unwrap().outcome, Outcome::Pass);
+        assert_eq!((judge.sittings["r3"].version, judge.sittings["r3"].counted), (1, true));
+        assert_eq!([1, 2].map(|n| judge.lines["main"].versions[n].audited), [true, false]);
     }
 
     #[test]
