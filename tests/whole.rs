@@ -641,9 +641,10 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
         let run = p.end(&p.submit(Project::recipe(900, "none")));
         assert_eq!(verdict(&run), ("pass", "gain_shown"), "{run:#}\n{}", p.log("r1"));
         let work = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
-        let (mut open, mut most, mut all) = (0, 0, 0);
+        let (mut open, mut most, mut all, mut armed) = (0, 0, 0, Vec::new());
         for event in work.lines().flat_map(|line| answer(line.as_bytes())["events"].as_array().unwrap().clone()) {
             match event["type"].as_str().unwrap() {
+                "launch_armed" => armed.push(event["launch"].as_str().unwrap().to_string()),
                 "launch_seen" => (open, all) = (open + 1, all + 1),
                 "launch_ended" => open -= 1,
                 _ => {}
@@ -651,6 +652,7 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
             most = most.max(open);
         }
         assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
+        assert!(!together || armed == ["candidate-1", "best-1"], "the one whose files may have to travel: {armed:?}");
         p.quiet();
     }
 }

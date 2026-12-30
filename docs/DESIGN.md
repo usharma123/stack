@@ -55,7 +55,8 @@ except what hides its environment. Each has an end of its own at its time limit.
    Its items are drawn, to know that there are enough. That shows them to nobody.
 2. The candidate and the best version are each started once, asked one thing that is no item, and checked. What fails
    until here costs no allowance and no items. So does a candidate that differs from the best version in nothing, or in a path the
-   policy does not free. What a backend asks for the time is paid all the same.
+   policy does not free. What a backend asks for the time is paid all the same. If both run `together`, the candidate is started first, because its files may
+   not be there yet, and the best version would run and be paid while they are brought.
 3. The items are drawn again, without those that somebody has measured since. Then **the exam is opened**: the family is charged,
    and the items are used up. Only then is anything shown.
 4. Each round shows both versions the same items, one version after the other. A coin of the exam's seed says which goes first.
