@@ -1,0 +1,295 @@
+# Experiments
+
+An experiment is a JSON file that says what to run, where, and what you expect. This page describes the file, the results, and what
+happens when something stops. The examples continue the first experiment in the [README](../README.md): same directory, same model.
+
+## The file
+
+```json examples/extract/start.json
+{
+  "hypothesis": "The model can turn an order into JSON when it is only asked to",
+  "place": { "backend": "local", "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "model",
+      "engine": { "adapter": "mlx" },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `hypothesis` | What you expect to see. It is required, and `stack why` shows it later |
+| `parent` | The run that this one follows from, such as `"r1"`. Optional |
+| `place` | Where it runs, see below |
+| `job`, `serve`, `measure` or `submit` | What to do. A file has exactly one of them. `submit` holds a `line` and a `recipe` and [asks for an exam](exams.md#taking-an-exam), as the command does |
+
+A field that Stack does not know is an error, so a typing mistake is found at once. `stack plan start.json` checks a file and
+shows what it would start. It reads the questions, looks for the scorer's program and asks the engine's adapter, and starts nothing of the experiment.
+
+`place` has these fields:
+
+| Field | Meaning |
+|---|---|
+| `backend` | `local` is this machine. Any other name is a [backend of your own](adapters.md) |
+| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days |
+| `gpus` | 1 if you leave it out. With 0, the program runs beside others |
+| `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
+
+Programs with `gpus` 1 take turns: one at a time for all your projects on this machine. The others wait, and `stack status` says
+`queued behind` and the name of the one before. Waiting does not count as part of `max_seconds`.
+
+## Recipes
+
+A recipe is everything that shapes the answers of a model.
+
+| Field | Meaning |
+|---|---|
+| `weights` | A directory or file with the model |
+| `lora` | A directory with a LoRA adapter, a small file that changes the model. Optional |
+| `system` | The system prompt, sent before every question. Optional |
+| `engine` | `adapter` is the engine's name, and `options` are its settings |
+| `sampling` | Fields that go into each request, such as `temperature` and `max_tokens`. Optional |
+
+An engine refuses an option or a sampling field that it would ignore. It also refuses `max_tokens` together with `max_completion_tokens`,
+which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text and sent to the engine as a number. These are the options, with what they are if you leave them out:
+
+| Option | `mlx` | `llamacpp` | Meaning |
+|---|---|---|---|
+| `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256 |
+| `parallel` | 4 | 4 | How many requests it answers at the same time |
+| `prompt_cache` | false | false | Whether it reuses work from earlier questions that begin alike |
+| `gpu_layers` | | `"all"` | How many layers of the model are on the GPU |
+| `flash_attention` | | true | A faster way to compute the same |
+| `kv_type` | | `"f16"` | How exactly it keeps its memory of a question: `f16`, `q8_0` or `q4_0` |
+
+- `mlx` needs a directory with `config.json` and `model*.safetensors`. At its first start it installs a fixed version of mlx-lm with `uvx`.
+- `llamacpp` needs one GGUF file, or all parts of one that was split. At its first start it downloads a fixed build of llama.cpp to
+  `~/.cache/stack`. It takes no `lora`: merge the adapter into the model first.
+- On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
+
+This measures a GGUF model on the CPU:
+
+```json gguf.json
+{
+  "hypothesis": "The same model as a GGUF file with 8 bits does at least as well",
+  "place": { "backend": "local", "gpus": 0, "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "gguf",
+      "engine": { "adapter": "llamacpp", "options": { "gpu_layers": 0 } },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}
+```
+
+The model for it has 676 MB:
+
+```sh
+uvx --from huggingface_hub hf download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q8_0.gguf --local-dir gguf
+stack run gguf.json --wait 600
+```
+
+## Names of files
+
+Where a file names weights, items, a program or an input, you can write one of three things:
+
+- **A path**, which starts from the directory of the JSON file.
+- **A run**, such as `r4`. It stands for the files which that job made.
+- **The name of an artifact**. An artifact is a file or directory that Stack has stored. Its name is 64 digits that follow from
+  its files: their bytes, their names, and whether they can be executed. So a copy has the same name, and a file that you rename gets another.
+
+Stack stores a path when it reads your file. You can change or delete the original afterwards, and the experiment stays what it
+was. `stack put model` stores something by hand and prints its name. Every file in a directory counts, hidden ones too.
+
+## Jobs
+
+A job runs a program that turns inputs into files.
+
+```json job.json
+{
+  "hypothesis": "A hundred new practice questions can be made without the GPU",
+  "place": { "backend": "local", "gpus": 0, "max_seconds": 60 },
+  "job": {
+    "argv": ["sh", "-c", "python3 {mount:questions}/items.py second 100 > {out}/items.jsonl"],
+    "inputs": { "questions": "items.py" }
+  }
+}
+```
+
+- `argv` is the program and its arguments. No shell reads them, unless you start one as here.
+- `inputs` gives names to files. `{mount:questions}` becomes the directory that holds the input `questions`. Do not write there.
+- `{out}` becomes a directory for the results. Only what the program writes there is kept, as one artifact.
+- `env` can set variables of the environment: `"env": { "NAME": "value" }`.
+
+```sh
+stack run job.json --wait 60
+```
+
+Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"` in a later measurement means the file that this job made.
+
+A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. On this
+machine all of it is in `.stack/runs/<handle>/log`, and `stack why r4` shows the `handle` of each program.
+
+## Serving
+
+```json serve.json
+{
+  "hypothesis": "The model says hello",
+  "place": { "backend": "local", "max_seconds": 600 },
+  "serve": {
+    "weights": "model",
+    "engine": { "adapter": "mlx", "options": { "ctx": 2048 } }
+  }
+}
+```
+
+Start it, and ask for the state of the run that this names until it shows an address, under `note` as `url`:
+
+```sh
+stack run serve.json
+stack status <run>
+curl http://127.0.0.1:<port>/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "default_model", "messages": [{"role": "user", "content": "Say hello"}]}'
+```
+
+It answers in the form of the chat API of OpenAI.
+
+- The engine gets exactly what you send. Stack does not add `system` and `sampling` of the recipe. `note` shows under `send` what a
+  request needs so that the answers are those of the recipe: the system prompt, and the fields beside `messages`.
+- It has the GPU until it ends. Measurements and exams wait that long. Stop it when you are done, with `stack stop` and the name of the run.
+
+## Measuring
+
+A measurement starts an engine, asks it every question once, marks the answers and stops the engine.
+
+`items` is a file that ends in `.jsonl`, with one question on each line:
+
+```jsonl
+{"input": "What is 2 + 3?", "reference": "5"}
+{"input": [{"role": "user", "content": "What is 4 + 4?"}], "reference": "8", "deadline_ms": 5000}
+```
+
+`input` is text or a list of chat messages. `reference` is the right answer. An answer that takes longer than `deadline_ms` does not
+count as good. Without it the limit is 60 seconds. The same question may be in a file only once.
+
+`scorer` says how an answer is marked:
+
+| Scorer | An answer is right if |
+|---|---|
+| `"exact"` | it is the reference, apart from spaces before and after |
+| `"json"` | it contains the JSON value of the reference, and no different value of the same kind. Text around it does not matter. `3.0` is the same as `3`, up to numbers of 2^53 |
+| `{ "program": "score.py" }` | [your own program](adapters.md) says so |
+
+`load` says how many questions are asked at the same time: `{ "concurrency": 4 }`. Without it, one after the other.
+
+### What the result means
+
+| Field | Meaning |
+|---|---|
+| `items` | How many questions were asked |
+| `good` | How many answers were right, complete and in time |
+| `good_ppm` | The same as a share, in parts per million: 440000 is 44% |
+| `ttft_p50_us`, `ttft_p95_us` | The time to the first text of an answer, in microseconds. Half of the answers (p50), or 95% of them, were at least this fast |
+| `total_p50_us`, `total_p95_us` | The same for the whole answer |
+| `good_per_ks` | Good answers in 1000 seconds |
+| `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
+| `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for. `none` is what you want |
+| `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
+
+`stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
+itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
+
+A request without a complete answer counts as endlessly slow. If there are many of those, a time shows as 9223372036854775807.
+
+Times depend on what else the machine does. With few questions, small differences in `good` are chance: `better.json` got 44 of
+100 right with the practice questions of the README, and 58 of 100 with the ones that `job.json` makes.
+
+## Running the same again
+
+Stack compares what an experiment says, with the bytes of all its files. If you run the same again, you get the run that is already there, with its
+result. If that run failed or was stopped, a new one starts.
+
+To repeat a measurement, give it a name of its own:
+
+```sh
+stack run start.json --key again --wait 600
+```
+
+The key makes a request safe to repeat. An agent that does not know whether its command arrived sends it again with the same key,
+and gets the same run, also if that run failed. The same key with another experiment is an error. A key cannot contain `#`.
+
+## Waiting and stopping
+
+`stack run` answers at once, and the run goes on by itself. With `--wait 600` it answers when the run ends, or after 600 seconds.
+Then the run still goes on, and `stack status r2 --wait 600` waits again.
+
+`state` is `open`, `stopping`, `succeeded`, `failed` or `stopped`. With `--wait`, the exit code is 0 only if the run succeeded and, if it
+was an exam, its candidate was kept. It is 1 if not, also if the run still goes on. So after `stack submit orders r2 --wait 600 && stack export orders best`
+the candidate is in `best`, unless the Line has moved on since that exam: `stack export` writes the version in use now. Without `--wait`, the exit code is 0 if the command itself worked.
+
+`stack stop r2` ends what a run has started, also a scorer. It tells the backend to stop its programs, and answers when the run has ended.
+It waits ten seconds for that, and longer only while the backend takes its time to answer. If the state is then still `stopping`, something is slow to end: `stack status r2 --wait 60` waits for it. The run ends as `stopped`, unless it had
+already succeeded. An exam that is stopped after it began is [charged all the same](exams.md#void-exams).
+
+## When something dies
+
+Each run has a driver, a process in the background that carries it from step to step. It writes down every step before it takes it.
+
+| What dies | What happens |
+|---|---|
+| The agent, or its terminal | Nothing. The run goes on |
+| The driver | The programs it started go on until their time limit. The next `stack` command in the project, by anyone, starts a new driver, which goes on from the last step. A job is not started twice. An engine that still runs is used again |
+| The driver, while an exam is open | The exam is [void](exams.md#void-exams), because its questions may have been seen |
+| The engine, before it answers | The run fails and shows the last lines that the engine printed |
+| The engine, while it answers questions | The measurement ends with a doubt. In an exam, the candidate fails; if it was the best version, the exam is void |
+| The machine | A job that was running fails. A measurement starts its engine again |
+
+## Money
+
+A backend can ask for money. A run is accepted only if the most it can cost fits into what the owner allowed with `stack grant 12.50 --days 7`.
+The amount covers everything, also what was spent before. Each program that a run starts needs it too, so a run can fail when the grant
+has expired or was lowered. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
+nothing and needs no grant.
+
+## Where things are
+
+`stack init` makes the directory `.stack`, which git ignores. Commands find it from every directory below, and from other worktrees of the
+same git repository. The variable `STACK_HOME` names another one.
+
+Runs show who asked for them under `by`. Set the variable `STACK_AGENT` to a name if several agents work in one project.
+
+Every command but `stack mcp` takes `--json`. Then an answer is `{"ok": true, "data": …}`, or `{"ok": false, "error": …}` with a `code`, a `message` and often a `hint`. If
+`retryable` is true, the same command can succeed later. The exit code is then 2 for a command written wrongly, and 70 for any other error.
+
+## From a coding agent
+
+`stack mcp` offers `plan`, `put`, `run`, `status`, `submit`, `stop` and `why` as tools, over standard input and output. The
+commands of the owner are not among them. To add it to Claude Code or Codex, with a name for the agent:
+
+```sh
+claude mcp add stack -e STACK_AGENT=claude -- stack mcp
+codex mcp add stack --env STACK_AGENT=codex -- stack mcp
+```
+
+Other agents take a file like this one:
+
+```json
+{ "mcpServers": { "stack": { "command": "stack", "args": ["mcp"], "env": { "STACK_AGENT": "my-agent" } } } }
+```
+
+- The server must start in the project's directory or below. If it cannot, set `STACK_HOME` to the path of `.stack`.
+- An experiment is given as the path of a file or as the JSON itself. Paths inside such JSON start from the directory of the server.
+- `run` and `submit` answer at once and cannot wait. `status` has `wait`, at most 50 seconds. Ask again if the run is still open.
+
+[`skills/stack/SKILL.md`](../skills/stack/SKILL.md) explains the way of working. For Claude Code, copy the directory `skills/stack` to
+`.claude/skills/` in your project.
