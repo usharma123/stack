@@ -272,6 +272,11 @@ earlier exam, with other questions, it had won 33 of 49 and passed. Its gain is 
 | `p_ppb` | How likely such a result is without a real gain, in parts per billion |
 | `level_ppb` | The most that `p_ppb` may be for a pass |
 
+If an engine asks a model itself, as [one for agents](#an-agent-as-the-candidate) does, the result has `used` beside `verdict`: the `calls` that each version made in the whole exam, and the `tokens` of all its answers. This
+is told and adds no rule of its own. An answer that did not come may be missing from them. `outside` is there if the engine says that it asks a model somewhere else, such as one behind an API, which can change without anybody here seeing it.
+That is the word of the adapter. It is as good as the owner's own as long as the policy does not free `engine` or `engine.adapter`, and proves nothing if it does.
+Two versions that name another model there differ in their engine.
+
 | Outcome and reason | Meaning | What to do |
 |---|---|---|
 | pass, `gain_shown` | The candidate is better. `kept_as` is its number in the Line, unless the rules or the Line changed during the exam | |
@@ -398,6 +403,69 @@ and the version was kept. The exam took two and a half minutes.
 
 Two things are weaker here than with questions of your own. Everyone can read the problems and the answers, and a model may have been trained on them. And
 do not compare the share of right answers with published ones: those ask all problems, and usually show the model several worked examples first.
+
+## An agent as the candidate
+
+A candidate need not be a model with a prompt. [`examples/agent`](../examples/agent) compares two versions of a program that asks a model. Both use the same prompt. The better one looks at the name, the
+goods and the city in the answer with code, and asks the model again for one that cannot be right. The task is that of the README. In an empty directory:
+
+```sh
+cp -R ../stack/examples/agent/* .
+cp ../stack/examples/extract/fetch.py ../stack/examples/extract/items.py ../stack/examples/extract/exam.json .
+cat ../stack/adapters/llamacpp.py > relay/engine.py
+./fetch.py Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 relay/model qwen2.5-0.5b-instruct-q8_0.gguf
+./items.py practice 100 > dev.jsonl
+stack init
+stack run first.json --wait 600
+stack run better.json --wait 600
+stack seal policy.json
+stack submit orders-agent r2 --wait 600
+```
+
+The engine is [`relay.py`](../examples/agent/relay/relay.py), and what a recipe has as `weights` is the agent: a directory with `agent.py`. For each question the relay starts it anew. This is the
+first version, which asks once:
+
+```python examples/agent/first/agent.py
+"""An agent that puts a prompt before the question and hands on what the model says."""
+
+import json
+import pathlib
+
+prompt = pathlib.Path(__file__).with_name("prompt.txt").read_text()
+question = json.loads(input())["messages"]
+print(json.dumps({"ask": [{"role": "system", "content": prompt}, *question]}), flush=True)
+print(json.dumps({"answer": json.loads(input())["text"]}))
+```
+
+- **All versions have the same model.** It is in the directory of the relay, whose name is `engine.adapter`. The policy frees `subject` alone, so an agent with another model is `not_comparable`.
+- **Any engine can hold it.** Put its adapter in `relay/engine.py` and the files of the model in `relay/model`. The relay asks it without a stream, and its server must answer that too, with `usage`.
+- **Half an answer is none.** An answer of the model without its `finish_reason` or its number of tokens ends the question without an answer, and so does an error, or an answer that was cut before
+  `max_tokens` because the context was full. One without text that ended by itself is an empty answer, which the agent gets.
+- **The relay counts.** An agent may ask the model as often as the option `calls` says, four times if it is left out. One more, and the question has no answer. The `tokens` of an answer are
+  those of all its calls. The settings in `sampling` go into every call. The result of the exam shows the calls and tokens of both versions under `used`.
+  So the metric `tokens_per_ks` counts the output of all calls for a good answer: an agent that asks more often can win by it with the same answers. Do not choose it as the goal for agents.
+- **The relay puts a wall around the agent.** An agent has its two pipes to the relay, its own files to read, and an empty directory of its own to write in, which is gone after the question. It reaches no network, and so neither
+  another host nor the model past the relay. It cannot read what the judge keeps, or signal another process. When the relay starts, a small program tries the wall from inside. If no wall holds, the relay does not
+  start and says why. There is no option to do without it.
+
+| Where | The wall | What stays open |
+|---|---|---|
+| Mac | `sandbox-exec`, which Apple calls deprecated. An agent can start no program of its own | The environment of your other processes can be read, so start none with a key in it. Programs and libraries of the system and of Homebrew can be read too, and for any path whether it exists |
+| Linux as root, and Modal | The user `nobody`, with a network and processes of its own, by `setpriv` and `unshare`. What an agent starts ends with the question | Files that every user of the machine may read. The relay does not start if `.stack/judge` is one: `chmod 700 .stack/judge`. The user `nobody` must be able to enter the project. An agent can also write where every user may, such as in `/tmp`, and so leave something for its next question |
+| Linux without root | None | The relay does not start |
+
+On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 161 against 134 of 212, with 27 wins and no
+loss, and the version was kept. The result also shows what that took:
+
+```text
+used:
+  best:
+    calls: 212
+    tokens: 9988
+  candidate:
+    calls: 311
+    tokens: 10451
+```
 
 ## What a pass does not say
 

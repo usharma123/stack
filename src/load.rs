@@ -91,6 +91,7 @@ struct Stream {
     /// Whether it finished because it was as long as it may be.
     full: bool,
     tokens: Option<u32>,
+    calls: Option<u32>,
     /// When it said that this was all.
     ended: Option<Instant>,
     /// What came that does not belong into the stream of one answer.
@@ -163,7 +164,8 @@ impl Stream {
                 Some(_) => return Err(odd()),
                 None => {}
             }
-            self.tokens = event["usage"]["completion_tokens"].as_u64().and_then(|n| n.try_into().ok()).or(self.tokens);
+            let used = |name: &str| event["usage"][name].as_u64().and_then(|n| n.try_into().ok());
+            (self.tokens, self.calls) = (used("completion_tokens").or(self.tokens), used("calls").or(self.calls));
         }
     }
 }
@@ -219,6 +221,7 @@ pub fn run(target: &Target, items: &[Item], load: &Load, go_on: impl Fn() -> Res
             first_us: stream.first.map(at),
             ended_us: at(ended),
             tokens_out: stream.tokens.unwrap_or(0).into(),
+            calls: stream.calls.map(Into::into),
             correct: false,
             on_time: stream.ended.is_some() && ended - sent <= deadline,
             intact: stream.intact(),

@@ -5,7 +5,7 @@ use crate::error::{Result, StackError};
 use crate::hash::{canon, digest, hmac, sha256};
 use crate::home::{write, Home};
 use crate::items::{draw, mark, read_items, try_out, Drawn};
-use crate::judge::{Judge, Terms};
+use crate::judge::{names, Judge, Terms};
 use crate::load::Answer;
 use crate::spec::{Exam, Id, Item, Names, Policy, Recipe, Record, Submit};
 use crate::verdict::{self, differs, Accepted, Arm, Evidence, Verdict};
@@ -105,7 +105,7 @@ impl Drive<'_> {
             return Err(StackError::new("terms_changed", "the policy now names another place").hint("submit it again"));
         }
         let exam = &state.exams[&policy.exam].exam;
-        let names = if submit.audit.is_some() { ["anchor", "best"] } else { ["best", "candidate"] };
+        let names = names(submit.audit.is_some());
         let mut sides = [(names[0], state.rival(submit)?), (names[1], &submit.recipe)].map(|(name, recipe)| Side {
             name,
             recipe: recipe.clone(),
@@ -302,6 +302,9 @@ pub fn settle(home: &Home, run: &str, end: End) -> Result<End> {
     let verdict = sitting.verdict.as_ref().map(told);
     let mut result =
         json!({ "line": name, "verdict": verdict, "attempt": sitting.attempt, "kept_as": kept, "trust": TRUST });
+    if !sitting.used.is_empty() {
+        result["used"] = json!(sitting.used);
+    }
     if audit {
         let metric = json!(state.policies[&sitting.policy].goal.metric);
         let score = |side: &Accepted| json!({ "good": side.good, (metric.as_str().unwrap()): side.median() });

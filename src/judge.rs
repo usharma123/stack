@@ -3,7 +3,7 @@
 use crate::error::{Result, StackError};
 use crate::hash::digest;
 use crate::ledger::State;
-use crate::spec::{Exam, Id, Policy, Recipe, Submit};
+use crate::spec::{Exam, Id, Policy, Recipe, Record, Submit};
 use crate::verdict::{
     debit, first_allowance, level, size, verdict, Accepted, Arm, Evidence, Outcome, Verdict, LEAST_LEVEL_PPB,
     MOST_ITEMS,
@@ -15,16 +15,9 @@ use std::collections::{BTreeMap, HashSet};
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     /// `seed_commit` is the SHA-256 of the seed that orders or makes the items.
-    ExamSealed {
-        exam: Id,
-        body: Exam,
-        seed_commit: Id,
-    },
+    ExamSealed { exam: Id, body: Exam, seed_commit: Id },
     /// Makes its Line, or gives the Line new rules.
-    PolicySealed {
-        policy: Id,
-        body: Box<Policy>,
-    },
+    PolicySealed { policy: Id, body: Box<Policy> },
     /// Written before any item is shown: the charge is taken and the items are used from here on.
     /// `next` is where the pool's generator goes on.
     ExamOpened {
@@ -38,19 +31,16 @@ pub enum Event {
     },
     VerdictRecorded {
         run: String,
-        verdict: Verdict,
+        verdict: Box<Verdict>,
         evidence: Id,
         best: Accepted,
         candidate: Accepted,
+        /// By the name of the version, what [`Arm::used`] says.
+        #[serde(default, skip_serializing_if = "Record::is_empty")]
+        used: Record,
     },
     /// `revision` is the Line's new one.
-    LineMoved {
-        line: String,
-        revision: u64,
-        best: usize,
-        serving: usize,
-        why: Why,
-    },
+    LineMoved { line: String, revision: u64, best: usize, serving: usize, why: Why },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +126,13 @@ pub struct Sitting {
     /// What the best version and the candidate scored.
     #[serde(skip)]
     pub scored: Option<[Accepted; 2]>,
+    #[serde(skip)]
+    pub used: Record,
+}
+
+/// What the two versions of an exam are called, or those of an audit.
+pub fn names(audit: bool) -> [&'static str; 2] {
+    [["best", "candidate"], ["anchor", "best"]][usize::from(audit)]
 }
 
 /// What the next exam of a Line would be. It holds until something else happens in the family.
@@ -237,10 +234,11 @@ impl State for Judge {
                     verdict: None,
                     evidence: None,
                     scored: None,
+                    used: Record::new(),
                 };
                 self.sittings.insert(run, sitting);
             }
-            Event::VerdictRecorded { run, verdict, evidence, best, candidate } => {
+            Event::VerdictRecorded { run, verdict, evidence, best, candidate, used } => {
                 let sitting = self.sittings.get_mut(&run)?;
                 let policy = self.policies.get(&sitting.policy)?;
                 let family = self.families.get_mut(&policy.family)?;
@@ -263,8 +261,8 @@ impl State for Judge {
                         version.accepted = None;
                     }
                 }
-                (sitting.verdict, sitting.evidence, sitting.scored) =
-                    (Some(verdict), Some(evidence), Some([best, candidate]));
+                (sitting.verdict, sitting.evidence, sitting.scored, sitting.used) =
+                    (Some(*verdict), Some(evidence), Some([best, candidate]), used);
             }
             Event::LineMoved { line, revision, best, serving, why } => {
                 let line = self.lines.get_mut(&line)?;
@@ -455,12 +453,14 @@ impl Judge {
         let (sitting, policy, metric) = (&self.sittings[run], &evidence.policy, evidence.policy.goal.metric);
         let line = &self.lines[&policy.line];
         let verdict = verdict(evidence)?;
+        let sides = names(sitting.level_ppb == 0).into_iter().zip([&evidence.best, &evidence.candidate]);
         let mut events = vec![Event::VerdictRecorded {
             run: run.into(),
-            verdict: verdict.clone(),
+            verdict: verdict.clone().into(),
             evidence: digest(evidence)?,
             best: evidence.best.accepted(metric, &evidence.draw)?,
             candidate: evidence.candidate.accepted(metric, &evidence.draw)?,
+            used: sides.filter_map(|(name, arm)| Some((name.into(), arm.used()?))).collect(),
         }];
         let mut to = |best: usize, serving: usize, why: Why| {
             let (line, revision) = (policy.line.clone(), line.revision + 1);
@@ -563,6 +563,7 @@ mod tests {
                 first_us: Some(1),
                 ended_us: 2,
                 tokens_out: 1,
+                calls: None,
                 correct: i % 100 < percent,
                 on_time: true,
                 intact: true,
@@ -599,6 +600,21 @@ mod tests {
         assert_eq!((allowance(judge), judge.lines["fork"].best), (before - charge, 1));
         assert_eq!(sit(judge, "r3", "main", 80, 80).reason, "no_gain_shown");
         assert_eq!((judge.lines["main"].best, judge.families["f"].attempts), (1, 3));
+    }
+
+    #[test]
+    fn a_verdict_has_what_was_used_only_if_an_engine_told_it() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({})).unwrap();
+        open(judge, "r1", "main").unwrap();
+        let mut taken = evidence(judge, "r1", 60, 80);
+        let written = |judge: &Judge, taken: &Evidence| json!(judge.record("r1", taken).unwrap().0[0]);
+        let silent = written(judge, &taken);
+        assert!(silent.get("used").is_none(), "as in every history of before");
+        assert_eq!(json!(from_value::<Event>(silent.clone()).unwrap()), silent);
+        taken.candidate.rounds.iter_mut().flatten().for_each(|row| row.calls = Some(2));
+        let items = taken.draw[0].len();
+        assert_eq!(written(judge, &taken)["used"], json!({ "candidate": { "calls": 2 * items, "tokens": items } }));
     }
 
     #[test]

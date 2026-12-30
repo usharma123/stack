@@ -6,6 +6,7 @@ use crate::hash::digest;
 use crate::spec::{Id, Policy, Record};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 pub const PPM: u64 = 1_000_000;
@@ -44,6 +45,9 @@ pub struct Row {
     /// When the request was over, whether it was answered, failed or was given up.
     pub ended_us: u64,
     pub tokens_out: u64,
+    /// How often a model was asked for it, if the engine says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<u64>,
     pub correct: bool,
     pub on_time: bool,
     /// The answer arrived whole, as the engine itself counted it.
@@ -322,6 +326,7 @@ impl Arm {
             first_us: None,
             ended_us: NEVER,
             tokens_out: 0,
+            calls: None,
             correct: false,
             on_time: false,
             intact: false,
@@ -331,6 +336,19 @@ impl Arm {
             items.iter().map(|id| rows.iter().find(|r| r.item == *id).cloned().unwrap_or_else(|| missing(id))).collect()
         };
         draw.iter().enumerate().map(|(n, items)| round(n, items)).collect()
+    }
+
+    /// What it used in the whole exam, if its engine tells of calls or of a model outside. Nothing is told of single items.
+    pub fn used(&self) -> Option<Value> {
+        let rows = || self.rounds.iter().flatten();
+        let calls = rows().filter_map(|row| row.calls).reduce(|a, b| a + b).map(Value::from);
+        let known = [("calls", calls), ("outside", self.record.get("engine.outside").cloned())];
+        let mut told: Record = known.into_iter().filter_map(|(name, value)| Some((name.into(), value?))).collect();
+        let tokens: u64 = rows().map(|row| row.tokens_out).sum();
+        (!told.is_empty()).then(|| {
+            told.insert("tokens".into(), tokens.into());
+            json!(told)
+        })
     }
 
     /// What to hold this version to once it is the best.
@@ -445,7 +463,6 @@ pub fn verdict(e: &Evidence) -> Result<Verdict> {
 mod tests {
     use super::*;
     use crate::hash::{canon, hmac, sha256};
-    use serde_json::Value;
 
     /// A small generator with a fixed seed, so that a simulation gives the same counts everywhere.
     struct Dice(u64);
@@ -485,7 +502,10 @@ mod tests {
         for case in vectors["exams"].as_array().unwrap() {
             let evidence: Evidence = serde_json::from_value(case["evidence"].clone()).unwrap();
             assert_eq!(digest(&evidence).unwrap(), case["digest"], "stored and read back it keeps its name");
+            let mut told = evidence.clone();
+            told.candidate.rounds.iter_mut().flatten().for_each(|row| row.calls = Some(9));
             let verdict = verdict(&evidence).unwrap();
+            assert_eq!(super::verdict(&told).unwrap(), verdict, "calls decide nothing");
             assert_eq!(serde_json::to_value(&verdict).unwrap(), case["verdict"]);
             let quality = evidence.policy.goal.metric == Metric::Good;
             reasons.insert((evidence.level_ppb == 0, quality, verdict.reason));

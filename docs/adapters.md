@@ -127,7 +127,7 @@ file. Stack asks the adapter three things:
 | `probe` | Asks the server `say ready`, and says whether an answer came. No exam has that question |
 | `identity` | Asks the server what it runs |
 
-Four things matter most:
+Five things matter most:
 
 - **The server** must answer `/v1/chat/completions` as a stream. An answer is complete only if a `finish_reason` (`stop`, `length` or `tool_calls`), the number of
   `completion_tokens` and `[DONE]` arrived, and no error. One that ends with `length` must have as many tokens as `max_tokens` allows. Otherwise it does not count as good.
@@ -136,6 +136,8 @@ Four things matter most:
 - **`identity`** returns what is true, by the same paths, and always `engine.build`, a text with the name and version of the server. Without it the run fails. Read it back from the server, and
   do not repeat the plan. If the two differ, a measurement shows a doubt and an exam does not accept the version.
   If it fails, for example because the network did, Stack asks again for up to a minute, as long as the backend says that the server's program runs.
+- **An engine that asks a model itself**, such as [one for agents](exams.md#an-agent-as-the-candidate), says in `usage.calls` how often it did for an answer, and in `identity` as `engine.outside`
+  which model it asks that runs somewhere else. The result of an exam shows both.
 - **`mutable`** in `identity` says whether a request could change the weights or the settings. If so, an exam does not accept the version.
 
 A recipe uses it with `"engine": { "adapter": "rules.py" }`:

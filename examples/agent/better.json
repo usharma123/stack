@@ -1,0 +1,14 @@
+{
+  "hypothesis": "Code sees which field is wrong, and the model gets it right when it is asked for that field alone",
+  "place": { "backend": "local", "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "better",
+      "engine": { "adapter": "relay" },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}
