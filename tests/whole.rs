@@ -483,7 +483,7 @@ fn what_is_stopped_has_no_result_and_an_exam_costs_nothing_before_it_opens() {
         p.hanging();
         scope(|scope| {
             scope.spawn(|| p.ok(&["stop", &run]));
-            while p.ok(&["status", &run])["state"] != "stopping" {}
+            while p.ok(&["status", &run])["state"] == "open" {}
             fs::remove_file(p.path(&format!("hold-{op}"))).unwrap();
         });
         assert_eq!(p.end(&run)["state"], "stopped");
