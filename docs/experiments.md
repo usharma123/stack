@@ -61,7 +61,7 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 
 | Option | `mlx`, `vllm`, `sglang` | `llamacpp` | Meaning |
 |---|---|---|---|
-| `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256 |
+| `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256. An answer that ends here, before it has `max_tokens`, did not come whole |
 | `parallel` | 4 | 4 | How many requests it answers at the same time |
 | `prompt_cache` | false | false | Whether it reuses work from earlier questions that begin alike |
 | `gpu_layers` | | `"all"` | How many layers of the model are on the GPU |
@@ -71,11 +71,16 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 - `mlx` needs a directory with `config.json` and `model*.safetensors`. At its first start it installs a fixed version of mlx-lm with `uvx`.
 - `llamacpp` needs one GGUF file, or all parts of one that was split. At its first start it downloads a fixed build of llama.cpp to
   `~/.cache/stack`. It takes no `lora`: merge the adapter into the model first.
+- No engine takes a directory that has both GGUF files and safetensors files, because those can be two different models.
+- `logit_bias` names tokens by their numbers, such as `"15"`. A number written in another way, such as `"015"`, is refused.
 - On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
 - `vllm` is vLLM 0.36.0 and `sglang` is SGLang 1.0.1. Both run on one NVIDIA GPU of a [rented machine](#on-a-rented-machine), from the image of that release.
   - They need a directory with `config.json` and `model*.safetensors`, not quantized for MLX. `sglang` takes no quantized weights at all. Neither takes a
     `lora`: merge the adapter into the model first.
-  - With a `temperature` of 0 they refuse `top_p`, `top_k` and `min_p`, which would do nothing. Without a `temperature`, `vllm` takes 0 and `sglang` 1.
+  - With a `temperature` of 0 they refuse a `top_p` other than 1, a `top_k` other than -1, and a `min_p` other than 0, which would do nothing. `vllm` also
+    takes a `top_k` of 0, which means the same as -1. Without a `temperature`, `vllm` takes 0 and `sglang` 1.
+  - In `chat_template_kwargs` they take what a template may know, such as `enable_thinking`, and refuse what they set, drop or reject themselves, such as
+    `add_generation_prompt`. `vllm` also refuses the values `null` and `"auto"` there, which it would drop.
   - They do not start with a `ctx` longer than the model was trained for, and `vllm` not without room on the GPU for `parallel` questions of `ctx` tokens.
 
 This measures a GGUF model on the CPU:

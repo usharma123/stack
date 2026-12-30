@@ -12,6 +12,7 @@ import http.client
 import json
 import math
 import pathlib
+import re
 import sys
 import urllib.request
 
@@ -25,6 +26,12 @@ SAMPLING += ["max_completion_tokens", "repetition_penalty", "presence_penalty", 
 SAMPLING += ["chat_template_kwargs", "response_format"]
 OFF = {"top_p": [1], "top_k": [0, -1], "min_p": [0]}
 """What these are when they do nothing. At temperature 0 vLLM sets them to that."""
+TOKEN = r"0|[1-9][0-9]*"
+"""How the number of a token is written. Engines take `01` and `+1` for 1 too, so one of two settings would be lost."""
+OWNED = {"conversation", "tools", "chat_template", "add_generation_prompt", "continue_final_message", "tokenize"}
+OWNED |= {"sanitize_control_tokens", "padding", "truncation", "max_length", "return_tensors", "return_dict"}
+OWNED |= {"return_assistant_tokens_mask", "tokenizer_kwargs"}
+"""What `apply_chat_template` keeps for itself, except `documents`. vLLM sets, drops or rejects these."""
 
 
 def refuse(code, why, **more):
@@ -63,18 +70,25 @@ def checked(asked):
             refuse("unsupported", f"vLLM, as it is started here, does not take {name}", field=name)
         if value is None:
             refuse("unsupported", f"{name} has no value, and vLLM would take one of its own", field=name)
+        if name in ("logit_bias", "chat_template_kwargs") and type(value) is not dict:
+            refuse("unsupported", f"{name} is an object", field=name)
     heat, seed, bias = number(sampling.get("temperature", 0)), sampling.get("seed", 0), sampling.get("logit_bias", {})
     idle = [name for name, off in OFF.items() if heat == 0 and number(sampling.get(name, off[0])) not in off]
     most = [name for name in ("max_tokens", "max_completion_tokens") if name in sampling]
+    template = sampling.get("chat_template_kwargs", {})
+    kept = sorted(OWNED & template.keys())
+    unset = [name for name, value in template.items() if value in (None, "auto")]
     wrong = [
         ("temperature", not (heat == 0 or 0.01 <= heat <= 2), "is 0, or a number from 0.01 to 2"),
         *[(name, True, "does nothing at temperature 0") for name in idle],
         ("seed", type(seed) is not int or not 0 <= seed < 2**63, "is a whole number from 0 to 2^63 - 1"),
         (
             "logit_bias",
-            type(bias) is not dict or not all(-100 <= number(value) <= 100 for value in bias.values()),
-            "gives each token a number from -100 to 100",
+            not all(re.fullmatch(TOKEN, name) and -100 <= number(value) <= 100 for name, value in bias.items()),
+            "gives tokens, by their numbers such as 15, a number from -100 to 100",
         ),
+        ("chat_template_kwargs", kept, f"has {', '.join(kept)}, which vLLM does not take from there"),
+        ("chat_template_kwargs", unset, f"has null or auto for {', '.join(unset)}, which vLLM drops"),
         ("max_tokens", len(most) > 1, "and max_completion_tokens are one setting"),
         *[(name, not 1 <= number(sampling[name]) <= options["ctx"], "is a number from 1 to ctx") for name in most],
         ("gpus", asked["place"].get("gpus", 1) != 1, "is 1 for vllm"),
@@ -89,6 +103,8 @@ def checked(asked):
 def plan(asked):
     recipe, options = checked(asked)
     paths = [file["path"] for file in asked["files"][recipe["weights"]]]
+    if fnmatch.filter(paths, "*.gguf") and fnmatch.filter(paths, "*.safetensors"):
+        refuse("wrong_format", "weights as GGUF and as safetensors can be two models: keep one", needs="safetensors")
     for name in ("config.json", "*.safetensors"):
         if not [path for path in fnmatch.filter(paths, name) if "/" not in path]:
             refuse("wrong_format", f"the model has no {name}", needs="safetensors")
@@ -112,17 +128,29 @@ def plan(asked):
     }
 
 
+def whole(stream, most):
+    """What the engine counted, if this is one whole answer of `most` tokens as docs/DESIGN.md has it. Stack counts no other."""
+    finish, usage = None, {}
+    *lines, end = stream.strip().split("\n")
+    for event in (json.loads(line[5:]) for line in lines if line.startswith("data:")):
+        choice, *more = event.get("choices") or [{}]
+        late = finish and (choice.get("finish_reason") or (choice.get("delta") or {}).get("content"))
+        if more or late or choice.get("index") or event.get("error") is not None:
+            return None
+        finish, usage = finish or choice.get("finish_reason"), event.get("usage") or usage
+    done = stream.endswith("\n") and end.strip() == "data: [DONE]" and finish in ("stop", "length", "tool_calls")
+    count = usage.get("completion_tokens")
+    return usage if done and type(count) is int and (most if finish == "length" else 1) <= count <= most else None
+
+
 def probe(asked):
     ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, "max_tokens": 4, **asked["request"]}
     headers = {"content-type": "application/json"}
     request = urllib.request.Request(asked["url"] + "/v1/chat/completions", json.dumps(ask).encode(), headers)
     try:
-        lines = urllib.request.urlopen(request, timeout=5).read().decode().splitlines()
-    except (OSError, http.client.HTTPException):
+        return whole(urllib.request.urlopen(request, timeout=5).read().decode(), ask["max_tokens"]) is not None
+    except (OSError, http.client.HTTPException, ValueError):
         return False
-    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
-    wrote = any((event.get("usage") or {}).get("completion_tokens") for event in events)
-    return wrote and "data: [DONE]" in lines
 
 
 def identity(asked):

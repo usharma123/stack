@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import urllib.request
@@ -27,6 +28,12 @@ SAMPLING = ["temperature", "top_p", "top_k", "min_p", "logit_bias", "seed", "sto
 SAMPLING += ["max_completion_tokens", "repetition_penalty", "presence_penalty", "frequency_penalty"]
 SAMPLING += ["response_format", "chat_template_kwargs", "tools"]
 GREEDY_BELOW, MOST_TOP_K = 1e-6, 2**30
+TOKEN = r"0|[1-9][0-9]*"
+"""How the number of a token is written. Engines take `01` and `+1` for 1 too, so one of two settings would be lost."""
+OWNED = {"conversation", "tools", "chat_template", "add_generation_prompt", "continue_final_message", "tokenize"}
+OWNED |= {"sanitize_control_tokens", "padding", "truncation", "max_length", "return_tensors", "return_dict"}
+OWNED |= {"return_assistant_tokens_mask", "tokenizer_kwargs"}
+"""What `apply_chat_template` keeps for itself, except `documents`. SGLang sets, drops or rejects these."""
 DTYPES = ["bfloat16", "float16", "float32"]
 
 
@@ -64,6 +71,14 @@ def check_sampling(sampling):
     """Refuse what SGLang would drop or replace without a word. What it rejects itself is left to it."""
     for name in sorted(sampling.keys() - set(SAMPLING)):
         refuse("unsupported", f"sglang ignores {name}, or this adapter does not know it", field=name)
+    for name in ("chat_template_kwargs", "logit_bias"):
+        if type(sampling.get(name, {})) is not dict:
+            refuse("unsupported", f"{name} is an object", field=name)
+    if kept := sorted(OWNED & sampling.get("chat_template_kwargs", {}).keys()):
+        why = f"chat_template_kwargs has {', '.join(kept)}, which sglang does not take from there"
+        refuse("unsupported", why, field="chat_template_kwargs")
+    if not all(re.fullmatch(TOKEN, name) for name in sampling.get("logit_bias", {})):
+        refuse("unsupported", "logit_bias names tokens by their numbers, such as 15", field="logit_bias")
     top_k, temperature = sampling.get("top_k", -1), number(sampling, "temperature", 1)
     if type(top_k) is not int or not (top_k == -1 or 1 <= top_k <= MOST_TOP_K):
         refuse("unsupported", f"top_k is -1, which is all, or a number from 1 to {MOST_TOP_K}", field="top_k")
@@ -76,6 +91,8 @@ def check_sampling(sampling):
 
 def check_files(files):
     paths = [file["path"] for file in files]
+    if fnmatch.filter(paths, "*.gguf") and fnmatch.filter(paths, "*.safetensors"):
+        refuse("wrong_format", "weights as GGUF and as safetensors can be two models: keep one", needs="safetensors")
     for name in ["config.json", "model*.safetensors"]:
         if not fnmatch.filter(paths, name):
             refuse("wrong_format", f"the model has no {name}", needs="safetensors")
@@ -114,17 +131,29 @@ def plan(asked):
     }
 
 
+def whole(stream, most):
+    """What the engine counted, if this is one whole answer of `most` tokens as docs/DESIGN.md has it. Stack counts no other."""
+    finish, usage = None, {}
+    *lines, end = stream.strip().split("\n")
+    for event in (json.loads(line[5:]) for line in lines if line.startswith("data:")):
+        choice, *more = event.get("choices") or [{}]
+        late = finish and (choice.get("finish_reason") or (choice.get("delta") or {}).get("content"))
+        if more or late or choice.get("index") or event.get("error") is not None:
+            return None
+        finish, usage = finish or choice.get("finish_reason"), event.get("usage") or usage
+    done = stream.endswith("\n") and end.strip() == "data: [DONE]" and finish in ("stop", "length", "tool_calls")
+    count = usage.get("completion_tokens")
+    return usage if done and type(count) is int and (most if finish == "length" else 1) <= count <= most else None
+
+
 def probe(asked):
     ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, "max_tokens": 4, **asked["request"]}
     headers = {"content-type": "application/json"}
     request = urllib.request.Request(asked["url"] + "/v1/chat/completions", json.dumps(ask).encode(), headers)
     try:
-        lines = urllib.request.urlopen(request, timeout=5).read().decode().splitlines()
-    except (OSError, http.client.HTTPException):
+        return whole(urllib.request.urlopen(request, timeout=5).read().decode(), ask["max_tokens"]) is not None
+    except (OSError, http.client.HTTPException, ValueError):
         return False
-    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
-    wrote = any((event.get("usage") or {}).get("completion_tokens") for event in events)
-    return wrote and "data: [DONE]" in lines
 
 
 def identity(asked):

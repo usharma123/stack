@@ -24,6 +24,7 @@ ADAPTERS = pathlib.Path(__file__).parents[1]
 FILES = {"mlx": ["config.json", "model.safetensors"], "llamacpp": ["README.md", "model-q8_0.gguf"]}
 FILES["vllm"] = FILES["sglang"] = FILES["mlx"]
 LORA = ["adapter_config.json", "adapters.safetensors"]
+BAD_TOKENS = ["01", "+1", " 1", "1 ", "-1", "1_0", "\uff11", "yes", ""]
 
 
 def ask(program, op, asked, **how):
@@ -96,6 +97,25 @@ def test_every_option_has_a_default_and_is_expected_back(name):
             (name, {"sampling": {"max_tokens": 9, "max_completion_tokens": 2}}, {"field": "max_tokens"})
             for name in FILES
         ],
+        *[(name, {"sampling": {"logit_bias": {k: 1}}}, {"field": "logit_bias"}) for name in FILES for k in BAD_TOKENS],
+        *[
+            (name, {"files": [*FILES["mlx"], "old/second.gguf"]}, {"code": "wrong_format", "needs": needs})
+            for name, needs in [
+                ("mlx", "safetensors"),
+                ("llamacpp", "gguf"),
+                ("vllm", "safetensors"),
+                ("sglang", "safetensors"),
+            ]
+        ],
+        *[
+            (name, {"sampling": {"chat_template_kwargs": value}}, {"field": "chat_template_kwargs"})
+            for name in ("vllm", "sglang")
+            for value in ({"add_generation_prompt": False}, {"tokenize": True, "enable_thinking": True}, [])
+        ],
+        *[
+            ("vllm", {"sampling": {"chat_template_kwargs": {"thinking_mode": n}}}, {"field": "chat_template_kwargs"})
+            for n in (None, "auto")
+        ],
         ("mlx", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("mlx", {"files": ["model.safetensors"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("mlx", {"lora": ["adapter_model.safetensors"]}, {"code": "wrong_format", "needs": "mlx_lora"}),
@@ -148,6 +168,15 @@ def test_what_an_engine_cannot_do_as_asked_is_refused(name, change, refusal):
     refused = json.loads(ask(adapter(name), "plan", question(name, **change)))["refuse"]
     assert refusal.items() <= refused.items()
     assert refused["why"]
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_token_numbers_and_what_a_template_may_know_are_taken(name):
+    sampling = {
+        "logit_bias": {"0": -100, "15": "1.5"},
+        "chat_template_kwargs": {"enable_thinking": False, "documents": []},
+    }
+    assert "ok" in json.loads(ask(adapter(name), "plan", question(name, sampling=sampling)))
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -298,22 +327,50 @@ def test_vllm_says_that_it_cannot_load_a_model_quantized_for_mlx(serve):
         serve(Vllm(), config='{"quantization": {"group_size": 64, "bits": 4}}')
 
 
-@pytest.mark.parametrize(
-    ("lines", "ready"),
-    [
-        (['data: {"usage": {"completion_tokens": 4}}', "data: [DONE]"], True),
-        (['data: {"usage": {"completion_tokens": 4}}'], False),
-        (['data: {"error": {"message": "the engine died"}}', "data: [DONE]"], False),
-    ],
-)
+SAID = """: keepalive
+
+data: {"choices": [{"index": 0, "delta": {"content": "yes"}, "finish_reason": null}], "usage": null}
+
+data: {"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "length"}]}
+
+data: {"choices": [], "usage": {"completion_tokens": 4}}
+
+data: [DONE]
+
+"""
+LATE = 'data: {"choices": [{"delta": {"content": "more"}}]}\n\ndata: {"choices": []'
+BROKEN = {
+    "no end": ("data: [DONE]", ""),
+    "an end that breaks off": ("data: [DONE]\n\n", "data: [DONE]"),
+    "an event that breaks off": ('"completion_tokens": 4}}', '"compl'),
+    "something after the end": ("data: [DONE]\n", 'data: [DONE]\n{"error": "too late"}\n'),
+    "no reason to finish": ('"length"', "null"),
+    "a reason that is a fault": ('"length"', '"abort"'),
+    "no count": ('"completion_tokens": 4', ""),
+    "a count below zero": ('"completion_tokens": 4', '"completion_tokens": -4'),
+    "more tokens than it was to give": ('"completion_tokens": 4', '"completion_tokens": 5'),
+    "fewer tokens than it was to give": ('"completion_tokens": 4', '"completion_tokens": 3'),
+    "an error": ('"usage": null', '"error": {"message": "the engine died"}'),
+    "another choice": ('"index": 0, "delta": {"content": "yes"', '"index": 1, "delta": {"content": "yes"'),
+    "two choices": ('"finish_reason": null}', '"finish_reason": null}, {"index": 0, "delta": {}}'),
+    "more after the finish": ('data: {"choices": []', LATE),
+}
+
+
+@pytest.mark.parametrize("fault", [None, *BROKEN, "nothing but an error"])
 @pytest.mark.parametrize("name", FILES)
-def test_an_engine_is_ready_once_it_has_ended_an_answer(name, lines, ready):
+def test_an_engine_is_ready_once_it_has_given_one_whole_answer(name, fault):
+    said = SAID.replace(*BROKEN[fault]) if fault in BROKEN else SAID
+    if fault == "nothing but an error":
+        said = 'data: {"error": {}}\n\ndata: {"choices": [], "usage": {"completion_tokens": 1}}\n\ndata: [DONE]\n\n'
+    assert (said == SAID) == (fault is None)
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["content-length"]))
             self.send_response(200)
             self.end_headers()
-            self.wfile.write("\n\n".join(lines).encode())
+            self.wfile.write(said.encode())
 
         def log_message(self, *_):
             pass
@@ -321,7 +378,7 @@ def test_an_engine_is_ready_once_it_has_ended_an_answer(name, lines, ready):
     with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
         threading.Thread(target=server.handle_request).start()
         asked = {"url": f"http://127.0.0.1:{server.server_port}", "request": {}}
-        assert json.loads(ask(adapter(name), "probe", asked)) == {"ok": ready}
+        assert json.loads(ask(adapter(name), "probe", asked)) == {"ok": fault is None}
 
 
 @pytest.mark.parametrize("sampling", [{"temperature": 0, "top_p": 1, "top_k": -1}, {"temperature": "0.7", "top_k": 40}])
