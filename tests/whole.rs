@@ -25,9 +25,12 @@ calls, hold = here / f"calls-{op}", here / f"hold-{op}"
 tried = asked.get("seed") == "0" * 64 or [a["answer"] for a in asked.get("answers", [])] == [""]
 with calls.open("a") as file:
     file.write("" if tried else "x")
-while not tried and hold.exists() and len(calls.read_text()) >= int(hold.read_text()):
-    (here / "held").write_text(f"{os.getpid()}\n")
-    time.sleep(0.01)
+try:
+    while not tried and len(calls.read_text()) >= int(hold.read_text()):
+        (here / "held").write_text(f"{os.getpid()}\n")
+        time.sleep(0.01)
+except FileNotFoundError:
+    pass
 words = lambda n: {"input": f"{n} w{n % 97}", "reference": f"w{n % 97}", "deadline_ms": 10000}
 right = lambda a: a["answer"] == a["reference"]
 print(json.dumps({"ok": [*map(words, asked["numbers"])] if op == "items" else [*map(right, asked["answers"])]}))
