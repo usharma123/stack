@@ -1,0 +1,303 @@
+//! Taking an exam: the judge's procedure around the keep rule.
+
+use crate::drive::{lock, revive, Drive, Observed};
+use crate::error::{Result, StackError};
+use crate::hash::{canon, digest, hmac, sha256};
+use crate::home::{write, Home};
+use crate::items::{draw, mark, read_items, try_out, Drawn};
+use crate::judge::{Judge, Terms};
+use crate::load::Answer;
+use crate::spec::{Exam, Id, Item, Names, Policy, Recipe, Record, Submit};
+use crate::verdict::{self, differs, Arm, Evidence, Verdict};
+use crate::work::{End, Outcome, Work};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a verdict is worth: whoever ran the exam on this machine could also have written its history.
+pub const TRUST: &str = "self-judged";
+
+/// Where the judge keeps questions and scorers.
+pub const STORE: &str = "judge/artifacts";
+
+/// What is known of a version before it runs. `expect` is what its engine's plan says, which has the default of
+/// each option that the recipe leaves out.
+fn planned(recipe: &Recipe, expect: &Record, policy: &Policy, exam: &Exam) -> Record {
+    let mut record = recipe.record();
+    record.extend(expect.clone());
+    record.insert("exam.id".into(), policy.exam.clone().into());
+    record.insert("place.backend".into(), policy.place.backend.clone().into());
+    record.insert("load.concurrency".into(), exam.load.concurrency.into());
+    record
+}
+
+/// Refuse a candidate that differs from the best version in more than the policy frees, or in nothing.
+fn compare(policy: &Policy, best: &Record, candidate: &Record) -> Result<()> {
+    if best == candidate {
+        return Err(StackError::new("nothing_new", "the candidate is what the best version is already")
+            .hint("change something that the policy frees"));
+    }
+    let paths = differs(policy.goal.metric, best, candidate, &policy.free);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let side = |record: &Record, path: &String| record.get(path).cloned();
+    let details = paths.iter().map(|p| json!({ "path": p, "best": side(best, p), "candidate": side(candidate, p) }));
+    let details = details.collect();
+    Err(StackError::new("not_comparable", format!("the candidate also changes {}", paths.join(", ")))
+        .details(details)
+        .hint("change only what the policy frees, or ask the owner for a policy that frees more"))
+}
+
+/// One version as the exam goes on.
+struct Side<'a> {
+    name: &'a str,
+    recipe: Recipe,
+    record: Record,
+    doubts: Vec<String>,
+    answers: Vec<Vec<Answer>>,
+}
+
+impl Side<'_> {
+    fn saw(&mut self, observed: Observed) {
+        if self.record.is_empty() {
+            self.record = observed.record;
+        } else if self.record != observed.record {
+            self.doubts.push(format!("{} was not the same in every round", self.name));
+        }
+        self.doubts.extend(observed.doubts);
+    }
+}
+
+/// What a rehearsal asks. No exam has this question.
+fn hello() -> Item {
+    Item { input: "say ready".into(), reference: Value::Null, deadline_ms: 60_000 }
+}
+
+impl Drive<'_> {
+    /// Take the exam of a Line for a candidate. Any error once the exam is open makes it void: see [`settle`].
+    /// The questions are drawn before the rehearsal to see if they suffice, and again after it until nobody has asked for
+    /// a measurement with other questions meanwhile: who had could stop the run if it does not look good.
+    pub fn sit(&self, submit: &Submit) -> Result<()> {
+        let judge = self.home.judge();
+        let state = judge.read()?;
+        match state.sittings.get(&self.run) {
+            Some(sitting) if sitting.verdict.is_some() => return Ok(()),
+            Some(_) => return Err(StackError::new("broken_off", "its driver died while the exam was open")),
+            None => self.stop_all()?,
+        }
+        let family =
+            |state: &Judge| Ok::<_, StackError>(state.policies[&state.line(&submit.line)?.policy].family.clone());
+        let turn = format!("family-{}", &sha256(family(&state)?.as_bytes())[..16]);
+        let _turn = self.wait(|| {
+            revive(self.home)?;
+            lock(self.home, &turn)
+        })?;
+        let (state, terms) = self.wait(|| {
+            let state = judge.read()?;
+            match state.terms(&submit.line) {
+                Err(e) if e.code == "family_busy" => revive(self.home).map(|()| None),
+                terms => terms.map(|terms| Some((state, terms))),
+            }
+        })?;
+        let policy = &state.policies[&terms.policy];
+        if policy.place != self.place {
+            return Err(StackError::new("terms_changed", "the policy now names another place").hint("submit it again"));
+        }
+        let exam = &state.exams[&policy.exam].exam;
+        let best = state.best(&submit.line)?.clone();
+        let draw = || self.discreet("generator", questions(self.home, &judge.read()?, &terms));
+        draw()?;
+        self.rehearse(policy, exam, &best, &submit.recipe)?;
+        let candidate = submit.recipe.clone();
+        let drawn = self.wait(|| {
+            let (work, before) = (self.home.work(), practised(&self.home.work().read()?));
+            let drawn = draw()?;
+            let ids = drawn.rounds.iter().map(|round| round.iter().map(Item::id).collect());
+            let ids = ids.collect::<Result<Vec<Vec<Id>>>>()?;
+            work.update("driver", |work| {
+                if work.run(&self.run)?.stop || practised(work) != before {
+                    return Ok((Vec::new(), None));
+                }
+                judge.update("judge", |judge| judge.open(&self.run, &terms, candidate.clone(), ids, drawn.next))?;
+                Ok((Vec::new(), Some(drawn)))
+            })
+        })?;
+        self.note(json!({ "exam": terms, "of": submit.line }))?;
+        let mut sides = [("best", best), ("candidate", candidate)].map(|(name, recipe)| Side {
+            name,
+            recipe,
+            record: Record::new(),
+            doubts: Vec::new(),
+            answers: Vec::new(),
+        });
+        self.rounds(exam, &self.home.seed(&policy.exam)?, &drawn, &mut sides)?;
+        let mut evidence = judge.read()?.blank(&self.run)?;
+        let [best, candidate] = sides;
+        for (arm, mut side) in [(&mut evidence.best, best), (&mut evidence.candidate, candidate)] {
+            side.doubts.iter().for_each(|doubt| eprintln!("{}: {doubt}", side.name));
+            side.record.insert("exam.id".into(), policy.exam.clone().into());
+            *arm = Arm {
+                recipe: digest(&side.recipe)?,
+                record: side.record,
+                verified: side.doubts.is_empty(),
+                rounds: side.answers.into_iter().map(|round| round.into_iter().map(|a| a.row).collect()).collect(),
+            };
+        }
+        record(self.home, &self.run, &evidence)
+    }
+
+    /// `done`, with what a program of the exam said when it failed told to the owner alone: it may hold
+    /// questions and answers.
+    fn discreet<T>(&self, what: &str, done: Result<T>) -> Result<T> {
+        done.map_err(|e| {
+            if !["adapter_failed", "refused"].contains(&e.code) {
+                return e;
+            }
+            let file = format!("judge/{}.log", self.run);
+            let kept = write(&self.home.root.join(&file), e.to_string().as_bytes());
+            let place = kept.map_or_else(|e| e.to_string(), |()| format!("{file} says why"));
+            StackError::new("exam_failed", format!("the exam's {what} failed: {place}"))
+        })
+    }
+
+    /// Start both versions once and ask them something that is no question of the exam. What does not start,
+    /// does not answer, is not what it says or cannot be compared is found here, before anything is charged or shown.
+    fn rehearse(&self, policy: &Policy, exam: &Exam, best: &Recipe, candidate: &Recipe) -> Result<()> {
+        let mut records = Vec::new();
+        for (name, recipe) in [("best", best), ("candidate", candidate)] {
+            let up = self.up(name, recipe)?;
+            let (answers, mut observed) = self.ask(up, recipe, &[hello()], &exam.load)?;
+            if !answers[0].row.intact {
+                observed.doubts.push("it gave no whole answer to a first question".into());
+            }
+            if let Some(doubt) = observed.doubts.first() {
+                return Err(StackError::new("unverified", format!("{name}: {doubt}")));
+            }
+            records.push(observed.record);
+        }
+        compare(policy, &records[0], &records[1])
+    }
+
+    /// Show every round to both versions. An error is a fault of the exam. What a candidate does wrong is
+    /// no fault: it counts against it.
+    fn rounds(&self, exam: &Exam, seed: &[u8; 32], drawn: &Drawn, sides: &mut [Side; 2]) -> Result<()> {
+        let scorer = exam.scorer.program().map(|id| self.home.path(STORE, id)).transpose()?;
+        for (n, items) in drawn.rounds.iter().enumerate() {
+            let coin = hmac(seed, format!("order:{}:{n}", self.run).as_bytes());
+            let first = usize::from(coin.as_bytes()[0].is_multiple_of(2));
+            for i in [first, 1 - first] {
+                let side = &mut sides[i];
+                let asked =
+                    self.up(side.name, &side.recipe).and_then(|up| self.ask(up, &side.recipe, items, &exam.load));
+                self.go_on()?;
+                let mut answers = match asked {
+                    Ok((answers, observed)) => {
+                        side.saw(observed);
+                        answers
+                    }
+                    Err(e) if side.name == "candidate" => {
+                        side.doubts.push(e.to_string());
+                        self.stop_all()?;
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
+                if !answers.is_empty() {
+                    self.discreet("scorer", mark(&exam.scorer, scorer.as_deref(), items, &mut answers))?;
+                    self.go_on()?;
+                }
+                side.answers.push(answers);
+            }
+        }
+        let mut looked = BTreeMap::new();
+        for side in sides {
+            for id in side.recipe.names() {
+                let changed = looked.entry(id.clone()).or_insert_with(|| self.home.verify("artifacts", id).err());
+                side.doubts.extend(changed.as_ref().map(ToString::to_string));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn record(home: &Home, run: &str, evidence: &Evidence) -> Result<()> {
+    let bytes = canon(evidence)?;
+    write(&home.root.join("judge/evidence").join(sha256(&bytes)), &bytes)?;
+    home.judge().update("judge", |judge| judge.record(run, evidence)).map(drop)
+}
+
+/// The end of a run that may have taken an exam. One that it leaves open is void. The verdict is told as the
+/// agent may see it, without items and answers. A void exam answered nothing, so its run failed and the same can
+/// be submitted again.
+pub fn settle(home: &Home, run: &str, end: End) -> Result<End> {
+    let state = home.judge().read()?;
+    let Some(sitting) = state.sittings.get(run) else { return Ok(end) };
+    if sitting.verdict.is_none() {
+        let fault = Some(end.reason.unwrap_or_else(|| "it ended early".into()));
+        record(home, run, &Evidence { fault, ..state.blank(run)? })?;
+    }
+    let state = home.judge().read()?;
+    let (sitting, name) = (&state.sittings[run], &state.policies[&sitting.policy].line);
+    let kept = state.line(name)?.versions.iter().position(|version| version.run.as_deref() == Some(run));
+    let void = sitting.verdict.as_ref().filter(|verdict| verdict.outcome == verdict::Outcome::Void);
+    let verdict = sitting.verdict.as_ref().map(told);
+    let result =
+        json!({ "line": name, "verdict": verdict, "attempt": sitting.attempt, "kept_as": kept, "trust": TRUST });
+    Ok(End {
+        outcome: if void.is_some() { Outcome::Failed } else { Outcome::Succeeded },
+        reason: void.map(|verdict| format!("the exam is void: {}", verdict.fault.as_ref().unwrap_or(&verdict.reason))),
+        output: None,
+        result: Some(result),
+    })
+}
+
+/// A verdict as it is told. An exam that broke off has counted nothing, so its numbers are left out.
+pub fn told(verdict: &Verdict) -> Value {
+    let mut told = json!(verdict);
+    if let (Some(_), Some(fields)) = (&verdict.fault, told.as_object_mut()) {
+        fields.retain(|name, _| ["outcome", "reason", "fault", "level_ppb", "items"].contains(&name.as_str()));
+    }
+    told
+}
+
+/// What the exam that `submit` asks for would be, as far as it can be said without starting anything. `plans` are
+/// what the plans of the best version and of the candidate expect.
+pub fn terms(state: &Judge, submit: &Submit, plans: [&Record; 2]) -> Result<Terms> {
+    let terms = state.terms(&submit.line)?;
+    let policy = &state.policies[&terms.policy];
+    let exam = &state.exams[&policy.exam].exam;
+    let [best, candidate] = plans;
+    let best = planned(state.best(&submit.line)?, best, policy, exam);
+    compare(policy, &best, &planned(&submit.recipe, candidate, policy, exam))?;
+    Ok(terms)
+}
+
+/// The items of every measurement of this project.
+fn practised(work: &Work) -> BTreeSet<Id> {
+    work.runs.iter().filter_map(|run| Some(run.experiment.measure.as_ref()?.items.clone())).collect()
+}
+
+/// The questions of the exam that `terms` describe. None was in an earlier exam or in a measurement of this project.
+/// Nobody is shown them, so nothing is used up before the exam is opened with them.
+pub fn questions(home: &Home, state: &Judge, terms: &Terms) -> Result<Drawn> {
+    let id = &state.policies[&terms.policy].exam;
+    let (sealed, mut used) = (&state.exams[id], state.used.clone());
+    used.insert(hello().id()?);
+    for practice in practised(&home.work().read()?) {
+        home.verify("artifacts", &practice)?;
+        for item in read_items(&home.path("artifacts", &practice)?)? {
+            used.insert(item.id()?);
+        }
+    }
+    let (pool, dir) = (&sealed.exam.pool, home.path(STORE, sealed.exam.pool.id())?);
+    draw(pool, &dir, &home.seed(id)?, &used, sealed.next, terms.rounds, terms.round_items)
+}
+
+/// Seal `exam`, whose files are in the judge's store, once each of its programs has answered. A mistake in them
+/// would otherwise show when an exam is taken.
+pub fn seal(home: &Home, exam: Exam) -> Result<Id> {
+    let scorer = exam.scorer.program().map(|id| home.path(STORE, id)).transpose()?;
+    try_out(&exam.pool, &home.path(STORE, exam.pool.id())?, &exam.scorer, scorer.as_deref())?;
+    let commit = home.make_seed(&digest(&exam)?)?;
+    home.judge().update("owner", |judge| judge.seal_exam(exam, commit))
+}

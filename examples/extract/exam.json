@@ -1,0 +1,5 @@
+{
+  "pool": { "generator": "items.py" },
+  "scorer": "json",
+  "load": { "concurrency": 4 }
+}

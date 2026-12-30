@@ -1,0 +1,9 @@
+{
+  "hypothesis": "The last digit decides",
+  "place": { "backend": "plain", "gpus": 0, "max_seconds": 60 },
+  "measure": {
+    "recipe": { "weights": "digits.txt", "engine": { "adapter": "rules.py" } },
+    "items": "dev.jsonl",
+    "scorer": { "program": "last_word.py" }
+  }
+}

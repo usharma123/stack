@@ -1,0 +1,14 @@
+{
+  "hypothesis": "The model can turn an order into JSON when it is only asked to",
+  "place": { "backend": "local", "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "model",
+      "engine": { "adapter": "mlx" },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}

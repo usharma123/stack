@@ -1,0 +1,15 @@
+{
+  "line": "parity",
+  "family": "parity",
+  "main": true,
+  "exam": "exam.json",
+  "anchor": { "weights": "even.txt", "engine": { "adapter": "rules.py" } },
+  "place": { "backend": "plain", "gpus": 0, "max_seconds": 60 },
+  "goal": { "metric": "good", "min_effect_ppm": 300000 },
+  "floors": [{ "min_ppm": 700000 }],
+  "free": ["subject"],
+  "alpha_ppb": 100000000,
+  "bet_ppm": 500000,
+  "disagree_ppm": 500000,
+  "drift": { "z_milli": 4000, "speed_ppm": 300000 }
+}

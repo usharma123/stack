@@ -1,0 +1,16 @@
+{
+  "hypothesis": "One worked example in the system prompt shows it the keys and the form of the date",
+  "parent": "r1",
+  "place": { "backend": "local", "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "model",
+      "system": "You turn order messages into JSON. \"item\" is the goods that are ordered, as written; \"quantity\" is how many, as a number. Example: \"Order from Ben Hall: a dozen green tents, deliver to Oslo, due 3 May 2026.\" gives {\"name\": \"Ben Hall\", \"item\": \"green tents\", \"quantity\": 12, \"city\": \"Oslo\", \"due\": \"2026-05-03\"}",
+      "engine": { "adapter": "mlx" },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}

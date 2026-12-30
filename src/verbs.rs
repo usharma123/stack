@@ -1,0 +1,403 @@
+//! What agents and owners can do. The command line and the MCP server both call these.
+
+use crate::adapter::{Launch, Role};
+use crate::drive::{backend, plan, quit, revive};
+use crate::error::{io_error, Result, StackError};
+use crate::exam::{self, STORE, TRUST};
+use crate::hash::{digest, is_name};
+use crate::home::{copy, make_dir, write, Home};
+use crate::items::{program, read_items};
+use crate::judge::{Judge, Version};
+use crate::ledger::now_ms;
+use crate::spec::{self, Exam, Experiment, Id, Policy, Recipe, Record, Submit, BUILT_IN};
+use crate::work::{Run, Work};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{env, fs};
+
+/// Who asks, for the record.
+fn me() -> String {
+    env::var("STACK_AGENT").unwrap_or_else(|_| "agent".into())
+}
+
+fn here() -> Result<PathBuf> {
+    env::current_dir().map_err(|e| io_error("the current directory", e))
+}
+
+/// Something written in JSON: the path of a file, over MCP also the JSON itself, or as `-` on the command
+/// line the standard input.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Written {
+    Path(String),
+    Json(Value),
+    #[serde(skip)]
+    Stdin,
+}
+
+impl From<&str> for Written {
+    fn from(path: &str) -> Self {
+        match path {
+            "-" => Self::Stdin,
+            path => Self::Path(path.into()),
+        }
+    }
+}
+
+impl Written {
+    /// The text, and the directory that its paths start from.
+    fn text(&self) -> Result<(String, PathBuf)> {
+        match self {
+            Self::Json(value) => Ok((value.to_string(), here()?)),
+            Self::Stdin => {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text).map_err(|e| io_error("the standard input", e))?;
+                Ok((text, here()?))
+            }
+            Self::Path(path) => {
+                let text = fs::read_to_string(path).map_err(|e| io_error(path, e))?;
+                Ok((text, here()?.join(path).parent().unwrap_or(Path::new("/")).into()))
+            }
+        }
+    }
+
+    fn experiment(&self, home: &Home) -> Result<Experiment> {
+        let (text, dir) = self.text()?;
+        let mut experiment: Experiment = spec::read(&text)?;
+        experiment.check()?;
+        home.resolve("artifacts", &dir, &mut experiment)?;
+        Ok(experiment)
+    }
+}
+
+/// The experiment that asks for the exam of `line` for what a run measured or a file describes.
+fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String>) -> Result<Experiment> {
+    let state = home.judge().read()?;
+    let place = state.policies[&state.line(line)?.policy].place.clone();
+    let run = match what {
+        Written::Path(name) => home.work().read()?.runs.into_iter().find(|run| run.run == *name),
+        Written::Json(_) | Written::Stdin => None,
+    };
+    let (recipe, parent, said) = match run {
+        Some(run) => {
+            let none = || StackError::new("no_recipe", format!("{} is a job and has no recipe", run.run));
+            let recipe = run.experiment.recipe().ok_or_else(none)?.clone();
+            (recipe, Some(run.run), Some(run.experiment.hypothesis))
+        }
+        None => {
+            let (text, dir) = what.text()?;
+            let mut recipe: Recipe = spec::read(&text)?;
+            home.resolve("artifacts", &dir, &mut recipe)?;
+            (recipe, None, None)
+        }
+    };
+    let hypothesis = hypothesis.or(said).unwrap_or_else(|| format!("better than the best version of {line}"));
+    let submit = Some(Submit { line: line.into(), recipe });
+    Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
+}
+
+/// What `experiment` would start, and the most it can cost.
+fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
+    let place = &experiment.place;
+    if let Some(parent) = &experiment.parent {
+        home.work().read()?.run(parent)?;
+    }
+    let backend = backend(home, &place.backend)?;
+    let site = (*backend).describe()?;
+    let quote = |launch: &Launch| (*backend).quote(launch, place);
+    let brief = |mut launch: Launch| {
+        for text in launch.roles.iter_mut().flat_map(|role| role.env.values_mut()).filter(|text| text.len() > 200) {
+            *text = format!("{} bytes", text.len());
+        }
+        launch
+    };
+    let engine = |recipe: &Recipe| {
+        let plan = plan(home, &site, place, recipe)?;
+        let usd = quote(&plan.launch)?;
+        Ok::<_, StackError>((brief(plan.launch), plan.expect, usd))
+    };
+    let told = |(launch, expect, usd): (Launch, Record, u64)| (json!({ "launch": launch, "expect": expect }), usd);
+    match experiment {
+        Experiment { job: Some(job), .. } => {
+            let (argv, env, mounts) = (job.argv.clone(), job.env.clone(), job.inputs.clone());
+            let role = Role { name: "main".into(), argv, env, ports: vec![], mounts };
+            let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
+            let usd = quote(&launch)?;
+            Ok((json!({ "launch": brief(launch) }), usd))
+        }
+        Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),
+        Experiment { measure: Some(measure), .. } => {
+            read_items(&home.path("artifacts", &measure.items)?)?;
+            measure.scorer.program().map(|id| program(&home.path("artifacts", id)?)).transpose()?;
+            engine(&measure.recipe).map(told)
+        }
+        Experiment { submit: Some(submit), .. } => {
+            let state = home.judge().read()?;
+            let (_, best, best_usd) = engine(state.best(&submit.line)?)?;
+            let (launch, candidate, usd) = engine(&submit.recipe)?;
+            let terms = exam::terms(&state, submit, [&best, &candidate])?;
+            let usd = (best_usd + usd) * (1 + terms.rounds);
+            Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
+        }
+        _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
+    }
+}
+
+/// Check an experiment and say what it would start, without starting anything.
+pub fn plan_only(home: &Home, experiment: &Experiment) -> Result<Value> {
+    let (seen, usd_micro) = foresee(home, experiment)?;
+    let body = digest(experiment)?;
+    let before =
+        home.work().read()?.runs.iter().filter(|run| run.body == body).map(|run| run.run.clone()).collect::<Vec<_>>();
+    Ok(json!({ "experiment": experiment, "starts": seen, "usd_micro": usd_micro, "same_as": before }))
+}
+
+/// Start `experiment`, or find the run that the same request already has. Another who asks the same may get there
+/// first while this one plans.
+fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<Value> {
+    let body = digest(&experiment)?;
+    let same = || Ok::<_, StackError>(home.work().read()?.same(key, &body)?.map(|run| run.run.clone()));
+    let run = match same()? {
+        Some(run) => run,
+        None => match foresee(home, &experiment) {
+            Ok((_, usd)) => home.work().update(&me(), |work| work.accept(key, experiment, usd, now_ms() / 1000))?,
+            Err(e) => same()?.ok_or(e)?,
+        },
+    };
+    revive(home)?;
+    status(home, Some(&run), 0)
+}
+
+pub fn plan_file(home: &Home, experiment: &Written) -> Result<Value> {
+    plan_only(home, &experiment.experiment(home)?)
+}
+
+pub fn put(home: &Home, path: &str) -> Result<Value> {
+    let artifact = home.put("artifacts", Path::new(path))?;
+    let files = home.files("artifacts", &artifact)?;
+    let bytes: u64 = files.iter().map(|file| file.size).sum();
+    Ok(json!({ "artifact": artifact, "files": files.len(), "bytes": bytes }))
+}
+
+pub fn run(home: &Home, experiment: &Written, key: Option<&str>) -> Result<Value> {
+    start(home, experiment.experiment(home)?, key)
+}
+
+pub fn submit(
+    home: &Home,
+    line: &str,
+    what: &Written,
+    why: Option<String>,
+    key: Option<&str>,
+    plan: bool,
+) -> Result<Value> {
+    let experiment = submission(home, line, what, why)?;
+    if plan {
+        plan_only(home, &experiment)
+    } else {
+        start(home, experiment, key)
+    }
+}
+
+fn state(run: &Run) -> Value {
+    match &run.end {
+        Some(end) => json!(end.outcome),
+        None if run.stop => "stopping".into(),
+        None => "open".into(),
+    }
+}
+
+/// One run, waiting up to `wait` seconds for its end and starting a driver if its own dies, or all runs and Lines at a glance.
+pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
+    let Some(name) = name else {
+        let (work, judge) = (home.work().read()?, home.judge().read()?);
+        let runs = work.runs.iter().rev().take(50).map(
+            |run| json!({ "run": run.run, "state": state(run), "by": run.by, "hypothesis": run.experiment.hypothesis }),
+        );
+        let lines = judge.lines.iter().map(|(name, line)| {
+            let family = &judge.families[&judge.policies[&line.policy].family];
+            json!({ "line": name, "best": line.best, "serving": line.serving, "allowance_ppb": family.allowance_ppb })
+        });
+        let (runs, lines): (Vec<Value>, Vec<Value>) = (runs.collect(), lines.collect());
+        return Ok(json!({ "runs": runs, "lines": lines, "trust": TRUST }));
+    };
+    let (work, until) = (home.work(), Instant::now() + Duration::from_secs(wait));
+    let (mut stamp, mut looked) = (work.stamp(), Instant::now());
+    let mut run = work.read()?.run(name)?.clone();
+    while run.end.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if looked.elapsed() > Duration::from_secs(1) {
+            looked = Instant::now();
+            revive(home)?;
+        }
+        let now = work.stamp();
+        if now != stamp {
+            (stamp, run) = (now, work.read()?.run(name)?.clone());
+        }
+    }
+    let mut told = brief(&run);
+    if run.end.is_none() {
+        let site = backend(home, &run.experiment.place.backend)?;
+        let open = run.launches.iter().filter(|(_, launch)| launch.ended.is_none());
+        let seen = open.filter_map(|(name, launch)| {
+            let handle = launch.handle.as_ref()?;
+            let seen = (*site).observe(handle).map_err(|e| e.to_string()).ok();
+            Some((name.clone(), json!({ "handle": handle, "seen": seen })))
+        });
+        (told["launches"], told["note"]) = (Value::Object(seen.collect()), json!(run.note));
+    }
+    Ok(told)
+}
+
+/// Ask a run to stop, and end what it has started without waiting for its driver. Once the backend was asked to, that
+/// may take ten seconds more before this answers all the same.
+pub fn stop(home: &Home, name: &str) -> Result<Value> {
+    home.work().update(&me(), |work| work.stop(name))?;
+    let run = home.work().read()?.run(name)?.clone();
+    if run.end.is_none() {
+        quit(home, name)?;
+        let backend = backend(home, &run.experiment.place.backend)?;
+        for handle in run.launches.values().filter(|l| l.ended.is_none()).filter_map(|l| l.handle.as_ref()) {
+            (*backend).stop(handle)?;
+        }
+    }
+    status(home, Some(name), 10)
+}
+
+/// All about a run and the runs it came from, or about a Line and what was tried on it.
+pub fn why(home: &Home, name: &str) -> Result<Value> {
+    let (work, judge) = (home.work().read()?, home.judge().read()?);
+    let Some(line) = judge.lines.get(name) else {
+        let unknown = |_| {
+            StackError::new("name_unknown", format!("there is no run and no Line {name}"))
+                .hint("stack status lists them")
+        };
+        let run = work.run(name).map_err(unknown)?;
+        let mut told = json!(run);
+        (told["state"], told["changed"]) = (state(run), changed(&work, &judge, run));
+        let parent = |run: &&Run| run.experiment.parent.as_ref().and_then(|parent| work.run(parent).ok());
+        let before = std::iter::successors(parent(&run), parent).take(100).map(|run| story(&work, &judge, run));
+        told["came_from"] = before.collect();
+        return Ok(told);
+    };
+    let version = |(n, version): (usize, &Version)| json!({ "version": n, "run": version.run, "beat": version.beat });
+    let of_line = |run: &&Run| run.experiment.submit.as_ref().is_some_and(|submit| submit.line == name);
+    let policy = &judge.policies[&line.policy];
+    Ok(json!({
+        "line": name, "best": line.best, "serving": line.serving, "recipe": line.versions[line.best].recipe,
+        "versions": line.versions.iter().enumerate().map(version).collect::<Value>(),
+        "tried": work.runs.iter().filter(of_line).map(|run| story(&work, &judge, run)).collect::<Value>(),
+        "policy": policy, "family": judge.families[&policy.family], "trust": TRUST,
+    }))
+}
+
+/// What a run is about and what came of it. Its state says how it ended, and what the engine said of itself is left
+/// to [`why`].
+fn brief(run: &Run) -> Value {
+    let e = &run.experiment;
+    let mut told =
+        json!({ "run": run.run, "state": state(run), "by": run.by, "hypothesis": e.hypothesis, "end": run.end });
+    for (place, name) in [("/end", "outcome"), ("/end/result", "record")] {
+        told.pointer_mut(place).and_then(Value::as_object_mut).map(|fields| fields.remove(name));
+    }
+    told
+}
+
+fn story(work: &Work, judge: &Judge, run: &Run) -> Value {
+    let mut told = brief(run);
+    told["changed"] = changed(work, judge, run);
+    told
+}
+
+/// The settings of a run's recipe that are not those of the version it had to beat, or of its parent. One that it leaves
+/// out is `null`.
+fn changed(work: &Work, judge: &Judge, run: &Run) -> Value {
+    let parent = run.experiment.parent.as_ref().and_then(|parent| work.run(parent).ok()?.experiment.recipe());
+    let before = judge.sittings.get(&run.run).map(|sitting| &sitting.best).or(parent);
+    let (Some(before), Some(now)) = (before, run.experiment.recipe()) else { return Value::Null };
+    let (mut before, mut now) = (before.record(), now.record());
+    now.retain(|path, value| before.remove(path).as_ref() != Some(value));
+    now.extend(before.into_keys().map(|path| (path, Value::Null)));
+    json!(now)
+}
+
+pub fn init() -> Result<Value> {
+    let home = Home::init(&here()?)?;
+    Ok(json!({ "home": home.root, "trust": TRUST }))
+}
+
+/// Seal an exam or a policy, whichever the file describes. The files of an exam go to the judge.
+pub fn seal(home: &Home, file: &Written) -> Result<Value> {
+    let (text, dir) = file.text()?;
+    let fields: Value = spec::read(&text)?;
+    if fields.get("pool").is_some() {
+        return Ok(json!({ "exam": seal_exam(home, &text, &dir)? }));
+    }
+    let mut body: Policy = spec::read(&text)?;
+    if !is_name(&body.exam) {
+        let path = dir.join(&body.exam);
+        let (text, dir) = Written::Path(path.to_string_lossy().into_owned()).text()?;
+        body.exam = seal_exam(home, &text, &dir)?;
+    }
+    home.resolve("artifacts", &dir, &mut body.anchor)?;
+    let (line, exam) = (body.line.clone(), body.exam.clone());
+    let policy = home.judge().update("owner", |judge| judge.seal_policy(body))?;
+    let state = home.judge().read()?;
+    let next = state.terms(&line).and_then(|terms| exam::questions(home, &state, &terms).map(|_| terms));
+    let (terms, not_now) = match next {
+        Ok(terms) => (Some(terms), None),
+        Err(e) => (None, Some(e.message)),
+    };
+    Ok(json!({ "exam": exam, "policy": policy, "line": line, "next_exam": terms, "no_exam_now": not_now }))
+}
+
+fn seal_exam(home: &Home, text: &str, dir: &Path) -> Result<Id> {
+    let mut body: Exam = spec::read(text)?;
+    home.resolve(STORE, dir, &mut body)?;
+    exam::seal(home, body)
+}
+
+pub fn grant(home: &Home, usd: &str, days: u64) -> Result<Value> {
+    let wrong = || StackError::new("usage", format!("{usd} is no amount in dollars, such as 12.50"));
+    let (whole, part) = usd.split_once('.').unwrap_or((usd, ""));
+    let digits = |text: &str| text.is_empty() || text.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || part.len() > 6 || !digits(whole) || !digits(part) {
+        return Err(wrong());
+    }
+    let usd_micro: u64 = format!("{whole}{part:0<6}").parse().map_err(|_| wrong())?;
+    let expires_unix = now_ms() / 1000 + days * 86_400;
+    home.work().update("owner", |_: &Work| Ok((vec![crate::work::Event::GrantSet { usd_micro, expires_unix }], ())))?;
+    Ok(json!({ "usd_micro": usd_micro, "expires_unix": expires_unix }))
+}
+
+pub fn revert(home: &Home, line: &str, version: usize, best: bool) -> Result<Value> {
+    home.judge().update("owner", |judge| judge.revert(line, version, best))?;
+    let line_now = home.judge().read()?.line(line)?.clone();
+    Ok(json!({ "line": line, "best": line_now.best, "serving": line_now.serving }))
+}
+
+/// Write the version a Line serves to a new directory: its recipe, the files that this names and how it was chosen.
+pub fn export(home: &Home, line: &str, dir: &str) -> Result<Value> {
+    let (state, dir) = (home.judge().read()?, Path::new(dir));
+    let found = state.line(line)?;
+    let mut recipe = found.versions[found.serving].recipe.clone();
+    if dir.exists() {
+        return Err(StackError::new("exists", format!("{} is already there", dir.display())));
+    }
+    make_dir(dir)?;
+    let own = Some(&mut recipe.engine.adapter).filter(|adapter| !BUILT_IN.contains(&adapter.as_str()));
+    for (name, id) in [("weights", Some(&mut recipe.weights)), ("lora", recipe.lora.as_mut()), ("adapter", own)] {
+        if let Some(id) = id {
+            home.verify("artifacts", id)?;
+            copy(&home.path("artifacts", id)?, &dir.join(name)).map_err(|e| io_error(dir.display(), e))?;
+            *id = name.into();
+        }
+    }
+    let pretty = |value: &Value| serde_json::to_vec_pretty(value).expect("JSON serializes");
+    write(&dir.join("recipe.json"), &pretty(&json!(recipe)))?;
+    write(&dir.join("why.json"), &pretty(&why(home, line)?))?;
+    Ok(json!({ "line": line, "version": found.serving, "directory": dir }))
+}
