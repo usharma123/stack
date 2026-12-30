@@ -52,7 +52,7 @@ A recipe is everything that shapes the answers of a model.
 | Field | Meaning |
 |---|---|
 | `weights` | A directory or file with the model |
-| `lora` | A directory with a LoRA adapter, a small file that changes the model. Optional |
+| `lora` | A directory with a LoRA adapter, a small file that changes the model. Of the built-in engines only `mlx` takes one, in the form of mlx-lm. For the others merge it into the model first, as `--merge` of the [trainers](training.md) does. Optional |
 | `system` | The system prompt, sent before every question. Optional |
 | `engine` | `adapter` is the engine's name, and `options` are its settings |
 | `sampling` | Fields that go into each request, such as `temperature` and `max_tokens`. Optional |
