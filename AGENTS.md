@@ -58,8 +58,8 @@ Docs: https://docs.boat.dev/llms.txt. Prices and limits: run `boat limits`; neve
 
 ### Linux checks of a commit
 
-`scripts/ci/linux-vm.sh [<commit>]` checks one local commit on Linux: clippy, the Rust suite and
-the Node tests, on a Boat VM. It prints the failing tests and the times, and exits 0 only when
+`scripts/ci/linux-vm.sh [<commit>]` runs the steps of CI's Linux job on one local commit, on a
+Boat VM. It prints the failing tests and the times, and exits 0 only when
 everything passed. Prefer it to a full suite on this Mac.
 
 - It sends only what git tracks in the commit. Commit first; a local commit is enough.
@@ -69,5 +69,4 @@ everything passed. Prefer it to a full suite on this Mac.
   that several commits are checked at once. To make one:
   `boat new --name <name> --personal --no-env --ttl 3600`. The first run prepares it.
 - Never put credentials, `.env` files or keys on the VM, and never buy or upgrade a Boat plan.
-- It covers x64 Linux on ext4 only. macOS code, ARM Linux, filesystems that clone files, and the
-  OCI check and the Services and Formal verification jobs of `.github/workflows/validate.yml` are left to CI.
+- It covers x64 Linux only. On a Mac, `scripts/ci/check.sh clippy rust` runs the steps of CI's other job.

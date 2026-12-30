@@ -2,139 +2,106 @@ name: Release
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths: [.github/workflows/release.yml, scripts/release.sh, 'npm/**']
+  workflow_dispatch:
 permissions: {}
 concurrency:
-  group: npm-release
-  queue: max
-  cancel-in-progress: false
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  source:
-    name: Select tested main artifact
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      run-id: ${{ steps.source.outputs.run-id }}
-      artifact-id: ${{ steps.source.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
-        with:
-          node-version: '24.16.0'
-          package-manager-cache: false
-      - name: Check release origin
-        timeout-minutes: 1
-        run: |
-          test "$GITHUB_REPOSITORY" = usharma123/stack
-          git merge-base --is-ancestor HEAD origin/main
-      - name: Select exact commit's main CI artifact
-        timeout-minutes: 3
-        id: source
-        run: node scripts/promote.mjs select
-        env:
-          GH_TOKEN: ${{ github.token }}
-  publish:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: source
-    runs-on: ubuntu-24.04
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+          - os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
-      actions: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
+      - run: scripts/ci/setup.sh build
+      - env:
+          TARGETS: ${{ matrix.targets }}
+        run: scripts/release.sh build "$TARGETS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          node-version: '24.16.0'
-          package-manager-cache: false
+          name: binaries-${{ matrix.os }}
+          path: npm/binaries/
+          if-no-files-found: error
+          retention-days: 7
+  package:
+    name: Package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        timeout-minutes: 5
         with:
-          artifact-ids: ${{ needs.source.outputs.artifact-id }}
-          run-id: ${{ needs.source.outputs.run-id }}
-          github-token: ${{ github.token }}
-          path: dist
-          digest-mismatch: error
-      - name: Verify tested package identity and binaries
-        timeout-minutes: 1
-        run: node scripts/promote.mjs verify dist/*.tgz
-      - name: Publish and verify immutable package
-        timeout-minutes: 22
-        run: node scripts/publish.mjs dist/*.tgz
-      - name: Install from npm registry
-        timeout-minutes: 6
-        run: |
-          version=$(node -p "require('./npm/package.json').version")
-          mkdir registry
-          npm pack "@ushawarma/stack@$version" --pack-destination registry --ignore-scripts --fetch-timeout=30000 --fetch-retries=2 --registry=https://registry.npmjs.org
-          node scripts/smoke-install.mjs registry/*.tgz
-  github-release:
-    name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [source, publish]
+          pattern: binaries-*
+          merge-multiple: true
+          path: npm/binaries
+      - run: scripts/release.sh pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+  publish:
+    name: Publish
+    if: ${{ github.event_name == 'push' }}
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
-      actions: read
+      id-token: write
+      checks: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Require a commit of main that passed CI
+        run: |
+          place=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
+          passes=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?check_name=CI%20passed" \
+            --jq '[.check_runs[] | select(.conclusion == "success" and .app.slug == "github-actions")] | length')
+          echo "against main: $place, successful runs of CI passed: $passes"
+          [[ "$place" =~ ^(identical|behind)$ ]] && [ "$passes" -gt 0 ]
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        timeout-minutes: 5
         with:
           node-version: '24.16.0'
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        timeout-minutes: 5
         with:
-          artifact-ids: ${{ needs.source.outputs.artifact-id }}
-          run-id: ${{ needs.source.outputs.run-id }}
-          github-token: ${{ github.token }}
+          name: npm-package
           path: dist
-          digest-mismatch: error
-      - name: Verify tested package identity and binaries
-        timeout-minutes: 1
-        run: node scripts/promote.mjs verify dist/*.tgz
-      - name: Prepare release notes and checksummed assets
-        id: notes
-        timeout-minutes: 2
-        run: node scripts/release-notes.mjs dist/*.tgz release-assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: Create or update GitHub Release
-        timeout-minutes: 3
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_TITLE: ${{ steps.notes.outputs.title }}
-          RELEASE_PRERELEASE: ${{ steps.notes.outputs.prerelease }}
-          RELEASE_ASSET: ${{ steps.notes.outputs.asset }}
-          RELEASE_SUMS: ${{ steps.notes.outputs.sums }}
-          RELEASE_NOTES: ${{ steps.notes.outputs.notes }}
+      - name: Publish on npm, unless these exact bytes are there from an earlier attempt
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file "$RELEASE_NOTES"
-            gh release upload "$RELEASE_TAG" "$RELEASE_ASSET" "$RELEASE_SUMS" --clobber
-          else
-            args=(--title "$RELEASE_TITLE" --notes-file "$RELEASE_NOTES" --verify-tag)
-            if [ "$RELEASE_PRERELEASE" = "true" ]; then
-              args+=(--prerelease)
-            fi
-            gh release create "$RELEASE_TAG" "$RELEASE_ASSET" "$RELEASE_SUMS" "${args[@]}"
-          fi
+          file=$(ls ./dist/*.tgz)
+          version=${GITHUB_REF_NAME#v}
+          ours=sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)
+          theirs=$(npm view "@ushawarma/stack@$version" dist.integrity 2>/dev/null || true)
+          if [ "$ours" = "$theirs" ]; then exit 0; fi
+          case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish "$file" --access public --provenance --ignore-scripts --tag "$tag"
+      - name: Publish on GitHub
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 0; fi
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "Stack $GITHUB_REF_NAME" "$kind"

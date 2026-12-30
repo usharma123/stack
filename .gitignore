@@ -1,9 +1,7 @@
 /target
 .stack/
-/artifacts/
 /dist/
 /npm/binaries/
-/npm/build-info.json
 /npm/README.md
 
 # OS metadata and Python caches

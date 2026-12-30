@@ -23,6 +23,9 @@ sha2 = "0.11"
 [dev-dependencies]
 tempfile = { version = "3", default-features = false }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 codegen-units = 1
 strip = true

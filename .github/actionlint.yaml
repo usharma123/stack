@@ -1,7 +1,0 @@
-paths:
-  .github/workflows/release.yml:
-    ignore:
-      - 'unexpected key "queue" for "concurrency" section'
-  .github/workflows/ci.yml:
-    ignore:
-      - 'reusable workflow call "\$/\.github/workflows/validate\.yml" at "uses" is not following the format'

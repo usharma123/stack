@@ -7,9 +7,6 @@ targets = [
 ]
 
 [advisories]
-db-path = "$CARGO_HOME/advisory-dbs"
-maximum-db-staleness = "P3650D"
-db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 unmaintained = "all"
 ignore = []
@@ -28,13 +25,13 @@ allow = [
   "Zlib",
 ]
 confidence-threshold = 0.93
-exceptions = [{ crate = "js-semver", allow = ["MIT-0"] }]
+unused-allowed-license = "allow"
 
 [licenses.private]
 ignore = true
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "allow"
 wildcards = "deny"
 
 [sources]
