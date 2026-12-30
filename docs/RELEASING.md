@@ -17,6 +17,7 @@ scripts/ci/check.sh clippy rust
 |---|---|---|
 | `workflows` | Linux | A workflow that does not parse, runs untrusted input, asks for too many rights or uses an unpinned action; a mistake in a script |
 | `dependencies` | Linux | A crate with a licence we cannot ship, from another registry, or without a version |
+| `format` | Linux | Differences in layout that would hide the real ones in a review |
 | `clippy` | both | A likely bug or a warning, in the code of either system |
 | `rust` | both | Wrong behaviour. Linux tests the static musl build that is released |
 

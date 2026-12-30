@@ -7,6 +7,7 @@
 #   workflows     actionlint and zizmor on .github, shellcheck on the scripts
 #   dependencies  cargo-deny: licences, sources and versions of the crates
 #   advisories    cargo-deny against today's list of known vulnerabilities
+#   format        rustfmt, without changing a file
 #   clippy        lints of all Rust code
 #   rust          every Rust test
 #
@@ -27,6 +28,7 @@ run() {
       return "$status" ;;
     dependencies) cargo deny check bans licenses sources ;;
     advisories) cargo deny check advisories ;;
+    format) cargo fmt --check ;;
     clippy) cargo clippy --locked --all-targets ${target[@]+"${target[@]}"} -- -D warnings ;;
     rust) cargo nextest run --locked ${target[@]+"${target[@]}"} ;;
     *) echo "unknown step: $1" >&2; return 2 ;;

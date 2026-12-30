@@ -61,7 +61,7 @@ send() {
   "$boat" scp "$patch" "$id:$run.patch.gz" >/dev/null 2>&1
   "$boat" scp "$runner" "$id:$run.sh" >/dev/null 2>&1
   printf '%-7s %-5s %4ds\n' ready ok "$SECONDS"
-  on_vm "flock /home/user/lane.lock bash $run.sh --on-vm $commit $(git rev-parse "$commit^{tree}") $held $run.patch.gz '${STACK_VM_STEPS:-workflows dependencies clippy rust}'; status=\$?; rm -f $run.*; exit \$status" || status=$?
+  on_vm "flock /home/user/lane.lock bash $run.sh --on-vm $commit $(git rev-parse "$commit^{tree}") $held $run.patch.gz '${STACK_VM_STEPS:-workflows dependencies format clippy rust}'; status=\$?; rm -f $run.*; exit \$status" || status=$?
   echo "$([ "$status" = 0 ] && echo passed || echo FAILED) $(git rev-parse --short "$commit") in ${SECONDS}s"
   return "$status"
 }

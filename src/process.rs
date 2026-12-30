@@ -20,9 +20,11 @@ pub struct Captured {
 /// bytes of each output. The whole group is killed when the program ends or after `timeout`,
 /// so a child it left behind can neither outlive it nor hold its output open.
 pub fn capture(command: &mut Command, input: &[u8], timeout: Duration, limit: usize) -> io::Result<Captured> {
-    let mut child = command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child =
+        command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let end = Instant::now() + timeout;
-    let (mut stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (mut stdin, stdout, stderr) =
+        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     thread::scope(|scope| {
         scope.spawn(move || stdin.write_all(input));
         let stdout = scope.spawn(move || keep(stdout, limit));
@@ -34,7 +36,11 @@ pub fn capture(command: &mut Command, input: &[u8], timeout: Duration, limit: us
         }
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let status = child.wait()?;
-        Ok(Captured { status: ended.then_some(status), stdout: stdout.join().unwrap()?, stderr: stderr.join().unwrap()? })
+        Ok(Captured {
+            status: ended.then_some(status),
+            stdout: stdout.join().unwrap()?,
+            stderr: stderr.join().unwrap()?,
+        })
     })
 }
 
@@ -115,11 +121,19 @@ mod tests {
 
     #[test]
     fn stopping_asks_first_and_then_kills_what_ignores_it() {
-        let mut deaf = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 0.05; done"]).process_group(0).spawn().unwrap();
+        let mut deaf = Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.05; done"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
         let group = deaf.id();
         thread::sleep(Duration::from_millis(200));
         let reaper = thread::spawn(move || deaf.wait());
-        assert!(stop(|| procinfo::all().into_iter().filter(|p| p.group == group).collect(), Duration::from_millis(300)).is_empty());
+        assert!(stop(
+            || procinfo::all().into_iter().filter(|p| p.group == group).collect(),
+            Duration::from_millis(300)
+        )
+        .is_empty());
         reaper.join().unwrap().unwrap();
     }
 }

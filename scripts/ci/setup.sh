@@ -95,6 +95,7 @@ read -ra steps <<<"$*"
 for step in "${steps[@]}"; do
   case "$step" in
     workflows) linters ;;
+    format) rust ;;
     dependencies | advisories) rust; deny ;;
     clippy | build) rust; musl ;;
     rust) rust; musl; nextest ;;

@@ -54,13 +54,32 @@ mod imp {
     pub fn boot() -> Option<String> {
         let mut buf = [0u8; 64];
         let mut size = buf.len();
-        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
         (rc == 0).then(|| String::from_utf8_lossy(&buf[..size]).trim_end_matches('\0').to_string())
     }
 
     pub fn pids() -> Vec<u32> {
         const PROC_UID_ONLY: u32 = 4;
-        let list = |buf: &mut [u32]| unsafe { libc::proc_listpids(PROC_UID_ONLY, libc::geteuid(), buf.as_mut_ptr().cast(), std::mem::size_of_val(buf) as i32) }.max(0) as usize / 4;
+        let list = |buf: &mut [u32]| {
+            unsafe {
+                libc::proc_listpids(
+                    PROC_UID_ONLY,
+                    libc::geteuid(),
+                    buf.as_mut_ptr().cast(),
+                    std::mem::size_of_val(buf) as i32,
+                )
+            }
+            .max(0) as usize
+                / 4
+        };
         let mut pids = vec![0; list(&mut []) * 2 + 256];
         let n = list(&mut pids);
         pids.truncate(n);
@@ -71,8 +90,11 @@ mod imp {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as i32;
         let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-        (n == size && info.pbi_status != libc::SZOMB)
-            .then(|| Process { pid, group: info.pbi_pgid, started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec })
+        (n == size && info.pbi_status != libc::SZOMB).then(|| Process {
+            pid,
+            group: info.pbi_pgid,
+            started: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        })
     }
 
     /// From `KERN_PROCARGS2`: the argument count, the program's path padded with NULs to a pointer
@@ -81,7 +103,9 @@ mod imp {
         let mut size = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
         let mut buf = vec![0u8; size];
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
-        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) }
+            != 0
+        {
             return None;
         }
         let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
@@ -104,7 +128,12 @@ mod imp {
     }
 
     pub fn pids() -> Vec<u32> {
-        fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect()
     }
 
     /// The command name in `/proc/<pid>/stat` may hold anything, so fields are counted after its last `)`.

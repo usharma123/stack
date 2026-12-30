@@ -17,7 +17,11 @@ pub fn envelope(command: &str, result: Result<Value>) -> Value {
 
 /// The exit code for an error: 2 for a mistake in the call, 70 for any other.
 pub fn exit_code(e: &StackError) -> u8 {
-    if e.code == "usage" { 2 } else { 70 }
+    if e.code == "usage" {
+        2
+    } else {
+        70
+    }
 }
 
 #[cfg(test)]
@@ -29,7 +33,10 @@ mod tests {
         let ok = envelope("status", Ok(json!({ "runs": [] })));
         assert_eq!((&ok["ok"], &ok["command"], &ok["data"]["runs"]), (&json!(true), &json!("status"), &json!([])));
         let failed = envelope("run", Err(StackError::new("grant_spent", "no money left").hint("ask the owner")));
-        assert_eq!((&failed["ok"], &failed["error"]["code"], &failed["error"]["hint"]), (&json!(false), &json!("grant_spent"), &json!("ask the owner")));
+        assert_eq!(
+            (&failed["ok"], &failed["error"]["code"], &failed["error"]["hint"]),
+            (&json!(false), &json!("grant_spent"), &json!("ask the owner"))
+        );
         assert_eq!((&failed["error"]["retryable"], failed.get("data")), (&json!(false), None));
         assert_eq!((exit_code(&StackError::new("usage", "")), exit_code(&StackError::new("io", ""))), (2, 70));
     }
