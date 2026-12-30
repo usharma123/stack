@@ -53,6 +53,18 @@ pub struct Drive<'a> {
     plans: RefCell<BTreeMap<Id, Plan>>,
 }
 
+/// Whether the launch `name` is one of those in `role`, which are counted: `best-1`, `best-2`.
+fn plays(name: &str, role: &str) -> bool {
+    name.rsplit_once('-').is_some_and(|(r, _)| r == role)
+}
+
+/// An engine that was started and may not answer yet.
+pub struct Started {
+    launch: String,
+    handle: String,
+    plan: Plan,
+}
+
 /// An engine that answers.
 pub struct Up {
     launch: String,
@@ -71,6 +83,8 @@ pub struct Observed {
     pub record: Record,
     /// Why it cannot be trusted to have been what was asked for. Empty when it can.
     pub doubts: Vec<String>,
+    /// Whether the backend ended it at its time limit before it was done.
+    pub timed_out: bool,
 }
 
 /// Start a driver for every open run that has none.
@@ -141,7 +155,7 @@ pub fn work(home: &Home, run: &str) -> Result<()> {
     std::env::set_var(DRIVER, format!("{}-{run}", home.id()?));
     let end = Drive::new(home, run, &found.experiment.place).and_then(|drive| {
         let end = drive.intent(&found.experiment).or_else(|e| drive.go_on().and(Err(e)));
-        drive.stop_all().map(|()| end).and_then(|end| end)
+        drive.stop_all(None).map(|()| end).and_then(|end| end)
     });
     let end = end.unwrap_or_else(|e| End { outcome: Outcome::Failed, ..ended(Some(e.to_string())) });
     let mut end = if found.experiment.submit.is_some() { exam::settle(home, run, end)? } else { end };
@@ -320,7 +334,7 @@ impl<'a> Drive<'a> {
         let mut tries = 0;
         loop {
             let started = self.home.work().read()?.run(&self.run)?.launches.clone();
-            let count = started.keys().filter(|name| name.rsplit_once('-').is_some_and(|(r, _)| r == role)).count();
+            let count = started.keys().filter(|name| plays(name, role)).count();
             let last = format!("{role}-{count}");
             let open = started.get(&last).is_some_and(|l| l.ended.is_none() || once && l.handle.is_some());
             let name = if open { last } else { format!("{role}-{}", count + 1) };
@@ -375,9 +389,15 @@ impl<'a> Drive<'a> {
         self.patient(|| self.backend.observe(handle))
     }
 
+    /// How many programs the backend has started for a launch.
+    fn programs(&self, launch: &str) -> Result<usize> {
+        let key = self.key(launch)?;
+        Ok(self.patient(|| self.backend.find(&key))?.len())
+    }
+
     /// End a launch for certain and write down what it cost, however long that takes, unless the project is deleted.
-    /// Returns how many programs the backend had started for it.
-    fn down(&self, launch: &str) -> Result<usize> {
+    /// Returns how many programs the backend had started for it, and why the last one ended.
+    fn down(&self, launch: &str) -> Result<(usize, String)> {
         let end = || {
             self.backend.find(&self.key(launch)?)?.iter().try_fold(
                 ("never started".to_string(), 0, 0),
@@ -402,14 +422,23 @@ impl<'a> Drive<'a> {
                 return Err(io_error("the project", e));
             }
         };
-        self.write(Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason, usd_micro })?;
-        Ok(programs)
+        let ended =
+            Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason: reason.clone(), usd_micro };
+        self.write(ended)?;
+        Ok((programs, reason))
     }
 
-    /// End every launch of the run that may still be running.
-    pub fn stop_all(&self) -> Result<()> {
+    /// End every launch of the run that may still be running, or those in one role.
+    pub fn stop_all(&self, role: Option<&str>) -> Result<()> {
         let launches = self.home.work().read()?.run(&self.run)?.launches.clone();
-        launches.iter().filter(|(_, l)| l.ended.is_none()).try_for_each(|(name, _)| self.down(name).map(drop))
+        let theirs = |name: &str| role.is_none_or(|role| plays(name, role));
+        let open = launches.iter().filter(|(name, launch)| launch.ended.is_none() && theirs(name));
+        open.map(|(name, _)| self.down(name)).try_for_each(|ended| ended.map(drop))
+    }
+
+    /// Whether the backend runs two engines at the same time.
+    pub fn together(&self) -> Result<bool> {
+        Ok(self.patient(|| self.backend.describe())?.together)
     }
 
     /// What went wrong with a launch, with the last it said.
@@ -486,21 +515,26 @@ impl<'a> Drive<'a> {
         })
     }
 
-    /// Start the engine of `recipe` and wait until it answers.
-    pub fn up(&self, role: &str, recipe: &Recipe) -> Result<Up> {
-        let adapter = engine(self.home, recipe)?;
+    /// Start the engine of `recipe`, or take over the one that an earlier driver left in this role.
+    pub fn start(&self, role: &str, recipe: &Recipe) -> Result<Started> {
         let id = digest(recipe)?;
         let known = self.plans.borrow().get(&id).cloned();
         let new = || plan(self.home, &self.patient(|| self.backend.describe())?, &self.place, recipe);
         let plan = known.map_or_else(new, Ok)?;
         self.plans.borrow_mut().insert(id, plan.clone());
-        let (launch, handle) = loop {
+        loop {
             let (launch, handle, fresh) = self.launch(role, &plan.launch, false)?;
             if fresh || !matches!(self.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
-                break (launch, handle);
+                return Ok(Started { launch, handle, plan });
             }
             self.down(&launch)?;
-        };
+        }
+    }
+
+    /// Wait until an engine answers.
+    pub fn up(&self, started: Started, recipe: &Recipe) -> Result<Up> {
+        let adapter = engine(self.home, recipe)?;
+        let Started { launch, handle, plan } = started;
         let answers = || {
             let seen = self.observe(&handle)?;
             let url = seen.urls.get("http").cloned();
@@ -537,20 +571,29 @@ impl<'a> Drive<'a> {
         unlike
     }
 
-    /// Ask `items` of an engine that is up, end it, and say what it was seen to be.
-    pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
+    /// Ask `items` of an engine that is up, end it unless it `stays`, and say what it was seen to be since it was up.
+    pub fn ask(
+        &self,
+        up: &Up,
+        recipe: &Recipe,
+        items: &[Item],
+        load: &Load,
+        stays: bool,
+    ) -> Result<(Vec<Answer>, Observed)> {
         let answers = load::run(&up.target, items, load, || self.go_on())?;
         let after = self.identity(&up.adapter, &up.handle, &up.reach);
         let seen = self.observe(&up.handle)?;
         let mut doubts = Vec::new();
-        if self.down(&up.launch)? > 1 {
+        let (programs, end) = if stays { (self.programs(&up.launch)?, String::new()) } else { self.down(&up.launch)? };
+        if programs > 1 {
             doubts.push("the backend started it more than once".into());
         }
         self.go_on()?;
-        doubts.extend(self.unlike(&up, &seen));
+        doubts.extend(self.unlike(up, &seen));
         if up.identity.mutable {
             doubts.push("a request can change what the engine runs".into());
         }
+        let timed_out = end == "time_limit" && (after.is_err() || seen.phase != Phase::Running);
         match after {
             Err(e) => doubts.push(format!("the engine did not last: {e}")),
             Ok(after) if after != up.identity => doubts.push("the engine changed while it answered".into()),
@@ -560,15 +603,15 @@ impl<'a> Drive<'a> {
             doubts.push("the engine's program ended or may have been started again".into());
         }
         let mut record = recipe.record();
-        record.extend(up.identity.record);
+        record.extend(up.identity.record.clone());
         record.insert("place.backend".into(), self.place.backend.clone().into());
         record.insert("place.device".into(), seen.device.into());
         record.insert("load.concurrency".into(), load.concurrency.into());
-        Ok((answers, Observed { record, doubts }))
+        Ok((answers, Observed { record, doubts, timed_out }))
     }
 
     fn serve(&self, recipe: &Recipe) -> Result<End> {
-        let up = self.up("main", recipe)?;
+        let up = self.up(self.start("main", recipe)?, recipe)?;
         let unlike = self.unlike(&up, &up.seen);
         if !unlike.is_empty() {
             return Err(StackError::new(
@@ -591,9 +634,9 @@ impl<'a> Drive<'a> {
     fn measure(&self, measure: &Measure) -> Result<End> {
         let store = |id: &Id| self.home.path("artifacts", id);
         let items = read_items(&store(&measure.items)?)?;
-        let up = self.up("main", &measure.recipe)?;
+        let up = self.up(self.start("main", &measure.recipe)?, &measure.recipe)?;
         self.note(json!({ "asking": items.len() }))?;
-        let (mut answers, observed) = self.ask(up, &measure.recipe, &items, &measure.load)?;
+        let (mut answers, observed) = self.ask(&up, &measure.recipe, &items, &measure.load, false)?;
         let scorer = measure.scorer.program().map(store).transpose()?;
         mark(&measure.scorer, scorer.as_deref(), &items, &mut answers)?;
         self.go_on()?;
@@ -662,7 +705,7 @@ mod tests {
             let home = Home::init(dir.path()).unwrap();
             let (drive, launch) = drive(&home, u64::MAX, says);
             let (name, ..) = drive.launch("main", &launch, false).unwrap();
-            assert_eq!(drive.down(&name).unwrap(), 2);
+            assert_eq!(drive.down(&name).unwrap().0, 2);
             assert_eq!(home.work().read().unwrap().runs[0].launches[&name].usd_micro, cost);
         }
     }

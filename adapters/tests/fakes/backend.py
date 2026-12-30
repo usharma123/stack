@@ -23,6 +23,7 @@ DEVICES = {
     "gives_other": "runs the program on another device than asked",
     "restarts": "starts the program again, once, when it has ended",
     "forgets": "no longer knows a program two seconds after its start",
+    "tells_late": "says that a program is starting when its time is over, until it is stopped",
     "stops_late": "cannot say for certain that a program stopped, the first two times",
     "stammers": "fails to answer every second question of a driver, except to start, find or stop a program",
 }
@@ -147,6 +148,8 @@ def observe(home):
     seen = {"device": "slower" if device == "gives_other" else device, "usd_micro": 10}
     held = alive(read(home / "pid"))
     running, ended = read(home / "running"), read(home / "ended")
+    if device == "tells_late" and "time_limit" in (ended or "") and not read(home / "stops"):
+        return seen | {"phase": "starting", "reason": "terminating"}
     if (ended or not held) and not busy(home):
         return seen | {"phase": "ended"} | json.loads(ended or '{"reason": "stopped"}')
     if not running:
@@ -200,7 +203,7 @@ def main():
     stammer(root, op, asked)
     site = {"devices": list(DEVICES), "max_gpus": 1, "max_seconds": 3600, "images": False, "containment": "none"}
     ops = {
-        "describe": lambda: site | {"enforces": []},
+        "describe": lambda: site | {"enforces": [], "together": root.with_name("together").exists()},
         "quote": lambda: 10 * asked["place"]["max_seconds"],
         "submit": lambda: submit(root, asked),
         "find": lambda: find(root, asked["key"]),

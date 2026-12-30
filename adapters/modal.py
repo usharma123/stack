@@ -377,7 +377,7 @@ def main():
     global modal
     question = json.load(sys.stdin)
     op, asked = question["op"], question["in"]
-    site = {"devices": [*GPUS, "cpu"], "max_gpus": 8, "max_seconds": MOST_SECONDS, "images": True}
+    site = {"devices": [*GPUS, "cpu"], "max_gpus": 8, "max_seconds": MOST_SECONDS, "images": True, "together": True}
     ops = {
         "describe": lambda: site | {"containment": "container", "enforces": ["network", "mounts"]},
         "quote": lambda: quote(asked["launch"], asked["place"]),

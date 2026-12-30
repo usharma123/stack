@@ -1,6 +1,6 @@
 //! Taking an exam: the judge's procedure around the keep rule.
 
-use crate::drive::{lock, revive, Drive, Observed};
+use crate::drive::{lock, revive, Drive, Observed, Started, Up};
 use crate::error::{Result, StackError};
 use crate::hash::{canon, digest, hmac, sha256};
 use crate::home::{write, Home};
@@ -84,7 +84,7 @@ impl Drive<'_> {
         match state.sittings.get(&self.run) {
             Some(sitting) if sitting.verdict.is_some() => return Ok(()),
             Some(_) => return Err(StackError::new("broken_off", "its driver died while the exam was open")),
-            None => self.stop_all()?,
+            None => self.stop_all(None)?,
         }
         let family =
             |state: &Judge| Ok::<_, StackError>(state.policies[&state.line(&submit.line)?.policy].family.clone());
@@ -115,7 +115,12 @@ impl Drive<'_> {
         });
         let draw = || self.discreet("generator", questions(self.home, &judge.read()?, &terms));
         draw()?;
-        let seen = self.rehearse(exam, &sides)?;
+        let seed = self.home.seed(&policy.exam)?;
+        let first = |round| {
+            let coin = hmac(&seed, format!("order:{}:{round}", self.run).as_bytes());
+            usize::from(coin.as_bytes()[0].is_multiple_of(2))
+        };
+        let (seen, stay) = self.rehearse(exam, &sides, first(0), self.together()?)?;
         if submit.audit.is_none() {
             compare(policy, &seen[0], &seen[1])?;
         }
@@ -133,7 +138,7 @@ impl Drive<'_> {
             })
         })?;
         self.note(json!({ "exam": terms, "of": submit.line }))?;
-        self.rounds(exam, &self.home.seed(&policy.exam)?, &drawn, &mut sides)?;
+        self.rounds(exam, first, stay, &drawn, &mut sides)?;
         let mut evidence = judge.read()?.blank(&self.run)?;
         let [best, candidate] = sides;
         for (arm, mut side) in [(&mut evidence.best, best), (&mut evidence.candidate, candidate)] {
@@ -163,44 +168,80 @@ impl Drive<'_> {
         })
     }
 
-    /// Start both versions once, ask them something that is no question of the exam, and return what each was seen to be.
-    /// What does not start, does not answer or is not what it says is found here, before anything is charged or shown.
-    fn rehearse(&self, exam: &Exam, sides: &[Side; 2]) -> Result<Vec<Record>> {
-        let mut records = Vec::new();
-        for Side { name, recipe, .. } in sides {
-            let up = self.up(name, recipe)?;
-            let (answers, mut observed) = self.ask(up, recipe, &[hello()], &exam.load)?;
-            if !answers[0].row.intact {
-                observed.doubts.push("it gave no whole answer to a first question".into());
-            }
-            if let Some(doubt) = observed.doubts.first() {
-                return Err(StackError::new("unverified", format!("{name}: {doubt}")));
-            }
-            records.push(observed.record);
+    /// Wait until a version answers, ask it something that is no question of the exam, and return it with what it was seen to
+    /// be. So each version has done the same before its questions, whether it stayed since the rehearsal or not.
+    fn greet(&self, exam: &Exam, side: &Side, started: Started) -> Result<(Up, Record)> {
+        let up = self.up(started, &side.recipe)?;
+        let (answers, mut observed) = self.ask(&up, &side.recipe, &[hello()], &exam.load, true)?;
+        if !answers[0].row.intact {
+            observed.doubts.push("it gave no whole answer to a first question".into());
         }
-        Ok(records)
+        match observed.doubts.first() {
+            Some(doubt) => Err(StackError::new("unverified", format!("{}: {doubt}", side.name))),
+            None => Ok((up, observed.record)),
+        }
     }
 
-    /// Show every round to both versions. An error is a fault of the exam, and so is money that does not suffice. What a
-    /// candidate does wrong is no fault: it counts against it.
-    fn rounds(&self, exam: &Exam, seed: &[u8; 32], drawn: &Drawn, sides: &mut [Side; 2]) -> Result<()> {
+    /// Start both versions once and greet them. What does not start, does not answer or is not what it says is found here,
+    /// before anything is charged or shown. Returns what each was seen to be, and those that stay for their first round: both
+    /// if they run `together`, or else the one that goes `first`, which is greeted last.
+    fn rehearse(
+        &self,
+        exam: &Exam,
+        sides: &[Side; 2],
+        first: usize,
+        together: bool,
+    ) -> Result<([Record; 2], [Option<Up>; 2])> {
+        let start = |i: usize| self.start(sides[i].name, &sides[i].recipe);
+        let mut started = if together { [Some(start(0)?), Some(start(1)?)] } else { [None, None] };
+        let (mut records, mut stay) = ([Record::new(), Record::new()], [None, None]);
+        for i in [1 - first, first] {
+            let engine = started[i].take().map_or_else(|| start(i), Ok)?;
+            let (up, record) = self.greet(exam, &sides[i], engine)?;
+            records[i] = record;
+            if together || i == first {
+                stay[i] = Some(up);
+            } else {
+                self.stop_all(Some(sides[i].name))?;
+            }
+        }
+        Ok((records, stay))
+    }
+
+    /// Show every round to both versions. An error is a fault of the exam, and so is money that does not suffice, or time
+    /// for an engine that stayed, because it had to wait for what came between. What a candidate does wrong is no fault: it
+    /// counts against it.
+    fn rounds(
+        &self,
+        exam: &Exam,
+        first: impl Fn(usize) -> usize,
+        mut stay: [Option<Up>; 2],
+        drawn: &Drawn,
+        sides: &mut [Side; 2],
+    ) -> Result<()> {
         let scorer = exam.scorer.program().map(|id| self.home.path(STORE, id)).transpose()?;
         for (n, items) in drawn.rounds.iter().enumerate() {
-            let coin = hmac(seed, format!("order:{}:{n}", self.run).as_bytes());
-            let first = usize::from(coin.as_bytes()[0].is_multiple_of(2));
-            for i in [first, 1 - first] {
-                let side = &mut sides[i];
-                let asked =
-                    self.up(side.name, &side.recipe).and_then(|up| self.ask(up, &side.recipe, items, &exam.load));
+            for i in [first(n), 1 - first(n)] {
+                let (side, stayed) = (&mut sides[i], stay[i].is_some());
+                let greeted = stay[i]
+                    .take()
+                    .map_or_else(|| Ok(self.greet(exam, side, self.start(side.name, &side.recipe)?)?.0), Ok);
+                let asked = greeted.and_then(|up| self.ask(&up, &side.recipe, items, &exam.load, false));
                 self.go_on()?;
                 let mut answers = match asked {
+                    Ok((_, observed)) if stayed && observed.timed_out => {
+                        let why = format!("{} reached its time limit, but had waited for its questions", side.name);
+                        return Err(
+                            StackError::new("time_limit", why).hint("the owner raises max_seconds in the policy")
+                        );
+                    }
                     Ok((answers, observed)) => {
                         side.saw(observed);
                         answers
                     }
                     Err(e) if i == 1 && !["grant_spent", "reservation_spent"].contains(&e.code) => {
                         side.doubts.push(e.to_string());
-                        self.stop_all()?;
+                        self.stop_all(Some(side.name))?;
                         Vec::new()
                     }
                     Err(e) => return Err(e),

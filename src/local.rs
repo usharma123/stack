@@ -212,6 +212,7 @@ impl Backend for Local {
                 max_gpus: 1,
                 max_seconds: MAX_SECONDS,
                 images: false,
+                together: false,
                 containment: "none".into(),
                 enforces: Vec::new(),
             }),

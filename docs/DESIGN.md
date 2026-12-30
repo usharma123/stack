@@ -53,13 +53,17 @@ except what hides its environment. Each has an end of its own at its time limit.
 
 1. The Line's next exam is planned: its level, and how many items show the policy's effect at least four times in five at that level.
    Its items are drawn, to know that there are enough. That shows them to nobody.
-2. The candidate and the best version are each started once, asked one thing that is no item, checked and stopped. What fails
+2. The candidate and the best version are each started once, asked one thing that is no item, and checked. What fails
    until here costs no allowance and no items. So does a candidate that differs from the best version in nothing, or in a path the
    policy does not free. What a backend asks for the time is paid all the same.
 3. The items are drawn again, without those that somebody has measured since. Then **the exam is opened**: the family is charged,
    and the items are used up. Only then is anything shown.
-4. Each round shows both versions the same items, one version after the other, each in a new process. A coin of the exam's
-   seed says which goes first.
+4. Each round shows both versions the same items, one version after the other. A coin of the exam's seed says which goes first.
+   Each has a new process in each round after the first. In the first round it has the one that was checked, if that could stay: both can if
+   the backend says that it runs two engines `together`, as Modal does. If not, the version that goes first is checked last and stays, and the other is started again.
+   Whenever an engine is started, it is asked the thing that is no item and checked before it sees an item. So both versions have done the same before
+   their questions, whoever goes first. An engine that stayed and has ended since loses its questions: it is not started again.
+   It also waits, while the items are drawn or the other version is asked. So if it reaches `max_seconds` before it is done, the exam is void, whichever version it is.
 5. **The verdict is recorded** with the evidence it follows from. A pass moves the Line in the same transaction.
 
 - Only one exam of a family is open at a time. An item is used once, across all Lines, policies and exams, and not at all if a measurement

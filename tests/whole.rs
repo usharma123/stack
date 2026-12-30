@@ -212,6 +212,29 @@ impl Project {
         self.ok(&["seal", &self.write("policy.json", policy)]);
     }
 
+    /// Whether the backend of this project says that it runs two engines at the same time.
+    fn together(&self, yes: bool) {
+        if yes {
+            fs::write(self.path("together"), "").unwrap();
+        }
+    }
+
+    /// Let each program cost as much as its backend had quoted at most.
+    fn dear(&self) {
+        let quoted = r#"if [[ "$asked" == *'"op":"quote"'* ]]; then echo '{"ok":10}'; exit 0; fi"#;
+        let backend = fs::read_to_string(self.path(".stack/backends/fake")).unwrap();
+        self.script(".stack/backends/fake", &backend.replace("exec 3<>", &format!("{quoted}\nexec 3<>")));
+    }
+
+    /// Seal the coin of the exam `r1` so that the best version goes first in every round if `odd` is 1, and last if it is 0.
+    fn order(&self, odd: u8) {
+        let coins =
+            |seed: &[u8; 32]| (0..3).all(|n| hmac(seed, format!("order:r1:{n}").as_bytes()).as_bytes()[0] % 2 == odd);
+        let seed = (0..=u8::MAX).map(|n| [n; 32]).find(coins).unwrap();
+        let seeds = fs::read_dir(self.path(".stack/judge/seeds")).unwrap();
+        seeds.for_each(|file| fs::write(file.unwrap().path(), seed).unwrap());
+    }
+
     /// Accept an experiment as `run`, start its driver here, and kill it while the exam's program hangs.
     fn killed(&self, run: &str, ask: &[&str]) -> Process {
         fs::write(self.path("hold-score"), "1").unwrap();
@@ -610,21 +633,139 @@ fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
 }
 
 #[test]
+fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twice_if_not() {
+    for together in [false, true] {
+        let p = Project::new();
+        p.together(together);
+        p.seal("good", Project::recipe(500, "none"), 200_000);
+        let run = p.end(&p.submit(Project::recipe(900, "none")));
+        assert_eq!(verdict(&run), ("pass", "gain_shown"), "{run:#}\n{}", p.log("r1"));
+        let work = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+        let (mut open, mut most, mut all) = (0, 0, 0);
+        for event in work.lines().flat_map(|line| answer(line.as_bytes())["events"].as_array().unwrap().clone()) {
+            match event["type"].as_str().unwrap() {
+                "launch_seen" => (open, all) = (open + 1, all + 1),
+                "launch_ended" => open -= 1,
+                _ => {}
+            }
+            most = most.max(open);
+        }
+        assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
+        p.quiet();
+    }
+}
+
+/// Each case: whether both engines run together, whether the best version goes first, the device and the candidate's fault.
+#[test]
+fn an_engine_that_does_not_last_from_its_check_to_its_questions_loses() {
+    let cases = [
+        (true, 0, "fake", "dies"),
+        (true, 1, "fake", "tires"),
+        (true, 1, "restarts", "tires"),
+        (false, 0, "fake", "tires"),
+    ];
+    each(&cases, |p, &(together, best_first, device, fault)| {
+        p.together(together);
+        p.seal("good", Project::paced(500, 20_000), 200_000);
+        p.reseal(json!({ "place": Project::place(device) }));
+        p.order(best_first);
+        let mut faulty = Project::paced(900, 20_000);
+        faulty["engine"]["options"]["fault"] = fault.into();
+        let run = p.end(&p.submit(faulty));
+        assert_eq!(verdict(&run), ("fail", "unverified"), "{together} {device} {fault}: {run:#}\n{}", p.log("r1"));
+    });
+}
+
+/// The engines need a second to read the system prompt, longer than any question may take. The candidate is no better.
+#[test]
+fn both_versions_have_done_the_same_before_their_questions_whoever_goes_first() {
+    each(&[(false, 0), (false, 1), (true, 0), (true, 1)], |p, &(together, best_first)| {
+        p.together(together);
+        let exam = fs::read_to_string(p.path("questions/exam.py")).unwrap();
+        p.script("questions/exam.py", &exam.replace("10000", "500"));
+        let mut recipe = Project::recipe(900, "wakes");
+        recipe["system"] = "Repeat the last word.".into();
+        p.seal("good", recipe.clone(), 200_000);
+        p.order(best_first);
+        recipe["engine"]["options"]["ctx"] = 8192.into();
+        let run = p.end(&p.submit(recipe));
+        assert_eq!(verdict(&run), ("fail", "no_gain_shown"), "{run:#}\n{}", p.log("r1"));
+        let told = &run["end"]["result"]["verdict"];
+        assert_eq!((&told["losses"], &told["wins"]), (&json!(0), &json!(0)), "{together} {best_first}: {told:#}");
+    });
+}
+
+/// Each case: whether both engines run together, whether the best version goes first, the device and what takes long.
+#[test]
+fn an_exam_is_void_if_an_engine_that_stayed_for_its_questions_ran_out_of_time() {
+    let cases = [
+        (true, 0, "fake", "answers"),
+        (true, 1, "fake", "answers"),
+        (true, 1, "tells_late", "answers"),
+        (true, 1, "fake", "backend"),
+        (false, 0, "fake", "questions"),
+        (false, 1, "fake", "questions"),
+    ];
+    each(&cases, |p, &(together, best_first, device, slow)| {
+        p.together(together);
+        let token_us = if slow == "answers" { 100_000 } else { 200 };
+        if slow == "questions" {
+            let begun =
+                format!("op == 'items' and 'launch_seen' in open('{}').read()", p.path(".stack/work.jsonl").display());
+            let exam = fs::read_to_string(p.path("questions/exam.py")).unwrap();
+            p.script("questions/exam.py", &exam.replace("words =", &format!("time.sleep(6.5 * ({begun}))\nwords =")));
+        }
+        if slow == "backend" {
+            let (work, once) = (p.path(".stack/work.jsonl"), p.path("slow"));
+            let last = r#"[[ "$asked" == *candidate-1* && "$asked" == *'"op":"observe"'* ]]"#;
+            let wait = format!(
+                "{last} && grep -q '\"noted\"' '{}' && mkdir '{}' && sleep 6.5",
+                work.display(),
+                once.display()
+            );
+            let backend = fs::read_to_string(p.path(".stack/backends/fake")).unwrap();
+            p.script(".stack/backends/fake", &backend.replace("exec 3<>", &format!("{wait}\nexec 3<>")));
+        }
+        p.seal("good", Project::paced(500, token_us), 200_000);
+        p.reseal(json!({ "place": { "backend": "fake", "device": device, "max_seconds": 6 } }));
+        p.order(best_first);
+        let run = p.end(&p.submit(Project::paced(900, token_us)));
+        assert_eq!(verdict(&run), ("void", "broken_off"), "{together} {best_first} {device} {slow}: {run:#}");
+        assert!(run["end"]["reason"].as_str().unwrap().contains("max_seconds"), "{run:#}");
+    });
+}
+
+#[test]
+fn what_is_found_before_an_exam_opens_costs_no_attempt_also_if_both_engines_run_together() {
+    each(&["starts_twice", "killed"], |p, &case| {
+        p.together(true);
+        p.seal("good", Project::recipe(500, "none"), 200_000);
+        if case == "starts_twice" {
+            p.reseal(json!({ "place": Project::place(case) }));
+            let run = p.end(&p.submit(Project::recipe(900, "none")));
+            assert!(run["end"]["reason"].as_str().unwrap().contains("started it more than once"), "{run:#}");
+            return assert_eq!(p.attempts(), 0);
+        }
+        p.dear();
+        let lock = held(p, "r1");
+        let run = p.submit(Project::recipe(900, "none"));
+        drop(lock);
+        kill(p, &run, "work.jsonl", 4, 1);
+        assert_eq!(verdict(&p.end(&run)), ("pass", "gain_shown"), "{}", p.log("r1"));
+        assert_eq!(p.attempts(), 1);
+    });
+}
+
+#[test]
 fn an_exam_whose_money_runs_out_says_nothing_about_the_candidate() {
     let p = Project::new();
-    let quoted = r#"if [[ "$asked" == *'"op":"quote"'* ]]; then echo '{"ok":10}'; exit 0; fi"#;
-    let backend = fs::read_to_string(p.path(".stack/backends/fake")).unwrap();
-    p.script(".stack/backends/fake", &backend.replace("exec 3<>", &format!("{quoted}\nexec 3<>")));
+    p.dear();
     p.seal("good", Project::recipe(500, "none"), 100_000);
-    let best_first =
-        |seed: &[u8; 32]| (0..3).all(|n| hmac(seed, format!("order:r1:{n}").as_bytes()).as_bytes()[0] % 2 == 1);
-    let seed = (0..=u8::MAX).map(|n| [n; 32]).find(best_first).unwrap();
-    let seeds = fs::read_dir(p.path(".stack/judge/seeds")).unwrap();
-    seeds.for_each(|file| fs::write(file.unwrap().path(), seed).unwrap());
+    p.order(1);
     let lock = held(&p, "r1");
     let run = p.submit(Project::recipe(900, "none"));
     drop(lock);
-    kill(&p, &run, "work.jsonl", 3, 1);
+    kill(&p, &run, "work.jsonl", 3, 2);
     let ended = p.end(&run);
     assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
     assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
