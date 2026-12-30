@@ -2,8 +2,8 @@ name: Dependency audit
 on:
   schedule:
     - cron: '17 6 * * 1'
-  push:
-    branches: [main]
+  pull_request:
+    paths: [Cargo.lock, deny.toml, .github/workflows/audit.yml]
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -18,12 +18,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.93.1 --profile minimal
-        timeout-minutes: 5
-      - run: scripts/ci/dependency-policy.sh latest
-        timeout-minutes: 8
-        env:
-          CARGO: cargo +1.93.1
+      - run: scripts/ci/setup.sh advisories
+      - run: scripts/ci/check.sh advisories

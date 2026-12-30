@@ -1,2 +1,0 @@
-#!/usr/bin/env bash
-echo "acme cli from bundle (LOG_LEVEL=$LOG_LEVEL)"

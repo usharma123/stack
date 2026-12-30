@@ -3,9 +3,8 @@ name = "stack"
 version = "0.3.1"
 edition = "2021"
 rust-version = "1.88"
-description = "Reusable development stacks for people and agents"
+description = "Experiments that agents can run, compare and keep, from a Mac to many GPUs"
 publish = false
-exclude = ["spikes/"]
 
 [lib]
 path = "src/lib.rs"
@@ -15,27 +14,17 @@ name = "stack"
 path = "src/main.rs"
 
 [dependencies]
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-clap_complete = "4"
-flate2 = "1"
-fs2 = "0.4"
-indexmap = { version = "2", features = ["serde"] }
-js-semver = "1.0.2"
 libc = "0.2"
-percent-encoding = "2"
-rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
-strsim = "0.11"
-tar = "0.4"
+
+[dev-dependencies]
 tempfile = { version = "3", default-features = false }
-toml = { version = "1.2", features = ["preserve_order"] }
-ureq = "~3.6.0"
-url = "2"
-zip = { version = "~9.10.0", default-features = false, features = ["deflate-flate2"] }
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 codegen-units = 1
