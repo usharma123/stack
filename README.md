@@ -116,7 +116,7 @@ The second recipe is the same in both columns, so the difference between 44% and
 | `stack audit <line> [--key <name>] [--wait <seconds>]` | Measures the best version of a Line against its first one. If it is no better, the version before it is the best again |
 | `stack stop <run>` | Stops a run and everything it started |
 | `stack why <run or line>` | Shows all about a run and those it followed from, or the versions of a Line and what each candidate changed |
-| `stack put <path>` | Stores a file or directory and prints its name |
+| `stack put <path>` | Stores a file or directory and prints its name. `hf://ORG/REPO@COMMIT` stands for a public model at the Hugging Face Hub |
 | `stack mcp` | Offers the commands above to a coding agent as MCP tools |
 | `stack init` | Owner: makes this directory a project |
 | `stack seal <file>` | Owner: seals an exam or a policy. Nobody can edit what is sealed |

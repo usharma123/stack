@@ -112,15 +112,38 @@ stack run gguf.json --wait 600
 
 ## Names of files
 
-Where a file names weights, items, a program or an input, you can write one of three things:
+Where a file names weights, items, a program or an input, you can write one of four things:
 
 - **A path**, which starts from the directory of the JSON file.
 - **A run**, such as `r4`. It stands for the files which that job made.
 - **The name of an artifact**. An artifact is a file or directory that Stack has stored. Its name is 64 digits that follow from
   its files: their bytes, their names, and whether they can be executed. So a copy has the same name, and a file that you rename gets another.
+- **Files at the Hugging Face Hub**, as `hf://ORG/REPO@COMMIT`, see [below](#weights-from-the-hugging-face-hub).
 
 Stack stores a path when it reads your file. You can change or delete the original afterwards, and the experiment stays what it
 was. `stack put model` stores something by hand and prints its name. Every file in a directory counts, hidden ones too.
+
+### Weights from the Hugging Face Hub
+
+`stack put` also takes a public model at the Hub, at one commit:
+
+```sh
+stack put hf://Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775
+```
+
+It prints the name that the files would get if you downloaded them and put their directory. But it does not download them: the Hub knows the
+SHA-256 of its large files, and only the small ones are read. Use the name in your experiments. You can also write `hf://…` there, but then each command asks the Hub again.
+
+- **The files come when they are needed,** and only to where they are needed. With `"backend": "local"` they are downloaded once, before the program starts. At Modal,
+  a small machine there downloads them from the Hub, so a slow connection of yours does not matter and your disk needs no room. Files that are not those of the name are an error.
+- **It costs a little at Modal:** $0.38 per hour for that machine, once for each model. `stack plan` shows the most it can be under `from_hub`, also if Modal has the files already. In a run it is the launch `hub-…`.
+  Your own programs there still have no network.
+- **Name all 40 digits of the commit.** A branch or a tag is refused, because it can move. The page of the model lists its commits under "Files and versions".
+- **For one file, add its path:** `hf://ORG/REPO@COMMIT/model-q8_0.gguf`. For a directory, end it with `/`. Many repositories have the same model in several forms, and all of them would be brought.
+- **Only what everybody can read.** Private and gated repositories are refused: Stack never reads, asks for or passes on a token. Download these yourself and put the directory. Datasets and Spaces are not supported.
+- `stack why` tells under `origins` which repository and commit the files of a run are from. A run keeps those that it was accepted with. If the same files are at the Hub in another repository too, or
+  on your disk already, a later `stack put hf://…` counts for the runs after it.
+- If Modal loses the files while a run still needs them, they are uploaded from your machine if they are there too. If not, the run fails with `files_lost`: no run pays for the same download twice.
 
 ## Jobs
 
@@ -173,6 +196,8 @@ where the weights came from:
   }
 }
 ```
+
+If you need no program of your own for it, [`stack put hf://…`](#weights-from-the-hugging-face-hub) is shorter.
 
 If that is run `r5`, a recipe can say `"weights": "r5"`. A commit always gives the same files and so the same name, on every machine.
 `fetch.py` refuses a branch such as `main`, because its content can change, and a directory that is not empty. It keeps no other copy of the model.
@@ -296,7 +321,7 @@ itself while it ran, under `changed` the settings that are not those of its pare
 
 `stack status r2` also says how long the run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`. While the run is open, `launches` has each start of a
 program, and once that has `ended` the reason and what it cost. `so_far_usd_micro` is what all of them have cost until now, and is left out while that is not known of one. `doing` says what goes on while no program
-runs: `giving … to the backend`, which can mean an upload, or `copying the output` of a job. After the end, `stack why` has the starts.
+runs: `giving … to the backend`, which can mean an upload, `copying the output` of a job, or `bringing files from the Hub`. After the end, `stack why` has the starts.
 
 `stack status` without a run lists the last 50, newest first, and for a measurement `good`, `items`, `ttft_p50_us`, `total_p95_us` and `good_per_ks`. So a
 search for the best settings needs no more than a file for each and a loop. If it breaks off, start it again: what was measured is not
@@ -396,7 +421,7 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
   - More GPUs make room for a larger model. They make a small one hardly faster: with 1 GB of weights, half of the answers came within 0.35 to 0.41 seconds on two
     `L4`, and within 0.4 to 0.5 seconds on one. That is not worth the price of the second.
 - **Time to start.** The first run with an engine or a model takes longer, because Modal has to fetch the image, for which we saw five to six minutes, and the model is
-  uploaded. That cost us less than a cent. After it, on an `L4`, `vllm` answered after about two minutes with a model of 3 GB, and `sglang` after three with one of 1 GB.
+  uploaded, unless it [comes from the Hub](#weights-from-the-hugging-face-hub). That cost us less than a cent. After it, on an `L4`, `vllm` answered after about two minutes with a model of 3 GB, and `sglang` after three with one of 1 GB.
   That counts towards `max_seconds`, and costs money. A measurement with 40 questions cost 6 cents with `vllm` and 7 cents with `sglang`.
 - **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. For other programs name a public image with its digest in `place`: `"image": "name@sha256:…"`.
 - **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35
@@ -404,7 +429,7 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
 - **Privacy.** The files that a program uses are uploaded, and the questions of an exam pass through Modal. The address of an engine is on
   the public internet. It is long and random, but whoever knows it can ask the engine while it runs.
 - **What stays there.** The files of each artifact stay in a volume `stack-in-<name>`, so that the next run need not upload them, and
-  what programs printed stays in the volume `stack-out`. The output of a job is at first in a volume `stack-made-<launch>`. Once it was copied to your machine, that volume becomes
+  what programs printed stays in the volume `stack-out`. The output of a job is at first in a volume `stack-made-<launch>`. Once it was copied to your machine, or if it was brought from the Hub, that volume becomes
   `stack-in-<name>`, so a run that uses the output need not upload it. The one of a job that failed keeps its name. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
   `uvx modal volume delete` deletes one. Do that only when no run is open.
 - **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic

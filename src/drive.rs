@@ -4,8 +4,9 @@
 use crate::adapter::{Backend, Identity, Launch, Order, Phase, Plan, Program, Role, Seen, Site, RESUME};
 use crate::error::{io_error, Result, StackError};
 use crate::exam;
-use crate::hash::{canon, digest, sha256, tree};
+use crate::hash::{canon, digest, sha256, tree, Entry};
 use crate::home::{make_dir, write, Home};
+use crate::hub;
 use crate::items::{mark, program, read_items};
 use crate::ledger::now_ms;
 use crate::load::{self, Answer, Target};
@@ -14,14 +15,14 @@ use crate::process::{self, detach, DRIVER};
 use crate::procinfo;
 use crate::spec::{Experiment, Id, Item, Job, Load, Measure, Place, Recipe, Record};
 use crate::verdict::{Metric, Row, PPM};
-use crate::work::{End, Event, Outcome};
+use crate::work::{End, Event, Outcome, Run};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant, SystemTime};
@@ -46,6 +47,8 @@ pub struct Drive<'a> {
     pub home: &'a Home,
     pub run: String,
     pub place: Place,
+    /// Where at the Hub its artifacts were from when it was accepted.
+    origins: BTreeMap<Id, String>,
     backend: Box<dyn Backend>,
     /// What the history was when it was last searched for a stop.
     searched: Cell<Option<(u64, SystemTime)>>,
@@ -153,7 +156,7 @@ pub fn work(home: &Home, run: &str) -> Result<()> {
         quit(home, run)?;
     }
     std::env::set_var(DRIVER, format!("{}-{run}", home.id()?));
-    let end = Drive::new(home, run, &found.experiment.place).and_then(|drive| {
+    let end = Drive::new(home, &found).and_then(|drive| {
         let end = drive.intent(&found.experiment).or_else(|e| drive.go_on().and(Err(e)));
         drive.stop_all(None).map(|()| end).and_then(|end| end)
     });
@@ -170,7 +173,7 @@ fn ended(reason: Option<String>) -> End {
 }
 
 /// The path of a program that comes with Stack, whose text it is.
-fn built_in(home: &Home, name: &str, text: &str) -> Result<String> {
+pub fn built_in(home: &Home, name: &str, text: &str) -> Result<String> {
     let dir = home.root.join("adapters");
     let path = dir.join(format!("{name}-{}.py", &sha256(text.as_bytes())[..16]));
     if !path.is_file() {
@@ -263,10 +266,10 @@ pub fn plan(home: &Home, site: &Site, place: &Place, recipe: &Recipe) -> Result<
 }
 
 impl<'a> Drive<'a> {
-    fn new(home: &'a Home, run: &str, place: &Place) -> Result<Self> {
+    fn new(home: &'a Home, found: &Run) -> Result<Self> {
+        let (run, place, origins) = (found.run.clone(), found.experiment.place.clone(), found.origins.clone());
         let backend = backend(home, &place.backend)?;
-        let (searched, plans) = (Cell::new(None), RefCell::default());
-        Ok(Self { home, run: run.into(), place: place.clone(), backend, searched, plans })
+        Ok(Self { home, run, place, origins, backend, searched: Cell::new(None), plans: RefCell::default() })
     }
 
     fn intent(&self, experiment: &Experiment) -> Result<End> {
@@ -322,15 +325,14 @@ impl<'a> Drive<'a> {
     }
 
     /// Start `launch` as the next one with this role, and return its name, its handle and `true`. One that an
-    /// earlier driver left open, or with `once` any earlier one that ran, is taken over instead.
-    fn launch(&self, role: &str, launch: &Launch, once: bool) -> Result<(String, String, bool)> {
-        let mut paths = BTreeMap::new();
-        for id in launch.roles.iter().flat_map(|role| role.mounts.values()) {
-            paths.insert(id.clone(), self.home.path("artifacts", id)?.to_string_lossy().into_owned());
-        }
+    /// earlier driver left open, or with `once` any earlier one that ran, is taken over instead, and needs no files any more.
+    fn launch(&self, role: &str, launch: &Launch, place: &Place, once: bool) -> Result<(String, String, bool)> {
+        let path = |id: &Id| self.home.root.join("artifacts").join(id).to_string_lossy().into_owned();
+        let mounted = launch.roles.iter().flat_map(|role| role.mounts.values());
+        let paths: BTreeMap<Id, String> = mounted.map(|id| (id.clone(), path(id))).collect();
         let mut launch = launch.clone();
         launch.roles.iter_mut().for_each(|role| _ = role.env.remove(DRIVER));
-        let usd = self.patient(|| self.backend.quote(&launch, &self.place))?;
+        let usd = self.patient(|| self.backend.quote(&launch, place))?;
         let mut tries = 0;
         loop {
             let started = self.home.work().read()?.run(&self.run)?.launches.clone();
@@ -338,8 +340,11 @@ impl<'a> Drive<'a> {
             let last = format!("{role}-{count}");
             let open = started.get(&last).is_some_and(|l| l.ended.is_none() || once && l.handle.is_some());
             let name = if open { last } else { format!("{role}-{}", count + 1) };
+            if !open {
+                paths.keys().try_for_each(|id| self.bring(id))?;
+            }
             let key = self.key(&name)?;
-            let order = Order { key, launch: launch.clone(), place: self.place.clone(), paths: paths.clone() };
+            let order = Order { key, launch: launch.clone(), place: place.clone(), paths: paths.clone() };
             let id = digest(&order)?;
             self.home.work().update("driver", |work| work.arm(&self.run, &name, id, usd, now_ms() / 1000))?;
             let (handles, error) = match self.backend.submit(&order) {
@@ -365,6 +370,60 @@ impl<'a> Drive<'a> {
             }
             sleep(LOOK * 4 * tries);
         }
+    }
+
+    /// Where the backend itself gets the artifact `id` from, if the run was accepted with that.
+    fn origin(&self, id: &Id) -> Result<Option<&String>> {
+        let origin = self.origins.get(id);
+        Ok(if origin.is_some() && self.site()?.hub { origin } else { None })
+    }
+
+    /// Whether the files of the artifact `id` are not here, as they need not be: they came from the Hub, and the backend gets
+    /// them from there.
+    pub fn away(&self, id: &Id) -> Result<bool> {
+        let away = self.home.here("artifacts", id).is_none() && self.home.origin("artifacts", id).is_some();
+        Ok(away && self.site()?.hub)
+    }
+
+    /// Where the files of the artifact `id` are here. Those that are only at the Hub are brought from where the run was
+    /// accepted with them.
+    fn path(&self, id: &Id) -> Result<PathBuf> {
+        match self.origins.get(id).filter(|_| self.home.here("artifacts", id).is_none()) {
+            Some(origin) => hub::bring(self.home, "artifacts", id, origin),
+            None => self.home.path("artifacts", id),
+        }
+    }
+
+    /// See that the backend can mount the artifact `id`. One from the Hub it gets by a launch of its own, if it has it not
+    /// yet. If that fails or the backend loses it again, only files that are here can go there: no run pays for it twice.
+    fn bring(&self, id: &Id) -> Result<()> {
+        let origin = self.origin(id)?;
+        if (origin.is_some() || self.away(id)?) && self.patient(|| self.backend.holds(id))? {
+            return Ok(());
+        }
+        let Some(origin) = origin else { return self.path(id).map(drop) };
+        let (role, files) = (format!("hub-{}", &id[..8]), self.home.files("artifacts", id)?);
+        let (launch, place) = hub::launch(self.home, id, origin, &self.place.backend)?;
+        let lost = |e| StackError::new("files_lost", format!("the backend does not have what came from the Hub: {e}"));
+        let kept = match self.launch(&role, &launch, &place, true) {
+            Ok((_, handle, _)) => match self.gone(&handle)?.exit {
+                Some(0) => self.patient(|| self.backend.keep(&handle, id, &files)).map_err(lost),
+                _ => Err(self.failure(&handle, "the files did not come from the Hub")),
+            },
+            Err(e) if e.code == "started_twice" => return Err(e),
+            refused => refused.map(drop),
+        };
+        self.stop_all(Some(&role))?;
+        self.go_on()?;
+        kept.or_else(|e| self.home.here("artifacts", id).map(drop).ok_or(e))
+    }
+
+    /// What is seen of a launch once it has ended.
+    fn gone(&self, handle: &str) -> Result<Seen> {
+        self.wait(|| {
+            let seen = self.observe(handle)?;
+            Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
+        })
     }
 
     /// What a backend said, or `None` after a moment if it failed to say anything.
@@ -436,9 +495,9 @@ impl<'a> Drive<'a> {
         open.map(|(name, _)| self.down(name)).try_for_each(|ended| ended.map(drop))
     }
 
-    /// Whether the backend runs two engines at the same time.
-    pub fn together(&self) -> Result<bool> {
-        Ok(self.patient(|| self.backend.describe())?.together)
+    /// What the backend can do.
+    pub fn site(&self) -> Result<Site> {
+        self.patient(|| self.backend.describe())
     }
 
     /// What went wrong with a launch, with the last it said.
@@ -455,10 +514,20 @@ impl<'a> Drive<'a> {
     }
 
     /// The files of the checkpoint that `STACK_RESUME` names: that of a mount, or a directory in one.
-    fn begun(&self, role: &Role) -> Option<PathBuf> {
+    fn begun(&self, role: &Role) -> Option<Vec<Entry>> {
         let (mount, inner) = role.env.get(RESUME)?.strip_prefix("{mount:")?.split_once('}')?;
-        let files = self.home.path("artifacts", role.mounts.get(mount)?).ok()?;
-        Some(files.join(inner.trim_start_matches('/')))
+        let mut from = PathBuf::new();
+        Path::new(inner).components().for_each(|part| match part {
+            Component::Normal(name) => from.push(name),
+            Component::ParentDir => _ = from.pop(),
+            _ => {}
+        });
+        let files = self.home.files("artifacts", role.mounts.get(mount)?).ok()?.into_iter();
+        let below = |file: Entry| {
+            let path = Path::new(&file.path).strip_prefix(&from).ok()?.to_str()?.into();
+            Some(Entry { path, ..file })
+        };
+        Some(files.filter_map(below).collect())
     }
 
     /// Run a job until its program ends by itself. One that is ended from outside is started again if it may be and left a new
@@ -470,11 +539,8 @@ impl<'a> Drive<'a> {
             let (step, starts) = (note["step"].as_u64(), note["starts"].as_u64().unwrap_or(1));
             let role = step.map_or("main".into(), |step| format!("main-from-{step}"));
             let launch = Launch::of(job, &self.place, note["checkpoint"].as_str());
-            let (name, handle, _) = self.launch(&role, &launch, true)?;
-            let seen = self.wait(|| {
-                let seen = self.observe(&handle)?;
-                Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
-            })?;
+            let (name, handle, _) = self.launch(&role, &launch, &self.place, true)?;
+            let seen = self.gone(&handle)?;
             if seen.exit.map_or(starts >= job.starts.into(), |code| code != 0) {
                 return Err(self.failure(&handle, "the job failed"));
             }
@@ -491,9 +557,9 @@ impl<'a> Drive<'a> {
                 }
                 return Ok(End { output, ..ended(None) });
             }
-            let begun = self.begun(&launch.roles[0]).and_then(|begun| tree(&begun).ok());
+            let begun = self.begun(&launch.roles[0]);
             let new = checkpoint(&made.join("ckpt"), step);
-            let Some((step, whole)) = new.filter(|(_, path)| begun.is_none() || tree(path).ok() != begun) else {
+            let Some((step, whole)) = new.filter(|(_, path)| tree(path).ok() != begun) else {
                 return Err(self.failure(&handle, "the job failed and left no new checkpoint"));
             };
             let checkpoint = self.home.put("artifacts", &whole)?;
@@ -523,11 +589,11 @@ impl<'a> Drive<'a> {
     pub fn start(&self, role: &str, recipe: &Recipe) -> Result<Started> {
         let id = digest(recipe)?;
         let known = self.plans.borrow().get(&id).cloned();
-        let new = || plan(self.home, &self.patient(|| self.backend.describe())?, &self.place, recipe);
+        let new = || plan(self.home, &self.site()?, &self.place, recipe);
         let plan = known.map_or_else(new, Ok)?;
         self.plans.borrow_mut().insert(id, plan.clone());
         loop {
-            let (launch, handle, fresh) = self.launch(role, &plan.launch, false)?;
+            let (launch, handle, fresh) = self.launch(role, &plan.launch, &self.place, false)?;
             if fresh || !matches!(self.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
                 return Ok(Started { launch, handle, plan });
             }
@@ -625,10 +691,7 @@ impl<'a> Drive<'a> {
         }
         let send = json!({ "system": recipe.system, "request": up.target.settings() });
         self.note(json!({ "url": up.target.url, "send": send, "record": up.identity.record }))?;
-        let seen = self.wait(|| {
-            let seen = self.observe(&up.handle)?;
-            Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
-        })?;
+        let seen = self.gone(&up.handle)?;
         match seen.reason.as_deref() {
             Some("time_limit") => Ok(ended(seen.reason)),
             _ => Err(self.failure(&up.handle, "the engine ended")),
@@ -636,12 +699,11 @@ impl<'a> Drive<'a> {
     }
 
     fn measure(&self, measure: &Measure) -> Result<End> {
-        let store = |id: &Id| self.home.path("artifacts", id);
-        let items = read_items(&store(&measure.items)?)?;
+        let items = read_items(&self.path(&measure.items)?)?;
         let up = self.up(self.start("main", &measure.recipe)?, &measure.recipe)?;
         self.note(json!({ "asking": items.len() }))?;
         let (mut answers, observed) = self.ask(&up, &measure.recipe, &items, &measure.load, false)?;
-        let scorer = measure.scorer.program().map(store).transpose()?;
+        let scorer = measure.scorer.program().map(|id| self.path(id)).transpose()?;
         mark(&measure.scorer, scorer.as_deref(), &items, &mut answers)?;
         self.go_on()?;
         let path = self.home.root.join("runs").join(format!("{}-answers.jsonl", self.run));
@@ -691,13 +753,13 @@ mod tests {
         let place = json!({ "backend": "local", "max_seconds": 5 });
         let experiment = json!({ "hypothesis": "h", "place": place, "job": job });
         let experiment: Experiment = serde_json::from_value(experiment).unwrap();
-        let (place, launch) =
-            (experiment.place.clone(), Launch::of(experiment.job.as_ref().unwrap(), &experiment.place, None));
+        let launch = Launch::of(experiment.job.as_ref().unwrap(), &experiment.place, None);
         let granted = Event::GrantSet { usd_micro: 5, for_exams_usd_micro: 0, expires_unix };
         home.work().update("owner", |_| Ok((vec![granted], ()))).unwrap();
-        let run = home.work().update("agent", |work| work.accept(None, experiment, 5, 0)).unwrap();
+        let run = home.work().update("agent", |work| work.accept(None, experiment, BTreeMap::new(), 5, 0)).unwrap();
+        let run = home.work().read().unwrap().run(&run).unwrap().clone();
         let backend = Box::new(Says(RefCell::new(says)));
-        (Drive { backend, ..Drive::new(home, &run, &place).unwrap() }, launch)
+        (Drive { backend, ..Drive::new(home, &run).unwrap() }, launch)
     }
 
     #[test]
@@ -708,7 +770,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = Home::init(dir.path()).unwrap();
             let (drive, launch) = drive(&home, u64::MAX, says);
-            let (name, ..) = drive.launch("main", &launch, false).unwrap();
+            let (name, ..) = drive.launch("main", &launch, &drive.place, false).unwrap();
             assert_eq!(drive.down(&name).unwrap().0, 2);
             assert_eq!(home.work().read().unwrap().runs[0].launches[&name].usd_micro, cost);
         }
@@ -728,7 +790,7 @@ mod tests {
             }
             drop(reader);
         });
-        assert_eq!(drive.launch("main", &launch, false).unwrap_err().code, "grant_spent");
+        assert_eq!(drive.launch("main", &launch, &drive.place, false).unwrap_err().code, "grant_spent");
         read.join().unwrap();
     }
 }

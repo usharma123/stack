@@ -604,6 +604,20 @@ def test_what_a_job_left_is_the_input_of_the_next_without_an_upload_and_can_stil
     assert (tmp_path / "again/a").read_bytes() == b"w"
 
 
+def test_what_a_launch_brought_from_the_hub_is_an_input_that_is_nowhere_on_this_machine(modal, model):
+    asked, hosts = left(modal, model), ["huggingface.co", "*.hf.co"]
+    assert modal.ask("holds", artifact=model[1]) is False
+    assert modal.ask("keep", **asked) is None
+    assert modal.ask("holds", artifact=model[1]) is True
+    assert modal.ask("submit", **mounted((pathlib.Path("/nowhere"), model[1]), "l")) == "l"
+    assert modal.uploads == 0
+    modal.ask("submit", **order("m", launch={"network": hosts}))
+    policies = [sandbox.asked["outbound_policy"] for sandbox in modal.sandboxes[1:]]
+    del modal.volumes[f"stack-in-{model[1][:55]}"]
+    assert modal.ask("keep", **asked) == "conflict", "it was lost since, and is not there because it once was"
+    assert policies == [["nothing else"], [hosts, "nothing else"]], "only what brings files has a network"
+
+
 @pytest.mark.parametrize("change", [{"/a": b"longer"}, {"/more": b""}])
 def test_what_is_not_what_was_fetched_does_not_get_the_name(modal, model, change):
     assert "did not leave the files" in modal.ask("keep", **left(modal, model, change))
@@ -631,7 +645,28 @@ def test_only_a_launch_that_names_its_output_gets_a_volume_for_it(modal, tmp_pat
     assert list(modal.volumes) == ["stack-out"]
 
 
-@pytest.mark.parametrize("ended", [("user_terminated", None), ("preempted", None)])
+def test_a_wait_that_ends_without_a_machine_costs_nothing(modal):
+    modal.ask("submit", **order())
+    modal.now += 1260
+    modal.sandboxes[0].become("terminated", "scheduling_timeout", None, "no capacity")
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["reason"], seen["usd_micro"]) == ("ended", "scheduling_timeout: no capacity", 0)
+
+
+def test_what_is_stopped_while_it_waits_costs_nothing_unless_it_was_seen_to_run(modal):
+    modal.ask("submit", **order())
+    modal.now += 600
+    assert modal.ask("stop", handle="k") is None
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["reason"], seen["usd_micro"]) == ("ended", "stopped", 0)
+    sandbox = running(modal, key="l")
+    modal.ask("observe", handle="l")
+    modal.now += 50
+    sandbox.become("terminated", "user_terminated")
+    assert modal.ask("observe", handle="l")["usd_micro"] == spent(50)
+
+
+@pytest.mark.parametrize("ended", [("user_terminated", 130), ("user_terminated", 0), ("preempted", None)])
 def test_a_program_that_nobody_saw_may_have_run_since_its_submit(modal, ended):
     modal.ask("submit", **order())
     modal.now += 50

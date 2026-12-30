@@ -6,13 +6,15 @@ use crate::error::{io_error, Result, StackError};
 use crate::exam::{self, STORE, TRUST};
 use crate::hash::{digest, is_name};
 use crate::home::{copy, make_dir, write, Home};
+use crate::hub;
 use crate::items::{program, read_items};
 use crate::judge::{Judge, Version};
 use crate::ledger::now_ms;
-use crate::spec::{self, Exam, Experiment, Id, Policy, Recipe, Record, Submit, BUILT_IN};
+use crate::spec::{self, Exam, Experiment, Id, Names, Policy, Recipe, Record, Submit, BUILT_IN};
 use crate::work::{Run, Work};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -100,8 +102,9 @@ pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<St
 }
 
 /// What `experiment` would start, and the most it can cost. An exam starts both versions for each round, and one of them once
-/// more if the backend does not run them together. With the money for one start to spare it can lose one and go on.
-fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
+/// more if the backend does not run them together. With the money for one start to spare it can lose one and go on. What brings
+/// files from the Hub to the backend is counted once, also if the backend has them. Returns also the origins of all it needs.
+fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64, BTreeMap<Id, String>)> {
     let place = &experiment.place;
     if let Some(parent) = &experiment.parent {
         home.work().read()?.run(parent)?;
@@ -120,12 +123,14 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
         let usd = quote(&plan.launch)?;
         Ok::<_, StackError>((brief(plan.launch), plan.expect, usd))
     };
-    let told = |(launch, expect, usd): (Launch, Record, u64)| (json!({ "launch": launch, "expect": expect }), usd);
-    match experiment {
+    let told = |(launch, expect, usd): (Launch, Record, u64)| {
+        (json!({ "launch": launch, "expect": expect }), usd, vec![launch])
+    };
+    let (mut starts, mut usd, launches) = match experiment {
         Experiment { job: Some(job), .. } => {
             let launch = Launch::of(job, place, None);
             let usd = quote(&launch)?.saturating_mul(job.starts.into());
-            Ok((json!({ "launch": brief(launch) }), usd))
+            Ok((json!({ "launch": brief(launch.clone()) }), usd, vec![launch]))
         }
         Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),
         Experiment { measure: Some(measure), .. } => {
@@ -140,20 +145,39 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
         }
         Experiment { submit: Some(submit), .. } => {
             let state = home.judge().read()?;
-            let (_, best, best_usd) = engine(state.rival(submit)?)?;
+            let (rival, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
             let more = usd.max(best_usd).saturating_mul(if site.together { 1 } else { 2 });
             let usd = best_usd.saturating_add(usd).saturating_mul(terms.rounds).saturating_add(more);
-            Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
+            Ok((
+                json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }),
+                usd,
+                vec![rival, launch],
+            ))
         }
         _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
+    }?;
+    let roles = launches.iter().flat_map(|launch| &launch.roles);
+    let mounted: BTreeSet<&Id> = roles.flat_map(|role| role.mounts.values()).collect();
+    let (mut origins, mut from_hub) = (BTreeMap::new(), BTreeMap::new());
+    for id in experiment.clone().names().into_iter().map(|id| &*id).chain(mounted.iter().copied()) {
+        origins.extend(home.origin("artifacts", id).map(|origin| (id.clone(), origin)));
     }
+    for (id, origin) in origins.iter().filter(|(id, _)| site.hub && mounted.contains(id)) {
+        let (launch, place) = hub::launch(home, id, origin, &place.backend)?;
+        from_hub.insert(id, (*backend).quote(&launch, &place)?);
+        usd = usd.saturating_add(from_hub[id]);
+    }
+    if !from_hub.is_empty() {
+        starts["from_hub"] = json!(from_hub);
+    }
+    Ok((starts, usd, origins))
 }
 
 /// Check an experiment and say what it would start, without starting anything.
 pub fn plan_only(home: &Home, experiment: &Experiment) -> Result<Value> {
-    let (seen, usd_micro) = foresee(home, experiment)?;
+    let (seen, usd_micro, _) = foresee(home, experiment)?;
     let body = digest(experiment)?;
     let before =
         home.work().read()?.runs.iter().filter(|run| run.body == body).map(|run| run.run.clone()).collect::<Vec<_>>();
@@ -168,7 +192,9 @@ pub fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<V
     let run = match same()? {
         Some(run) => run,
         None => match foresee(home, &experiment) {
-            Ok((_, usd)) => home.work().update(&me(), |work| work.accept(key, experiment, usd, now_ms() / 1000))?,
+            Ok((_, usd, origins)) => {
+                home.work().update(&me(), |work| work.accept(key, experiment, origins, usd, now_ms() / 1000))?
+            }
             Err(e) => same()?.ok_or(e)?,
         },
     };
@@ -187,7 +213,9 @@ pub fn put(home: &Home, path: &str) -> Result<Value> {
 pub fn stored(home: &Home, artifact: &str) -> Result<Value> {
     let files = home.files("artifacts", artifact)?;
     let bytes: u64 = files.iter().map(|file| file.size).sum();
-    Ok(json!({ "artifact": artifact, "files": files.len(), "bytes": bytes }))
+    let mut told = json!({ "artifact": artifact, "files": files.len(), "bytes": bytes });
+    home.origin("artifacts", artifact).into_iter().for_each(|origin| told["origin"] = origin.into());
+    Ok(told)
 }
 
 pub fn run(home: &Home, experiment: &Written, key: Option<&str>) -> Result<Value> {
@@ -309,6 +337,10 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
             }
             launches.insert(name.clone(), json!({ "handle": handle, "seen": seen }));
         }
+        let away = |id: &mut Id| home.here("artifacts", id).is_none();
+        if launches.is_empty() && told["doing"].is_null() && run.experiment.names().into_iter().any(away) {
+            told["doing"] = "bringing files from the Hub".into();
+        }
         let cost = |launch: &Value| launch["usd_micro"].as_u64().or(launch["seen"]["usd_micro"].as_u64());
         let so_far = launches.values().filter_map(cost).fold(0, u64::saturating_add);
         if so_far > 0 && known {
@@ -369,12 +401,21 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
     let version = |(n, version): (usize, &Version)| json!({ "version": n, "run": version.run, "beat": version.beat });
     let of_line = |run: &&Run| run.experiment.submit.as_ref().is_some_and(|submit| submit.line == name);
     let policy = &judge.policies[&line.policy];
-    Ok(json!({
-        "line": name, "best": line.best, "serving": line.serving, "recipe": line.versions[line.best].recipe,
+    let Version { recipe, run: maker, .. } = &line.versions[line.best];
+    let mut told = json!({
+        "line": name, "best": line.best, "serving": line.serving, "recipe": recipe,
         "versions": line.versions.iter().enumerate().map(version).collect::<Value>(),
         "tried": work.runs.iter().filter(of_line).map(|run| story(&work, &judge, run)).collect::<Value>(),
         "policy": policy, "family": judge.families[&policy.family], "trust": TRUST,
-    }))
+    });
+    for id in recipe.clone().names() {
+        let origin = match maker {
+            Some(run) => work.run(run)?.origins.get(id).cloned(),
+            None => home.origin("artifacts", id),
+        };
+        origin.into_iter().for_each(|origin| told["origins"][&*id] = origin.into());
+    }
+    Ok(told)
 }
 
 /// A sum as JSON can hold it, or the largest number there.
@@ -493,8 +534,9 @@ pub fn export(home: &Home, line: &str, dir: &str) -> Result<Value> {
     let own = Some(&mut recipe.engine.adapter).filter(|adapter| !BUILT_IN.contains(&adapter.as_str()));
     for (name, id) in [("weights", Some(&mut recipe.weights)), ("lora", recipe.lora.as_mut()), ("adapter", own)] {
         if let Some(id) = id {
+            let files = home.path("artifacts", id)?;
             home.verify("artifacts", id)?;
-            copy(&home.path("artifacts", id)?, &dir.join(name)).map_err(|e| io_error(dir.display(), e))?;
+            copy(&files, &dir.join(name)).map_err(|e| io_error(dir.display(), e))?;
             *id = name.into();
         }
     }

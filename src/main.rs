@@ -30,7 +30,7 @@ enum Command {
     },
     /// Store a file or directory and get the name of its bytes
     Put {
-        /// A file or directory
+        /// A file or directory, or a public model at the Hugging Face Hub as hf://ORG/REPO@COMMIT
         path: String,
     },
     /// Start an experiment: a job, an engine that serves, a measurement or an exam. It goes on by itself

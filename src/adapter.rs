@@ -75,6 +75,9 @@ pub struct Site {
     /// Whether two programs with a GPU can run at the same time without a wait or a disturbance.
     #[serde(default)]
     pub together: bool,
+    /// Whether `network` of a launch reaches the Hugging Face Hub and `keep` gives what such a launch wrote to the next one.
+    #[serde(default)]
+    pub hub: bool,
     /// What keeps a program from outliving its stop: `kernel`, `container` or `none`.
     pub containment: String,
     /// What it holds a program to, of `network` and `mounts`.
@@ -136,7 +139,9 @@ pub struct Seen {
 /// - `stop` returns once nothing of the launch runs, or an error if that is not certain.
 /// - `fetch` puts what the program wrote to `{out}` in a new directory.
 /// - `keep` says that what `fetch` gave from a launch after its end is an artifact with these files, so the backend can
-///   mount it for the next launch from where it is. If it fails, nothing is lost: the files are here too.
+///   mount it for the next launch from where it is. If it fails, nothing is lost: the files are here too. A launch
+///   that brought files from the Hub is not fetched: its program has checked them.
+/// - `holds` says whether the backend has an artifact, so that nothing has to bring it. Only one with a `hub` is asked.
 pub trait Backend {
     fn call(&self, op: &str, input: Value) -> Result<Value>;
 }
@@ -182,6 +187,10 @@ impl dyn Backend + '_ {
 
     pub fn keep(&self, handle: &str, artifact: &str, files: &[Entry]) -> Result<()> {
         self.ask("keep", json!({ "handle": handle, "artifact": artifact, "files": files }))
+    }
+
+    pub fn holds(&self, artifact: &str) -> Result<bool> {
+        self.ask("holds", json!({ "artifact": artifact }))
     }
 }
 

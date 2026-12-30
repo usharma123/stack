@@ -290,6 +290,12 @@ def limited(key):
     return False
 
 
+def never_ran(status):
+    """Whether it was given up or stopped while it waited for a machine. A program that had started leaves an exit code."""
+    why = status.termination_reason_name
+    return why == "scheduling_timeout" or why == "user_terminated" and status.exit_code is None
+
+
 def observe(key):
     entry, sandbox, why = known(key)
     if why:
@@ -313,7 +319,7 @@ def observe(key):
                 raise
             return observe(key)
     until = status.since.timestamp() if ended else time.time()
-    seconds = max(0, until - (ran["since"] if ran else entry["at"]))
+    seconds = 0 if ended and not ran and never_ran(status) else max(0, until - (ran["since"] if ran else entry["at"]))
     cost = min(entry["most"], price(entry["place"], seconds))
     seen = {"generation": sandbox.object_id, "device": ran and ran["device"], "usd_micro": cost}
     if not ended:
@@ -392,12 +398,20 @@ def keep(key, artifact, files):
     """Let what a launch left be the input `artifact`, if it still has these files. Its sandbox was the only one that could
     write there. If the name is taken, or was given in an earlier try, there is nothing to do."""
     launch, sandbox, _ = known(key)
-    ended, made = sandbox.status().state_name == "terminated", modal.Volume.from_id(launch["made"])
-    there = {entry.path: entry.size for entry in made.listdir("/", recursive=True) if entry.type.name != "DIRECTORY"}
-    if not ended or there != {file["path"]: file["size"] for file in files}:
-        sys.exit(f"{key} has not ended, or did not leave the files of {artifact}")
     with contextlib.suppress(modal.exception.NotFoundError, modal.exception.AlreadyExistsError):
+        ended, made = sandbox.status().state_name == "terminated", modal.Volume.from_id(launch["made"])
+        listed = [entry for entry in made.listdir("/", recursive=True) if entry.type.name != "DIRECTORY"]
+        if not ended or {entry.path: entry.size for entry in listed} != {file["path"]: file["size"] for file in files}:
+            sys.exit(f"{key} has not ended, or did not leave the files of {artifact}")
         modal.Volume.rename(f"stack-made-{key}", input_name(artifact))
+    if not holds(artifact):
+        refuse("conflict", "artifact", f"what {key} left is no longer at Modal")
+
+
+def holds(artifact):
+    with contextlib.suppress(modal.exception.NotFoundError):
+        return bool(modal.Volume.from_name(input_name(artifact)).hydrate())
+    return False
 
 
 def main():
@@ -406,7 +420,7 @@ def main():
     op, asked = question["op"], question["in"]
     site = {"devices": [*GPUS, "cpu"], "max_gpus": 8, "max_seconds": MOST_SECONDS, "images": True, "together": True}
     ops = {
-        "describe": lambda: site | {"containment": "container", "enforces": ["network", "mounts"]},
+        "describe": lambda: site | {"containment": "container", "enforces": ["network", "mounts"], "hub": True},
         "quote": lambda: quote(asked["launch"], asked["place"]),
         "submit": lambda: submit(asked),
         "find": lambda: find(asked["key"]),
@@ -415,6 +429,7 @@ def main():
         "logs": lambda: logs(asked["handle"], asked["bytes"]),
         "fetch": lambda: fetch(asked["handle"], pathlib.Path(asked["into"])),
         "keep": lambda: keep(asked["handle"], asked["artifact"], asked["files"]),
+        "holds": lambda: holds(asked["artifact"]),
     }
     if op not in ops:
         refuse("unsupported", "op", f"there is no {op}")
