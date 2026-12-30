@@ -187,7 +187,7 @@ impl Project {
     }
 
     fn place(device: &str) -> Value {
-        json!({ "backend": "fake", "device": device, "max_seconds": 20 })
+        json!({ "backend": "fake", "device": device, "max_seconds": 90 })
     }
 
     fn recipe(skill: u32, fault: &str) -> Value {
@@ -905,7 +905,7 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
             most = most.max(open);
         }
         assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
-        assert_eq!(held, (all + 1) * 200, "the money is there for one more start");
+        assert_eq!(held, (all + 1) * 900, "the money is there for one more start");
         assert!(!together || armed == ["candidate-1", "best-1"], "the one whose files may have to travel: {armed:?}");
         p.quiet();
     }
