@@ -2,7 +2,7 @@
 name = "stack"
 version = "0.3.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.93"
 description = "Experiments that agents can run, compare and keep, from a Mac to many GPUs"
 publish = false
 
@@ -16,8 +16,9 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+num-bigint = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 
 [dev-dependencies]
@@ -25,6 +26,9 @@ tempfile = { version = "3", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package.num-bigint]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

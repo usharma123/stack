@@ -1,0 +1,191 @@
+# Design
+
+What the parts of Stack promise each other. A change here is a change of version, not a detail.
+
+## Names
+
+- A **record** is named by the SHA-256 of its canonical JSON: UTF-8, keys in byte order, no spaces, and no number but
+  64-bit signed integers. A decimal is its text (`"0.7"`); a bare decimal in a file someone wrote becomes the shortest text
+  of the same 64-bit number.
+- An **artifact** is a file or a directory tree. Its name is the name of the record `{"v":1,"files":[…]}` with
+  `path`, `sha256`, `size` and `exec` of each file, in byte order of the path. Links to files are followed; links to directories
+  inside the tree and names that are not UTF-8 are refused.
+- An **item** of an exam is named by its input alone, as chat messages. Two that ask the same are one item, whatever pool
+  they come from.
+- A setting has a **path**, such as `engine.options.ctx`. A dot inside a name is written `\.`.
+- Rates are in parts per million (`_ppm`), chances and allowances in parts per billion (`_ppb`), money in millionths of a
+  dollar (`usd_micro`), times in microseconds (`_us`) unless the name says otherwise.
+
+`tests/vectors/core.json` holds examples of every rule here and of the keep rule. Rust and a second implementation in
+Python (`adapters/tests/reference.py`) both reproduce it.
+
+## Histories
+
+State is what an append-only list of events adds up to. There are two lists, because two parties write them:
+**work** (`src/work.rs`: runs, launches, money) and **judge** (`src/judge.rs`: exams, policies, allowances, verdicts, Lines).
+
+- A command decides on the current state and appends its events as one transaction. No other writer comes between the
+  two, so nothing is ever decided on an old state.
+- A transaction is on disk before the command answers. A writer that dies at any byte leaves either all of it or nothing.
+- On one machine a history is a file with one transaction per line, under a file lock. A server keeps the same transactions
+  in a table whose sequence number is unique.
+
+### Runs
+
+| Rule | |
+|---|---|
+| Accepted before any effect | A run's experiment, key and highest cost are written first |
+| Same request, same run | The key is the caller's; the same key with another experiment is refused. Without a key, the same experiment is the same run until that run fails or is stopped |
+| Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
+| No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
+| Closed last | A run ends only after every launch of it has ended for certain |
+| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with |
+
+A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
+`stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short
+programs that a driver runs carry `STACK_DRIVER=<home>-<run>`: the next driver ends what a dead one left of them, and so does `stack stop`,
+except what hides its environment. Each has an end of its own at its time limit.
+
+### Exams
+
+1. The Line's next exam is planned: its level, and how many items show the policy's effect at least four times in five at that level.
+   Its items are drawn, to know that there are enough. That shows them to nobody.
+2. The candidate and the best version are each started once, asked one thing that is no item, checked and stopped. What fails
+   until here costs no allowance and no items. So does a candidate that differs from the best version in nothing, or in a path the
+   policy does not free. What a backend asks for the time is paid all the same.
+3. The items are drawn again, without those that somebody has measured since. Then **the exam is opened**: the family is charged,
+   and the items are used up. Only then is anything shown.
+4. Each round shows both versions the same items, one version after the other, each in a new process. A coin of the exam's
+   seed says which goes first.
+5. **The verdict is recorded** with the evidence it follows from. A pass moves the Line in the same transaction.
+
+- Only one exam of a family is open at a time. An item is used once, across all Lines, policies and exams, and not at all if a measurement
+  of the project has asked it.
+- What a generator or scorer says when it fails is kept in `judge/<run>.log` and not told to the agent: it may hold items.
+- An exam that breaks off, or that its run leaves open for any reason, is void. It stays charged and its items stay used, because someone may have seen them.
+- A Line has a revision. If it moved or got new rules while an exam was open, the verdict stands but moves nothing and earns
+  nothing.
+- A best version that misses its own record in two exams in a row gives way to the version it beat, and its family loses
+  what it earned. The anchor cannot give way; its record is dropped and measured anew.
+
+## The keep rule
+
+`verdict(evidence)` in `src/verdict.rs` is a pure function in integers. The first line that applies decides.
+
+| | Outcome |
+|---|---|
+| The exam broke off | void, `broken_off`, with what happened in `fault` |
+| The best version was not verified | void, `best_unverified` |
+| The best version misses its own record | void, `best_drifted` |
+| The candidate was not verified | fail, `unverified` |
+| The two differ in something the policy does not free | fail, `not_comparable` |
+| A floor is not shown | fail, `below_floor` |
+| The gain is not shown | fail, `no_gain_shown` |
+| Otherwise | pass, `gain_shown` |
+
+- **Good** means correct, whole and in time. An item that was drawn and has no answer is not good.
+- **Quality**: of the items on which the two disagree, the chance that the candidate wins at least this many if each is a
+  coin toss. **Speed**: the same over rounds; a round is won if the candidate is better by the policy's effect. A request that
+  never got its whole answer took forever, and the time spent on it counts.
+- **Floor**: the chance that a version at exactly the floor gets at least this many good answers.
+- Each chance must be at most the exam's **level**. With allowance `w` and bet `b` the level is `b·w/(1+w)`, and the
+  charge is `level/(1−level)`. A family starts with `α(1−α)`. A pass that moves its main Line gives back the charge and `α`;
+  any other pass gives back nothing. So of the versions that bring nothing, a family keeps on average at most `α` times
+  (passes + 1).
+- That holds as far as each exam is a fair sample: items are drawn at random from what the pool holds or the generator can
+  make and no exam or measurement has shown, however the answers to those were; and which version goes first in a round is a coin toss, so that anything that comes and goes hits both
+  alike. It says nothing about questions the pool does not hold, or about another place.
+- An exam is as large as it must be for a candidate that wins everything to pass, and shows at most 20,000 items. A policy that
+  would need more is refused.
+- **Record**: the best version misses it if its share of good answers differs by more than `z` standard errors, or, when
+  the goal is speed, if its median round differs by more than a share and every round is slower, or every round faster, than all of the record.
+  A record of another metric or made under other conditions says nothing and is replaced.
+
+### What must be equal
+
+Every version has a record of what was observed while it ran, by path: `subject.*` (weights, adapter, system prompt),
+`engine.*` (adapter, build, options), `sampling.*`, `exam.*`, `place.*` (backend, device, system) and `load.*`. Two versions
+compare on speed if all of it is equal, and on quality if all but `place` and `load` is. The policy's `free` paths are left out;
+`exam`, `place` and `load` can never be free. What an engine reports about its weights is under `subject.weights.`, because it
+changes when they do.
+
+A version is **verified** if what the engine reports includes all that its plan expects, is the same before and after, cannot be
+changed by a request, the backend started one program for it and shows that this did not start again, and its files have the
+same digest afterwards. A plan that does not mount every artifact of the recipe, or does not expect every engine option as the
+recipe has it, is refused before anything starts.
+
+## Adapters
+
+An adapter is a program: one JSON object on stdin, one on stdout, anything on stderr.
+
+```
+{"v":1,"op":"plan","in":{…}}   →   {"ok":…}   or   {"refuse":{"code":…,"why":…,"field":…,"needs":…}}
+```
+
+`code` is `unsupported`, `unknown_option`, `wrong_format` (with `needs`), `too_big`, `over_limit`, `no_capacity` or `conflict`. A refusal exits with 0;
+any other exit and any answer of another shape is a failure of the adapter. An adapter never rounds, substitutes or falls back.
+The shapes are the types in `src/adapter.rs`. A field that Stack does not know in an answer is an error, and so is one that an
+engine does not know in a recipe or a place, because it would run something else than was asked.
+
+**Backend**: starts programs somewhere.
+
+| op | in | ok |
+|---|---|---|
+| `describe` | `{}` | `Site` |
+| `quote` | `{launch, place}` | the most it can cost, in `usd_micro` |
+| `submit` | `Order` | a handle. The same order again gives the same handle; another order under its key is refused with `conflict` |
+| `find` | `{key}` | the handles of the key, ended ones too. An empty list promises that nothing started and nothing will |
+| `observe` | `{handle}` | `Seen` |
+| `stop` | `{handle}` | `null`, once nothing of the launch runs. A failure if that is not certain |
+| `logs` | `{handle, bytes}` | the last bytes it printed, as text |
+| `fetch` | `{handle, into}` | `null`, once a new directory `into` holds what the program wrote to `{out}` |
+
+The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
+not count. Mounts are read-only where the backend can enforce it.
+
+**Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
+ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
+`tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. Its time runs to that end. The request
+is in flight until the engine ends the response, as it is for any client that uses its connections again. In `sampling` the text of a
+decimal is sent as the number it stands for, except in `stop`.
+
+| op | in | ok |
+|---|---|---|
+| `plan` | `{recipe, place, site, files}`, where `files` lists path and size of each file by artifact | `Plan`. The same question gives the same bytes |
+| `probe` | `{url, request}` | whether it has answered a real request. It asks `say ready`, which no exam has as a question |
+| `identity` | `{url, request}` | `Identity`, read back from the engine and not from the plan |
+
+**Exam programs**: a scorer or a generator is an artifact with one executable file.
+
+| op | in | ok |
+|---|---|---|
+| `score` | `{answers: [{input, reference, answer}]}` | `[true, false, …]`, in the same order |
+| `items` | `{seed, numbers}` | one item per number, which follows from `seed` and the number alone |
+
+The numbers asked for are `hmac(seed, "item:<counter>")`, its first eight bytes with the top bit cleared, for a counter that only
+goes up. So neighbouring numbers may give items that are alike. Before an exam is sealed, each of its programs is asked once. When a
+policy is sealed, the items of its next exam are drawn to see that there are enough, and used for nothing.
+
+`adapters/tests/fakes/` holds a backend and an engine that keep these contracts and, when told to, break them in the ways that
+Stack has to survive.
+
+## Files
+
+`.stack/` is in the directory where `stack init` was run. A command finds it from any directory below, and from a linked git
+worktree in the main one. `STACK_HOME` names another.
+
+```
+work.jsonl, judge.jsonl      the two histories
+artifacts/<name>/            files, with one record in artifacts/<name>.json
+runs/<home>-<run>-<launch>/  what a launch on this machine wrote
+runs/<run>.log               what the driver of a run had to say
+judge/                       seeds, exam items with their answers, evidence
+backends/<name>              the program of a backend of one's own
+```
+
+## What this does not protect against
+
+On one machine and under one user every guard is a record, not a wall: a program can read `judge/` and write either history. Such
+results are marked **self-judged** for good. Nothing on macOS ends a program for certain if it leaves its session and hides its
+environment; what is found is ended, and what is not found is reported. If the process that holds a program on this machine is
+killed, the program itself still ends at its time limit, and what it started ends when the next command looks.

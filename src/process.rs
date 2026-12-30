@@ -19,19 +19,49 @@ pub struct Captured {
     pub cut: bool,
 }
 
+/// Carried by the scorers and other short programs that a driver runs, so that the next driver of its run can
+/// end what a dead one left. What a backend starts must not carry it.
+pub const DRIVER: &str = "STACK_DRIVER";
+
 /// How long output that was already written may take to arrive once the program is gone.
 const DRAIN: Duration = Duration::from_millis(500);
 
 /// How long a process may take to be gone after `SIGKILL`.
 const KILLED: Duration = Duration::from_secs(2);
 
-/// Run `command` in a session of its own with `input` on stdin, keeping at most `limit` bytes of
-/// each output. The program and its group are killed when it ends or after `timeout`. A child that
-/// left the group may live on, but never holds up the answer.
-pub fn capture(command: &mut Command, input: Vec<u8>, timeout: Duration, limit: usize) -> io::Result<Captured> {
+/// Give `command` a session of its own, so that it outlives this program and its terminal.
+pub fn detach(command: &mut Command) -> &mut Command {
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
+            Ok(())
+        })
+    }
+}
+
+/// Between fork and exec: let the kernel end the program after `seconds`, whatever this one ignores or blocks.
+/// No alarm if that is 0.
+pub fn end_after(seconds: u32) {
+    unsafe {
+        let mut alarm = std::mem::zeroed();
+        libc::sigemptyset(&mut alarm);
+        libc::sigaddset(&mut alarm, libc::SIGALRM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut());
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(seconds);
+    }
+}
+
+/// Run `command` in a session of its own with `input` on stdin, keeping at most `limit` bytes of
+/// each output. The program and its group are killed when it ends or after `timeout`. A child that
+/// left the group may live on, but never holds up the answer. An alarm ends the program soon after `timeout` if
+/// this one has died.
+pub fn capture(command: &mut Command, input: Vec<u8>, timeout: Duration, limit: usize) -> io::Result<Captured> {
+    let command = detach(command);
+    let alarm = u32::try_from(timeout.as_secs()).map_or(0, |seconds| seconds.saturating_add(2));
+    unsafe {
+        command.pre_exec(move || {
+            end_after(alarm);
             Ok(())
         });
     }
@@ -90,7 +120,7 @@ fn exited(pid: u32) -> io::Result<bool> {
 }
 
 /// Stop every process `ours` recognises, and every one it once recognised: `SIGTERM` first,
-/// `SIGKILL` once `grace` has passed. Returns what is still there two seconds after that or after the
+/// `SIGKILL` once `grace` has passed. All that one search finds are asked at once: a parent may end with its child. Returns what is still there two seconds after that or after the
 /// last find, ten seconds at most, or an error when the processes could not be listed. Gone means that
 /// two searches in a row found nothing, however long they take: what starts during one may escape it.
 pub fn stop(ours: impl Fn(&Process) -> bool, grace: Duration) -> io::Result<Vec<Process>> {
@@ -104,7 +134,8 @@ pub fn stop(ours: impl Fn(&Process) -> bool, grace: Duration) -> io::Result<Vec<
         if late {
             known.iter().for_each(|p| p.signal(libc::SIGKILL));
         }
-        for process in listed.iter().flatten().filter(|p| ours(p)) {
+        let found: Vec<&Process> = listed.iter().flatten().filter(|p| ours(p)).collect();
+        for process in found {
             if !known.contains(process) {
                 process.signal(if late { libc::SIGKILL } else { libc::SIGTERM });
                 known.push(process.clone());
@@ -179,6 +210,21 @@ mod tests {
         assert!(sh("trap '' TERM; echo first; sleep 60", b"", 300, 100).status.is_none());
         assert!(began.elapsed() < Duration::from_secs(9));
         assert!(capture(&mut Command::new("true"), Vec::new(), Duration::MAX, 1).unwrap().status.unwrap().success());
+    }
+
+    #[test]
+    fn a_program_has_an_end_even_if_who_started_it_has_died() {
+        let mut left = Command::new("python3");
+        left.args(["-c", "import signal as s; print(s.alarm(0), len(s.pthread_sigmask(s.SIG_BLOCK, [])))"]);
+        unsafe {
+            let mut all = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+        }
+        let ran = capture(&mut left, Vec::new(), Duration::from_secs(10), 100).unwrap();
+        let said = String::from_utf8(ran.stdout).unwrap();
+        let (alarm, blocked) = said.trim().split_once(' ').unwrap();
+        assert!(["11", "12"].contains(&alarm) && blocked != "0", "{said}");
     }
 
     #[test]
