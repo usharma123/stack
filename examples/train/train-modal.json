@@ -1,0 +1,22 @@
+{
+  "hypothesis": "After 60 steps on practice orders the model writes the JSON that is asked for without a system prompt",
+  "place": {
+    "backend": "modal",
+    "device": "L4",
+    "image": "huggingface/trl@sha256:007cc137a21e8bdd63e66dc5839fcd43276b4af4bb0d0018f49d7e80a872b387",
+    "max_seconds": 900
+  },
+  "job": {
+    "argv": [
+      "python3", "-I", "{mount:script}/sft.py",
+      "--model", "{mount:model}",
+      "--items", "{mount:items}/train.jsonl",
+      "--out", "{out}",
+      "--steps", "60",
+      "--save-every", "20",
+      "--merge"
+    ],
+    "inputs": { "script": "sft.py", "model": "base", "items": "train.jsonl" },
+    "starts": 3
+  }
+}

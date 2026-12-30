@@ -73,4 +73,4 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
 - An error has a `code`, a `message` and often a `hint`. Repeat the command only if `retryable` is true.
 - Every verdict is `self-judged`: it was made on a machine where you could have cheated. Do not present it as more than that.
 
-The guides are `docs/experiments.md` and `docs/exams.md` in the source of Stack, https://github.com/usharma123/stack.
+The guides are `docs/experiments.md`, `docs/training.md` and `docs/exams.md` in the source of Stack, https://github.com/usharma123/stack.

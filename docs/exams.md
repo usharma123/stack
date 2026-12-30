@@ -281,7 +281,7 @@ earlier exam, with other questions, it had won 33 of 49 and passed. Its gain is 
 
 ### Void exams
 
-A void exam says nothing about the candidate. An exam is void if anything ends it before its verdict: someone stops the run, its driver dies, the scorer fails, or
+A void exam says nothing about the candidate. An exam is void if anything ends it before its verdict: someone stops the run, its driver dies, the [money](experiments.md#money) does not suffice for the next start, the scorer fails, or
 the best version fails. The run counts as failed, or as stopped, so the same submission can be made again and takes a new exam. If you gave it a `--key`,
 give it another one now, because a key always stands for the same run. The charge and the questions are gone
 all the same: somebody may have seen them.

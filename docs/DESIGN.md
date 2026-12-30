@@ -42,7 +42,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
-| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at |
+| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. It never costs more than it was accepted with: a launch that does not fit into what is left of that is refused, also if the grant would cover it. The grant is looked at again when a launch is armed, and before it is sent if it may not exist yet, because it may have been lowered or have expired. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at. What it cost is what the backend says once it is `ended` or `lost`, and nothing it said before |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
 `stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short
@@ -165,11 +165,17 @@ to listen on so that the port is reached; and `{out}`.
 The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
 not count. Mounts are read-only where the backend can enforce it.
 
+**A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
+its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint, writes its name down as the note of
+the run, and only then ends the launch and starts the next one, which mounts it. The step is in the name of that launch, so each checkpoint is gone on from once, whichever driver does it.
+
 **Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
 `tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. One that ends with `length` before it has the
 `max_tokens` or `max_completion_tokens` of the request is not whole: the engine cut it shorter than the recipe says. Its time runs to that end. The request
-is in flight until the engine ends the response, as it is for any client that uses its connections again. In `sampling` the text of a
+is in flight until the engine ends the response, as it is for any client that uses its connections again. If the items of a measurement have an
+`at_ms`, each is due at that time and not when another has ended; it waits only if `load.concurrency` are in flight, and its times and its deadline count from when it
+was due. In `sampling` the text of a
 decimal is sent as the number it stands for, except in `stop`.
 
 | op | in | ok |

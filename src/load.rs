@@ -5,6 +5,7 @@ use crate::spec::{Id, Item, Load};
 use crate::verdict::Row;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -169,11 +170,15 @@ impl Stream {
 
 /// Ask for every item in order, `load.concurrency` at a time. Whatever goes wrong with a request is
 /// in its row, and the rest are asked all the same. The answers are in the order of `items`.
-pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> {
-    let asked: Vec<(Id, Vec<u8>, Duration)> = items
-        .iter()
-        .map(|item| Ok((item.id()?, target.body(item), Duration::from_millis(item.deadline_ms))))
-        .collect::<Result<_>>()?;
+///
+/// Items with an `at_ms` are asked at that time, whatever became of the others. If `load.concurrency` are still open then,
+/// it waits, and its times and its deadline count from when it was due, or a slow engine would look faster than it was.
+/// The waits for a time become ever shorter, because a system can wake a program from a long one many milliseconds late.
+///
+/// Once `go_on` gives an error, nothing more is asked, and that error is the result.
+pub fn run(target: &Target, items: &[Item], load: &Load, go_on: impl Fn() -> Result<()>) -> Result<Vec<Answer>> {
+    let asked: Vec<(Id, Vec<u8>, &Item)> =
+        items.iter().map(|item| Ok((item.id()?, target.body(item), item))).collect::<Result<_>>()?;
     let workers = items.len().min(load.concurrency as usize);
     let agent: Agent = Agent::config_builder()
         .proxy(None)
@@ -183,34 +188,39 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
         .build()
         .into();
     let (url, settings) = (format!("{}/v1/chat/completions", target.url), target.settings());
-    let began = Instant::now();
+    let (began, over) = (Instant::now(), AtomicBool::new(false));
     let at = |time: Instant| time.duration_since(began).as_micros() as u64;
-    let ask = |(item, body, deadline): &(Id, Vec<u8>, Duration)| {
-        let (called, mut stream) = (Instant::now(), Stream::default());
+    let due = |item: &Item| item.at_ms.map(|ms| began + Duration::from_millis(ms));
+    let ask = |(id, body, item): &(Id, Vec<u8>, &Item)| {
+        let (due, called, mut stream) = (due(item), Instant::now(), Stream::default());
+        let deadline = Duration::from_millis(item.deadline_ms);
+        let left = deadline.saturating_sub(due.map_or(Duration::ZERO, |due| called - due));
         let mut sending = Sending { bytes: body, began: None };
-        let request = agent.post(&url).config().timeout_global(Some(*deadline)).http_status_as_error(false).build();
+        let request = agent.post(&url).config().timeout_global(Some(left)).http_status_as_error(false).build();
         let request = request.header("content-type", "application/json").header("content-length", body.len());
-        match request.send(SendBody::from_reader(&mut sending)) {
-            Ok(response) if response.status().is_success() => {
+        let sent = (!left.is_zero()).then(|| request.send(SendBody::from_reader(&mut sending)));
+        match sent.transpose() {
+            Ok(None) => stream.fault = Some("its deadline was over before it could be asked".into()),
+            Ok(Some(response)) if response.status().is_success() => {
                 stream.read(BufReader::new(response.into_body().into_reader().take(LONGEST)));
                 stream.check_length(&settings);
             }
-            Ok(response) => {
+            Ok(Some(response)) => {
                 let (status, mut said) = (response.status(), vec![]);
                 _ = response.into_body().into_reader().take(300).read_to_end(&mut said);
                 stream.fault = Some(format!("{status}: {}", String::from_utf8_lossy(&said)));
             }
             Err(e) => stream.fault = Some(e.to_string()),
         }
-        let (sent, ended) = (sending.began.unwrap_or(called), stream.ended.unwrap_or_else(Instant::now));
+        let (sent, ended) = (due.or(sending.began).unwrap_or(called), stream.ended.unwrap_or_else(Instant::now));
         let row = Row {
-            item: item.clone(),
+            item: id.clone(),
             sent_us: at(sent),
             first_us: stream.first.map(at),
             ended_us: at(ended),
             tokens_out: stream.tokens.unwrap_or(0).into(),
             correct: false,
-            on_time: stream.ended.is_some() && ended - sent <= *deadline,
+            on_time: stream.ended.is_some() && ended - sent <= deadline,
             intact: stream.intact(),
         };
         let short = || (!row.intact).then(|| "it ended before the answer was whole".into());
@@ -218,23 +228,37 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
         Answer { row, text: stream.text, fault }
     };
     let mut answers: Vec<Option<Answer>> = items.iter().map(|_| None).collect();
-    let queue = Mutex::new(asked.iter().zip(&mut answers));
-    let next = || queue.lock().unwrap().next();
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                while let Some((asked, answer)) = next() {
-                    *answer = Some(ask(asked));
-                }
-            });
+    let mut queue: Vec<_> = asked.iter().zip(&mut answers).collect();
+    queue.sort_by_key(|((.., item), _)| item.at_ms);
+    let queue = Mutex::new(queue.into_iter());
+    let next = || {
+        let next = queue.lock().unwrap().next()?;
+        let left = || due(next.0 .2)?.checked_duration_since(Instant::now()).filter(|left| !left.is_zero());
+        while let (false, Some(left)) = (over.load(Relaxed), left()) {
+            thread::sleep((left / 2).min(Duration::from_millis(100)));
         }
-    });
+        (!over.load(Relaxed)).then_some(next)
+    };
+    let work = || {
+        while let Some((asked, answer)) = next() {
+            *answer = Some(ask(asked));
+        }
+    };
+    thread::scope(|scope| -> Result<()> {
+        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        while !workers.iter().all(|worker| worker.is_finished()) {
+            go_on().inspect_err(|_| over.store(true, Relaxed))?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    })?;
     Ok(answers.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::StackError;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::process::{Child, Command, Stdio};
@@ -310,13 +334,21 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         url
     }
 
+    fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> {
+        super::run(target, items, load, || Ok(()))
+    }
+
     fn target(url: &str) -> Target {
         Target { url: url.into(), request: Map::new(), system: None, sampling: Map::new() }
     }
 
     fn items(count: usize, deadline_ms: impl Fn(usize) -> u64) -> Vec<Item> {
-        let item =
-            |n| Item { input: format!("{n} {WORD}").into(), reference: WORD.into(), deadline_ms: deadline_ms(n) };
+        let item = |n| Item {
+            input: format!("{n} {WORD}").into(),
+            reference: WORD.into(),
+            deadline_ms: deadline_ms(n),
+            at_ms: None,
+        };
         (0..count).map(item).collect()
     }
 
@@ -381,6 +413,71 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             let open = answers.iter().filter(|a| a.row.sent_us <= row.sent_us && row.sent_us < a.row.ended_us);
             assert!(open.count() <= 32);
         }
+    }
+
+    #[test]
+    fn a_replay_asks_each_item_at_its_time_whatever_became_of_the_others() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let began = Instant::now();
+        let times = asked.clone();
+        let url = engine(move |mut stream| {
+            let nth = {
+                let mut times = times.lock().unwrap();
+                times.push(began.elapsed());
+                times.len()
+            };
+            thread::sleep(Duration::from_millis(if nth == 1 { 400 } else { 0 }));
+            _ = stream.write_all(WHOLE.as_bytes());
+        });
+        let at = |n: usize| (n as u64 * 37 % 60) * 5;
+        let mut items = items(60, |_| 10_000);
+        items.iter_mut().enumerate().for_each(|(n, item)| item.at_ms = Some(at(n)));
+        let start = began.elapsed();
+        let answers = run(&target(&url), &items, &Load { concurrency: 16 }).unwrap();
+        for (n, Answer { row, .. }) in answers.iter().enumerate() {
+            assert_eq!((&row.item, row.sent_us, row.intact), (&items[n].id().unwrap(), at(n) * 1000, true));
+        }
+        let asked = asked.lock().unwrap();
+        let late = |(n, time): (usize, &Duration)| (*time - start).saturating_sub(Duration::from_millis(n as u64 * 5));
+        let late: Vec<Duration> = asked.iter().enumerate().map(late).collect();
+        assert!(asked.len() == 60 && late.iter().all(|late| *late < Duration::from_millis(100)), "{late:?}");
+        assert!(took(&answers[0].row) >= 400_000, "the first answer was still open when the last item was asked");
+    }
+
+    #[test]
+    fn a_replay_that_is_told_to_end_asks_nothing_more() {
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let url = engine(move |_| *count.lock().unwrap() += 1);
+        let mut items = items(3, |_| 10_000);
+        items.iter_mut().zip([0, 60_000, 60_000]).for_each(|(item, at)| item.at_ms = Some(at));
+        let go_on = || match *asked.lock().unwrap() {
+            0 => Ok(()),
+            _ => Err(StackError::new("stopped", "someone asked")),
+        };
+        let ended = super::run(&target(&url), &items, &Load { concurrency: 2 }, go_on);
+        assert_eq!(ended.unwrap_err().code, "stopped");
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(*asked.lock().unwrap(), 1, "the one that waited for its time was not asked");
+    }
+
+    #[test]
+    fn what_a_replay_cannot_ask_in_time_counts_from_when_it_was_due() {
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let url = engine(move |mut stream| {
+            *count.lock().unwrap() += 1;
+            thread::sleep(Duration::from_millis(300));
+            _ = stream.write_all(WHOLE.as_bytes());
+        });
+        let mut items = items(3, |n| [10_000, 10_000, 100][n]);
+        items.iter_mut().zip([0, 20, 30]).for_each(|(item, at)| item.at_ms = Some(at));
+        let answers = run(&target(&url), &items, &Load { concurrency: 1 }).unwrap();
+        let rows = [0, 1, 2].map(|n| &answers[n].row);
+        assert_eq!(rows.map(|row| (row.sent_us, row.on_time)), [(0, true), (20_000, true), (30_000, false)]);
+        assert!(rows[1].first_us.unwrap() - rows[1].sent_us >= 500_000, "the wait for the first belongs to it");
+        assert_eq!((*asked.lock().unwrap(), rows[2].intact), (2, false), "nobody waits for the third any more");
+        assert_eq!(answers[2].fault.as_deref(), Some("its deadline was over before it could be asked"));
     }
 
     #[test]

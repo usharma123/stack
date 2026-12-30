@@ -1,0 +1,19 @@
+{
+  "hypothesis": "With 8 bits per weight the model stays as good and vLLM answers faster",
+  "place": {
+    "backend": "modal",
+    "device": "L4",
+    "image": "quay.io/opendatahub/odh-pipeline-runtime-pytorch-llmcompressor-cuda-py312-ubi9@sha256:5e377ed71e7ccaf74c86ebe114c886b474dc27a81dfb56d2fd72027cd9002539",
+    "max_seconds": 900
+  },
+  "job": {
+    "argv": [
+      "python3", "-I", "{mount:script}/quantize.py",
+      "--model", "{mount:model}",
+      "--items", "{mount:items}/train.jsonl",
+      "--out", "{out}",
+      "--scheme", "W8A8"
+    ],
+    "inputs": { "script": "quantize.py", "model": "r4", "items": "train.jsonl" }
+  }
+}

@@ -385,6 +385,7 @@ def test_the_quote_is_the_price_of_the_longest_time_a_sandbox_can_last(modal):
     for place, second in [
         ({}, SPENT_IN_A_SECOND),
         ({"device": "cpu"}, SPENT_IN_A_SECOND),
+        ({"image": "trainer@sha256:0"}, SPENT_IN_A_SECOND),
         ({"gpus": 2, "device": "H100"}, 2 * 1192 + 2 * 39.42 + 16 * 6.67),
     ]:
         asked = order(place=place)

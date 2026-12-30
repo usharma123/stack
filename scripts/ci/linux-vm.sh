@@ -12,7 +12,7 @@
 # hour. A new VM needs no preparation: the first run installs what is missing and builds everything.
 #
 #   STACK_VM        name of the VM (stack-suite)
-#   STACK_VM_STEPS  the steps to run (all of CI's)
+#   STACK_VM_STEPS  the steps to run (those of the Linux job in the commit's own ci.yml)
 set -euo pipefail
 
 check() {
@@ -41,7 +41,9 @@ finish() {
 }
 
 send() {
-  local commit=$1 name=${STACK_VM:-stack-suite} state held run status=0
+  local commit=$1 name=${STACK_VM:-stack-suite} state steps held run status=0
+  steps=${STACK_VM_STEPS:-$(git show "$commit:.github/workflows/ci.yml" | sed -n '/os: ubuntu-/{n;s/^ *steps: //p;}')}
+  [ -n "$steps" ] || { echo "the ci.yml of $commit names no steps for Linux" >&2; return 2; }
   boat=${BOAT:-$(command -v boat || echo "$HOME/.ascii/bin/boat")}
   while read -r id state < <("$boat" list --all --json | jq -r --arg name "$name" '.sandboxes[] | select(.name == $name) | "\(.id) \(.state)"') && [ "$state" = stopping ]; do sleep 1; done
   [ -n "${id:-}" ] || { echo "no Boat VM is named $name; make one: boat new --name $name --personal --no-env --ttl 3600" >&2; return 2; }
@@ -61,7 +63,7 @@ send() {
   "$boat" scp "$patch" "$id:$run.patch.gz" >/dev/null 2>&1
   "$boat" scp "$runner" "$id:$run.sh" >/dev/null 2>&1
   printf '%-7s %-5s %4ds\n' ready ok "$SECONDS"
-  on_vm "flock /home/user/lane.lock bash $run.sh --on-vm $commit $(git rev-parse "$commit^{tree}") $held $run.patch.gz '${STACK_VM_STEPS:-workflows dependencies format clippy rust door python}'; status=\$?; rm -f $run.*; exit \$status" || status=$?
+  on_vm "flock /home/user/lane.lock bash $run.sh --on-vm $commit $(git rev-parse "$commit^{tree}") $held $run.patch.gz '$steps'; status=\$?; rm -f $run.*; exit \$status" || status=$?
   echo "$([ "$status" = 0 ] && echo passed || echo FAILED) $(git rev-parse --short "$commit") in ${SECONDS}s"
   return "$status"
 }

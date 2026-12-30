@@ -193,12 +193,13 @@ impl Work {
             .ok_or_else(|| StackError::new("run_unknown", format!("there is no run {run}")))
     }
 
-    /// Whether the grant covers what was spent, what open runs may cost, and `more` for this experiment.
+    /// Whether the grant covers what was spent, what open runs may cost, and `more` for this experiment. The largest
+    /// number stands for a sum that was too large to be written down.
     fn afford(&self, experiment: &Experiment, more: u128, costs: bool, now_unix: u64) -> Result<()> {
         let held: u128 = self.runs.iter().map(Run::usd_micro).sum();
         let (grant, until) = (self.grant_usd_micro, self.grant_expires_unix);
         let kept = if experiment.submit.is_some() { 0 } else { self.grant_for_exams_usd_micro.into() };
-        if !costs || (held + more + kept <= grant.into() && now_unix < until) {
+        if !costs || (more < u64::MAX.into() && held + more + kept <= grant.into() && now_unix < until) {
             return Ok(());
         }
         let why = format!(
@@ -250,9 +251,9 @@ impl Work {
     }
 
     /// Allow one launch of a run, which costs `usd` at most. Asking again for the same one is no second launch.
-    /// The grant has to cover it here too: it may have been lowered or have expired since the run was accepted,
-    /// and a run whose driver died may need more launches than it was accepted with. If it was armed before, it may
-    /// exist at the price it had then, so a lower one changes nothing.
+    /// It has to fit into what the run was accepted with, whatever the grant would cover, and the grant may have been
+    /// lowered or have expired since. If it was armed before, it may exist at the price it had then, so a lower one
+    /// changes nothing.
     pub fn arm(&self, run: &str, launch: &str, order: Id, usd: u64, now_unix: u64) -> Decision<()> {
         let found = self.run(run)?;
         if found.end.is_some() || found.stop {
@@ -267,9 +268,14 @@ impl Work {
         }
         let usd = armed.map_or(usd, |armed| armed.usd_micro.max(usd));
         let others = found.launches.iter().filter(|(name, _)| *name != launch);
-        let used = cost(others.map(|(_, l)| l)) + u128::from(usd);
-        let costs = usd > 0 || found.reserved_usd_micro > 0;
-        self.afford(&found.experiment, used.saturating_sub(found.usd_micro()), costs, now_unix)?;
+        let (used, reserved) = (cost(others.map(|(_, l)| l)) + u128::from(usd), found.reserved_usd_micro);
+        if used > reserved.into() {
+            let why =
+                format!("in millionths of a dollar: {run} was accepted with {reserved}, and {launch} makes it {used}");
+            return Err(StackError::new("reservation_spent", why)
+                .hint("ask for the same again, with another key if it had one"));
+        }
+        self.afford(&found.experiment, 0, reserved > 0, now_unix)?;
         let known = armed.is_some_and(|armed| armed.usd_micro == usd);
         let event = Event::LaunchArmed { run: run.into(), launch: launch.into(), order, usd_micro: usd };
         Ok((if known { vec![] } else { vec![event] }, ()))
@@ -355,6 +361,8 @@ mod tests {
     fn what_was_spent_and_what_may_still_be_spent_never_pass_the_grant() {
         let work = &mut Work::default();
         assert_eq!(accept(work, "a", "a", 1).unwrap_err().code, "grant_spent");
+        grant(work, u64::MAX, 0, 101);
+        assert_eq!(accept(work, "a", "a", u64::MAX).unwrap_err().code, "grant_spent", "it may be more than that");
         grant(work, 10, 0, 101);
         accept(work, "a", "a", 7).unwrap();
         assert_eq!(accept(work, "b", "b", 4).unwrap_err().code, "grant_spent");
@@ -363,16 +371,14 @@ mod tests {
         take(work, decision).unwrap();
         assert!(work.arm("r1", "main", "o".into(), 7, 100).is_ok());
         assert_eq!(work.arm("r1", "main", "o".into(), 7, 101).unwrap_err().code, "grant_spent", "it may not exist yet");
-        assert!(work.arm("r1", "main", "o".into(), 10, 100).is_ok());
         assert_eq!(accept(work, "b", "b", u64::MAX).unwrap_err().code, "grant_spent", "no sum is too large");
-        assert_eq!(work.arm("r1", "second", "o".into(), u64::MAX, 100).unwrap_err().code, "grant_spent");
-        assert_eq!(work.arm("r1", "main", "o".into(), 11, 100).unwrap_err().code, "grant_spent", "dearer since");
+        grant(work, 6, 0, 101);
+        assert_eq!(work.arm("r1", "main", "o".into(), 7, 100).unwrap_err().code, "grant_spent", "lowered since");
+        grant(work, 10, 0, 101);
         let ended =
             Event::LaunchEnded { run: "r1".into(), launch: "main".into(), reason: "exit 0".into(), usd_micro: 2 };
         work.apply(ended, "agent", 7).unwrap();
         assert_eq!(accept(work, "b", "b", 4).unwrap_err().code, "grant_spent", "held until the run has ended");
-        assert!(work.arm("r1", "again", "o".into(), 8, 100).is_ok());
-        assert_eq!(work.arm("r1", "again", "o".into(), 9, 100).unwrap_err().code, "grant_spent", "2 are spent");
         let decision = work.finish("r1", end(Outcome::Succeeded));
         take(work, decision).unwrap();
         accept(work, "b", "b", 8).unwrap();
@@ -383,16 +389,22 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_that_may_exist_keeps_the_highest_price_it_was_armed_at() {
+    fn a_run_never_costs_more_than_it_was_accepted_with() {
         let work = &mut Work::default();
-        grant(work, 10, 0, 101);
-        accept(work, "a", "a", 5).unwrap();
-        for usd in [9, 5] {
-            let decision = work.arm("r1", "main", "o".into(), usd, 100);
+        grant(work, 100, 0, 101);
+        accept(work, "a", "a", 9).unwrap();
+        let code = |work: &Work, launch: &str, usd| work.arm("r1", launch, "o".into(), usd, 100).err().map(|e| e.code);
+        assert_eq!(code(work, "main-1", 10), Some("reservation_spent"), "dearer since");
+        assert_eq!(code(work, "main-1", u64::MAX), Some("reservation_spent"));
+        for usd in [7, 3] {
+            let decision = work.arm("r1", "main-1", "o".into(), usd, 100);
             take(work, decision).unwrap();
         }
-        assert_eq!(accept(work, "b", "b", 2).unwrap_err().code, "grant_spent");
-        accept(work, "b", "b", 1).unwrap();
+        assert_eq!(code(work, "main-2", 3), Some("reservation_spent"), "the first may exist at its highest price");
+        assert_eq!(code(work, "main-2", 2), None);
+        let (run, launch) = ("r1".into(), "main-1".into());
+        work.apply(Event::LaunchEnded { run, launch, reason: "exit 0".into(), usd_micro: 4 }, "agent", 7).unwrap();
+        assert_eq!((code(work, "main-2", 6), code(work, "main-2", 5)), (Some("reservation_spent"), None));
     }
 
     #[test]
@@ -419,15 +431,14 @@ mod tests {
         assert_eq!(accept(work, "a", "a", 16).unwrap_err().code, "grant_spent");
         accept(work, "a", "a", 15).unwrap();
         assert_eq!(accept(work, "b", "b", 1).unwrap_err().code, "grant_spent");
-        assert_eq!(work.arm("r1", "main", "o".into(), 16, 100).unwrap_err().code, "grant_spent");
         assert_eq!(work.accept(Some("e"), exam.clone(), 6, 100).unwrap_err().code, "grant_spent");
-        let decision = work.accept(Some("e"), exam, 4, 100);
+        let decision = work.accept(Some("e"), exam, 5, 100);
         take(work, decision).unwrap();
         grant(work, u64::MAX, u64::MAX, 101);
         assert_eq!(accept(work, "b", "b", 1).unwrap_err().code, "grant_spent", "all of it is kept");
-        grant(work, 20, 5, 101);
+        grant(work, 20, 6, 101);
+        assert_eq!(work.arm("r1", "main", "o".into(), 15, 100).unwrap_err().code, "grant_spent", "more is kept now");
         assert!(work.arm("r2", "main", "o".into(), 5, 100).is_ok());
-        assert_eq!(work.arm("r2", "main", "o".into(), 6, 100).unwrap_err().code, "grant_spent");
     }
 
     #[test]

@@ -119,6 +119,7 @@ def keep(home, held):
         except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
             pass
     code = program.wait()
+    reason = reason or (f"signal {-code}" if code < 0 else None)
     write(home / "ended.json", {"reason": reason} if reason else {"exit": code, "reason": f"exit {code}"})
 
 

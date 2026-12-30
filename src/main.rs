@@ -114,8 +114,8 @@ enum Command {
         /// How many of them, the last ones, pay for exams only
         #[arg(long, default_value = "0", value_name = "USD")]
         for_exams: String,
-        /// Days until it expires
-        #[arg(long, default_value_t = 7)]
+        /// Days until it expires, 36500 at most
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(..=36500))]
         days: u64,
     },
     /// Owner: go back to an earlier version of a Line, which is then the one to export

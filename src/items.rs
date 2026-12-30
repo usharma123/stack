@@ -64,7 +64,14 @@ pub fn read_items(dir: &Path) -> Result<Vec<Item>> {
         }
         Ok(item)
     };
-    text.lines().enumerate().map(read).collect()
+    let items: Vec<Item> = text.lines().enumerate().map(read).collect::<Result<_>>()?;
+    if items.iter().any(|item| item.at_ms.is_some() != items[0].at_ms.is_some()) {
+        return Err(StackError::new(
+            "items_invalid",
+            format!("{}: every line has `at_ms` or none has", path.display()),
+        ));
+    }
+    Ok(items)
 }
 
 /// Draw items that are not in `used`. Which ones, and in which order, follows from `seed` alone.
@@ -109,6 +116,10 @@ pub fn draw(
                 }
             }
         }
+    }
+    if items.iter().any(|item| item.at_ms.is_some()) {
+        let why = "an exam draws its questions, so the times in `at_ms` would mean nothing: they are for measurements";
+        return Err(StackError::new("items_invalid", why));
     }
     if items.len() < wanted {
         let why = format!(
@@ -271,7 +282,7 @@ mod tests {
     }
 
     fn marked(scorer: &Scorer, dir: Option<&Path>, reference: Value, texts: &[&str]) -> Vec<bool> {
-        let items = vec![Item { input: "q".into(), reference, deadline_ms: 1 }; texts.len()];
+        let items = vec![Item { input: "q".into(), reference, deadline_ms: 1, at_ms: None }; texts.len()];
         let mut answers: Vec<Answer> = texts.iter().map(|text| answer(text)).collect();
         mark(scorer, dir, &items, &mut answers).unwrap();
         answers.iter().map(|answer| answer.row.correct).collect()
@@ -293,6 +304,22 @@ mod tests {
         }
         assert_eq!(read_items(script("").path()).unwrap_err().code, "artifact_invalid");
         assert_eq!(program(file("").path()).unwrap_err().code, "artifact_invalid");
+    }
+
+    #[test]
+    fn a_file_has_a_time_for_each_item_or_for_none_and_an_exam_takes_none() {
+        let line = |n: u32, at: &str| format!(r#"{{"input": "question {n}", "reference": 1{at}}}"#) + "\n";
+        let timed = line(1, r#", "at_ms": 20"#);
+        let items = read_items(file(&(timed.clone() + &line(2, r#", "at_ms": 0"#))).path()).unwrap();
+        assert_eq!([items[0].at_ms, items[1].at_ms], [Some(20), Some(0)]);
+        assert_eq!(items[0].id().unwrap(), read_items(file(&line(1, "")).path()).unwrap()[0].id().unwrap());
+        let error = read_items(file(&(timed.clone() + &line(2, ""))).path()).unwrap_err();
+        assert_eq!((error.code, error.message.contains("at_ms")), ("items_invalid", true));
+        let made = script("print(json.dumps({'ok': [{'input': 'q', 'reference': 1, 'at_ms': 5}]}))");
+        for (pool, dir) in [(Pool::Items("p".into()), file(&timed)), (Pool::Generator("p".into()), made)] {
+            let error = try_out(&pool, dir.path(), &Scorer::Exact, None).unwrap_err();
+            assert_eq!((error.code, error.message.contains("at_ms")), ("items_invalid", true));
+        }
     }
 
     #[test]
@@ -403,7 +430,7 @@ mod tests {
         let dir = script("a = asked['answers']\nprint(json.dumps({'ok': [len(a) == 3 and x['answer'] > x['reference'] for x in a]}))");
         assert_eq!(marked(&scorer, Some(dir.path()), json!("b"), &["c", "a", "d"]), [true, false, true]);
         let short = script("print(json.dumps({'ok': [True]}))");
-        let items = vec![Item { input: "q".into(), reference: json!(""), deadline_ms: 1 }; 2];
+        let items = vec![Item { input: "q".into(), reference: json!(""), deadline_ms: 1, at_ms: None }; 2];
         let mut answers = [answer(""), answer("")];
         assert_eq!(mark(&scorer, Some(short.path()), &items, &mut answers).unwrap_err().code, "adapter_failed");
         assert_eq!(mark(&scorer, None, &items, &mut answers).unwrap_err().code, "artifact_unknown");
@@ -411,7 +438,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_is_not_whole_is_never_correct() {
-        let item = Item { input: "q".into(), reference: json!("yes"), deadline_ms: 1 };
+        let item = Item { input: "q".into(), reference: json!("yes"), deadline_ms: 1, at_ms: None };
         let mut cut = [answer("yes")];
         cut[0].row.intact = false;
         mark(&Scorer::Exact, None, &[item], &mut cut).unwrap();

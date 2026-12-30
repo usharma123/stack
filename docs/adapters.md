@@ -50,7 +50,8 @@ reads one from its standard output.
 - `op` is what Stack wants, and `in` is what it gives.
 - If the program can do it, it answers `{"ok": …}`.
 - If it cannot do it as asked, it answers `{"refuse": {"code": "unsupported", "why": "…"}}` and ends with exit code 0. Stack shows `why` to the one who asked. A program
-  must refuse and never do something else instead, such as rounding a number or ignoring a setting.
+  must refuse and never do something else instead, such as rounding a number or ignoring a setting. `code` is `unsupported`, `unknown_option`, `wrong_format`, `too_big`,
+  `over_limit`, `no_capacity` or `conflict`. `field` can name the setting, and `needs` the format it takes. There are no other codes and fields.
 - Any other answer, and any other exit code, counts as a failure of the program. The one who asked then sees what was wrong with the answer, or what
   the program wrote to its standard error. If a program of an exam
   fails, this goes to `.stack/judge/<run>.log`, for the owner only, because it may contain questions.
@@ -167,7 +168,7 @@ These are the promises that Stack builds on, and how the example keeps them:
 | The same order twice starts one program. Another order with the same key is refused with `conflict` | The key is the name of a directory. The order in it is compared |
 | If `find` finds nothing, that key can never start anything again | It makes the directory, so a late `submit` finds it taken |
 | A program ends after `max_seconds`, even if Stack is gone | A keeper process of its own watches it |
-| `stop` answers only when nothing of the launch runs, and `observe` says `ended` only then. If `stop` is not sure, it fails | The keeper and the program hold a lock. Both look whether it is free |
+| `stop` answers only when nothing of the launch runs, and `observe` says `ended` or `lost` only then, with what it cost. If `stop` is not sure, it fails | The keeper and the program hold a lock. Both look whether it is free |
 | `quote` says the most that a launch can cost | 0 |
 
 If the keeper itself is killed, nobody ends the program in time. The backend `local` sets an alarm in the program for this case. The example leaves it out.

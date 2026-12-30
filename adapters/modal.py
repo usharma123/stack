@@ -66,7 +66,7 @@ def quote(launch, place):
     gpus, device = place.get("gpus", 1), place.get("device")
     one = len(launch["roles"]) == 1 and launch["roles"][0]["argv"]
     known = launch.keys() <= {"image", "network", "grace_s", "roles"}
-    known = known and place.keys() <= {"backend", "device", "gpus", "max_seconds"}
+    known = known and place.keys() <= {"backend", "device", "gpus", "image", "max_seconds"}
     long = place["max_seconds"] > MOST_SECONDS or launch["grace_s"] > MOST_GRACE_S
     wrong = [
         (not one, "unsupported", "launch.roles", "a launch on Modal is one program"),

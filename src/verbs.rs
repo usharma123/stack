@@ -1,6 +1,6 @@
 //! What agents and owners can do. The command line and the MCP server both call these.
 
-use crate::adapter::{Launch, Role};
+use crate::adapter::Launch;
 use crate::drive::{backend, plan, quit, revive};
 use crate::error::{io_error, Result, StackError};
 use crate::exam::{self, STORE, TRUST};
@@ -122,15 +122,18 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
     let told = |(launch, expect, usd): (Launch, Record, u64)| (json!({ "launch": launch, "expect": expect }), usd);
     match experiment {
         Experiment { job: Some(job), .. } => {
-            let (argv, env, mounts) = (job.argv.clone(), job.env.clone(), job.inputs.clone());
-            let role = Role { name: "main".into(), argv, env, ports: vec![], mounts };
-            let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
-            let usd = quote(&launch)?;
+            let launch = Launch::of(job, place, None);
+            let usd = quote(&launch)?.saturating_mul(job.starts.into());
             Ok((json!({ "launch": brief(launch) }), usd))
         }
         Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),
         Experiment { measure: Some(measure), .. } => {
-            read_items(&home.path("artifacts", &measure.items)?)?;
+            let last = read_items(&home.path("artifacts", &measure.items)?)?.iter().filter_map(|item| item.at_ms).max();
+            if let Some(ms) = last.filter(|ms| ms / 1000 >= place.max_seconds) {
+                let why =
+                    format!("the last question is due after {ms} ms, and place.max_seconds is {}", place.max_seconds);
+                return Err(StackError::new("experiment_invalid", why));
+            }
             measure.scorer.program().map(|id| program(&home.path("artifacts", id)?)).transpose()?;
             engine(&measure.recipe).map(told)
         }
@@ -139,7 +142,7 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
             let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
-            let usd = (best_usd + usd) * (1 + terms.rounds);
+            let usd = best_usd.saturating_add(usd).saturating_mul(1 + terms.rounds);
             Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
         }
         _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
@@ -242,7 +245,9 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
             let result = run.end.as_ref().and_then(|end| end.result.clone()).unwrap_or_default();
             let mut told = brief(run);
             told["end"] = Value::Null;
-            (told["good"], told["items"]) = (result["good"].clone(), result["items"].clone());
+            for field in ["good", "items", "ttft_p50_us", "total_p95_us", "good_per_ks"] {
+                told[field] = result[field].clone();
+            }
             told["verdict"] = result["verdict"]["outcome"].clone();
             told.as_object_mut().unwrap().retain(|_, value| !value.is_null());
             told
@@ -422,9 +427,10 @@ pub fn grant(home: &Home, usd: &str, for_exams: &str, days: u64) -> Result<Value
     if for_exams_usd_micro > usd_micro {
         return Err(StackError::new("usage", format!("{for_exams} dollars for exams are more than {usd} in all")));
     }
-    let expires_unix = now_ms() / 1000 + days * 86_400;
-    let event = crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix };
-    home.work().update("owner", |_: &Work| Ok((vec![event], ())))?;
+    let expires_unix = home.work().update("owner", |_: &Work| {
+        let expires_unix = now_ms() / 1000 + days * 86_400;
+        Ok((vec![crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix }], expires_unix))
+    })?;
     Ok(json!({ "usd_micro": usd_micro, "for_exams_usd_micro": for_exams_usd_micro, "expires_unix": expires_unix }))
 }
 
