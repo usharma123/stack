@@ -2,8 +2,8 @@
 # usage: scripts/ci/setup.sh <step>...
 #
 # Installs what the named steps of check.sh need: Rust from rust-toolchain.toml and tools pinned by
-# SHA-256 in target/ci-tools/bin, where check.sh finds them. A tool already there is kept. Linux also
-# needs sudo, for the musl compiler that the C code in a static binary is built with.
+# SHA-256 in target/ci-tools/bin, where check.sh finds them. A tool already there from the same archive
+# is kept. Linux also needs sudo, for the musl compiler that builds the C code of a static binary.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tools=target/ci-tools
@@ -12,7 +12,8 @@ mkdir -p "$tools/bin"
 
 unpack() {
   local name=$1 url=$2 sha=$3
-  [ ! -e "$tools/$sha" ] || [ ! -x "$tools/bin/$name" ] || return 0
+  [ "$(cat "$tools/bin/$name.sha256" 2>/dev/null)" != "$sha" ] || return 0
+  rm -f "$tools/bin/$name.sha256"
   scripts/ci/fetch-verified.sh "$url" "$sha" "$tools/$sha"
   rm -rf "$tools/unpacked"
   mkdir "$tools/unpacked"
@@ -20,6 +21,7 @@ unpack() {
   find "$tools/unpacked" -type f -name "$name" -exec mv {} "$tools/bin/$name" \;
   rm -r "$tools/unpacked"
   test -x "$tools/bin/$name"
+  echo "$sha" >"$tools/bin/$name.sha256"
 }
 
 unsupported() { echo "no pinned $1 for $platform" >&2; exit 2; }

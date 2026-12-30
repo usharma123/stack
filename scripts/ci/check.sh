@@ -26,8 +26,8 @@ run() {
       zizmor --offline --no-progress --quiet .github || status=1
       git ls-files -z 'scripts/*.sh' npm/bin/stack | xargs -0 shellcheck || status=1
       return "$status" ;;
-    dependencies) cargo deny check bans licenses sources ;;
-    advisories) cargo deny check advisories ;;
+    dependencies) cargo deny --locked check bans licenses sources ;;
+    advisories) cargo deny --locked check advisories ;;
     format) cargo fmt --check ;;
     clippy) cargo clippy --locked --all-targets ${target[@]+"${target[@]}"} -- -D warnings ;;
     rust) cargo nextest run --locked ${target[@]+"${target[@]}"} ;;

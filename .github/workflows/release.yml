@@ -71,18 +71,17 @@ jobs:
     permissions:
       contents: write
       id-token: write
-      checks: read
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Require a commit of main that passed CI
+      - name: Require that this commit passed CI on main
         run: |
-          place=$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)
-          passes=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?check_name=CI%20passed" \
-            --jq '[.check_runs[] | select(.conclusion == "success" and .app.slug == "github-actions")] | length')
-          echo "against main: $place, successful runs of CI passed: $passes"
-          [[ "$place" =~ ^(identical|behind)$ ]] && [ "$passes" -gt 0 ]
+          result=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push" \
+            --jq '.workflow_runs[0].conclusion')
+          echo "CI on main for this commit: ${result:-none}"
+          [ "$result" = success ]
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.16.0'
@@ -100,8 +99,14 @@ jobs:
           if [ "$ours" = "$theirs" ]; then exit 0; fi
           case "$version" in *-*) tag=next ;; *) tag=latest ;; esac
           npm publish "$file" --access public --provenance --ignore-scripts --tag "$tag"
-      - name: Publish on GitHub
+      - name: Publish on GitHub, or finish the draft an earlier attempt left
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 0; fi
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$draft" = false ]; then exit 0; fi
+          if [ "$draft" = true ]; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+            exit 0
+          fi
           case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "Stack $GITHUB_REF_NAME" "$kind"

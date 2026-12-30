@@ -35,11 +35,12 @@ scripts/ci/check.sh clippy rust
 
 `release.yml` then builds the four binaries, runs each one on its own system through the npm launcher (Intel Mac
 under Rosetta), packs them, installs the package and runs it, and publishes the package on npm and on GitHub. It
-publishes only a commit of `main` on which `CI passed` succeeded. A version with a hyphen goes to the npm tag `next`.
+publishes only a commit of `main` whose own CI run on `main` succeeded; a pull request's run does not count. A version
+with a hyphen goes to the npm tag `next`.
 
 If publishing fails, re-run the failed job: it uses the same package, and skips what is already published. Never move
 a release tag. To try a release without publishing, run `release.yml` by hand on a branch. A pull request that
 changes the packaging does so by itself. Locally: `scripts/release.sh build aarch64-apple-darwin`.
 
 npm trusts `release.yml` of this repository as publisher, so no npm token exists. The binaries need macOS 13 or later,
-or any Linux.
+or Linux of any distribution, on x64 or arm64.
