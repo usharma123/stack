@@ -92,6 +92,8 @@ pub struct Observed {
     pub doubts: Vec<String>,
     /// Whether the backend ended it at its time limit before it was done.
     pub timed_out: bool,
+    /// Whether the program that was asked still said after it what it is.
+    pub lasted: bool,
 }
 
 /// Start a driver for every open run that has none.
@@ -714,13 +716,15 @@ impl<'a> Drive<'a> {
         if up.identity.mutable {
             doubts.push("a request can change what the engine runs".into());
         }
+        let other = up.seen.generation.as_ref().zip(seen.generation.as_ref()).is_some_and(|(up, now)| up != now);
+        let lasted = after.is_ok() && !other;
         let timed_out = end == "time_limit" && (after.is_err() || seen.phase != Phase::Running);
         match after {
             Err(e) => doubts.push(format!("the engine did not last: {e}")),
             Ok(after) if after != up.identity => doubts.push("the engine changed while it answered".into()),
             Ok(_) => {}
         }
-        if (seen.phase, &seen.generation) != (Phase::Running, &up.seen.generation) || seen.generation.is_none() {
+        if seen.generation.is_none() || seen.generation != up.seen.generation {
             doubts.push("the engine's program ended or may have been started again".into());
         }
         let mut record = recipe.record();
@@ -728,7 +732,7 @@ impl<'a> Drive<'a> {
         record.insert("place.backend".into(), self.place.backend.clone().into());
         record.insert("place.device".into(), seen.device.into());
         record.insert("load.concurrency".into(), load.concurrency.into());
-        Ok((answers, Observed { record, doubts, timed_out }))
+        Ok((answers, Observed { record, doubts, timed_out, lasted }))
     }
 
     /// An error if `launch` ended because nobody asked it, as its place allows. It is `idle` if the run had noted that this
@@ -817,7 +821,9 @@ impl<'a> Drive<'a> {
             result[json!(metric).as_str().unwrap()] = metric.of(&rows).into();
         }
         result["good_ppm"] = (Metric::Good.of(&rows) * PPM / rows.len().max(1) as u64).into();
-        Ok(End { result: Some(result), ..ended(None) })
+        let died = (!observed.lasted).then(|| self.failure(&up.handle, "the engine did not last").to_string());
+        let outcome = if died.is_some() { Outcome::Failed } else { Outcome::Succeeded };
+        Ok(End { outcome, result: Some(result), ..ended(died) })
     }
 }
 

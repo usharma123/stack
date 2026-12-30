@@ -525,6 +525,48 @@ fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
 }
 
 #[test]
+fn a_measurement_whose_engine_died_has_failed_and_one_whose_engine_lives_has_not() {
+    each(&[("dies", "failed"), ("refuses", "succeeded")], |p, &(fault, state)| {
+        let run = p.measure(900, fault, Project::place("fake"));
+        let (result, reason) = (&run["end"]["result"], run["end"]["reason"].as_str().unwrap_or_default());
+        assert_eq!(run["state"], state, "{fault}: {run:#}");
+        assert!(result["good"].as_u64() > Some(5) && result["faults"]["count"].as_u64() > Some(1), "{fault}: {run:#}");
+        assert_eq!(reason.contains("the engine did not last: exit code 9"), state == "failed", "{fault}: {run:#}");
+        assert_eq!(lines(Path::new(result["answers"].as_str().unwrap())), 40);
+        let again = p.measure(900, fault, Project::place("fake"))["run"].clone();
+        assert_eq!(again, if state == "failed" { "r2" } else { "r1" }, "{fault}");
+    });
+}
+
+/// The engine ends itself after it said for the second time what it is, and the driver hears that only once it has ended.
+#[test]
+fn an_engine_that_ended_after_its_last_answer_has_lasted_and_one_that_came_back_has_not() {
+    let cases = [
+        ("tires", "fake", "succeeded", true),
+        ("tires", "forgets_it", "succeeded", false),
+        ("dies", "restarts", "failed", false),
+    ];
+    each(&cases, |p, &(fault, device, state, sure)| {
+        let wait = r#"if [[ "$asked" == *'"identity"'* && -e 'HERE/late' ]]; then
+  echo x >> 'HERE/asked'
+  [ "$(wc -l < 'HERE/asked')" -eq 2 ] && until cat 'HERE'/started/*/0/ended; do sleep 0.01; done >&2
+fi
+"#;
+        let engine = fs::read_to_string(p.path("engine")).unwrap();
+        let wait = wait.replace("HERE", &p.path("").display().to_string());
+        p.script("engine", &engine.replace("[ \"$code\" = 0 ]", &format!("{wait}[ \"$code\" = 0 ]")));
+        if fault == "tires" {
+            fs::write(p.path("late"), "").unwrap();
+        }
+        let run = p.measure(900, fault, Project::place(device));
+        assert_eq!(run["state"], state, "{fault}: {run:#}");
+        let result = &run["end"]["result"];
+        assert_eq!(result["doubts"] == json!([]), sure, "{device}: {run:#}");
+        assert_eq!(result["good"].as_u64() > Some(30), state == "succeeded", "{run:#}");
+    });
+}
+
+#[test]
 fn stored_files_that_changed_are_a_doubt_and_whoever_stores_them_again_mends_them() {
     let p = Project::new();
     let id = p.ok(&["put", "w500"])["artifact"].as_str().unwrap().to_string();

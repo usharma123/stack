@@ -356,10 +356,13 @@ measured twice. This prints the runs with 300 questions that no other one beats,
 
 ```sh
 for file in sweep/*.json; do stack run "$file" --wait 900; done
-stack status --json | jq -r '[.data.runs[] | select(.items == 300)] | .[] as $a | select(any(.[];
+stack status --json | jq -r '[.data.runs[] | select(.state == "succeeded" and .items == 300)] | .[] as $a | select(any(.[];
   .good >= $a.good and .total_p95_us <= $a.total_p95_us and (.good > $a.good or .total_p95_us < $a.total_p95_us)) | not)
   | "\($a.run) \($a.good) \($a.total_p95_us)"'
 ```
+
+A few questions without an answer are a result: they are not good, and `faults` counts them. But if the program of the engine ended while it was asked, no longer answered at all, or was started again, the run has `failed`. `reason` says
+how it ended, and the result shows what was measured until then. The same request starts a new run.
 
 A request without a complete answer counts as endlessly slow. If there are many of those, a time shows as 9223372036854775807.
 

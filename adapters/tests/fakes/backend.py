@@ -25,6 +25,7 @@ DEVICES = {
     "forgets": "no longer knows a program two seconds after its start",
     "tells_late": "says that a program is starting when its time is over, until it is stopped",
     "stops_late": "cannot say for certain that a program stopped, the first two times",
+    "forgets_it": "no longer knows which program it was once that has ended",
     "stammers": "fails to answer every second question of a driver, except to start, find or stop a program",
 }
 
@@ -164,7 +165,8 @@ def observe(home):
     if device == "tells_late" and "time_limit" in (ended or "") and not read(home / "stops"):
         return seen | {"phase": "starting", "reason": "terminating"}
     if (ended or not held) and not busy(home):
-        return seen | {"phase": "ended"} | json.loads(ended or '{"reason": "stopped"}')
+        ran = {"generation": json.loads(running)["generation"]} if running and device != "forgets_it" else {}
+        return seen | ran | {"phase": "ended"} | json.loads(ended or '{"reason": "stopped"}')
     if not running:
         return seen | {"phase": "starting"}
     running = json.loads(running)
