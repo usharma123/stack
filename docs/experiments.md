@@ -347,7 +347,7 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
 ## Where things are
 
 `stack init` makes the directory `.stack`, which git ignores. Commands find it from every directory below, and from other worktrees of the
-same git repository. The variable `STACK_HOME` names another one.
+same git repository. The variable `STACK_HOME` names another one, which can be [on another machine](controller.md).
 
 Runs show who asked for them under `by`. Set the variable `STACK_AGENT` to a name if several agents work in one project.
 

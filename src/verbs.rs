@@ -49,7 +49,7 @@ impl From<&str> for Written {
 
 impl Written {
     /// The text, and the directory that its paths start from.
-    fn text(&self) -> Result<(String, PathBuf)> {
+    pub fn text(&self) -> Result<(String, PathBuf)> {
         match self {
             Self::Json(value) => Ok((value.to_string(), here()?)),
             Self::Stdin => {
@@ -74,7 +74,7 @@ impl Written {
 }
 
 /// The experiment that asks for the exam of `line` for what a run measured or a file describes.
-fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String>) -> Result<Experiment> {
+pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String>) -> Result<Experiment> {
     let state = home.judge().read()?;
     let place = state.policies[&state.line(line)?.policy].place.clone();
     let run = match what {
@@ -157,7 +157,7 @@ pub fn plan_only(home: &Home, experiment: &Experiment) -> Result<Value> {
 
 /// Start `experiment`, or find the run that the same request already has. Another who asks the same may get there
 /// first while this one plans.
-fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<Value> {
+pub fn start(home: &Home, experiment: Experiment, key: Option<&str>) -> Result<Value> {
     let body = digest(&experiment)?;
     let same = || Ok::<_, StackError>(home.work().read()?.same(key, &body)?.map(|run| run.run.clone()));
     let run = match same()? {
@@ -176,8 +176,11 @@ pub fn plan_file(home: &Home, experiment: &Written) -> Result<Value> {
 }
 
 pub fn put(home: &Home, path: &str) -> Result<Value> {
-    let artifact = home.put("artifacts", Path::new(path))?;
-    let files = home.files("artifacts", &artifact)?;
+    stored(home, &home.put("artifacts", Path::new(path))?)
+}
+
+pub fn stored(home: &Home, artifact: &str) -> Result<Value> {
+    let files = home.files("artifacts", artifact)?;
     let bytes: u64 = files.iter().map(|file| file.size).sum();
     Ok(json!({ "artifact": artifact, "files": files.len(), "bytes": bytes }))
 }
@@ -231,6 +234,7 @@ fn state(run: &Run) -> Value {
 }
 
 /// One run, waiting up to `wait` seconds for its end and starting a driver if its own dies, or all runs and Lines at a glance.
+/// It does not tell where an engine that takes an exam is reached: whoever asked it too would disturb the exam.
 pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
     let Some(name) = name else {
         let (work, judge) = (home.work().read()?, home.judge().read()?);
@@ -270,7 +274,10 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
         let open = run.launches.iter().filter(|(_, launch)| launch.ended.is_none());
         let seen = open.filter_map(|(name, launch)| {
             let handle = launch.handle.as_ref()?;
-            let seen = (*site).observe(handle).map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
+            let mut seen = (*site).observe(handle).map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
+            if run.experiment.submit.is_some() {
+                seen.as_object_mut().map(|seen| seen.remove("urls"));
+            }
             Some((name.clone(), json!({ "handle": handle, "seen": seen })))
         });
         (told["launches"], told["note"]) = (Value::Object(seen.collect()), json!(run.note));

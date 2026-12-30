@@ -221,6 +221,40 @@ What it cannot promise:
 - We could not make a sandbox wait for a machine, so we do not know whether Modal's own limit counts that time. If it does, a program can end early,
   with the reason `timeout`.
 
+## The door
+
+A project can be on another machine, its host. `stack door <agent>` there answers one request from standard input, and ends. SSH starts it as the
+forced command of the agent's key, so Stack has no server, no tokens and no encryption of its own. On the agent's machine
+`STACK_HOME=ssh://…` makes `src/door.rs` send each command there with the `ssh` in `PATH`.
+
+A request is one line, at most 4 MiB, and each answer is the line that `--json` prints:
+
+```
+{"v":1,"op":"run","in":{"experiment":{…},"key":"k"}}
+```
+
+| op | in | data |
+|---|---|---|
+| `plan`, `run`, `submit`, `audit`, `status`, `logs`, `stop`, `why` | as over MCP, but an experiment or recipe is never a path. `logs` takes `bytes` | as over MCP |
+| `put` | `{files}`: `path`, `sha256`, `size` and `exec` of each, in byte order of the path | that of `stack put` if the host has the artifact. Or else `{send}`: then the bytes of all files follow in this order, and the end of the input, and then comes the answer |
+| `read` | `{name}`: a measurement or an artifact | `{files}`, and after the line their bytes in this order |
+
+| Promise | How it is kept |
+|---|---|
+| The agent is who its key says | The name is the argument of `stack door`. No field and no variable changes it |
+| Only names reach the store | A name is 64 hex digits or a run. Anything else is refused before a file is looked for |
+| Nothing of an agent runs on the host | The place is `modal` or a backend that a policy names, and never `local`. An engine or scorer is built in, or is one that a sealed policy or exam names. This is checked on the experiment that is then started, after runs in it became artifacts. An audit starts the anchor and the best version, which were both on the host before |
+| Nobody sees questions of an exam | `judge/` is reached by no request. An artifact that is the pool of a sealed exam is refused in `read` and everywhere in an experiment |
+| A `put` is whole or nothing | The list is checked first. The files are made in a new directory, each as long as it will be, and that becomes the artifact only if it then holds exactly what the list says. What a killed door left is removed by the next `put` |
+| The disk does not fill up | Before a `put`, `run` or `submit` all of `.stack` is measured, with 4 KiB for each file and directory. Files on their way count in full, and only one `put` at a time is given its room. What a job writes is not limited, but no run starts after it |
+
+The client puts the files that an experiment names, replaces their paths by names, and keeps `answers` of a measurement in `~/.cache/stack`. It waits for a
+run in connections of at most 50 seconds. A connection that ends without an answer is `unreachable`, which says nothing about whether the request arrived;
+`run` and `submit` give the same run again, and `put` the same artifact.
+
+The tests use a stand-in for `ssh` that starts the door (`tests/door.rs`). What SSH itself must refuse, which is a shell, a tunnel,
+a terminal and `scp`, is tried with a real server by `scripts/ci/door.sh`. The Linux job of CI runs it.
+
 ## Files
 
 `.stack/` is in the directory where `stack init` was run. A command finds it from any directory below, and from a linked git
@@ -237,7 +271,7 @@ backends/<name>              the program of a backend of one's own
 
 ## What this does not protect against
 
-On one machine and under one user every guard is a record, not a wall: a program can read `judge/` and write either history. Such
+On one machine and under one user every guard is a record, not a wall, unless agents have only [the door](#the-door): a program can read `judge/` and write either history. Such
 results are marked **self-judged** for good. Nothing on macOS ends a program for certain if it leaves its session and hides its
 environment; what is found is ended, and what is not found is reported. If the process that holds a program on this machine is
 killed, the program itself still ends at its time limit, and what it started ends when the next command looks.

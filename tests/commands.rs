@@ -88,6 +88,12 @@ fn a_mistake_is_named_before_anything_starts() {
     orphan["parent"] = "r9".into();
     p.write("orphan.json", orphan);
     assert_eq!(p.refused(&["plan", "orphan.json"]).1, "run_unknown");
+    let mut orphan = job(&["true"]);
+    orphan["job"]["inputs"] = json!({ "a": "r9", "b": "even.txt" });
+    p.write("orphan.json", orphan);
+    let stored = || fs::read_dir(p.0.path().join(".stack/artifacts")).unwrap().count();
+    let before = stored();
+    assert_eq!((&p.refused(&["plan", "orphan.json"]).1[..], stored()), ("run_unknown", before), "nothing is stored");
     assert_eq!(p.refused(&["why", "nobody"]).1, "name_unknown");
     let (exit, code, why) = p.refused(&["run", "--bogus"]);
     assert!((exit, &code[..]) == (2, "usage") && why.contains("--bogus"), "{exit} {code}: {why}");

@@ -140,7 +140,8 @@ codex mcp add stack -- stack mcp
 
 - **An agent that cheats.** Everything is on one machine and belongs to one user. A program that you or your agent start
   can read the exam's questions in `.stack/judge`, and can change the records. Stack writes down what happened, but it cannot
-  prevent this. Therefore every result of an exam says `self-judged`.
+  prevent this. Therefore every result of an exam says `self-judged`. To keep agents out, put the project on
+  [another machine](https://github.com/usharma123/stack/blob/main/docs/controller.md).
 - **Harmful programs.** What you start runs with your rights. Stack does not lock it in.
 - **Bad luck.** A version that is no better can win an exam by chance. The policy limits how often that happens on average. It
   cannot exclude it. An [audit](https://github.com/usharma123/stack/blob/main/docs/exams.md#audits) measures what all kept versions together are worth.
@@ -151,5 +152,6 @@ codex mcp add stack -- stack mcp
 - [Experiments](https://github.com/usharma123/stack/blob/main/docs/experiments.md): the experiment file, results, and what happens when something stops or dies
 - [Exams](https://github.com/usharma123/stack/blob/main/docs/exams.md): how to choose the rules, and what a verdict means
 - [Adapters](https://github.com/usharma123/stack/blob/main/docs/adapters.md): your own engine, backend, scorer or question maker
+- [A project that agents cannot open](https://github.com/usharma123/stack/blob/main/docs/controller.md): on another machine, over SSH
 - [Design](https://github.com/usharma123/stack/blob/main/docs/DESIGN.md): the exact contracts, for those who change Stack
 - [CI and releases](https://github.com/usharma123/stack/blob/main/docs/RELEASING.md)
