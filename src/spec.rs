@@ -290,6 +290,9 @@ pub struct Item {
     pub reference: Value,
     #[serde(default = "Item::minute", skip_serializing_if = "Item::is_minute")]
     pub deadline_ms: u64,
+    /// When it is asked, counted from the first moment of its round. Either every item of a file has one or none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
 }
 
 impl Item {

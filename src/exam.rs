@@ -70,7 +70,7 @@ impl Side<'_> {
 
 /// What a rehearsal asks. No exam has this question.
 fn hello() -> Item {
-    Item { input: "say ready".into(), reference: Value::Null, deadline_ms: 60_000 }
+    Item { input: "say ready".into(), reference: Value::Null, deadline_ms: 60_000, at_ms: None }
 }
 
 impl Drive<'_> {

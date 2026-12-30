@@ -101,6 +101,10 @@ fn a_mistake_is_named_before_anything_starts() {
     p.write("bad.jsonl", "no JSON").program("bad.py", "raise SystemExit('broken')");
     p.write("bad.json", first.replace("dev.jsonl", "bad.jsonl"));
     assert_eq!(p.refused(&["plan", "bad.json"]).1, "items_invalid");
+    p.write("late.jsonl", r#"{"input": "4", "reference": "even", "at_ms": 3600000}"#);
+    p.write("late.json", first.replace("dev.jsonl", "late.jsonl"));
+    let (_, code, why) = p.refused(&["plan", "late.json"]);
+    assert!(code == "experiment_invalid" && why.contains("3600000 ms"), "{code}: {why}");
     p.write("bad.json", first.replace("last_word.py", "dev.jsonl"));
     assert_eq!(p.refused(&["plan", "bad.json"]).1, "artifact_invalid");
     for (pool, scorer, wanted) in [

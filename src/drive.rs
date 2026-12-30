@@ -526,7 +526,7 @@ impl<'a> Drive<'a> {
 
     /// Ask `items` of an engine that is up, end it, and say what it was seen to be.
     pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
-        let answers = load::run(&up.target, items, load)?;
+        let answers = load::run(&up.target, items, load, || self.go_on())?;
         let after = self.identity(&up.adapter, &up.handle, &up.reach);
         let seen = self.observe(&up.handle)?;
         let mut doubts = Vec::new();

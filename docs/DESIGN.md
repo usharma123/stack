@@ -173,7 +173,9 @@ the run, and only then ends the launch and starts the next one, which mounts it.
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
 `tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. One that ends with `length` before it has the
 `max_tokens` or `max_completion_tokens` of the request is not whole: the engine cut it shorter than the recipe says. Its time runs to that end. The request
-is in flight until the engine ends the response, as it is for any client that uses its connections again. In `sampling` the text of a
+is in flight until the engine ends the response, as it is for any client that uses its connections again. If the items of a measurement have an
+`at_ms`, each is due at that time and not when another has ended; it waits only if `load.concurrency` are in flight, and its times and its deadline count from when it
+was due. In `sampling` the text of a
 decimal is sent as the number it stands for, except in `stop`.
 
 | op | in | ok |

@@ -128,7 +128,12 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
         }
         Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),
         Experiment { measure: Some(measure), .. } => {
-            read_items(&home.path("artifacts", &measure.items)?)?;
+            let last = read_items(&home.path("artifacts", &measure.items)?)?.iter().filter_map(|item| item.at_ms).max();
+            if let Some(ms) = last.filter(|ms| ms / 1000 >= place.max_seconds) {
+                let why =
+                    format!("the last question is due after {ms} ms, and place.max_seconds is {}", place.max_seconds);
+                return Err(StackError::new("experiment_invalid", why));
+            }
             measure.scorer.program().map(|id| program(&home.path("artifacts", id)?)).transpose()?;
             engine(&measure.recipe).map(told)
         }

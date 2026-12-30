@@ -982,6 +982,23 @@ fn a_run_gets_a_driver_when_its_last_one_is_gone_and_while_someone_waits() {
 }
 
 #[test]
+fn a_stopped_measurement_does_not_wait_for_the_time_of_its_next_question() {
+    let p = Project::new();
+    p.write("later.jsonl", json!({ "input": "dev 1 w1", "reference": "w1", "at_ms": 60000 }));
+    let measure = json!({ "recipe": Project::recipe(900, "none"), "items": "later.jsonl", "scorer": "exact" });
+    let place = json!({ "backend": "fake", "device": "fake", "max_seconds": 90 });
+    let file = p.write("later.json", json!({ "hypothesis": "it waits", "place": place, "measure": measure }));
+    p.ok(&["run", &file]);
+    let until = Instant::now() + Duration::from_secs(20);
+    while p.ok(&["status", "r1"])["note"]["asking"] != 1 {
+        assert!(Instant::now() < until);
+        sleep(Duration::from_millis(50));
+    }
+    assert_eq!(p.ok(&["stop", "r1"])["state"], "stopped");
+    p.quiet();
+}
+
+#[test]
 fn a_stop_ends_what_runs_and_two_who_ask_the_same_share_one_run() {
     let p = Project::new();
     let serve =

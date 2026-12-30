@@ -260,6 +260,22 @@ count as good. Without it the limit is 60 seconds. The same question may be in a
 
 `load` says how many questions are asked at the same time: `{ "concurrency": 4 }`. Without it, one after the other.
 
+### Questions at the times of real use
+
+Real users do not wait for each other. To ask as they did, give every line of the file the time at which it was asked, in milliseconds from the start:
+
+```jsonl
+{"input": "What is 2 + 3?", "reference": "5", "at_ms": 0}
+{"input": "What is 4 + 4?", "reference": "8", "at_ms": 120, "deadline_ms": 5000}
+```
+
+Each question is asked at its time, also if the answers before it are not there yet. `concurrency` is still the most that are open at once, so set it higher
+than you expect to need. If that many are open, a question waits. Its times and its `deadline_ms` count from `at_ms`, so the result shows the wait, as a user would
+feel it. One whose deadline is over before its turn is not asked, and is not good.
+
+Either all lines have `at_ms` or none has. The order of the lines does not matter. The last question must be due before `max_seconds` is over. Because a file has each question
+only once, a prompt that was sent twice needs a difference, such as a number in front. Exams refuse `at_ms`, because they draw their questions in an order of their own.
+
 ### What the result means
 
 | Field | Meaning |
