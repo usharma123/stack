@@ -41,7 +41,7 @@ build() {
 }
 
 pack() {
-  local tag=${GITHUB_REF_NAME:-} platform prefix
+  local tag=${GITHUB_REF_NAME:-} platform
   [ "${GITHUB_REF_TYPE:-}" != tag ] || [ "$tag" = "v$version" ] || { echo "the tag $tag is not v$version" >&2; exit 1; }
   for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do chmod 755 "npm/binaries/$platform/stack"; done
   cp README.md npm/README.md
