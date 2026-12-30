@@ -518,6 +518,7 @@ impl Launched {
         let mounts = role.mounts.iter().map(|(name, id)| (format!("{{mount:{name}}}"), self.order.paths[id].clone()));
         let mut values: Vec<(String, String)> = mounts.collect();
         values.push(("{out}".into(), self.dir.join("out").display().to_string()));
+        values.push(("{host}".into(), "127.0.0.1".into()));
         let ports = role.ports.iter().map(|_| reserve()).collect::<io::Result<Vec<_>>>().map_err(io)?;
         let mut urls = BTreeMap::new();
         for (name, port) in role.ports.iter().zip(&ports) {

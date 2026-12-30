@@ -85,7 +85,7 @@ def reserve():
 def hold(home):
     order = json.loads((home / "order.json").read_text())
     (role,) = order["launch"]["roles"]
-    values = {"{out}": str(home / "out")}
+    values = {"{out}": str(home / "out"), "{host}": "127.0.0.1"}
     values |= {f"{{mount:{name}}}": order["paths"][artifact] for name, artifact in role.get("mounts", {}).items()}
     urls, held = {}, []
     for name in role.get("ports", []):

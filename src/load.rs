@@ -392,6 +392,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     }
 
     #[test]
+    fn an_engine_with_an_https_address_is_asked_over_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let first = thread::spawn(move || {
+            let mut greeting = [0; 3];
+            listener.accept().unwrap().0.read_exact(&mut greeting).unwrap();
+            greeting
+        });
+        let answers = run(&target(&url), &items(1, |_| 10_000), &Load { concurrency: 1 }).unwrap();
+        assert_eq!(first.join().unwrap(), [0x16, 3, 1], "a handshake");
+        assert!(!answers[0].row.on_time && !answers[0].row.intact);
+    }
+
+    #[test]
     fn a_request_holds_the_recipe_and_the_messages() {
         let map = |value: Value| value.as_object().unwrap().clone();
         let target = Target {

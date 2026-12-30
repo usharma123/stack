@@ -90,7 +90,7 @@ def keep(home, held):
     """The life of a keeper."""
     order = read(home / "order.json")
     (role,) = order["launch"]["roles"]
-    values, urls, reserved = {"{out}": str(home / "out")}, {}, []
+    values, urls, reserved = {"{out}": str(home / "out"), "{host}": "127.0.0.1"}, {}, []
     for name, artifact in role.get("mounts", {}).items():
         values[f"{{mount:{name}}}"] = order["paths"][artifact]
     for name in role.get("ports", []):

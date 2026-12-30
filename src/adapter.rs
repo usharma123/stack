@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
 
-/// What to start, whoever starts it. Texts in `argv` and `env` may hold `{mount:NAME}`, `{port:NAME}` and `{out}`.
+/// What to start, whoever starts it. Texts in `argv` and `env` may hold `{mount:NAME}`, `{port:NAME}`, `{host}`,
+/// which is the address to listen on, and `{out}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {

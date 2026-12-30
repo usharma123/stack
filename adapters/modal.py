@@ -1,0 +1,379 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["modal==1.7.1"]
+# [tool.uv]
+# exclude-newer = "2026-12-29T00:00:00Z"
+# ///
+"""The backend `modal`: each launch is one Sandbox of Modal, on a CPU or on rented GPUs.
+
+As an adapter it follows docs/DESIGN.md. All it knows is at Modal, so any machine with the same login can go on:
+
+| | |
+|---|---|
+| Dict `stack-launches` | under the key of a launch what was ordered, or `{}` if it was given up |
+| | under `<key>/box` the `id` of its sandbox, or `why` it gets none; under `<key>/ran` how it was first seen to run |
+| | under the name of an artifact the volume that has all its files |
+| Volume `stack-<artifact>` | the files of one artifact |
+| Volume `stack-out` | in `<key>/` the `log` of a launch, what it wrote to `out/`, and when it `began` |
+
+Only who wrote a launch down makes a sandbox for it. That one starts nothing until it is told to go, and it is told once it is written down too.
+"""
+
+import contextlib
+import functools
+import hashlib
+import json
+import math
+import os
+import pathlib
+import re
+import signal
+import sys
+import time
+
+GPUS = {"L4": 206, "T4": 150, "A10": 275, "L40S": 553, "A100-40GB": 608, "A100-80GB": 747}
+GPUS |= {"RTX-PRO-6000": 942, "H100": 1192, "H200": 1386, "B200": 2081}
+"""Millionths of a dollar per second, as read on modal.com/pricing on 2026-12-29. So are the next two."""
+CORE, GIB = 39.42, 6.67
+CORES = 2
+WAIT_S, MOST_SECONDS, MOST_GRACE_S = 60, 86_000, 25
+IMAGE = "python@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31"
+"""python:3.12 of 2026-12-29. The build of llama.cpp needs a library that the slim one does not have."""
+RUN, PORT = "/stack/run", 8000
+HOLD = f"""mkdir -p {RUN}/out && exec > {RUN}/log 2>&1 || exit 1
+[ "$(timeout {WAIT_S} head -n 1)" = go ] || {{ echo "nobody told it to go"; exit 1; }}
+date +%s.%N > {RUN}/began
+exec timeout -k "$0" "$@" < /dev/null"""
+
+
+def refuse(code, field, why):
+    print(json.dumps({"refuse": {"code": code, "why": why, "field": field}}))
+    sys.exit()
+
+
+def rate(place):
+    """What a launch costs in a second. It cannot use more than it asks for, so this is also the most."""
+    gpus = place.get("gpus", 1)
+    return CORES * CORE + memory(place) * GIB + (gpus and gpus * GPUS[place.get("device") or "L4"])
+
+
+def memory(place):
+    return 16 if place.get("gpus", 1) else 4
+
+
+def quote(launch, place):
+    gpus, device = place.get("gpus", 1), place.get("device")
+    one = len(launch["roles"]) == 1 and launch["roles"][0]["argv"]
+    known = launch.keys() <= {"image", "network", "grace_s", "roles"}
+    known = known and place.keys() <= {"backend", "device", "gpus", "max_seconds"}
+    long = place["max_seconds"] > MOST_SECONDS or launch["grace_s"] > MOST_GRACE_S
+    wrong = [
+        (not one, "unsupported", "launch.roles", "a launch on Modal is one program"),
+        (not known, "unsupported", "launch", "the launch or the place has a field that this backend does not know"),
+        ("@sha256:" not in launch.get("image", IMAGE), "unsupported", "launch.image", "name the image by its digest"),
+        (gpus and device not in [None, *GPUS], "no_capacity", "place.device", f"Modal has {', '.join(GPUS)}"),
+        (not gpus and device not in [None, "cpu"], "no_capacity", "place.device", "without a GPU the device is cpu"),
+        (gpus > (4 if device == "A10" else 8), "no_capacity", "place.gpus", "Modal has not so many in one machine"),
+        (long, "over_limit", "place.max_seconds", f"at most {MOST_SECONDS} seconds and {MOST_GRACE_S} to end in"),
+    ]
+    for applies, code, field, why in wrong:
+        if applies:
+            refuse(code, field, why)
+    return math.ceil(rate(place) * (WAIT_S + place["max_seconds"] + launch["grace_s"]))
+
+
+@functools.cache
+def launches():
+    return modal.Dict.from_name("stack-launches", create_if_missing=True)
+
+
+def written():
+    return modal.Volume.from_name("stack-out", create_if_missing=True, version=2)
+
+
+def same_account():
+    """In another workspace or environment nothing is known of a launch, so a project keeps to the one it began in."""
+    mark, here = pathlib.Path(__file__).with_name("modal.account"), launches().hydrate().object_id
+    with contextlib.suppress(FileExistsError):
+        mark.symlink_to(here)
+    if mark.readlink().name != here:
+        sys.exit(
+            f"this project uses another login or environment of Modal. If no run is open, delete {mark} to change it"
+        )
+
+
+def known(key, patience=WAIT_S):
+    """A launch, its sandbox, and why it gets none. Who wrote it down may have died before it said what it made."""
+    entry, made = launches().get(key), launches().get(f"{key}/box")
+    if not entry:
+        sys.exit(f"there is no launch {key}")
+    if not made and time.time() >= entry["at"] + patience:
+        launches().put(f"{key}/box", {"why": "it is not known whether it got a machine"}, skip_if_exists=True)
+        made = launches().get(f"{key}/box")
+    made = made or {}
+    return entry, made.get("id") and modal.Sandbox.from_id(made["id"]), made.get("why")
+
+
+def listed(root):
+    """The files of an artifact, as its name counts them."""
+    paths = {path.relative_to(root).as_posix(): path for path in pathlib.Path(root).rglob("*") if path.is_file()}
+    for name, path in sorted(paths.items()):
+        digest, about = hashlib.sha256(), path.stat()
+        with path.open("rb") as file:
+            while block := file.read(1 << 20):
+                digest.update(block)
+        yield {"exec": about.st_mode & 0o111 != 0, "path": name, "sha256": digest.hexdigest(), "size": about.st_size}
+
+
+def stored(artifact, path):
+    """The volume of an artifact. It counts only once it was compared with what is here after the upload."""
+    volume = modal.Volume.from_name(f"stack-{artifact[:56]}", create_if_missing=True, version=1).hydrate()
+    if launches().get(artifact) != volume.object_id:
+        with volume.batch_upload(force=True) as batch:
+            batch.put_directory(path, "/")
+        files = list(listed(path))
+        text = json.dumps({"files": files, "v": 1}, ensure_ascii=False, separators=(",", ":"))
+        there = {entry.path for entry in volume.listdir("/", recursive=True) if entry.type.name == "FILE"}
+        if hashlib.sha256(text.encode()).hexdigest() != artifact or there != {file["path"] for file in files}:
+            sys.exit(f"{path} or the volume stack-{artifact[:56]} does not hold the files that make its name")
+        launches().put(artifact, volume.object_id)
+    return volume.with_mount_options(read_only=True)
+
+
+def prepared(order):
+    """What makes the sandbox, with its image and files already at Modal, so that it takes one short call.
+    Modal's client would also wait until there is a machine for it."""
+    from modal.sandbox._impl_v1 import SandboxImplV1
+
+    async def later(self, **_):
+        return ""
+
+    SandboxImplV1.get_task_id = later
+    launch, place = order["launch"], order["place"]
+    (role,) = launch["roles"]
+    mounts, ports = role.get("mounts", {}), role.get("ports", [])
+    volumes = {f"/stack/in/{id}": stored(id, order["paths"][id]) for id in set(mounts.values())}
+    volumes[RUN] = written().with_mount_options(sub_path=f"/{order['key']}")
+    values = {f"{{mount:{name}}}": f"/stack/in/{id}" for name, id in mounts.items()}
+    values |= {f"{{port:{name}}}": str(PORT + n) for n, name in enumerate(ports)}
+    values |= {"{out}": f"{RUN}/out", "{host}": "0.0.0.0"}
+
+    def fill(text):
+        for name, value in values.items():
+            text = text.replace(name, value)
+        return text
+
+    hosts, route = launch.get("network"), modal.OutboundRoute
+    routes = [route.tls(domains=hosts)] if hosts else []
+    gpus, device = place.get("gpus", 1), place.get("device") or "L4"
+    limits = [str(launch["grace_s"] or 0.01), str(place["max_seconds"])]
+    app = modal.App.lookup("stack", create_if_missing=True)
+    return functools.partial(
+        modal.Sandbox.create,
+        *["sh", "-c", HOLD, *limits, *map(fill, role["argv"])],
+        app=app,
+        image=modal.Image.from_registry(launch.get("image", IMAGE)).entrypoint([]).build(app),
+        env={name: fill(text) for name, text in role.get("env", {}).items()},
+        timeout=WAIT_S + place["max_seconds"] + launch["grace_s"],
+        gpu=f"{'H100!' if device == 'H100' else device}:{gpus}" if gpus else None,
+        cpu=(CORES, CORES),
+        memory=(memory(place) * 1024, memory(place) * 1024),
+        volumes=volumes,
+        encrypted_ports=[PORT + n for n in range(len(ports))],
+        outbound_policy=modal.OutboundPolicy(routes=[*routes, route.any().block()]),
+    )
+
+
+def go(sandbox):
+    """Said twice, it counts once. One that has ended does not need it."""
+    with contextlib.suppress(ValueError, modal.exception.NotFoundError):
+        sandbox.stdin.write("go\n")
+        sandbox.stdin.drain()
+
+
+def submit(order):
+    key, launch, place = order["key"], order["launch"], order["place"]
+    digest = hashlib.sha256(json.dumps([launch, place], sort_keys=True).encode()).hexdigest()
+    if launches().get(key) is None:
+        entry = {"order": digest, "most": quote(launch, place), "place": place}
+        create, entry["ports"] = prepared(order), launch["roles"][0].get("ports", [])
+        if launches().put(key, entry | {"at": time.time()}, skip_if_exists=True):
+            try:
+                made = {"id": create().object_id}
+            except modal.exception.Error as error:
+                made = {"why": f"{type(error).__name__}: {error}"}
+            if not launches().put(f"{key}/box", made, skip_if_exists=True) and "id" in made:
+                modal.Sandbox.from_id(made["id"]).terminate()
+    if launches().get(key).get("order") != digest:
+        refuse("conflict", "key", f"{key} names another order, or was given up")
+    if sandbox := known(key)[1]:
+        go(sandbox)
+    return key
+
+
+def find(key):
+    """A key that has no launch is given up, so that a slow `submit` can no longer use it."""
+    launches().put(key, {}, skip_if_exists=True)
+    return [key] if launches().get(key) else []
+
+
+def card(sandbox, asked, gpus):
+    """`asked` if the sandbox has so many of it and nothing else, or else the names of what it has."""
+    look = sandbox.exec("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+    names = look.stdout.read().replace("A10G", "A10").splitlines()
+    words = [set(re.split(r"[^A-Za-z0-9]+", name)) for name in names]
+    if look.wait() or not names:
+        return None
+    right = len(names) == gpus and all(set(asked.split("-")) <= has for has in words)
+    return asked if right else " and ".join(names)
+
+
+def first_seen(key, entry, sandbox, status):
+    """What is asked only once of a program that runs. The one who submitted it may not have told it to go."""
+    go(sandbox)
+    place, begun = entry["place"], status.state_name != "terminating"
+    ran = {"since": status.since.timestamp() if begun else entry["at"]}
+    gpus = place.get("gpus", 1)
+    ran["device"] = card(sandbox, place.get("device") or "L4", gpus) if gpus else "cpu"
+    tunnels = sandbox.tunnels() if entry["ports"] else {}
+    ran["urls"] = {name: tunnels[PORT + n].url for n, name in enumerate(entry["ports"])}
+    launches().put(f"{key}/ran", ran, skip_if_exists=True)
+    return ran
+
+
+def lasted(key, until):
+    """How long the program itself ran, by the clock of its sandbox."""
+    with contextlib.suppress(FileNotFoundError):
+        return until - float(b"".join(written().read_file(f"/{key}/began")))
+    return 0
+
+
+def observe(key):
+    entry, sandbox, why = known(key)
+    if why:
+        return {"phase": "lost", "reason": why, "usd_micro": math.ceil(WAIT_S * rate(entry["place"]))}
+    if not sandbox:
+        return {"phase": "starting", "reason": "it gets its sandbox", "usd_micro": 0}
+    try:
+        status = sandbox.status()
+    except modal.exception.NotFoundError:
+        return {"phase": "lost", "usd_micro": entry["most"]}
+    ended = status.state_name == "terminated"
+    if not status.is_running and not ended:
+        waits = status.state_name == "created"
+        return {"phase": "queued" if waits else "starting", "reason": status.state_name, "usd_micro": 0}
+    ran = launches().get(f"{key}/ran")
+    if not ran and not ended:
+        try:
+            ran = first_seen(key, entry, sandbox, status)
+        except modal.exception.Error:
+            if sandbox.status().state_name != "terminated":
+                raise
+            return observe(key)
+    until, limit = status.since.timestamp() if ended else time.time(), entry["place"]["max_seconds"]
+    seconds = max(0, until - (ran["since"] if ran else entry["at"]))
+    cost = min(entry["most"], math.ceil(seconds * rate(entry["place"])))
+    seen = {"generation": sandbox.object_id, "device": ran and ran["device"], "usd_micro": cost}
+    if not ended:
+        return seen | {"phase": "running", "urls": ran["urls"]}
+    why, code = status.termination_reason_name, status.exit_code
+    stopped = why == "failed" and code in (124, 137) and lasted(key, until) >= limit - 0.5
+    if stopped or why == "timeout" and seconds >= limit:
+        return seen | {"phase": "ended", "reason": "time_limit"}
+    if why in ("exited", "failed"):
+        return seen | {"phase": "ended", "exit": code, "reason": f"exit {code}"}
+    said = f"{why}: {status.message}" if status.message else why
+    return seen | {"phase": "ended", "reason": "stopped" if why == "user_terminated" else said}
+
+
+def stop(key):
+    """Of a sandbox that Modal does not know nothing runs. `terminate` also raises if one had reached its limit."""
+    _, sandbox, _ = known(key, patience=0)
+    if not sandbox:
+        return
+    with contextlib.suppress(modal.exception.NotFoundError):
+        with contextlib.suppress(modal.exception.SandboxTimeoutError):
+            sandbox.terminate(wait=True)
+        if (state := sandbox.status().state_name) != "terminated":
+            sys.exit(f"Modal says that {key} is {state}")
+
+
+def commit(sandbox):
+    """Bring what a running program has written to the volume. Modal does it by itself when a sandbox ends, and one that
+    is about to end takes no more commands."""
+    while (status := sandbox.status()).is_running:
+        with contextlib.suppress(modal.exception.NotFoundError, modal.exception.ConflictError):
+            if sandbox.exec("sync", RUN).wait():
+                sys.exit("what it wrote could not be saved")
+            return sandbox.status()
+        time.sleep(0.5)
+    return status
+
+
+def logs(key, count):
+    sandbox = known(key)[1]
+    status = sandbox and commit(sandbox)
+    try:
+        return b"".join(written().read_file(f"/{key}/log"))[-count:].decode(errors="replace")
+    except FileNotFoundError:
+        if sandbox and status.exit_code is not None:
+            raise
+        return ""
+
+
+def fetch(key, into):
+    sandbox, out = known(key)[1], pathlib.PurePosixPath(key, "out")
+    into.mkdir()
+    if not sandbox:
+        return
+    status = commit(sandbox)
+    try:
+        entries = written().listdir(f"/{out}", recursive=True)
+    except modal.exception.NotFoundError:
+        if status.exit_code is None:
+            return
+        raise
+    for entry in sorted(entries, key=lambda entry: entry.path):
+        path = into / pathlib.PurePosixPath(entry.path).relative_to(out)
+        if entry.type.name == "DIRECTORY":
+            path.mkdir()
+        elif entry.type.name == "FILE":
+            with path.open("xb") as file:
+                written().read_file_into_fileobj(entry.path, file)
+        else:
+            sys.exit(f"{entry.path} is a link, and Modal gives out only files")
+
+
+def main():
+    global modal
+    question = json.load(sys.stdin)
+    op, asked = question["op"], question["in"]
+    site = {"devices": [*GPUS, "cpu"], "max_gpus": 8, "max_seconds": MOST_SECONDS, "images": True}
+    ops = {
+        "describe": lambda: site | {"containment": "container", "enforces": ["network", "mounts"]},
+        "quote": lambda: quote(asked["launch"], asked["place"]),
+        "submit": lambda: submit(asked),
+        "find": lambda: find(asked["key"]),
+        "observe": lambda: observe(asked["handle"]),
+        "stop": lambda: stop(asked["handle"]),
+        "logs": lambda: logs(asked["handle"], asked["bytes"]),
+        "fetch": lambda: fetch(asked["handle"], pathlib.Path(asked["into"])),
+    }
+    if op not in ops:
+        refuse("unsupported", "op", f"there is no {op}")
+    if op in ("describe", "quote"):
+        return print(json.dumps({"ok": ops[op]()}))
+    signal.alarm(0 if op in ("submit", "fetch") else 100)
+    os.environ |= {"MODAL_SANDBOX_V2": "0", "MODAL_IMAGE_BUILDER_VERSION": "2025.06"}
+    import modal.exception
+
+    try:
+        same_account()
+        print(json.dumps({"ok": ops[op]()}))
+    except (modal.exception.Error, OSError) as error:
+        sys.exit(f"{type(error).__name__}: {error}")
+
+
+if __name__ == "__main__":
+    main()

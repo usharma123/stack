@@ -1,0 +1,448 @@
+"""What the backend `modal` promises when things go wrong between it and Modal. Nothing here reaches Modal."""
+
+import importlib.util
+import io
+import json
+import pathlib
+import subprocess
+import sys
+import types
+
+import pytest
+from fakes import cloud
+
+PROGRAM = pathlib.Path(__file__).parents[1] / "modal.py"
+PLACE = {"backend": "modal", "gpus": 0, "max_seconds": 100}
+SPENT_IN_A_SECOND = 2 * 39.42 + 4 * 6.67
+
+
+class Died(BaseException):
+    """The process of the backend was killed."""
+
+
+def die():
+    raise Died
+
+
+def order(key="k", place=None, launch=None, **role):
+    role = {"name": "main", "argv": ["serve", "{host}", "{port:http}", "{mount:in}", "{out}"], **role}
+    launch = {"grace_s": 5, "roles": [role]} | (launch or {})
+    return {"key": key, "launch": launch, "place": PLACE | (place or {}), "paths": {}}
+
+
+@pytest.fixture
+def modal(monkeypatch, capsys, tmp_path_factory):
+    """A Modal in memory, and `ask`, which starts the backend anew for one question."""
+    fake, program = cloud.Cloud(), tmp_path_factory.mktemp("adapters") / "modal.py"
+    program.write_bytes(PROGRAM.read_bytes())
+    impl = types.SimpleNamespace(SandboxImplV1=type("SandboxImplV1", (), {}))
+    names = {"modal": fake, "modal.exception": fake.exception, "modal.sandbox._impl_v1": impl}
+    for name, module in names.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setenv("MODAL_SANDBOX_V2", "1")
+    monkeypatch.setenv("MODAL_IMAGE_BUILDER_VERSION", "")
+
+    def ask(op, **asked):
+        spec = importlib.util.spec_from_file_location("backend", program)
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        backend.time = types.SimpleNamespace(time=lambda: fake.now, sleep=lambda _: fake.answer("sleep"))
+        backend.signal = types.SimpleNamespace(alarm=lambda _: None)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"v": 1, "op": op, "in": asked})))
+        capsys.readouterr()
+        try:
+            backend.main()
+        except SystemExit as end:
+            if end.code:
+                return f"failed: {end.code}"
+        (answer,) = json.loads(capsys.readouterr().out).items()
+        return answer[1] if answer[0] == "ok" else answer[1]["code"]
+
+    fake.ask = ask
+    return fake
+
+
+def told(modal):
+    return [sandbox.told for sandbox in modal.sandboxes]
+
+
+def running(modal, **asked):
+    """The sandbox of a launch that runs."""
+    modal.ask("submit", **order(**asked))
+    modal.sandboxes[-1].become("running")
+    return modal.sandboxes[-1]
+
+
+@pytest.mark.parametrize("moment", ["put", "create"])
+def test_of_two_who_submit_at_once_one_makes_a_sandbox_and_both_name_the_launch(modal, moment):
+    other = []
+    modal.on[moment] = lambda: other.append(modal.ask("submit", **order()))
+    assert modal.ask("submit", **order()) == "k" == other[0]
+    assert (len(modal.sandboxes), set(told(modal)[0])) == (1, {"go\n"})
+
+
+@pytest.mark.parametrize("last_word", ["create", "put"])
+def test_a_submitter_that_died_before_it_said_what_it_made_may_have_cost_the_wait_and_nothing_starts(modal, last_word):
+    def dies_at_its_next(what):
+        return lambda: modal.on.update({what: die})
+
+    modal.on = {"create": die} if last_word == "create" else {"create": dies_at_its_next("put")}
+    with pytest.raises(Died):
+        modal.ask("submit", **order())
+    assert modal.ask("submit", **order()) == "k"
+    assert modal.ask("find", key="k") == ["k"]
+    assert modal.ask("observe", handle="k")["phase"] == "starting"
+    assert (modal.ask("logs", handle="k", bytes=9), len(modal.sandboxes)) == ("", last_word == "put")
+    modal.now += 60
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["usd_micro"]) == ("lost", -int(-60 * SPENT_IN_A_SECOND // 1))
+    assert modal.ask("submit", **order()) == "k"
+    assert told(modal) == [[]] * len(modal.sandboxes)
+    if modal.sandboxes:
+        assert "timeout 60 head -n 1" in modal.sandboxes[0].argv[2]
+
+
+def test_a_stop_while_the_sandbox_is_made_ends_it(modal, tmp_path):
+    modal.on["create"] = lambda: modal.ask("stop", handle="k")
+    assert modal.ask("submit", **order()) == "k"
+    assert [(sandbox.state, sandbox.told) for sandbox in modal.sandboxes] == [("terminated", [])]
+    assert modal.ask("observe", handle="k")["phase"] == "lost"
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "none")) is None
+
+
+def test_what_modal_refuses_is_the_reason_why_the_launch_is_lost(modal):
+    def refuses():
+        raise cloud.ConnectionError("the limit of this workspace is reached")
+
+    modal.on["create"] = refuses
+    assert modal.ask("submit", **order()) == "k"
+    assert modal.ask("observe", handle="k")["reason"] == "ConnectionError: the limit of this workspace is reached"
+
+
+def test_another_login_or_environment_says_nothing_about_a_launch(modal):
+    running(modal)
+    modal.environment = "other"
+    for op, asked in [
+        ("submit", order()),
+        ("find", {"key": "k"}),
+        ("observe", {"handle": "k"}),
+        ("stop", {"handle": "k"}),
+    ]:
+        assert "another login or environment" in modal.ask(op, **asked)
+    modal.environment = "main"
+    assert modal.ask("find", key="k") == ["k"]
+    assert len(modal.sandboxes) == 1
+
+
+@pytest.mark.parametrize("next_one", [("submit", order()), ("observe", {"handle": "k"})])
+def test_who_comes_after_a_submitter_that_died_before_its_go_gives_it(modal, monkeypatch, next_one):
+    with monkeypatch.context() as patch:
+        patch.setattr(cloud.Stream, "drain", lambda _: die())
+        with pytest.raises(Died):
+            modal.ask("submit", **order())
+    modal.sandboxes[0].become("running")
+    assert told(modal) == [[]]
+    modal.ask(next_one[0], **next_one[1])
+    assert told(modal) == [["go\n"]]
+
+
+def test_a_key_that_was_not_found_can_never_start_anything_not_even_by_a_slow_submit(modal):
+    found = []
+    modal.on["put"] = lambda: found.append(modal.ask("find", key="k"))
+    assert modal.ask("submit", **order()) == "conflict"
+    assert found == [[]]
+    assert modal.ask("submit", **order()) == "conflict"
+    assert modal.ask("find", key="k") == []
+    assert modal.sandboxes == []
+
+
+def test_another_order_under_a_key_is_a_conflict_and_the_same_one_is_found_even_when_it_has_ended(modal):
+    sandbox = running(modal)
+    assert modal.ask("submit", **order(place={"max_seconds": 99})) == "conflict"
+    sandbox.become("terminated", "exited", 0)
+    assert modal.ask("submit", **order()) == "k"
+    assert modal.ask("find", key="k") == ["k"]
+    assert len(modal.sandboxes) == 1
+
+
+@pytest.mark.parametrize("op", ["observe", "stop", "logs"])
+def test_an_answer_that_modal_cannot_give_is_a_failure_and_no_end(modal, op):
+    running(modal)
+
+    def unreachable():
+        raise cloud.ConnectionError("no route")
+
+    modal.on = {"status": unreachable}
+    assert modal.ask(op, handle="k", bytes=1) == "failed: ConnectionError: no route"
+
+
+def test_a_stop_counts_only_when_modal_says_that_the_sandbox_has_terminated(modal, monkeypatch):
+    sandbox = running(modal)
+    with monkeypatch.context() as patch:
+        patch.setattr(cloud.Sandbox, "terminate", lambda *_, **__: None)
+        assert modal.ask("stop", handle="k") == "failed: Modal says that k is running"
+    assert modal.ask("stop", handle="k") is None
+    assert modal.ask("observe", handle="k")["reason"] == "stopped"
+    sandbox.become("terminated", "timeout", 130)
+    assert modal.ask("stop", handle="k") is None
+
+
+def test_a_sandbox_that_modal_has_forgotten_is_lost_and_may_have_cost_all_that_was_allowed(modal):
+    running(modal).forgotten = True
+    quote = modal.ask("quote", launch=order()["launch"], place=PLACE)
+    assert modal.ask("observe", handle="k") == {"phase": "lost", "usd_micro": quote}
+    assert modal.ask("stop", handle="k") is None
+    assert modal.ask("submit", **order()) == "k"
+
+
+def test_waiting_costs_nothing_and_a_running_program_costs_its_time(modal):
+    modal.ask("submit", **order(ports=["http"]))
+    (sandbox,) = modal.sandboxes
+    for state, phase in [("created", "queued"), ("scheduled", "starting")]:
+        sandbox.become(state)
+        modal.now += 500
+        assert modal.ask("observe", handle="k") == {"phase": phase, "reason": state, "usd_micro": 0}
+    sandbox.become("running")
+    modal.now += 10
+    seen = {"phase": "running", "device": "cpu", "generation": "sb-0", "urls": {"http": "https://sb-0-8000.example"}}
+    assert modal.ask("observe", handle="k") == seen | {"usd_micro": -int(-10 * SPENT_IN_A_SECOND // 1)}
+    modal.now += 10_000
+    quote = modal.ask("quote", launch=order()["launch"], place=PLACE)
+    assert modal.ask("observe", handle="k") == seen | {"usd_micro": quote}
+
+
+@pytest.mark.parametrize(
+    ("seconds", "ended", "seen"),
+    [
+        (3, ("exited", 0), {"exit": 0, "reason": "exit 0"}),
+        (3, ("failed", 124), {"exit": 124, "reason": "exit 124"}),
+        (109, ("failed", 124), {"exit": 124, "reason": "exit 124"}),
+        (110, ("failed", 124), {"reason": "time_limit"}),
+        (115, ("failed", 137), {"reason": "time_limit"}),
+        (165, ("timeout", 130), {"reason": "time_limit"}),
+        (3, ("timeout", 130), {"reason": "timeout"}),
+        (3, ("user_terminated", 130), {"reason": "stopped"}),
+        (3, ("preempted", None, "the machine is needed"), {"reason": "preempted: the machine is needed"}),
+    ],
+)
+def test_an_end_says_why(modal, seconds, ended, seen):
+    sandbox = running(modal)
+    modal.ask("observe", handle="k")
+    modal.volumes["stack-out"].files["/k/began"] = str(modal.now + 10).encode()
+    modal.now += seconds
+    sandbox.become("terminated", *ended)
+    last = modal.ask("observe", handle="k")
+    assert last.pop("usd_micro") == -int(-seconds * SPENT_IN_A_SECOND // 1)
+    assert last == seen | {"phase": "ended", "device": "cpu", "generation": "sb-0"}
+
+
+@pytest.mark.parametrize("what", ["tunnels", "exec"])
+def test_a_program_that_ends_while_it_is_looked_at_has_ended(modal, what):
+    sandbox = running(modal, ports=["http"], place={"gpus": 1})
+
+    def end():
+        sandbox.become("terminated", "exited", 7)
+        raise cloud.NotFoundError("it has finished")
+
+    modal.on[what] = end
+    assert modal.ask("observe", handle="k")["exit"] == 7
+
+
+@pytest.mark.parametrize(
+    ("asked", "cards", "got"),
+    [
+        (None, "Tesla L4\n", "L4"),
+        ("T4", "Tesla T4\n", "T4"),
+        ("A10", "NVIDIA A10G\n", "A10"),
+        ("L40S", "NVIDIA L40S\n", "L40S"),
+        ("A100-80GB", "NVIDIA A100-SXM4-80GB\nNVIDIA A100-SXM4-80GB\n", "A100-80GB"),
+        ("A100-40GB", "NVIDIA A100-SXM4-80GB\n", "NVIDIA A100-SXM4-80GB"),
+        ("RTX-PRO-6000", "NVIDIA RTX PRO 6000 Blackwell Server Edition\n", "RTX-PRO-6000"),
+        ("H100", "NVIDIA H100 80GB HBM3\n", "H100"),
+        ("H100", "NVIDIA H200\n", "NVIDIA H200"),
+        ("L4", "", None),
+    ],
+)
+def test_the_device_is_the_card_that_the_sandbox_has(modal, asked, cards, got):
+    gpus = max(1, cards.count("\n"))
+    running(modal, place={"gpus": gpus} | ({"device": asked} if asked else {})).cards = cards
+    assert modal.ask("observe", handle="k")["device"] == got
+    assert modal.sandboxes[0].asked["gpu"] == f"{ {'H100': 'H100!', None: 'L4'}.get(asked, asked) }:{gpus}"
+
+
+@pytest.mark.parametrize(("cards", "code"), [(1, 0), (2, 1), (3, 0)])
+def test_fewer_cards_or_a_look_that_failed_are_not_the_device(modal, cards, code):
+    sandbox = running(modal, place={"gpus": 2, "device": "H100"})
+    sandbox.cards, sandbox.look = "NVIDIA H100 80GB HBM3\n" * cards, code
+    assert modal.ask("observe", handle="k")["device"] != "H100"
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"place": {"gpus": 1, "device": "A100"}}, "no_capacity"),
+        ({"place": {"gpus": 1, "device": "cpu"}}, "no_capacity"),
+        ({"place": {"gpus": 0, "device": "L4"}}, "no_capacity"),
+        ({"place": {"gpus": 5, "device": "A10"}}, "no_capacity"),
+        ({"place": {"gpus": 9}}, "no_capacity"),
+        ({"place": {"max_seconds": 86_001}}, "over_limit"),
+        ({"place": {"region": "eu"}}, "unsupported"),
+        ({"launch": {"grace_s": 26}}, "over_limit"),
+        ({"launch": {"image": "python:3.12"}}, "unsupported"),
+        ({"launch": {"roles": order()["launch"]["roles"] * 2}}, "unsupported"),
+        ({"argv": []}, "unsupported"),
+    ],
+)
+def test_what_modal_cannot_do_as_asked_is_refused_before_anything_is_made(modal, change, code):
+    asked = order(**change)
+    assert modal.ask("quote", launch=asked["launch"], place=asked["place"]) == code
+    assert modal.ask("submit", **asked) == code
+    assert modal.sandboxes == []
+
+
+def test_the_quote_is_the_price_of_the_longest_time_a_sandbox_can_last(modal):
+    for place, second in [
+        ({}, SPENT_IN_A_SECOND),
+        ({"device": "cpu"}, SPENT_IN_A_SECOND),
+        ({"gpus": 2, "device": "H100"}, 2 * 1192 + 2 * 39.42 + 16 * 6.67),
+    ]:
+        asked = order(place=place)
+        modal.ask("submit", **asked)
+        sandbox = modal.sandboxes.pop().asked
+        modal.dicts.clear()
+        assert sandbox["timeout"] == 60 + 100 + 5
+        assert (sandbox["cpu"], sandbox["memory"]) == ((2, 2), (16384, 16384) if "gpus" in place else (4096, 4096))
+        assert modal.ask("quote", launch=asked["launch"], place=asked["place"]) == -int(-165 * second // 1)
+
+
+@pytest.fixture
+def model(tmp_path):
+    """An artifact and its name, as `stack put` gives it."""
+    (tmp_path / "model/b").mkdir(parents=True)
+    (tmp_path / "model/b/\u00e9").write_bytes(b"")
+    (tmp_path / "model/a").write_bytes(b"w")
+    (tmp_path / "model/a").chmod(0o755)
+    return tmp_path / "model", "d72fed0ad3c7754401f26a7d9615bcbef4c6d7e2c73cb3585cbbd1e09bcb8ecb"
+
+
+def mounted(model, key="k"):
+    return order(key, mounts={"in": model[1]}) | {"paths": {model[1]: str(model[0])}}
+
+
+def test_an_artifact_is_uploaded_once(modal, model):
+    for key in "kl":
+        assert modal.ask("submit", **mounted(model, key)) == key
+    volume = modal.volumes[f"stack-{model[1][:56]}"]
+    assert (volume.files, volume.uploads) == ({"/a": b"w", "/b/\u00e9": b""}, 1)
+    del modal.volumes[f"stack-{model[1][:56]}"]
+    assert modal.ask("submit", **mounted(model, "m")) == "m"
+    assert modal.volumes[f"stack-{model[1][:56]}"].files == volume.files
+
+
+def test_an_upload_counts_only_if_it_is_what_the_name_says(modal, model):
+    modal.on["uploaded"] = die
+    (model[0] / "a").write_bytes(b"x")
+    with pytest.raises(Died):
+        modal.ask("submit", **mounted(model))
+    assert "does not hold the files" in modal.ask("submit", **mounted(model))
+    (model[0] / "a").write_bytes(b"w")
+    assert modal.ask("submit", **mounted(model)) == "k"
+    (volume,) = [volume for name, volume in modal.volumes.items() if name != "stack-out"]
+    assert volume.files["/a"] == b"w"
+    volume.files["/more"], volume.object_id = b"", "vo-new"
+    assert "does not hold the files" in modal.ask("submit", **mounted(model, "l"))
+    assert len(modal.sandboxes) == 1
+
+
+def test_a_sandbox_gets_what_the_launch_names_and_nothing_else(modal, model):
+    path, name = model
+    role = {"env": {"TOLD": "{mount:in} on {host}"}, "ports": ["http"], "mounts": {"in": name, "too": name}}
+    for key, hosts in [("k", []), ("l", ["pypi.org"])]:
+        asked = order(key, launch={"network": hosts, "roles": [order()["launch"]["roles"][0] | role]})
+        modal.ask("submit", **asked | {"paths": {name: str(path)}})
+    first, second = modal.sandboxes
+    files, out = modal.volumes[f"stack-{name[:56]}"], modal.volumes["stack-out"]
+    assert first.argv[3:5] == ("5", "100")
+    assert first.argv[5:] == ("serve", "0.0.0.0", "8000", f"/stack/in/{name}", "/stack/run/out")
+    assert first.asked["env"] == {"TOLD": f"/stack/in/{name} on 0.0.0.0"}
+    assert first.asked["image"].program == []
+    assert first.asked["volumes"] == {
+        f"/stack/in/{name}": (files, {"read_only": True}),
+        "/stack/run": (out, {"sub_path": "/k"}),
+    }
+    assert first.asked["outbound_policy"] == ["nothing else"]
+    assert second.asked["outbound_policy"] == [["pypi.org"], "nothing else"]
+    expected = {"app", "image", "env", "timeout", "gpu", "cpu", "memory", "volumes", "encrypted_ports"}
+    assert first.asked.keys() == expected | {"outbound_policy"}
+
+
+def test_what_a_running_program_wrote_is_saved_before_it_is_read(modal, tmp_path):
+    sandbox = running(modal)
+    files = modal.volumes["stack-out"].files
+    assert modal.ask("logs", handle="k", bytes=9) == ""
+    files |= {"/k/log": "né".encode(), "/k/out/a": None, "/k/out/a/b": b"made", "/k/out/c": b""}
+    assert modal.ask("logs", handle="k", bytes=1) == "\ufffd"
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "got")) is None
+    assert sandbox.synced == 3
+    assert ((tmp_path / "got/a/b").read_bytes(), (tmp_path / "got/c").read_bytes()) == (b"made", b"")
+    files["/k/out/link"] = pathlib.Path("a/b")
+    assert "k/out/link is a link" in modal.ask("fetch", handle="k", into=str(tmp_path / "links"))
+
+
+def test_what_a_program_wrote_that_is_about_to_end_is_read_once_it_has(modal):
+    sandbox = running(modal)
+
+    def closing():
+        raise cloud.ConflictError("Modal Sandbox is shutting down.")
+
+    def ends():
+        sandbox.become("terminated", "user_terminated", 130)
+        modal.volumes["stack-out"].files["/k/log"] = b"the last words"
+
+    modal.on = {"exec": closing, "sleep": ends}
+    assert modal.ask("logs", handle="k", bytes=99) == "the last words"
+
+
+def test_two_files_that_are_one_on_this_machine_are_no_result(modal, tmp_path):
+    running(modal)
+    (tmp_path / "case").touch()
+    modal.volumes["stack-out"].files |= {"/k/out/A": b"upper", "/k/out/a": b"lower"}
+    got = modal.ask("fetch", handle="k", into=str(tmp_path / "got"))
+    if (tmp_path / "CASE").exists():
+        assert "FileExistsError" in got
+    else:
+        assert {path.name for path in (tmp_path / "got").iterdir()} == {"A", "a"}
+
+
+@pytest.mark.parametrize("ended", [("user_terminated", None), ("preempted", None)])
+def test_a_program_that_nobody_saw_may_have_run_since_its_submit(modal, ended):
+    modal.ask("submit", **order())
+    modal.now += 50
+    modal.sandboxes[0].become("terminated", *ended)
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["device"], seen["usd_micro"]) == ("ended", None, -int(-50 * SPENT_IN_A_SECOND // 1))
+
+
+def test_a_program_without_grace_is_killed_at_its_limit(modal):
+    modal.ask("submit", **order(launch={"grace_s": 0}))
+    assert modal.sandboxes[0].argv[3:5] == ("0.01", "100")
+
+
+def test_only_a_program_that_never_started_may_have_written_nothing_at_all(modal, tmp_path):
+    modal.ask("submit", **order())
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "none")) is None
+    assert list((tmp_path / "none").iterdir()) == []
+    assert modal.ask("logs", handle="k", bytes=9) == ""
+    modal.sandboxes[0].become("terminated", "exited", 0)
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "lost")).startswith("failed: NotFoundError")
+    assert modal.ask("logs", handle="k", bytes=9).startswith("failed: FileNotFoundError")
+
+
+def test_what_it_can_do_is_known_without_modals_client(tmp_path):
+    program = tmp_path / "backend.py"
+    program.write_bytes(PROGRAM.read_bytes())
+    for question, answer in [({"op": "describe", "in": {}}, "ok"), ({"op": "dance", "in": {}}, "refuse")]:
+        ran = subprocess.run(
+            [sys.executable, "-I", program], input=json.dumps(question), capture_output=True, text=True, check=True
+        )
+        assert list(json.loads(ran.stdout)) == [answer], ran.stderr

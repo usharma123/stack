@@ -169,9 +169,8 @@ fn a_block_that_names_a_file_shows_that_file() {
     }
 }
 
-/// The commands of the guide to adapters, run as they are written.
-#[test]
-fn the_example_adapters_work_as_the_guide_says() {
+/// The commands of the guide to adapters, after `change`, in a directory of their own.
+fn guide(change: impl Fn(String) -> String) {
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("parity");
     fs::create_dir(&dir).unwrap();
@@ -180,11 +179,42 @@ fn the_example_adapters_work_as_the_guide_says() {
     let programs = Path::new(env!("CARGO_BIN_EXE_stack")).parent().unwrap().display();
     let path = format!("{programs}:{}", std::env::var("PATH").unwrap());
     let mut shell = Command::new("sh");
-    shell.args(["-ec", &script]).current_dir(&dir).env("PATH", path).env_remove("STACK_HOME");
+    shell.args(["-ec", &change(script)]).current_dir(&dir).env("PATH", path).env_remove("STACK_HOME");
     let ran = shell.output().unwrap();
     assert!(ran.status.success(), "{ran:?}");
     let good = |run: &str| ok(&dir, &["status", run])["end"]["result"]["good"].clone();
     assert_eq!((good("r1"), good("r2")), (53.into(), 100.into()));
     let verdict = ok(&dir, &["status", "r3"])["end"]["result"]["verdict"].clone();
     assert_eq!((&verdict["outcome"], &verdict["items"]), (&"pass".into(), &39.into()), "{verdict:#}");
+}
+
+#[test]
+fn the_example_adapters_work_as_the_guide_says() {
+    guide(|script| script);
+}
+
+/// Costs about a cent and needs a login: `STACK_MODAL=1 cargo test --test docs modal -- --ignored`.
+#[test]
+#[ignore = "costs money"]
+fn the_example_moves_to_modal_by_its_place_alone() {
+    assert_eq!(std::env::var("STACK_MODAL").as_deref(), Ok("1"), "this costs money");
+    let place = r#""place": { "backend": "modal", "gpus": 0, "max_seconds": 120 }"#;
+    let moved = format!("stack init\nstack grant 1\nsed -i.bak 's/\"place\": {{.*}}/{place}/' *.json\n");
+    guide(|script| script.replace("stack init\n", &moved));
+}
+
+/// With a `uv` that has no network and only hands on the program that Stack gives it.
+#[test]
+fn what_an_experiment_can_cost_on_modal_is_known_without_a_login() {
+    let dir = project("parity");
+    let uv = dir.path().join("uv");
+    fs::write(&uv, "#!/bin/sh\n[ \"$1 $2 $3\" = \"run --quiet --script\" ] && exec python3 -I \"$4\"\n").unwrap();
+    fs::set_permissions(&uv, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+    let shown = fs::read_to_string(dir.path().join("better.json")).unwrap().replace("\"plain\"", "\"modal\"");
+    fs::write(dir.path().join("moved.json"), shown).unwrap();
+    let mut stack = Command::new(env!("CARGO_BIN_EXE_stack"));
+    stack.args(["plan", "moved.json", "--json"]).current_dir(&dir).env("PATH", path).env_remove("STACK_HOME");
+    let told: Value = serde_json::from_slice(&stack.output().unwrap().stdout).unwrap();
+    assert_eq!(told["data"]["usd_micro"], 12_768, "{told:#}");
 }

@@ -108,7 +108,7 @@ def plan(asked):
     argv += ["--cache-type-k", options["kv_type"], "--cache-type-v", options["kv_type"]]
     argv += [] if options["prompt_cache"] else ["--no-cache-prompt", "--cache-ram", "0"]
     argv += ["--temp", "0", "--top-k", "0", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1"]
-    argv += ["--host", "127.0.0.1", "--port", "{port:http}", "--path", "{out}"]
+    argv += ["--host", "{host}", "--port", "{port:http}", "--path", "{out}"]
     argv += ["--log-file", "{out}/" + LOG, "--log-verbosity", "4"]
     env = {"STACK_ADAPTER": base64.b64encode(pathlib.Path(__file__).read_bytes()).decode(), "XDG_CONFIG_HOME": "{out}"}
     mounts = {"weights": recipe["weights"]}

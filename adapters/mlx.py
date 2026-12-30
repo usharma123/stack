@@ -80,7 +80,7 @@ def plan(asked):
     argv = ["python3", "-I", "-c", THIS_FILE, "serve", "--model", "{mount:weights}", "--max-tokens", ctx]
     argv += ["--decode-concurrency", parallel, "--prompt-concurrency", parallel]
     argv += ["--prompt-cache-size", "10" if options["prompt_cache"] else "0"]
-    argv += ["--host", "127.0.0.1", "--port", "{port:http}", "--log-level", "WARNING"]
+    argv += ["--host", "{host}", "--port", "{port:http}", "--log-level", "WARNING"]
     if recipe.get("lora"):
         mounts["lora"] = recipe["lora"]
         need(asked["files"][recipe["lora"]], ["adapter_config.json", "adapters.safetensors"], "mlx_lora", "the adapter")
