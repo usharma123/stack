@@ -1,0 +1,183 @@
+"""The real engines keep their contract. Needs a Mac, and STACK_MODELS: a directory with the models named below."""
+
+import json
+import os
+import pathlib
+import signal
+import socket
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+from test_engine_contract import adapter, ask, question
+
+MODELS = os.environ.get("STACK_MODELS")
+pytestmark = pytest.mark.skipif(not MODELS, reason="STACK_MODELS names no directory with models")
+STORY = [{"role": "user", "content": "Write a story about a ship."}]
+
+
+class Running:
+    """An engine started from its plan, the way a backend would."""
+
+    def __init__(self, tmp_path, name, model, lora=None, **asked):
+        paths = {"w": pathlib.Path(MODELS) / model} | ({"l": lora} if lora else {})
+        listed = {id: [str(p.relative_to(path)) for p in path.rglob("*") if p.is_file()] for id, path in paths.items()}
+        asked = question(name, listed["w"], lora=listed.get("l"), **asked)
+        self.name, self.plan = name, json.loads(ask(adapter(name), "plan", asked))["ok"]
+        (role,) = self.plan["launch"]["roles"]
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = str(free.getsockname()[1])
+        values = {"{out}": str(tmp_path), "{port:http}": port}
+        values |= {f"{{mount:{mount}}}": str(paths[artifact]) for mount, artifact in role["mounts"].items()}
+
+        def fill(text):
+            for slot, value in values.items():
+                text = text.replace(slot, value)
+            return text
+
+        env = os.environ | {key: fill(value) for key, value in role["env"].items()}
+        self.log = tmp_path / "printed"
+        with self.log.open("wb") as log:
+            command = [fill(word) for word in role["argv"]]
+            self.program = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
+        self.url = f"http://127.0.0.1:{port}"
+        end = time.time() + 120
+        while not self.ask("probe"):
+            assert self.program.poll() is None and time.time() < end, self.log.read_text()[-3000:]
+            time.sleep(0.1)
+
+    def ask(self, op):
+        return json.loads(ask(adapter(self.name), op, {"url": self.url, "request": self.plan["request"]}))["ok"]
+
+    def open(self, **fields):
+        body = {"messages": STORY, "temperature": 0, "stream": True, **self.plan["request"], **fields}
+        headers = {"content-type": "application/json"}
+        request = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(), headers)
+        return urllib.request.urlopen(request, timeout=60)
+
+    def answer(self, **fields):
+        """The pieces of an answer, why it ended, and what the engine counted."""
+        events = [json.loads(line[6:]) for line in self.open(**fields) if line.startswith(b"data: {")]
+        choices = [choice for event in events for choice in event["choices"]]
+        pieces = [choice["delta"]["content"] for choice in choices if choice["delta"].get("content")]
+        return pieces, choices[-1]["finish_reason"], events[-1]["usage"]
+
+    def differs(self):
+        record = self.ask("identity")["record"]
+        return {path: record.get(path) for path, value in self.plan["expect"].items() if record.get(path) != value}
+
+
+@pytest.fixture
+def start(tmp_path):
+    started = []
+
+    def one(*args, **asked):
+        started.append(Running(tmp_path, *args, **asked))
+        return started[-1]
+
+    yield one
+    for engine in started:
+        if engine.program.poll() is None:
+            os.killpg(engine.program.pid, signal.SIGKILL)
+            engine.program.wait()
+
+
+@pytest.mark.parametrize(
+    ("name", "model", "kind"),
+    [
+        ("mlx", "qwen2.5-0.5b", "bfloat16"),
+        ("mlx", "qwen2.5-0.5b-mlx4", "float16+q4"),
+        ("llamacpp", "qwen2.5-0.5b-gguf", "Q8_0"),
+    ],
+)
+def test_an_engine_is_what_its_plan_says_until_it_is_stopped(start, monkeypatch, name, model, kind):
+    monkeypatch.setenv("LLAMA_ARG_ENDPOINT_PROPS", "1")
+    engine = start(name, model)
+    before = engine.ask("identity")
+    assert engine.plan["expect"].items() <= before["record"].items()
+    assert before["mutable"] is False
+    assert before["record"]["subject.weights.type"] == kind
+    pieces, why, usage = engine.answer(max_tokens=24)
+    assert (len(pieces), why, usage["completion_tokens"]) == (24, "length", 24)
+
+    try:
+        other, _, _ = engine.answer(max_tokens=24, model="another/model", adapters="another", draft_model="another")
+        assert other == pieces
+    except urllib.error.HTTPError as refused:
+        assert refused.code == 400
+    assert engine.answer(max_tokens=24)[0] == pieces
+    assert engine.answer(max_tokens=24)[2]["prompt_tokens_details"]["cached_tokens"] == 0
+    assert engine.ask("identity") == before
+
+    streaming = engine.open(max_tokens=4000)
+    assert next(line for line in streaming if line.startswith(b"data: "))
+    engine.program.terminate()
+    engine.program.wait(engine.plan["launch"]["grace_s"])
+    with pytest.raises(ProcessLookupError):
+        os.killpg(engine.program.pid, 0)
+
+
+@pytest.mark.parametrize(
+    ("name", "model", "options"),
+    [
+        ("mlx", "qwen2.5-0.5b-mlx4", {}),
+        ("llamacpp", "qwen2.5-0.5b-gguf", {"gpu_layers": 7, "kv_type": "q8_0"}),
+        ("llamacpp", "qwen2.5-0.5b-gguf", {"gpu_layers": 0, "flash_attention": False}),
+    ],
+)
+def test_other_options_are_in_effect_too(start, name, model, options):
+    engine = start(name, model, options={"ctx": 256, "parallel": 2, "prompt_cache": True, **options})
+    assert engine.differs() == {}
+    _, why, usage = engine.answer()
+    assert why == "length" and 255 <= usage["total_tokens"] <= 256
+    assert engine.answer(max_tokens=1)[2]["prompt_tokens_details"]["cached_tokens"] > 0
+    with pytest.raises(urllib.error.HTTPError):
+        engine.answer(messages=[{"role": "user", "content": "word " * 300}])
+
+
+@pytest.mark.parametrize(("name", "model"), [("mlx", "qwen2.5-0.5b-mlx4"), ("llamacpp", "qwen2.5-0.5b-gguf")])
+def test_a_context_longer_than_the_model_was_trained_for_shows_as_a_difference(start, name, model):
+    assert start(name, model, options={"ctx": 65536, "parallel": 1}).differs() == {"engine.options.ctx": 32768}
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_lora_adapter_changes_the_answers_of_mlx_unless_a_part_is_missing(start, tmp_path, whole):
+    """One layer gets a rank of 1 with weights large enough to be heard."""
+    lora = tmp_path / "lora"
+    lora.mkdir()
+    settings = {"rank": 1, "scale": 20.0, "dropout": 0.0, "keys": ["self_attn.q_proj"]}
+    config = {"fine_tune_type": "lora", "num_layers": 1, "lora_parameters": settings}
+    (lora / "adapter_config.json").write_text(json.dumps(config))
+    layer, size = "model.layers.23.self_attn.q_proj", 896 * 4
+    parts = {"lora_a": ([896, 1], [0.5] * 896), "lora_b": ([1, 896], [(-1) ** n for n in range(896)])}
+    if not whole:
+        del parts["lora_a"]
+    header, weights = {}, b""
+    for name, (shape, values) in parts.items():
+        place = [len(weights), len(weights) + size]
+        header[f"{layer}.{name}"] = {"dtype": "F32", "shape": shape, "data_offsets": place}
+        weights += struct.pack("<896f", *values)
+    text = json.dumps(header).encode()
+    (lora / "adapters.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + weights)
+    if not whole:
+        with pytest.raises(AssertionError, match=f"does not hold {layer}.lora_a"):
+            start("mlx", "qwen2.5-0.5b-mlx4", lora=lora)
+        return
+    plain, tuned = start("mlx", "qwen2.5-0.5b-mlx4"), start("mlx", "qwen2.5-0.5b-mlx4", lora=lora)
+    assert tuned.differs() == {}
+    records = [engine.ask("identity")["record"] for engine in (plain, tuned)]
+    assert records[1] == records[0] | {"subject.lora.bytes": 2 * size}
+    assert tuned.answer(max_tokens=24)[0] != plain.answer(max_tokens=24)[0]
+
+
+def test_a_model_that_cannot_be_loaded_ends_the_program(start, tmp_path):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "config.json").write_text("{}")
+    (broken / "model.safetensors").write_text("no weights")
+    with pytest.raises(AssertionError, match="Traceback"):
+        start("mlx", broken)
