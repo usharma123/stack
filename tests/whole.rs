@@ -638,6 +638,8 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
         let p = Project::new();
         p.together(together);
         p.seal("good", Project::recipe(500, "none"), 200_000);
+        let recipe = p.write("better.json", Project::recipe(900, "none"));
+        let held = p.ok(&["submit", "words", &recipe, "--plan"])["usd_micro"].as_u64().unwrap();
         let run = p.end(&p.submit(Project::recipe(900, "none")));
         assert_eq!(verdict(&run), ("pass", "gain_shown"), "{run:#}\n{}", p.log("r1"));
         let work = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
@@ -652,6 +654,7 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
             most = most.max(open);
         }
         assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
+        assert_eq!(held, (all + 1) * 200, "the money is there for one more start");
         assert!(!together || armed == ["candidate-1", "best-1"], "the one whose files may have to travel: {armed:?}");
         p.quiet();
     }
@@ -739,7 +742,7 @@ fn an_exam_is_void_if_an_engine_that_stayed_for_its_questions_ran_out_of_time() 
 
 #[test]
 fn what_is_found_before_an_exam_opens_costs_no_attempt_also_if_both_engines_run_together() {
-    each(&["starts_twice", "killed"], |p, &case| {
+    each(&["starts_twice", "killed", "dear"], |p, &case| {
         p.together(true);
         p.seal("good", Project::recipe(500, "none"), 200_000);
         if case == "starts_twice" {
@@ -748,29 +751,42 @@ fn what_is_found_before_an_exam_opens_costs_no_attempt_also_if_both_engines_run_
             assert!(run["end"]["reason"].as_str().unwrap().contains("started it more than once"), "{run:#}");
             return assert_eq!(p.attempts(), 0);
         }
-        p.dear();
+        if case == "dear" {
+            p.dear();
+        }
         let lock = held(p, "r1");
         let run = p.submit(Project::recipe(900, "none"));
         drop(lock);
         kill(p, &run, "work.jsonl", 4, 1);
-        assert_eq!(verdict(&p.end(&run)), ("pass", "gain_shown"), "{}", p.log("r1"));
+        let ended = p.end(&run);
+        if case == "dear" {
+            let reason = ended["end"]["reason"].as_str().unwrap();
+            assert!(reason.contains("reservation_spent"), "both were lost, and one more is paid: {ended:#}");
+            return assert_eq!((p.attempts(), &ended["usd_micro"]), (json!(0), &json!(30)), "{ended:#}");
+        }
+        assert_eq!(verdict(&ended), ("pass", "gain_shown"), "{}", p.log("r1"));
         assert_eq!(p.attempts(), 1);
     });
 }
 
 #[test]
 fn an_exam_whose_money_runs_out_says_nothing_about_the_candidate() {
-    let p = Project::new();
-    p.dear();
-    p.seal("good", Project::recipe(500, "none"), 100_000);
-    p.order(1);
-    let lock = held(&p, "r1");
-    let run = p.submit(Project::recipe(900, "none"));
-    drop(lock);
-    kill(&p, &run, "work.jsonl", 3, 2);
-    let ended = p.end(&run);
-    assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
-    assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
+    each(&[(false, "good", 3, 2), (true, "total_p50_us", 4, 1)], |p, &(together, goal, step, times)| {
+        p.together(together);
+        p.dear();
+        p.seal(goal, Project::paced(600, 900), 100_000);
+        p.order(1);
+        let lock = held(p, "r1");
+        let recipe = p.write("faster.json", Project::paced(900, 100));
+        let most = p.ok(&["submit", "words", &recipe, "--plan"])["usd_micro"].as_u64().unwrap();
+        let run = p.submit(Project::paced(900, 100));
+        drop(lock);
+        kill(p, &run, "work.jsonl", step, times);
+        let ended = p.end(&run);
+        assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
+        assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
+        assert_eq!(ended["usd_micro"], most, "{ended:#}");
+    });
 }
 
 /// Wait until `there` says so, for ten seconds at most.

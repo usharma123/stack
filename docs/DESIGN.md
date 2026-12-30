@@ -65,6 +65,8 @@ except what hides its environment. Each has an end of its own at its time limit.
    Whenever an engine is started, it is asked the thing that is no item and checked before it sees an item. So both versions have done the same before
    their questions, whoever goes first. An engine that stayed and has ended since loses its questions: it is not started again.
    It also waits, while the items are drawn or the other version is asked. So if it reaches `max_seconds` before it is done, the exam is void, whichever version it is.
+   The run is accepted with the price of all these starts, and of one more of the dearer version: two for each round and one if both run `together`, or else two.
+   If more are lost than that pays for, the next start is refused with `reservation_spent`. Before the exam was opened the run then fails, and after it the exam is void.
 5. **The verdict is recorded** with the evidence it follows from. A pass moves the Line in the same transaction.
 
 - Only one exam of a family is open at a time. An item is used once, across all Lines, policies and exams, and not at all if a measurement

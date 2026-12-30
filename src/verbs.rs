@@ -99,7 +99,8 @@ pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<St
     Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
 }
 
-/// What `experiment` would start, and the most it can cost.
+/// What `experiment` would start, and the most it can cost. An exam starts both versions for each round, and one of them once
+/// more if the backend does not run them together. With the money for one start to spare it can lose one and go on.
 fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
     let place = &experiment.place;
     if let Some(parent) = &experiment.parent {
@@ -142,7 +143,8 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
             let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
-            let usd = best_usd.saturating_add(usd).saturating_mul(1 + terms.rounds);
+            let more = usd.max(best_usd).saturating_mul(if site.together { 1 } else { 2 });
+            let usd = best_usd.saturating_add(usd).saturating_mul(terms.rounds).saturating_add(more);
             Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
         }
         _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
