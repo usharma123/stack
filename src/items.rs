@@ -172,7 +172,7 @@ pub fn try_out(pool: &Pool, dir: &Path, scorer: &Scorer, scorer_dir: Option<&Pat
         on_time: true,
         intact: true,
     };
-    mark(scorer, scorer_dir, &drawn.rounds[0], &mut [Answer { row, text: String::new() }])
+    mark(scorer, scorer_dir, &drawn.rounds[0], &mut [Answer { row, text: String::new(), fault: None }])
 }
 
 /// Whether `text` holds the JSON value `reference` and no other of its kind.
@@ -267,7 +267,7 @@ mod tests {
             on_time: true,
             intact: true,
         };
-        Answer { row, text: text.into() }
+        Answer { row, text: text.into(), fault: None }
     }
 
     fn marked(scorer: &Scorer, dir: Option<&Path>, reference: Value, texts: &[&str]) -> Vec<bool> {

@@ -137,6 +137,33 @@ fn a_script_can_go_by_the_exit_code() {
 }
 
 #[test]
+fn a_measurement_says_what_was_wrong_with_answers_that_did_not_come_whole() {
+    let p = Project::new();
+    p.write(
+        "dev.jsonl",
+        (0..9).map(|n| format!("{{\"input\": \"say {n}\", \"reference\": \"{n}\"}}\n")).collect::<String>(),
+    );
+    for (n, (fault, wanted)) in [
+        ("none", ""),
+        ("refuses", "500 Internal Server Error: {}"),
+        ("garbage", "it ended before the answer was whole"),
+        ("no_usage", "it ended before the answer was whole"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut first: Value = serde_json::from_slice(&fs::read(p.0.path().join("first.json")).unwrap()).unwrap();
+        first["place"]["backend"] = "local".into();
+        first["measure"]["recipe"] = fake(json!({}));
+        first["measure"]["recipe"]["engine"]["options"] = json!({ "fault": fault });
+        p.write("faulty.json", first);
+        let faults = p.ok(&["run", "faulty.json", "--wait", "30"])["end"]["result"]["faults"].take();
+        let count = [Value::Null, json!(1), json!(1), json!(9)][n].clone();
+        assert_eq!((&faults["count"], faults["first"].as_str().unwrap_or("")), (&count, wanted), "{fault}: {faults:#}");
+    }
+}
+
+#[test]
 fn what_a_program_prints_can_be_read_while_it_runs_and_after_it_but_not_that_of_an_exam() {
     let p = Project::new();
     p.write("job.json", job(&["sh", "-c", "echo step 1; echo step 2 >&2; exec sleep 8"])).ok(&["run", "job.json"]);

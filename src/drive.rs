@@ -498,13 +498,18 @@ impl<'a> Drive<'a> {
         self.go_on()?;
         let path = self.home.root.join("runs").join(format!("{}-answers.jsonl", self.run));
         let line = |(item, answer): (&Item, &Answer)| {
-            let (row, text) = (&answer.row, &answer.text);
-            json!({ "input": item.input, "reference": item.reference, "answer": text, "row": row }).to_string() + "\n"
+            let mut line =
+                json!({ "input": item.input, "reference": item.reference, "answer": answer.text, "row": answer.row });
+            answer.fault.iter().for_each(|fault| line["fault"] = fault.clone().into());
+            line.to_string() + "\n"
         };
         write(&path, items.iter().zip(&answers).map(line).collect::<String>().as_bytes())?;
+        let mut faults = answers.iter().filter_map(|answer| answer.fault.as_deref());
+        let faults = faults.next().map(|first| json!({ "first": first, "count": 1 + faults.count() }));
         let rows: Vec<Row> = answers.into_iter().map(|answer| answer.row).collect();
         let mut result =
             json!({ "items": rows.len(), "answers": path, "record": observed.record, "doubts": observed.doubts });
+        faults.into_iter().for_each(|faults| result["faults"] = faults);
         for metric in Metric::ALL {
             result[json!(metric).as_str().unwrap()] = metric.of(&rows).into();
         }

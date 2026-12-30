@@ -232,6 +232,7 @@ count as good. Without it the limit is 60 seconds. The same question may be in a
 | `good_per_ks` | Good answers in 1000 seconds |
 | `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
 | `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for. `none` is what you want |
+| `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
 `stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about

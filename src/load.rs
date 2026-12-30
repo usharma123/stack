@@ -27,6 +27,8 @@ pub struct Target {
 pub struct Answer {
     pub row: Row,
     pub text: String,
+    /// Why it did not come whole.
+    pub fault: Option<String>,
 }
 
 /// A setting as an engine takes it. In a recipe a decimal is its text, and here it is a number again.
@@ -88,51 +90,54 @@ struct Stream {
     tokens: Option<u32>,
     /// When it said that this was all.
     ended: Option<Instant>,
-    /// Whether something came that does not belong into the stream of one answer.
-    broken: bool,
+    /// What came that does not belong into the stream of one answer.
+    fault: Option<String>,
 }
 
 impl Stream {
     /// Whether the answer is whole, as the engine itself says.
     fn intact(&self) -> bool {
-        self.finished && self.ended.is_some() && self.tokens.is_some() && !self.broken
+        self.finished && self.ended.is_some() && self.tokens.is_some() && self.fault.is_none()
     }
 
     /// Take in `body` to its end, so that the connection can be used again, or to the first thing that does not
     /// belong into the stream of one answer.
     fn read(&mut self, body: impl BufRead) {
-        self.broken = self.events(body).is_none();
+        self.fault = self.events(body).err();
     }
 
-    fn events(&mut self, mut body: impl BufRead) -> Option<()> {
+    fn events(&mut self, mut body: impl BufRead) -> std::result::Result<(), String> {
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
-            match body.read_until(b'\n', &mut bytes) {
-                Ok(0) => return Some(()),
-                Err(_) => return self.ended.filter(|_| bytes.trim_ascii().is_empty()).map(drop),
+            let read = body.read_until(b'\n', &mut bytes);
+            let text = String::from_utf8_lossy(&bytes);
+            let odd = || format!("it sent {}", text.trim().chars().take(300).collect::<String>());
+            match read {
+                Ok(0) => return Ok(()),
+                Err(e) => return self.ended.filter(|_| text.trim().is_empty()).map(drop).ok_or(e.to_string()),
                 Ok(_) => {}
             }
-            let line = std::str::from_utf8(&bytes).ok()?;
+            let line = std::str::from_utf8(&bytes).map_err(|_| odd())?;
             if self.ended.is_some() && !line.trim().is_empty() {
-                return None;
+                return Err(odd());
             }
             let Some(data) = line.strip_prefix("data:") else { continue };
             if !data.ends_with('\n') {
-                return None;
+                return Err(odd());
             }
             let data = data.trim();
             if data == "[DONE]" {
                 self.ended = Some(Instant::now());
                 continue;
             }
-            let event: Value = serde_json::from_str(data).ok()?;
+            let event: Value = serde_json::from_str(data).map_err(|_| odd())?;
             let choice = &event["choices"][0];
             let another = event["choices"][1].is_object() || !(choice["index"].is_null() || choice["index"] == 0);
             let piece = choice["delta"]["content"].as_str().filter(|piece| !piece.is_empty());
             let more = self.finished && (piece.is_some() || !choice["finish_reason"].is_null());
             if another || more || !event["error"].is_null() {
-                return None;
+                return Err(odd());
             }
             if let Some(piece) = piece {
                 self.first.get_or_insert_with(Instant::now);
@@ -140,7 +145,7 @@ impl Stream {
             }
             match choice["finish_reason"].as_str() {
                 Some("stop" | "length" | "tool_calls") => self.finished = true,
-                Some(_) => return None,
+                Some(_) => return Err(odd()),
                 None => {}
             }
             self.tokens = event["usage"]["completion_tokens"].as_u64().and_then(|n| n.try_into().ok()).or(self.tokens);
@@ -169,10 +174,18 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
     let ask = |(item, body, deadline): &(Id, Vec<u8>, Duration)| {
         let (called, mut stream) = (Instant::now(), Stream::default());
         let mut sending = Sending { bytes: body, began: None };
-        let request = agent.post(&url).config().timeout_global(Some(*deadline)).build();
+        let request = agent.post(&url).config().timeout_global(Some(*deadline)).http_status_as_error(false).build();
         let request = request.header("content-type", "application/json").header("content-length", body.len());
-        if let Ok(response) = request.send(SendBody::from_reader(&mut sending)) {
-            stream.read(BufReader::new(response.into_body().into_reader().take(LONGEST)));
+        match request.send(SendBody::from_reader(&mut sending)) {
+            Ok(response) if response.status().is_success() => {
+                stream.read(BufReader::new(response.into_body().into_reader().take(LONGEST)));
+            }
+            Ok(response) => {
+                let (status, mut said) = (response.status(), vec![]);
+                _ = response.into_body().into_reader().take(300).read_to_end(&mut said);
+                stream.fault = Some(format!("{status}: {}", String::from_utf8_lossy(&said)));
+            }
+            Err(e) => stream.fault = Some(e.to_string()),
         }
         let (sent, ended) = (sending.began.unwrap_or(called), stream.ended.unwrap_or_else(Instant::now));
         let row = Row {
@@ -185,7 +198,9 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
             on_time: stream.ended.is_some() && ended - sent <= *deadline,
             intact: stream.intact(),
         };
-        Answer { row, text: stream.text }
+        let short = || (!row.intact).then(|| "it ended before the answer was whole".into());
+        let fault = stream.fault.or_else(short);
+        Answer { row, text: stream.text, fault }
     };
     let mut answers: Vec<Option<Answer>> = items.iter().map(|_| None).collect();
     let queue = Mutex::new(asked.iter().zip(&mut answers));
@@ -315,7 +330,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             let items = items(24, |n| if silent && breaks(n) { 100 } else { 60_000 });
             let answers = run(&target(&engine.url), &items, &Load { concurrency: 1 }).unwrap();
             assert_eq!(answers.len(), items.len());
-            for (n, Answer { row, text }) in answers.iter().enumerate() {
+            for (n, Answer { row, text, .. }) in answers.iter().enumerate() {
                 assert_eq!((&row.item, row.intact), (&items[n].id().unwrap(), !breaks(n)), "{fault} {n}");
                 assert_eq!(row.on_time, done(n), "{fault} {n}");
                 assert!(n == 0 || row.sent_us >= answers[n - 1].row.ended_us, "{fault} {n}");
