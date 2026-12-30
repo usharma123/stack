@@ -301,6 +301,9 @@ The amount covers everything, also what was spent before. Each program that a ru
 has expired or was lowered. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
 nothing and needs no grant.
 
+An agent that tries many things can spend everything before its best idea is examined. `stack grant 20 --for-exams 5` prevents that: the last 5 of the
+20 dollars pay for exams only. Any other run is refused with `grant_spent` once 15 are spent or held.
+
 ## On a rented machine
 
 [Modal](https://modal.com) rents machines by the second. With `"backend": "modal"` in `place`, each program that a run starts gets a

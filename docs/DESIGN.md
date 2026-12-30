@@ -42,7 +42,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
-| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. Until a launch has ended it counts at the highest price it was ever armed at |
+| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
 `stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short

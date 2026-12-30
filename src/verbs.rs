@@ -380,17 +380,25 @@ fn seal_exam(home: &Home, text: &str, dir: &Path) -> Result<Id> {
     exam::seal(home, body)
 }
 
-pub fn grant(home: &Home, usd: &str, days: u64) -> Result<Value> {
+fn micro(usd: &str) -> Result<u64> {
     let wrong = || StackError::new("usage", format!("{usd} is no amount in dollars, such as 12.50"));
     let (whole, part) = usd.split_once('.').unwrap_or((usd, ""));
     let digits = |text: &str| text.is_empty() || text.bytes().all(|b| b.is_ascii_digit());
     if whole.is_empty() || part.len() > 6 || !digits(whole) || !digits(part) {
         return Err(wrong());
     }
-    let usd_micro: u64 = format!("{whole}{part:0<6}").parse().map_err(|_| wrong())?;
+    format!("{whole}{part:0<6}").parse().map_err(|_| wrong())
+}
+
+pub fn grant(home: &Home, usd: &str, for_exams: &str, days: u64) -> Result<Value> {
+    let (usd_micro, for_exams_usd_micro) = (micro(usd)?, micro(for_exams)?);
+    if for_exams_usd_micro > usd_micro {
+        return Err(StackError::new("usage", format!("{for_exams} dollars for exams are more than {usd} in all")));
+    }
     let expires_unix = now_ms() / 1000 + days * 86_400;
-    home.work().update("owner", |_: &Work| Ok((vec![crate::work::Event::GrantSet { usd_micro, expires_unix }], ())))?;
-    Ok(json!({ "usd_micro": usd_micro, "expires_unix": expires_unix }))
+    let event = crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix };
+    home.work().update("owner", |_: &Work| Ok((vec![event], ())))?;
+    Ok(json!({ "usd_micro": usd_micro, "for_exams_usd_micro": for_exams_usd_micro, "expires_unix": expires_unix }))
 }
 
 pub fn revert(home: &Home, line: &str, version: usize, best: bool) -> Result<Value> {

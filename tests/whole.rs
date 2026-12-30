@@ -467,6 +467,20 @@ fn a_run_whose_driver_died_costs_no_more_than_was_granted() {
 }
 
 #[test]
+fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(600, "none"), 100_000);
+    assert_eq!(p.call(&["grant", "2", "--for-exams", "2.01"])["error"]["code"], "usage");
+    assert_eq!(p.ok(&["grant", "2", "--for-exams", "2"])["for_exams_usd_micro"], 2_000_000);
+    let job = json!({ "hypothesis": "it is cheap", "place": Project::place("fake"), "job": { "argv": ["true"] } });
+    let job = p.write("job.json", job);
+    assert_eq!(p.call(&["run", &job])["error"]["code"], "grant_spent");
+    assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
+    p.ok(&["grant", "2", "--for-exams", "1.9"]);
+    p.ok(&["run", &job]);
+}
+
+#[test]
 fn an_engine_goes_on_when_its_driver_is_replaced_even_if_it_has_the_mark_of_that() {
     let p = Project::new();
     let recipe = Project::recipe(900, "copies_mark");

@@ -120,7 +120,7 @@ The second recipe is the same in both columns, so the difference between 44% and
 | `stack seal <file>` | Owner: seals an exam or a policy. Nobody can edit what is sealed |
 | `stack revert <line> <version> [--best]` | Owner: goes back to an earlier version |
 | `stack export <line> <directory>` | Owner: writes the version in use to a new directory |
-| `stack grant <dollars> [--days <days>]` | Owner: allows runs that cost money. Runs on your own machine cost nothing |
+| `stack grant <dollars> [--for-exams <dollars>] [--days <days>]` | Owner: allows runs that cost money. Runs on your own machine cost nothing |
 
 Every command but `stack mcp` takes `--json` and then answers with one JSON object.
 

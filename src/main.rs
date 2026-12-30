@@ -99,6 +99,9 @@ enum Command {
     Grant {
         /// Dollars in all, such as 12.50, with what was already spent
         usd: String,
+        /// How many of them, the last ones, pay for exams only
+        #[arg(long, default_value = "0", value_name = "USD")]
+        for_exams: String,
         /// Days until it expires
         #[arg(long, default_value_t = 7)]
         days: u64,
@@ -160,7 +163,7 @@ fn answer(command: Command) -> Result<Value> {
         Command::Stop { run } => verbs::stop(home, &run),
         Command::Why { name } => verbs::why(home, &name),
         Command::Seal { file } => verbs::seal(home, &file.as_str().into()),
-        Command::Grant { usd, days } => verbs::grant(home, &usd, days),
+        Command::Grant { usd, for_exams, days } => verbs::grant(home, &usd, &for_exams, days),
         Command::Revert { line, version, best } => verbs::revert(home, &line, version, best),
         Command::Export { line, directory } => verbs::export(home, &line, &directory),
         Command::Work { run } => drive::work(home, &run).map(|()| Value::Null),
