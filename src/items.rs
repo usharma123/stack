@@ -48,7 +48,7 @@ pub fn program(dir: &Path) -> Result<Program> {
     Ok(Program { argv: vec![path.to_string_lossy().into_owned()], timeout: PATIENCE })
 }
 
-/// The items an artifact holds, one on each line of its one `.jsonl` file.
+/// The items an artifact holds, one on each line of its one `.jsonl` file. Only those with a time may ask the same twice.
 pub fn read_items(dir: &Path) -> Result<Vec<Item>> {
     let path = only(dir, ".jsonl", |file| file.path.ends_with(".jsonl"))?;
     let text = fs::read_to_string(&path).map_err(|e| io_error(path.display(), e))?;
@@ -59,7 +59,7 @@ pub fn read_items(dir: &Path) -> Result<Vec<Item>> {
         if !item.can_be_asked() {
             return Err(wrong(SHAPE.into()));
         }
-        if !seen.insert(item.id().map_err(|e| wrong(e.message))?) {
+        if !seen.insert(item.id().map_err(|e| wrong(e.message))?) && item.at_ms.is_none() {
             return Err(wrong("asks the same as a line before it".into()));
         }
         Ok(item)
@@ -315,6 +315,7 @@ mod tests {
         let items = read_items(file(&(timed.clone() + &line(2, r#", "at_ms": 0"#))).path()).unwrap();
         assert_eq!([items[0].at_ms, items[1].at_ms], [Some(20), Some(0)]);
         assert_eq!(items[0].id().unwrap(), read_items(file(&line(1, "")).path()).unwrap()[0].id().unwrap());
+        assert_eq!(read_items(file(&(timed.clone() + &line(1, r#", "at_ms": 30"#))).path()).unwrap().len(), 2);
         let error = read_items(file(&(timed.clone() + &line(2, ""))).path()).unwrap_err();
         assert_eq!((error.code, error.message.contains("at_ms")), ("items_invalid", true));
         let made = script("print(json.dumps({'ok': [{'input': 'q', 'reference': 1, 'at_ms': 5}]}))");

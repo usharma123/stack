@@ -166,7 +166,7 @@ fn a_measurement_says_what_was_wrong_with_answers_that_did_not_come_whole() {
         ("none", ""),
         ("refuses", "500 Internal Server Error: {}"),
         ("garbage", "it ended before the answer was whole"),
-        ("no_usage", "it ended before the answer was whole"),
+        ("no_usage", "the engine did not say how many tokens it wrote"),
     ]
     .into_iter()
     .enumerate()
