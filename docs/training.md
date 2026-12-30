@@ -73,7 +73,7 @@ This task is easy to learn, because all its messages are made from a few forms. 
 | `--learning-rate`, `--rank` | How much they change, and the size of the LoRA adapter |
 | `--save-every` | How many steps lie between two checkpoints. There is none after the last step, so with a number as large as `--steps` there is none at all |
 | `--seed` | Decides the first weights of the adapter and the order of the items |
-| `--merge` | Write the whole model. Without it, only the adapter is written, and no engine of Stack takes that as `lora` |
+| `--merge` | Write the whole model, which every engine for safetensors takes. Without it, only the adapter is written, 35 MB instead of 1 GB for the model above. Of the built-in engines only `vllm` takes that, [as `lora`](experiments.md#a-lora-adapter-with-vllm) |
 | `--cpu` | Do not use the GPU. With a number, such as `--cpu 2`, so many processes train together |
 
 An item is asked as an engine would be asked it, without a system prompt, tools or `chat_template_kwargs`. If your recipe has a system prompt, put it into the items:
