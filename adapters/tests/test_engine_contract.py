@@ -22,7 +22,7 @@ import pytest
 
 ADAPTERS = pathlib.Path(__file__).parents[1]
 FILES = {"mlx": ["config.json", "model.safetensors"], "llamacpp": ["README.md", "model-q8_0.gguf"]}
-FILES["vllm"] = FILES["mlx"]
+FILES["vllm"] = FILES["sglang"] = FILES["mlx"]
 LORA = ["adapter_config.json", "adapters.safetensors"]
 
 
@@ -132,6 +132,16 @@ def test_every_option_has_a_default_and_is_expected_back(name):
         *[("vllm", {"sampling": s}, {"field": f}) for f, s in [("top_p", {"top_p": "0.9"}), ("top_k", {"top_k": 9})]],
         ("vllm", {"sampling": {"temperature": 0, "min_p": "0.1"}}, {"code": "unsupported", "field": "min_p"}),
         ("vllm", {"sampling": {"tools": []}}, {"code": "unsupported", "field": "tools"}),
+        ("sglang", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
+        ("sglang", {"files": [*FILES["sglang"], "hf_quant_config.json"]}, {"code": "wrong_format"}),
+        ("sglang", {"lora": LORA}, {"code": "unsupported", "field": "lora"}),
+        *[("sglang", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 2)],
+        *[("sglang", {"sampling": {"top_k": n}}, {"field": "top_k"}) for n in (0, -2, 2**30 + 1, "40.5", True)],
+        *[("sglang", {"sampling": {"temperature": n}}, {"field": "temperature"}) for n in ("0.0000001", "hot", None)],
+        *[
+            ("sglang", {"sampling": {"temperature": 0, name: value}}, {"code": "unsupported", "field": name})
+            for name, value in [("top_p", "0.9"), ("top_k", 40), ("min_p", "0.1")]
+        ],
     ],
 )
 def test_what_an_engine_cannot_do_as_asked_is_refused(name, change, refusal):
@@ -312,3 +322,93 @@ def test_an_engine_is_ready_once_it_has_ended_an_answer(name, lines, ready):
         threading.Thread(target=server.handle_request).start()
         asked = {"url": f"http://127.0.0.1:{server.server_port}", "request": {}}
         assert json.loads(ask(adapter(name), "probe", asked)) == {"ok": ready}
+
+
+@pytest.mark.parametrize("sampling", [{"temperature": 0, "top_p": 1, "top_k": -1}, {"temperature": "0.7", "top_k": 40}])
+def test_sampling_that_sglang_keeps_to_is_planned(sampling):
+    assert "ok" in json.loads(ask(adapter("sglang"), "plan", question("sglang", sampling=sampling)))
+
+
+@pytest.fixture
+def become(tmp_path):
+    """Start sglang's role for a `config.json`, where a program that tells how it was started stands for SGLang.
+
+    It is installed as in the image, and PYTHONPATH leads to another `sglang`, which is the adapter.
+    """
+    python = "{}/bin/python{}.{}".format(sys.base_prefix, *sys.version_info)
+    subprocess.run([python, "-m", "venv", "--without-pip", tmp_path / "venv"], check=True, timeout=30)
+    (packages,) = (tmp_path / "venv").glob("lib/python*/site-packages")
+    (packages / "sglang").mkdir()
+    told = "import json, os, sys; print(json.dumps([sys.argv[1:], os.environ['SGLANG_ADMIN_API_KEY']]))"
+    (packages / "sglang/launch_server.py").write_text(told)
+    (role,) = json.loads(ask(adapter("sglang"), "plan", question("sglang")))["ok"]["launch"]["roles"]
+    command = [word.replace("{mount:weights}", str(tmp_path)) for word in role["argv"]]
+    command[0] = str(tmp_path / "venv/bin/python")
+
+    def start(config):
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        env = role["env"] | {"PYTHONPATH": str(ADAPTERS)}
+        return subprocess.run(command, env=env, capture_output=True, text=True, check=False, timeout=30)
+
+    return start
+
+
+@pytest.mark.parametrize("config", [{"torch_dtype": "float32"}, {"text_config": {"dtype": "float32"}}])
+def test_sglang_keeps_the_type_of_the_weights_and_a_key_that_nobody_was_told(become, config):
+    (argv, key), (_, another) = (json.loads(become(config).stdout) for _ in range(2))
+    assert argv[argv.index("--dtype") + 1] == "float32"
+    assert len(key) == 64 and key != another
+    assert key not in " ".join(argv), "SGLang shows its command line to everyone"
+
+
+@pytest.mark.parametrize(
+    ("config", "why"),
+    [
+        ({"torch_dtype": "bfloat16", "quantization": {"group_size": 64, "bits": 4}}, "quantized, for MLX"),
+        ({"torch_dtype": "bfloat16", "quantization_config": {"quant_method": "awq"}}, "quantized"),
+        ({"model_type": "qwen2"}, "config.json has None as the dtype"),
+    ],
+)
+def test_weights_that_sglang_would_change_or_not_tell_of_do_not_start(become, config, why):
+    ended = become(config)
+    assert ended.returncode == 1 and why in ended.stderr.splitlines()[-1]
+
+
+@pytest.fixture
+def server_info():
+    """What a stand-in for SGLang tells at `/server_info`, in the parts that are looked at, and its address."""
+    state = {"effective_max_running_requests_per_dp": 4, "disable_radix_cache": True}
+    state |= {"dtype": "bfloat16", "quantization": None}
+    info = {"version": "1.0.1", "max_req_len": 4096, "max_total_num_tokens": 400_000}
+    info |= {"admin_api_key": "<redacted>", "internal_states": [state]}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/server_info" else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(info).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield info, f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+
+
+def test_sglang_is_known_by_what_it_came_to_and_not_by_what_it_was_asked(server_info):
+    info, url = server_info
+    expect = json.loads(ask(adapter("sglang"), "plan", question("sglang")))["ok"]["expect"]
+
+    def seen():
+        identity = json.loads(ask(adapter("sglang"), "identity", {"url": url, "request": {}}))["ok"]
+        return {path: value for path, value in identity["record"].items() if expect.get(path) != value}, identity
+
+    assert seen() == ({"subject.weights.type": "bfloat16"}, {"record": seen()[1]["record"], "mutable": False})
+    info |= {"max_total_num_tokens": 9000, "admin_api_key": None}
+    info["internal_states"][0] |= {"disable_radix_cache": False, "quantization": "fp8"}
+    differs, identity = seen()
+    options = {"engine.options.parallel": 2, "engine.options.prompt_cache": True}
+    assert differs == options | {"subject.weights.type": "fp8"}
+    assert identity["mutable"] is True, "without a key everyone can empty the cache"

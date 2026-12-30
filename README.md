@@ -17,22 +17,20 @@ Four words that you will meet:
 
 ## What works today
 
-Stack works on one machine, a Mac or a Linux computer, with these engines:
+Stack works on one machine, a Mac or a Linux computer, and on [machines rented from Modal](https://github.com/usharma123/stack/blob/main/docs/experiments.md#on-a-rented-machine), with these engines:
 
 | Engine | Weights | Runs on |
 |---|---|---|
 | `mlx`, which is mlx-lm | safetensors | Macs with Apple silicon |
 | `llamacpp`, which is llama.cpp | GGUF | Macs with Apple silicon, and Linux on x64 with the CPU only |
+| `vllm`, which is vLLM | safetensors | One NVIDIA GPU of a rented machine |
+| `sglang`, which is SGLang | safetensors, not quantized | One NVIDIA GPU of a rented machine |
 
 You can also [write an engine or a backend yourself](https://github.com/usharma123/stack/blob/main/docs/adapters.md). A
 backend is a place where programs run.
 
-Programs can also run on [machines rented from Modal](https://github.com/usharma123/stack/blob/main/docs/experiments.md#on-a-rented-machine).
-Neither engine uses a GPU there yet, only the CPU.
-
-Two things are planned and are not there: an engine for rented GPUs, and support for training. The two engines above were tried
-with real models on a Mac, and `llamacpp` once with a small model on Modal. On Linux, Stack is tested with a small engine that has
-no model.
+Support for training is planned and is not there. `mlx` and `llamacpp` were tried with real models on a Mac, `vllm` and `sglang` with a
+model of 1 GB on a rented `L4`. On Linux, Stack is tested with a small engine that has no model.
 
 ## Build it from source
 

@@ -1,7 +1,7 @@
 """The real engines keep their contract. Needs a Mac, and STACK_MODELS: a directory with the models named below.
 
-Those of `vllm` need STACK_GPU=1 instead of a Mac: Linux with an NVIDIA GPU, where `python3` has vLLM.
-Run them with `-k vllm`.
+Those of `vllm` and `sglang` need STACK_GPU=1 instead of a Mac: Linux with an NVIDIA GPU, where `python3` has the
+engine, as in its image. Run them with `-k vllm` or `-k sglang`.
 """
 
 import json
@@ -207,3 +207,27 @@ def test_a_model_that_cannot_be_loaded_ends_the_program(start, tmp_path):
     (broken / "model.safetensors").write_text("no weights")
     with pytest.raises(AssertionError, match="Traceback"):
         start("mlx", broken)
+
+
+on_gpu = pytest.mark.skipif(os.environ.get("STACK_GPU") != "1", reason="STACK_GPU=1 does not say that there is a GPU")
+
+
+@on_gpu
+def test_no_request_changes_sglang_and_it_is_what_its_plan_says(start):
+    engine = start("sglang", "qwen2.5-0.5b")
+    before = engine.ask("identity")
+    assert engine.differs() == {} and before["mutable"] is False
+    assert before["record"]["subject.weights.type"] == "bfloat16"
+    for route in ("flush_cache", "update_weights_from_disk", "set_internal_state", "load_lora_adapter"):
+        with pytest.raises(urllib.error.HTTPError, match="401"):
+            urllib.request.urlopen(urllib.request.Request(f"{engine.url}/{route}", b"{}", method="POST"), timeout=10)
+    pieces, why, usage = engine.answer(max_tokens=24)
+    assert (why, usage["completion_tokens"]) == ("length", 24)
+    assert "".join(engine.answer(max_tokens=24)[0]) == "".join(pieces)
+    assert engine.ask("identity") == before
+
+
+@on_gpu
+def test_sglang_does_not_start_with_a_context_longer_than_the_model_was_trained_for(start):
+    with pytest.raises(AssertionError, match="greater than the derived context_length"):
+        start("sglang", "qwen2.5-0.5b", options={"ctx": 65536})

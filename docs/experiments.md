@@ -59,7 +59,7 @@ A recipe is everything that shapes the answers of a model.
 An engine refuses an option or a sampling field that it would ignore. It also refuses `max_tokens` together with `max_completion_tokens`,
 which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text and sent to the engine as a number. These are the options, with what they are if you leave them out:
 
-| Option | `mlx` | `llamacpp` | Meaning |
+| Option | `mlx`, `vllm`, `sglang` | `llamacpp` | Meaning |
 |---|---|---|---|
 | `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256 |
 | `parallel` | 4 | 4 | How many requests it answers at the same time |
@@ -72,10 +72,11 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 - `llamacpp` needs one GGUF file, or all parts of one that was split. At its first start it downloads a fixed build of llama.cpp to
   `~/.cache/stack`. It takes no `lora`: merge the adapter into the model first.
 - On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
-- `vllm` is vLLM on one NVIDIA GPU of a [rented machine](#on-a-rented-machine). **It is new, and no model has been run with it yet.** It needs a
-  directory with `config.json` and `*.safetensors`, but not a model that was quantized for MLX. Its options are `ctx`, `parallel` and `prompt_cache`,
-  with the meaning and the defaults that they have for `mlx`. It takes no `lora` and no `tools`. The temperature is 0 if you do not set it. At
-  temperature 0 it refuses `top_p`, `top_k` and `min_p`, because they would do nothing. It does not start if the GPU has no room for `parallel` questions of `ctx` tokens.
+- `vllm` is vLLM 0.36.0 and `sglang` is SGLang 1.0.1. Both run on one NVIDIA GPU of a [rented machine](#on-a-rented-machine), from the image of that release.
+  - They need a directory with `config.json` and `model*.safetensors`, not quantized for MLX. `sglang` takes no quantized weights at all. Neither takes a
+    `lora`: merge the adapter into the model first.
+  - With a `temperature` of 0 they refuse `top_p`, `top_k` and `min_p`, which would do nothing. Without a `temperature`, `vllm` takes 0 and `sglang` 1.
+  - They do not start with a `ctx` longer than the model was trained for, and `vllm` not without room on the GPU for `parallel` questions of `ctx` tokens.
 
 This measures a GGUF model on the CPU:
 
@@ -314,8 +315,11 @@ stack grant 5 --days 7
 
 The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`, `RTX-PRO-6000`, `H100`, `H200` and `B200`.
 
-- **Engines.** `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0. It does not use a GPU there, and `mlx` needs a Mac.
-  `vllm` is made for one GPU there, but has not been tried yet. An engine of your own can use a GPU.
+- **Engines.** `vllm` and `sglang` run there on one GPU. `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0, and `mlx` needs a Mac.
+  An engine of your own can use more GPUs.
+- **Time to start.** The first run with an engine or a model takes longer, because Modal has to fetch the image, for which we saw five to six minutes, and the model is
+  uploaded. That cost us less than a cent. After it, on an `L4` and with a model of 1 GB, `vllm` answered after about two and a half minutes and `sglang` after three.
+  That counts towards `max_seconds`, and costs money. A measurement with 40 questions cost 6 cents with `vllm` and 7 cents with `sglang`.
 - **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. It cannot name another image yet.
 - **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35
   and 400 milliseconds to each answer, the same for all answers of one program. So do not seal a policy with a goal of speed there.
