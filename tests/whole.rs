@@ -763,7 +763,7 @@ fn an_exam_is_void_if_an_engine_that_stayed_for_its_questions_ran_out_of_time() 
     ];
     each(&cases, |p, &(together, best_first, device, slow)| {
         p.together(together);
-        let token_us = if slow == "answers" { 100_000 } else { 200 };
+        let token_us = if slow == "answers" { 300_000 } else { 200 };
         if slow == "questions" {
             let begun =
                 format!("op == 'items' and 'launch_seen' in open('{}').read()", p.path(".stack/work.jsonl").display());

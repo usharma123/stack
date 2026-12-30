@@ -159,8 +159,9 @@ class Engine(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
+        pace = 0 if question == "say ready" else o.token_us / 1e6
         for n, letter in enumerate(answer):
-            time.sleep(o.token_us / 1e6)
+            time.sleep(pace)
             if o.fault == "cuts" and tenth and n == 1:
                 return
             self.event({"choices": [{"index": 0, "delta": {"content": letter}, "finish_reason": None}]})
