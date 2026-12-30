@@ -108,7 +108,7 @@ the new anchor as version 0. A family keeps its `alpha_ppb` and `bet_ppm` for go
 | `subject` | The weights, the LoRA adapter and the system prompt. Also one by one: `subject.weights`, `subject.lora`, `subject.system` |
 | `sampling` | All fields of `sampling`. Also one, such as `sampling.max_tokens` |
 | `engine.options` | All options of the engine. Also one, such as `engine.options.ctx` |
-| `engine` | The engine itself, its version and its options |
+| `engine` | The engine itself, its version and its options, and what it reports about the weights that it has loaded, such as their type. The weights must stay the same files |
 
 `exam`, `place` and `load` can never be free: both versions must meet the same conditions.
 

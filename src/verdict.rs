@@ -211,9 +211,11 @@ pub fn size(policy: &Policy, level_ppb: u64) -> (u64, u64) {
     (rounds, u64::from(policy.round_items).max(floor.div_ceil(rounds)))
 }
 
-/// Whether `path` is one of `paths` or lies under one.
+/// Whether `path` is one of `paths` or lies under one. What an engine says of the weights that it has loaded goes with
+/// the engine: another one may load the same files in another way.
 pub fn covered(path: &str, paths: &[String]) -> bool {
-    paths.iter().any(|p| path == p || path.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('.')))
+    let under = |p: &String| path == p || path.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('.'));
+    paths.iter().any(|p| under(p) || p == "engine" && path.starts_with("subject.weights."))
 }
 
 /// The paths that decide whether two results compare. Quality leaves out where and how fast.

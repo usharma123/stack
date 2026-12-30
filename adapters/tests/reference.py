@@ -48,7 +48,8 @@ def debit(level_ppb):
 
 
 def covered(path, paths):
-    return any(path == p or path.startswith(p + ".") for p in paths)
+    loaded = path.startswith("subject.weights.")
+    return any(path == p or path.startswith(p + ".") or (p == "engine" and loaded) for p in paths)
 
 
 def shared(metric, record, free):
@@ -284,6 +285,11 @@ def vectors():
     for e in (e | {"level_ppb": 0} for e in exams):
         audits.setdefault((e["policy"]["goal"]["metric"] == "good", verdict(e)["reason"]), e)
     exams += audits.values()
+    won = next(e for e in exams if e["policy"]["goal"]["metric"] == "good" and verdict(e)["outcome"] == "pass")
+    for change in ({"subject.weights.type": "FP16"}, {"subject.weights": "b" * 64}):
+        record = won["best"]["record"] | {"engine.adapter": "sglang"} | change
+        policy = won["policy"] | {"free": ["engine"]}
+        exams.append(won | {"policy": policy, "candidate": won["candidate"] | {"record": record}})
     return {
         "canon": [{"value": v, "bytes": canon(v).decode(), "digest": digest(v)} for v in values],
         "hmac": [

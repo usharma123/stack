@@ -456,6 +456,13 @@ mod tests {
     }
 
     #[test]
+    fn with_an_engine_goes_what_it_says_of_the_weights_and_not_the_weights() {
+        let covered = |path: &str, free: &str| crate::verdict::covered(path, &[free.to_string()]);
+        assert!(covered("subject.weights.type", "engine") && !covered("subject.weights", "engine"));
+        assert!(!covered("subject.weights.type", "engine.options") && !covered("subject.system", "engine"));
+    }
+
+    #[test]
     fn two_ways_to_write_a_question_are_one_item() {
         let id = |input: &str| read::<Item>(&format!(r#"{{"input": {input}, "reference": 1}}"#)).unwrap().id().unwrap();
         assert_eq!(id(r#""hi""#), id(r#"[{"content": "hi", "role": "user"}]"#));
