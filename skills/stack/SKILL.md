@@ -40,7 +40,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
    answers: they tell you what to change next. Then go back to step 2.
 5. **Confirm.** Repeat the best recipe and the Line's best version on practice questions that you have not used while you made changes.
    If the gain is much smaller than `min_effect_ppm` of the policy, do not submit.
-6. **Submit once.** `stack submit orders r7 --plan` shows the size of the exam and refuses what the policy does not allow. It costs nothing. Then:
+6. **Submit once.** `stack submit orders r7 --plan` shows the size of the exam and refuses what the policy does not allow. `exams_without_a_pass` says how many exams in a row the allowance and the questions still pay for. It costs nothing. Then:
    `stack submit orders r7 --hypothesis "why it is better" --wait 600`
 7. **Report the verdict as it is.** It is in `end`, `result`, `verdict`: `outcome` and `reason`. The `state` of a run whose exam failed is `succeeded`, because the exam took
    place. The candidate is a version of the Line only if `kept_as` has a number. A failed exam is a result. Measure something else before you submit again.
@@ -55,7 +55,8 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
 - **Using the commands of the owner.** `init`, `seal`, `grant`, `revert` and `export` are for the person who owns the project. If the policy or the grant stops
   you, ask them.
 - **Changing more than `free` allows.** The answer is then `not_comparable`, and it names what differs.
-- **Leaving a server running.** A `serve` run keeps the GPU, and everyone waits. Stop it with `stack stop r7`.
+- **Leaving a server running.** A `serve` run keeps the GPU, and everyone waits. Stop it with `stack stop r7`, and give it `"idle_seconds": 1800, "yield_seconds": 60` in its `place`
+  for when you forget: it then ends if nobody asked it for half an hour, or for a minute while another run waits for the GPU. Only on this machine.
 - **Forgetting the recipe when you talk to a server.** It does not add `system` and `sampling`. `stack status` shows under `send` what to send.
 
 ## Good to know
@@ -70,6 +71,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
   the best again: look at the Line before you submit, and run the next audit if `audit_due` comes again.
 - A run that waits for the GPU says `queued behind` and a name. Do not stop runs that are not yours.
 - `"weights": "r7"` means the files that job `r7` made.
+- A job with `"starts": 3` holds the money for three times `max_seconds`. If it writes checkpoints, add `"max_seconds_in_all"` to the `job`, a little more than one whole training takes: only that is held, and the rest pays for another run.
 - To try a public model of Hugging Face, run `stack put hf://ORG/REPO@COMMIT` with all 40 digits of the commit and use the name that it prints. For one GGUF file add `/FILE`. Nothing is downloaded until
   a run needs it, and Modal gets it directly from there. Private and gated models are refused. Never put a token into an experiment.
 - An error has a `code`, a `message` and often a `hint`. Repeat the command only if `retryable` is true.

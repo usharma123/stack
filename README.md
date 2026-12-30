@@ -95,14 +95,14 @@ The answer to `stack submit` contains `outcome: pass` and `kept_as: 1`: the reci
 `stack why` shows how that came about. `stack export` writes the version in use, with its files, to the directory `best`.
 
 These are the right answers that we got on a Mac with an M5 Pro. Your exam has other questions, so its numbers will differ.
-From `stack run start.json` to `stack export` it took 51 seconds, with mlx-lm already installed.
+From `stack run start.json` to `stack export` it took 58 seconds, with mlx-lm already installed.
 
-| Recipe | Practice, 100 questions | Exam, 212 questions |
+| Recipe | Practice, 100 questions | Exam, 325 questions |
 |---|---|---|
-| `start.json` | 2 | 0 |
-| `better.json` | 44 | 133 |
+| `start.json` | 2 | 1 |
+| `better.json` | 44 | 174 |
 
-The second recipe is the same in both columns, so the difference between 44% and 63% is chance. On 1200 other questions it got 51%.
+The second recipe is the same in both columns, so the difference between 44% and 54% is chance. On 1200 other questions it got 51%.
 
 ## Commands
 

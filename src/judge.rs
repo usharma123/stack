@@ -84,6 +84,14 @@ pub struct Line {
     pub audited: usize,
 }
 
+impl Line {
+    /// How many versions it has kept since an audit passed, if its best one needs an audit before the next exam.
+    fn due(&self, policy: &Policy) -> Option<usize> {
+        let kept = self.versions.len() - self.audited;
+        policy.audit_every.filter(|every| !self.versions[self.best].audited && kept >= *every as usize).map(|_| kept)
+    }
+}
+
 /// What Lines that answer the same question share.
 #[derive(Debug, Clone, Serialize)]
 pub struct Family {
@@ -297,6 +305,13 @@ impl State for Judge {
     }
 }
 
+/// The level, the rounds and the items in each of an exam at this allowance, unless that is spent.
+fn exam_at(policy: &Policy, allowance_ppb: u64) -> Option<(u64, u64, u64)> {
+    let level_ppb = level(allowance_ppb, policy.bet_ppm);
+    let (rounds, items) = size(policy, level_ppb.max(LEAST_LEVEL_PPB));
+    (level_ppb >= LEAST_LEVEL_PPB && rounds * items <= MOST_ITEMS).then_some((level_ppb, rounds, items))
+}
+
 type Decision<T> = Result<(Vec<Event>, T)>;
 
 impl Judge {
@@ -359,8 +374,7 @@ impl Judge {
         let line = self.line(name)?;
         let policy = &self.policies[&line.policy];
         let family = &self.families[&policy.family];
-        let (audited, kept) = (line.versions[line.best].audited, line.versions.len() - line.audited);
-        if audit && audited {
+        if audit && line.versions[line.best].audited {
             let why = format!("version {} of {name} is the anchor or has had its audit", line.best);
             return Err(StackError::new("audited", why).hint(format!("stack why {name} shows what it found")));
         }
@@ -368,22 +382,39 @@ impl Judge {
             let busy = format!("the family {} is taking the exam of {run}", policy.family);
             return Err(StackError { retryable: true, ..StackError::new("family_busy", busy) });
         }
-        if !audit && !audited && policy.audit_every.is_some_and(|every| kept >= every as usize) {
+        if let Some(kept) = line.due(policy).filter(|_| !audit) {
             let why = format!("{name} has kept {kept} versions since an audit passed");
             return Err(StackError::new("audit_due", why).hint(format!("run stack audit {name}, then submit again")));
         }
         let allowance = if audit { first_allowance(family.alpha_ppb) } else { family.allowance_ppb };
-        let level_ppb = level(allowance, family.bet_ppm);
-        let (rounds, round_items) = size(policy, level_ppb.max(LEAST_LEVEL_PPB));
-        if level_ppb < LEAST_LEVEL_PPB || rounds * round_items > MOST_ITEMS {
-            return Err(StackError::new(
+        let (level_ppb, rounds, round_items) = exam_at(policy, allowance).ok_or_else(|| {
+            StackError::new(
                 "allowance_spent",
                 format!("the family {} has failed too often to learn anything from another exam", policy.family),
             )
-            .hint("the owner may seal a policy for a new family, which is a new question"));
-        }
+            .hint("the owner may seal a policy for a new family, which is a new question")
+        })?;
         let (policy, revision, level_ppb) = (line.policy.clone(), line.revision, if audit { 0 } else { level_ppb });
         Ok(Terms { policy, revision, attempt: family.attempts + 1, level_ppb, rounds, round_items })
+    }
+
+    /// How many questions each exam of the Line `name` takes from now on while none passes, for a thousand exams at most. An
+    /// audit that is due comes before the first one, so that has its questions too, unless one that counts has drawn them.
+    pub fn to_come(&self, name: &str) -> Result<Vec<u64>> {
+        let line = self.line(name)?;
+        let policy = &self.policies[&line.policy];
+        let Family { allowance_ppb: mut left, open, .. } = self.families[&policy.family].clone();
+        let begun = open.map(|run| &self.sittings[&run]).is_some_and(|sitting| {
+            (sitting.level_ppb, sitting.revision) == (0, line.revision) && self.policies[&sitting.policy].line == name
+        });
+        let due = line.due(policy).is_some() && !begun;
+        let mut audit = exam_at(policy, first_allowance(policy.alpha_ppb)).filter(|_| due);
+        let next = || {
+            let (level_ppb, rounds, round_items) = exam_at(policy, left)?;
+            left -= debit(level_ppb);
+            Some(rounds * round_items + audit.take().map_or(0, |(_, rounds, items)| rounds * items))
+        };
+        Ok(std::iter::from_fn(next).take(1000).collect())
     }
 
     /// Charge the family and use up `draw`. Nothing of it may have been shown before this is written.
@@ -873,6 +904,43 @@ mod tests {
         let spent = allowance(judge);
         assert_eq!(audit(judge, "last", 60, 80).unwrap().outcome, Outcome::Pass);
         assert_eq!(allowance(judge), spent);
+    }
+
+    #[test]
+    fn a_loop_with_an_example_policy_still_keeps_a_good_version_after_25_that_brought_nothing() {
+        let files = [
+            include_str!("../examples/extract/policy.json"),
+            include_str!("../examples/parity/policy.json"),
+            include_str!("../examples/agent/policy.json"),
+        ];
+        for file in files {
+            let judge = &mut Judge::default();
+            let example: serde_json::Value = serde_json::from_str(file).unwrap();
+            let mut change = json!({ "drift": { "z_milli": 100_000, "speed_ppm": 1 } });
+            for name in ["goal", "alpha_ppb", "bet_ppm", "disagree_ppm"] {
+                change[name] = example[name].clone();
+            }
+            policy(judge, "main", true, change).unwrap();
+            let effect = example["goal"]["min_effect_ppm"].as_u64().unwrap() as usize / 10_000;
+            for n in 1..=25 {
+                assert_eq!(sit(judge, &format!("r{n}"), "main", 50, 50).reason, "no_gain_shown");
+            }
+            assert_eq!(sit(judge, "r26", "main", 50, 50 + effect.max(20)).outcome, Outcome::Pass);
+        }
+    }
+
+    /// The numbers of the table in `docs/exams.md`.
+    #[test]
+    fn a_smaller_bet_makes_the_first_exam_longer_and_pays_for_more_of_them() {
+        for (bet, first, exams) in [(500_000, 212, 16), (200_000, 277, 45), (100_000, 325, 88), (50_000, 374, 166)] {
+            let judge = &mut Judge::default();
+            let goal = json!({ "metric": "good", "min_effect_ppm": 100_000 });
+            let change = json!({ "goal": goal, "alpha_ppb": 100_000_000, "bet_ppm": bet, "disagree_ppm": 300_000 });
+            policy(judge, "main", true, change).unwrap();
+            let to_come = judge.to_come("main").unwrap();
+            assert_eq!((to_come[0], to_come.len()), (first, exams));
+            assert_eq!(judge.terms("main", false).unwrap().round_items, first);
+        }
     }
 
     #[test]

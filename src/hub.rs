@@ -44,7 +44,7 @@ pub fn put(home: &Home, store: &str, origin: &str) -> Result<Id> {
     make_dir(&dir)?;
     write(&dir.join(&id).with_extension("json"), &canon(&json!({ "v": 1, "files": files }))?)?;
     write(&dir.join(&id).with_extension("origin"), origin.as_bytes())?;
-    Ok(id)
+    home.check(store, &id).map(|()| id)
 }
 
 /// Bring the files of the artifact `id` here. On this disk they can be others than at the Hub, if it has one name for `A` and `a`.
@@ -70,6 +70,14 @@ pub fn launch(home: &Home, id: &str, origin: &str, backend: &str) -> Result<(Lau
     let role = Role { name: "main".into(), argv, env: BTreeMap::new(), ports: vec![], mounts: BTreeMap::new() };
     let network = HOSTS.map(String::from).into();
     let max_seconds = BEGIN_S + bytes / SLOWEST;
-    let place = Place { backend: backend.into(), device: None, gpus: 0, max_seconds, image: None };
+    let place = Place {
+        backend: backend.into(),
+        device: None,
+        gpus: 0,
+        max_seconds,
+        idle_seconds: None,
+        yield_seconds: None,
+        image: None,
+    };
     Ok((Launch { image: None, network, grace_s: 10, roles: vec![role] }, place))
 }

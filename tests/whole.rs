@@ -187,7 +187,7 @@ impl Project {
     }
 
     fn place(device: &str) -> Value {
-        json!({ "backend": "fake", "device": device, "max_seconds": 20 })
+        json!({ "backend": "fake", "device": device, "max_seconds": 90 })
     }
 
     fn recipe(skill: u32, fault: &str) -> Value {
@@ -313,6 +313,7 @@ fn a_better_version_is_kept_and_no_better_one_is_not() {
     let measured = p.measure(900, "none", Project::place("fake"));
     assert!(measured["end"]["result"]["good_ppm"].as_u64().unwrap() > 700_000, "{measured:#}");
     assert_eq!(measured["end"]["result"]["doubts"], json!([]));
+    assert_eq!(measured["end"]["result"]["cached_ppm"], 250_000);
     let better = p.ok(&["submit", "words", "r1", "--hypothesis", "more skill", "--wait", "60"]);
     assert_eq!(verdict(&better), ("pass", "gain_shown"), "{better:#}\n{}", p.log("r2"));
     assert_eq!(
@@ -521,6 +522,158 @@ fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
         let reason = run["end"]["reason"].as_str().unwrap_or(&doubts);
         assert!(reason.contains(wanted), "{device}: {run:#}");
         assert_eq!(wanted.is_empty(), run["state"] == "succeeded" && doubts == "[]", "{device}: {run:#}");
+    });
+}
+
+/// Of 40 questions an engine that `hangs` answers 20.
+#[test]
+fn a_time_that_nobody_measured_is_told_as_none() {
+    let p = Project::new();
+    let dev = fs::read_to_string(p.path("dev.jsonl")).unwrap();
+    fs::write(p.path("dev.jsonl"), dev.replace("10000", "300")).unwrap();
+    let run = p.measure(900, "hangs", Project::place("fake"));
+    let result = &run["end"]["result"];
+    assert!(result["total_p50_us"].is_u64() && result["total_p95_us"].is_null(), "{run:#}");
+    assert_eq!(p.ok(&["status"])["runs"][0].get("total_p95_us"), None);
+}
+
+/// An engine that `cuts` breaks off one answer in ten, so nobody measured the slowest one in twenty.
+#[test]
+fn an_audit_tells_a_time_that_nobody_measured_as_none() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "cuts"), 100_000);
+    assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
+    p.reseal(json!({ "goal": { "metric": "total_p95_us", "min_effect_ppm": 200_000 }, "round_items": 12 }));
+    let audit = p.ok(&["audit", "words", "--wait", "60"]);
+    let speed = |side: &str| audit["end"]["result"]["audit"][side]["total_p95_us"].clone();
+    assert!(speed("anchor").is_null() && speed("best").is_u64(), "{audit:#}");
+}
+
+#[test]
+fn a_measurement_whose_engine_died_has_failed_and_one_whose_engine_lives_has_not() {
+    each(&[("dies", "failed"), ("refuses", "succeeded")], |p, &(fault, state)| {
+        let run = p.measure(900, fault, Project::place("fake"));
+        let (result, reason) = (&run["end"]["result"], run["end"]["reason"].as_str().unwrap_or_default());
+        assert_eq!(run["state"], state, "{fault}: {run:#}");
+        assert!(result["good"].as_u64() > Some(5) && result["faults"]["count"].as_u64() > Some(1), "{fault}: {run:#}");
+        assert_eq!(reason.contains("the engine did not last: exit code 9"), state == "failed", "{fault}: {run:#}");
+        assert_eq!(lines(Path::new(result["answers"].as_str().unwrap())), 40);
+        let again = p.measure(900, fault, Project::place("fake"))["run"].clone();
+        assert_eq!(again, if state == "failed" { "r2" } else { "r1" }, "{fault}");
+    });
+}
+
+/// The engine ends itself after it said for the second time what it is, and the driver hears that only once it has ended.
+#[test]
+fn an_engine_that_ended_after_its_last_answer_has_lasted_and_one_that_came_back_has_not() {
+    let cases = [
+        ("tires", "fake", "succeeded", true),
+        ("tires", "forgets_it", "succeeded", false),
+        ("dies", "restarts", "failed", false),
+    ];
+    each(&cases, |p, &(fault, device, state, sure)| {
+        let wait = r#"if [[ "$asked" == *'"identity"'* && -e 'HERE/late' ]]; then
+  echo x >> 'HERE/asked'
+  [ "$(wc -l < 'HERE/asked')" -eq 2 ] && until cat 'HERE'/started/*/0/ended; do sleep 0.01; done >&2
+fi
+"#;
+        let engine = fs::read_to_string(p.path("engine")).unwrap();
+        let wait = wait.replace("HERE", &p.path("").display().to_string());
+        p.script("engine", &engine.replace("[ \"$code\" = 0 ]", &format!("{wait}[ \"$code\" = 0 ]")));
+        if fault == "tires" {
+            fs::write(p.path("late"), "").unwrap();
+        }
+        let run = p.measure(900, fault, Project::place(device));
+        assert_eq!(run["state"], state, "{fault}: {run:#}");
+        let result = &run["end"]["result"];
+        assert_eq!(result["doubts"] == json!([]), sure, "{device}: {run:#}");
+        assert_eq!(result["good"].as_u64() > Some(30), state == "succeeded", "{run:#}");
+    });
+}
+
+#[test]
+fn stored_files_that_changed_are_a_doubt_and_whoever_stores_them_again_mends_them() {
+    let p = Project::new();
+    let id = p.ok(&["put", "w500"])["artifact"].as_str().unwrap().to_string();
+    let stored = p.path(".stack/artifacts").join(&id).join("w500");
+    let measure = |name: &str, key: &str| {
+        let recipe = json!({ "weights": name, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" });
+        let experiment = json!({ "hypothesis": "h", "place": Project::place("fake"), "measure": measure });
+        p.end(p.ok(&["run", &p.write("m.json", experiment), "--key", key])["run"].as_str().unwrap())
+    };
+    let good = |run: &Value| run["end"]["result"]["good"].as_u64().unwrap();
+    let before = measure(&id, "before");
+    fs::remove_file(&stored).unwrap();
+    fs::write(&stored, "1000").unwrap();
+    let swapped = measure(&id, "swapped");
+    assert!(good(&swapped) == 40 && good(&before) < 35, "{swapped:#}");
+    let doubts = |run: &Value| run["end"]["result"]["doubts"].to_string();
+    assert_eq!(doubts(&before), "[]");
+    assert!(doubts(&swapped).contains(&format!("the files of {id} are not what they were")), "{swapped:#}");
+    let made = p.reads("fake", &json!(id), "cp w500 {out}/w");
+    assert_eq!(made["state"], "succeeded", "its work is not lost: {made:#}");
+    assert!(doubts(&made).contains(&id) && made["end"]["output"].is_string(), "{made:#}");
+    assert_eq!(p.ok(&["put", "w500"])["artifact"], *id);
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "500");
+    let mended = measure("w500", "mended");
+    assert_eq!((good(&mended), doubts(&mended)), (good(&before), "[]".into()));
+    assert_eq!(p.reads("fake", &json!(id), "cat w500 > {out}/w")["end"]["result"], Value::Null);
+}
+
+/// The stored copy knows more words than its name says. While the run is open the right files are put again: they were not
+/// what it used, also if a new driver looks at the end. Files that were right all the time are put again without harm.
+#[test]
+fn files_that_were_mended_during_a_run_are_a_doubt_whatever_the_run_is() {
+    let cases =
+        [("measure", true), ("measure", false), ("submit", true), ("submit", false), ("job", true), ("job", false)];
+    each(&cases, |p, &(kind, changed)| {
+        p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 200_000);
+        let id = p.ok(&["put", "w900"])["artifact"].as_str().unwrap().to_string();
+        let stored = p.path(".stack/artifacts").join(&id).join("w900");
+        if changed {
+            fs::remove_file(&stored).unwrap();
+            fs::write(&stored, "1000").unwrap();
+        }
+        let recipe = json!({ "weights": id, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": { "program": "questions" } });
+        let wait = format!("touch {0}/begun; until [ -e {0}/go ]; do sleep 0.01; done", p.path("").display());
+        let argv = ["sh", "-c", &format!("cp {{mount:w}}/w900 {{out}}/w; {wait}")];
+        let experiment = match kind {
+            "job" => json!({ "job": { "argv": argv, "inputs": { "w": id } } }),
+            _ => json!({ "measure": measure }),
+        };
+        let mut asked = json!({ "hypothesis": "h", "place": Project::place("fake") });
+        asked.as_object_mut().unwrap().extend(experiment.as_object().unwrap().clone());
+        let (recipe, asked) = (p.write("recipe.json", recipe), p.write("asked.json", asked));
+        let ask = if kind == "submit" { vec!["submit", "words", &recipe] } else { vec!["run", &asked] };
+        if kind == "job" {
+            p.ok(&ask);
+            let until = Instant::now() + Duration::from_secs(30);
+            while !p.path("begun").exists() {
+                assert!(Instant::now() < until, "the job never began");
+                sleep(Duration::from_millis(5));
+            }
+            let drivers = fs::read_to_string(p.path(".stack/runs/r1.lock")).unwrap();
+            assert!(Command::new("kill").args(["-9", drivers.lines().last().unwrap()]).status().unwrap().success());
+        } else {
+            fs::write(p.path("hold-score"), "1").unwrap();
+            p.ok(&ask);
+            p.hanging();
+        }
+        assert_eq!(p.ok(&["put", "w900"])["artifact"], *id);
+        assert_eq!(fs::read_to_string(&stored).unwrap(), "900");
+        _ = fs::remove_file(p.path("hold-score"));
+        fs::write(p.path("go"), "").unwrap();
+        let run = p.end("r1");
+        if kind == "submit" {
+            let wanted = if changed { ("fail", "unverified") } else { ("pass", "gain_shown") };
+            assert_eq!(verdict(&run), wanted, "{run:#}\n{}", p.log("r1"));
+        } else {
+            assert_eq!(run["state"], "succeeded", "{kind}: {run:#}");
+            let doubt = format!("the files of {id} were replaced during the run");
+            assert_eq!(run["end"]["result"]["doubts"].to_string().contains(&doubt), changed, "{kind}: {run:#}");
+        }
     });
 }
 
@@ -753,7 +906,7 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
             most = most.max(open);
         }
         assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
-        assert_eq!(held, (all + 1) * 200, "the money is there for one more start");
+        assert_eq!(held, (all + 1) * 900, "the money is there for one more start");
         assert!(!together || armed == ["candidate-1", "best-1"], "the one whose files may have to travel: {armed:?}");
         p.quiet();
     }
@@ -962,6 +1115,34 @@ fn a_driver_that_cannot_reach_its_backend_ends_only_when_the_project_is_deleted(
 }
 
 #[test]
+fn an_engine_that_was_started_again_since_its_check_has_no_active_weights_and_no_good_end() {
+    let p = Project::new();
+    fs::write(p.path("idle"), "").unwrap();
+    let mut place = Project::place("restarts");
+    place["idle_seconds"] = 1.into();
+    let serve = json!({ "hypothesis": "it serves", "place": place, "serve": Project::recipe(900, "none") });
+    p.ok(&["run", &p.write("serve.json", serve)]);
+    let until = Instant::now() + Duration::from_secs(30);
+    let wait = |found: &dyn Fn(&Value) -> bool| loop {
+        let run = p.ok(&["status", "r1"]);
+        if found(&run) {
+            return run;
+        }
+        assert!(Instant::now() < until, "{run:#}");
+        sleep(Duration::from_millis(10));
+    };
+    let generation = |run: &Value| run["launches"]["main-1"]["seen"]["generation"].as_str().unwrap_or("").to_string();
+    let first = generation(&wait(&|run| run["active"]["weights"].is_string()));
+    let pid = first.split('-').next().unwrap();
+    assert!(Command::new("kill").args(["-9", pid]).status().unwrap().success());
+    let run = wait(&|run| !["", &first].contains(&&generation(run)[..]));
+    assert_eq!((&run["launches"]["main-1"]["seen"]["phase"], run.get("active")), (&json!("running"), None), "{run:#}");
+    let run = p.ok(&["status", "r1", "--wait", "20"]);
+    let why = run["end"]["reason"].as_str().unwrap();
+    assert!(run["state"] == "failed" && why.contains("started again since it was checked"), "{run:#}");
+}
+
+#[test]
 fn an_engine_goes_on_when_its_driver_is_replaced_even_if_it_has_the_mark_of_that() {
     let p = Project::new();
     let recipe = Project::recipe(900, "copies_mark");
@@ -1070,15 +1251,179 @@ fn a_job_that_is_killed_goes_on_from_its_last_whole_checkpoint_and_ends_as_if_no
     });
 }
 
+/// `file` with one limit for the time of all starts.
+fn in_all(p: &Project, file: &str, seconds: u64) -> String {
+    let mut job = answer(&fs::read(p.path(file)).unwrap());
+    job["job"]["max_seconds_in_all"] = seconds.into();
+    p.write(&format!("{seconds}-{file}"), job)
+}
+
+/// The limit of each launch of `run`, as the fake was told.
+fn limits(p: &Project, run: &str) -> Vec<u64> {
+    let launches = p.ok(&["why", run])["launches"].as_object().unwrap().clone();
+    let order = |launch: &Value| {
+        answer(&fs::read(p.path("started").join(launch["handle"].as_str().unwrap()).join("order.json")).unwrap())
+    };
+    launches.values().map(|launch| order(launch)["place"]["max_seconds"].as_u64().unwrap()).collect()
+}
+
+/// The fake does not say how long a program ran, so each start counts in full.
+#[test]
+fn a_job_with_one_limit_for_all_starts_holds_the_price_of_that_and_never_takes_longer() {
+    let p = Project::new();
+    let file = training(&p, "fake", 3, json!({ "0": 5, "4": 8 }));
+    let most = |file: &str| p.ok(&["plan", file])["usd_micro"].as_u64().unwrap();
+    let files = [20, 50, 60, 7].map(|seconds| in_all(&p, &file, seconds));
+    assert_eq!((most(&file), files.each_ref().map(|file| most(file))), (600, [200, 500, 600, 70]));
+    p.ok(&["grant", "0.000199"]);
+    let refused = p.call(&["run", &files[0]])["error"].take();
+    assert!(refused["code"] == "grant_spent" && refused["message"].as_str().unwrap().contains("200 more"), "{refused}");
+    p.ok(&["grant", "5"]);
+    let [one, all] = [&files[0], &files[1]].map(|file| p.ok(&["run", file])["run"].as_str().unwrap().to_string());
+
+    let (told, why) = (p.end(&one), p.ok(&["why", &one]));
+    let (reason, checkpoint) = (told["end"]["reason"].as_str().unwrap(), why["note"]["checkpoint"].as_str().unwrap());
+    assert!(told["state"] == "failed" && reason.starts_with("time_limit: 0 of the 20 seconds"), "{told:#}");
+    assert!(reason.contains(checkpoint) && why["note"]["step"] == 4 && p.has(&checkpoint.into()), "{why:#}");
+    assert_eq!(limits(&p, &one), [20]);
+
+    assert_eq!(p.end(&all)["state"], "succeeded", "{}", p.log(&all));
+    assert_eq!(limits(&p, &all), [20, 20, 10]);
+}
+
+#[test]
+fn a_start_that_was_ended_early_leaves_the_rest_of_the_time_to_the_next() {
+    let p = Project::new();
+    let file = in_all(&p, &training(&p, "local", 3, json!({ "0": 5, "4": 8 })), 20);
+    let run = p.ok(&["run", &file, "--wait", "30"]);
+    assert_eq!(run["state"], "succeeded", "{run:#}");
+    let note = p.ok(&["why", "r1"])["note"].take();
+    let left = note["seconds_left"].as_u64().unwrap();
+    assert!((1..=18).contains(&left) && note["max_seconds"] == left, "two starts took a second or more: {note}");
+}
+
+/// Run the job `file` at the fake until its driver asks what `asked` fits, and kill the driver then. Returns what was written
+/// down until then, and the lock that keeps the next driver away. That one is answered, and `submits` has a line for each
+/// start that the backend was asked for.
+fn dies_at(p: &Project, file: &str, asked: &str) -> (Value, File) {
+    let script = r#"[[ "$asked" == ASKED && ! -e HERE/asking ]] && touch HERE/asking && while [ ! -e HERE/go ]; do sleep 0.01; done && [ ! -e HERE/late ] && exit 1
+        [[ "$asked" == *'"op":"submit"'* ]] && echo >> HERE/submits
+        [[ -e HERE/forgotten && "$asked" == *main-1*'"op":"fetch"'* ]] &&
+            echo '{"refuse":{"code":"conflict","why":"there is no such launch"}}' && exit"#;
+    p.first_at_the_fake(&script.replace("HERE", &p.path("").display().to_string()).replace("ASKED", asked));
+    let lock = held(p, "r1");
+    p.ok(&["run", file]);
+    drop(lock);
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    until("the question", || p.path("asking").exists());
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let lock = held(p, "r1");
+    fs::write(p.path("go"), "").unwrap();
+    (p.ok(&["why", "r1"]), lock)
+}
+
+/// The same for a job of at most two starts and 30 seconds in all, whose first start ends early. Then the backend forgets that.
+fn forgotten(p: &Project, asked: &str) -> Value {
+    let (why, _lock) = dies_at(p, &in_all(p, &training(p, "fake", 2, json!({ "0": 5 })), 30), asked);
+    let first = why["launches"]["main-1"]["handle"].as_str().unwrap().strip_suffix("/0").unwrap().to_string();
+    fs::rename(p.path("started").join(first), p.path("forgotten")).unwrap();
+    why
+}
+
+/// The first driver dies while it asks for the start, which the fake then makes, or not. After eight days nobody can know
+/// that, and the grant is spent.
+#[test]
+fn a_start_that_nobody_saw_for_days_is_only_looked_for_and_counts_in_full_if_it_is_not_there() {
+    for (made, state, cost) in [(false, "failed", 200), (true, "succeeded", 10)] {
+        let p = Project::new();
+        made.then(|| fs::write(p.path("late"), "").unwrap());
+        let (why, lock) = dies_at(&p, &training(&p, "fake", 2, json!({})), r#"*'"op":"submit"'*"#);
+        let first = &why["launches"]["main-1"];
+        assert!(first["handle"].is_null(), "{why:#}");
+        let starts = || fs::read_dir(p.path("started")).into_iter().flatten().map(|start| start.unwrap().path());
+        until("the start", || starts().any(|start| start.join("0").exists()) == made);
+        let at = first["at"].as_u64().unwrap();
+        let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+        let earlier = history.replace(&at.to_string(), &(at - 8 * 86_400_000).to_string());
+        fs::write(p.path(".stack/work.jsonl"), earlier).unwrap();
+        p.ok(&["grant", "0.000001"]);
+        drop(lock);
+        let run = p.end("r1");
+        assert_eq!((&run["state"], &run["usd_micro"]), (&json!(state), &json!(cost)), "{run:#}");
+        let reason = run["end"]["reason"].as_str().unwrap_or_default();
+        assert_eq!(reason.starts_with("forgotten: "), !made, "{run:#}");
+        let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+        fs::write(p.path(".stack/work.jsonl"), history.trim_end().rsplit_once('\n').unwrap().0.to_string() + "\n")
+            .unwrap();
+        assert_eq!(p.end("r1")["end"], run["end"], "another driver died before it could close the run");
+        assert_eq!((launches(&p, "r1").len(), lines(&p.path("submits"))), (1, usize::from(made)));
+    }
+}
+
+#[test]
+fn a_start_that_was_forgotten_before_it_was_paid_counts_in_full_and_is_not_sent_again() {
+    let p = Project::new();
+    let why = forgotten(&p, r#"*'"op":"find"'*"#);
+    assert!(why["note"].is_null() && why["launches"]["main-1"]["ended"].is_null(), "{why:#}");
+    let run = p.end("r1");
+    assert_eq!((&run["state"], &run["usd_micro"]), (&json!("failed"), &json!(200)), "{run:#}\n{}", p.log("r1"));
+    assert_eq!((launches(&p, "r1"), lines(&p.path("submits"))), (vec!["main-1".to_string()], 1));
+}
+
+/// The first driver dies while it asks for the price of the next start. Then another dies with the cost of the last start
+/// written down and nothing after it.
+#[test]
+fn a_start_that_is_paid_is_never_sent_again_also_if_the_backend_has_forgotten_it() {
+    let p = Project::new();
+    let why = forgotten(&p, r#"*'{mount:checkpoint'*'"op":"quote"'*"#);
+    assert_eq!((&why["note"]["step"], &why["note"]["seconds_left"]), (&json!(4), &json!(10)), "{why:#}");
+    let run = p.end("r1");
+    assert_eq!((&run["state"], &run["usd_micro"]), (&json!("succeeded"), &json!(20)), "{run:#}\n{}", p.log("r1"));
+    assert_eq!(launches(&p, "r1"), ["main-1", "main-from-4-1"]);
+    assert_eq!(p.ok(&["why", "r1"])["note"]["max_seconds"], 10);
+
+    let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+    let paid = |line: &&str| line.contains("launch_ended") && line.contains("main-1");
+    assert!(history.lines().find(paid).unwrap().contains(r#""type":"noted""#), "one transaction: {history}");
+    let (before, last) = history.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains("run_ended"), "{last}");
+    fs::write(p.path(".stack/work.jsonl"), format!("{before}\n")).unwrap();
+    assert_eq!(p.end("r1")["end"], run["end"]);
+    assert_eq!(lines(&p.path("submits")), 2);
+}
+
+#[test]
+fn a_backend_that_refuses_the_next_start_leaves_the_checkpoint_in_the_note() {
+    let p = Project::new();
+    let refusal = r#"[[ "$asked" == *'{mount:checkpoint'*'"op":"quote"'* ]] && echo '{"refuse":{"code":"over_limit","why":"no"}}' && exit"#;
+    p.first_at_the_fake(refusal);
+    let run = p.ok(&["run", &in_all(&p, &training(&p, "fake", 2, json!({ "0": 5 })), 40), "--wait", "30"]);
+    assert!(run["end"]["reason"].as_str().unwrap().starts_with("refused: no"), "{run:#}");
+    let note = p.ok(&["why", "r1"])["note"].take();
+    assert!(note["step"] == 4 && p.has(&note["checkpoint"]), "{note:#}");
+}
+
+#[test]
+fn a_plan_asks_only_for_the_price_of_what_can_be_started() {
+    let p = Project::new();
+    let refusal = r#"[[ "$asked" == *'"max_seconds":20'*'"op":"quote"'* ]] && echo '{"refuse":{"code":"over_limit","why":"no"}}' && exit"#;
+    p.first_at_the_fake(refusal);
+    let file = training(&p, "fake", 3, json!({}));
+    assert_eq!(p.call(&["plan", &file])["error"]["code"], "refused");
+    assert_eq!(p.ok(&["plan", &in_all(&p, &file, 7)])["usd_micro"], 70);
+}
+
 #[test]
 fn a_job_goes_on_from_the_same_checkpoint_whoever_drives_it() {
     let p = Project::new();
     let unbroken = p.ok(&["run", &training(&p, "fake", 1, json!({})), "--wait", "30"]);
     let (lock, file) = (held(&p, "r2"), training(&p, "fake", 3, json!({ "0": 5, "4": 8 })));
-    p.ok(&["run", &file]);
+    p.ok(&["run", &in_all(&p, &file, 50)]);
     drop(lock);
-    kill(&p, "r2", "work.jsonl", 1, 9);
+    kill(&p, "r2", "work.jsonl", 1, 11);
     let run = p.end("r2");
+    assert_eq!(limits(&p, "r2"), [20, 20, 10], "{}", p.log("r2"));
     assert_eq!(run["end"]["output"], unbroken["end"]["output"], "{run:#}\n{}", p.log("r2"));
     assert_eq!(p.ok(&["why", "r2"])["launches"].as_object().unwrap().len(), 3);
     let started: Vec<_> = fs::read_dir(p.path("started")).unwrap().map(|key| key.unwrap().path()).collect();
@@ -1331,7 +1676,61 @@ fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
     let attempts = ended.each_ref().map(|run| run["end"]["result"]["attempt"].as_u64().unwrap());
     assert_eq!(attempts.iter().sum::<u64>(), 3, "{ended:#?}");
     assert!(ended.iter().any(|run| verdict(run).0 == "pass"), "{ended:#?}");
+    let measure = |parent: Value| {
+        let recipe = json!({ "weights": kept, "engine": Project::recipe(0, "none")["engine"] });
+        let (measure, place) = (json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" }), "fake");
+        let experiment =
+            json!({ "hypothesis": "h", "parent": parent, "place": Project::place(place), "measure": measure });
+        p.end(p.ok(&["run", &p.write("named.json", experiment)])["run"].as_str().unwrap());
+    };
+    let came_from = |run: &str| {
+        let told = p.ok(&["why", run])["came_from"].take();
+        told.as_array().unwrap().iter().map(|run| run["run"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    measure(Value::Null);
+    measure(json!("r4"));
+    assert_eq!(came_from("r4"), ["r1"], "the job made its weights, though only their name says so");
+    assert_eq!(came_from("r5"), ["r4", "r1"], "each once");
+    assert_eq!((came_from("r1"), came_from("r2")), (vec![], vec!["r1".to_string()]));
     p.quiet();
+}
+
+/// Two jobs make the same files, and what they made has one name.
+#[test]
+fn a_run_that_was_named_is_the_one_that_made_the_files() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 200_000);
+    let made = ["first", "second"].map(|why| {
+        let job = json!({ "argv": ["sh", "-c", "echo 900 > {out}/w900"] });
+        let job = json!({ "hypothesis": why, "place": Project::place("fake"), "job": job });
+        p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap())["end"]["output"].clone()
+    });
+    assert_eq!(made[0], made[1]);
+    let measure = |weights: &Value| {
+        let recipe = json!({ "weights": weights, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" });
+        let experiment = json!({ "hypothesis": weights, "place": Project::place("fake"), "measure": measure });
+        p.end(p.ok(&["run", &p.write("m.json", experiment)])["run"].as_str().unwrap());
+    };
+    measure(&json!("r1"));
+    measure(&made[0]);
+    assert_eq!(verdict(&p.ok(&["submit", "words", "r3", "--wait", "60"])).0, "pass");
+    p.ok(&["audit", "words", "--wait", "60"]);
+    let came_from = |run: &str| {
+        let told = p.ok(&["why", run])["came_from"].take();
+        told.as_array().unwrap().iter().map(|run| run["run"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((came_from("r3"), came_from("r4")), (vec!["r1".to_string()], vec!["r2".to_string()]));
+    assert_eq!(
+        (came_from("r5"), came_from("r6")),
+        (vec!["r3".into(), "r1".into()], vec!["r5".into(), "r1".into(), "r3".into()])
+    );
+    let origins = |name: &str| p.ok(&["why", name])["origins"].clone();
+    assert_eq!((origins("words"), origins("r3")), (Value::Null, Value::Null), "nothing came from the Hub");
+    let job = json!({ "argv": ["true"], "inputs": { "x": "r1", "y": "r2" } });
+    let job = json!({ "hypothesis": "both", "place": Project::place("fake"), "job": job });
+    p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap());
+    assert_eq!(came_from("r7"), ["r1", "r2"], "one name does not hide the other");
 }
 
 #[test]
@@ -1622,6 +2021,8 @@ fn files_at_the_hub_come_here_when_something_here_needs_them_and_only_once() {
         p.asked();
         assert_eq!(p.reads("local", &model, "ls")["state"], "succeeded");
         assert_eq!(p.asked(), [""; 0]);
+        fs::write(p.path(".stack/artifacts").join(model.as_str().unwrap()).join("more.txt"), "").unwrap();
+        assert_eq!(p.call(&["put", &at(repo)])["error"]["code"], "artifact_changed");
     }
 }
 
@@ -1773,6 +2174,31 @@ fn questions_that_are_gone_come_again_from_where_the_run_was_accepted_with_them(
     let asked = p.asked();
     assert!(asked.iter().any(|path| path.contains("/first/")), "{asked:?}");
     assert!(!asked.iter().any(|path| path.contains("/later/")), "{asked:?}");
+}
+
+/// The files that a run made are at the Hub too. Who names the run gets them from where it was accepted with them.
+#[test]
+fn a_run_that_was_named_changes_nothing_about_where_its_files_come_from() {
+    let p = Project::new();
+    let at = p.hub(&[("first/w", "900"), ("later/w", "900")]);
+    let job = json!({ "argv": ["sh", "-c", "printf 900 > {out}/w"] });
+    let job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job });
+    let made = p.end(p.ok(&["run", &p.write("job.json", job)])["run"].as_str().unwrap())["end"]["output"].clone();
+    assert_eq!(p.ok(&["put", &at("first")])["artifact"], made);
+    let waits = held(&p, "r2");
+    let job = json!({ "argv": ["cat", "{mount:w}/w"], "inputs": { "w": "r1" } });
+    let job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job });
+    p.ok(&["run", &p.write("job.json", job)]);
+    p.ok(&["put", &at("later")]);
+    fs::rename(p.path(".stack/artifacts").join(made.as_str().unwrap()), p.path("gone")).unwrap();
+    p.asked();
+    drop(waits);
+    assert_eq!(p.end("r2")["state"], "succeeded");
+    let asked = p.asked();
+    assert!(asked.iter().any(|path| path.contains("/first/")), "{asked:?}");
+    assert!(!asked.iter().any(|path| path.contains("/later/")), "{asked:?}");
+    let told = p.ok(&["why", "r2"]);
+    assert_eq!((&told["came_from"][0]["run"], &told["named"]), (&json!("r1"), &json!({ "r1": made })));
 }
 
 #[test]

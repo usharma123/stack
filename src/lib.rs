@@ -6,6 +6,7 @@ pub mod door;
 pub mod drive;
 pub mod error;
 pub mod exam;
+pub mod front;
 pub mod hash;
 pub mod home;
 pub mod hub;

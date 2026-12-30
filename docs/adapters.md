@@ -32,7 +32,7 @@ stack submit parity r2 --wait 300
 ```
 
 The first recipe always says "even" and gets 53 of 100 right. The second looks at the last digit and gets 100. It also runs on the new
-backend. The exam, with 39 questions, ends with a pass.
+backend. The exam, with 59 questions, ends with a pass.
 
 It also runs on a [rented machine](experiments.md#on-a-rented-machine), for about a cent. Do the same in another empty directory, without `plain.py`. Before
 `stack run`, write `"place": { "backend": "modal", "gpus": 0, "max_seconds": 120 }` in the three files that have a `place`, and allow the money with `stack grant 1`.
@@ -173,6 +173,11 @@ These are the promises that Stack builds on, and how the example keeps them:
 | A program ends after `max_seconds`, even if Stack is gone | A keeper process of its own watches it |
 | `stop` answers only when nothing of the launch runs, and `observe` says `ended` or `lost` only then, with what it cost. If `stop` is not sure, it fails | The keeper and the program hold a lock. Both look whether it is free |
 | `quote` says the most that a launch can cost | 0 |
+
+If your backend can tell that nobody asks an engine, let `describe` say `"idle": true`. It then gets `idle_seconds` and `yield_seconds` of a [`serve`](experiments.md#an-engine-that-nobody-asks),
+and must end the engine as they say, with the reason `idle`, but never during an answer. If `describe` does not say so, Stack refuses these fields, as it does for the example.
+
+It may also say in `seconds` how long a program ran that has ended. The example does not, so for a job with [one limit for all its starts](experiments.md#one-limit-for-all-starts) each start counts as all that it was allowed.
 
 If the keeper itself is killed, nobody ends the program in time. The backend `local` sets an alarm in the program for this case. The example leaves it out.
 

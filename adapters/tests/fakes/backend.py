@@ -21,10 +21,11 @@ DEVICES = {
     "loses_request": "dies before it starts the program",
     "starts_twice": "starts the program twice under one key",
     "gives_other": "runs the program on another device than asked",
-    "restarts": "starts the program again, once, when it has ended",
+    "restarts": "starts the program again, once, when it has ended, and takes only that one for idle",
     "forgets": "no longer knows a program two seconds after its start",
     "tells_late": "says that a program is starting when its time is over, until it is stopped",
     "stops_late": "cannot say for certain that a program stopped, the first two times",
+    "forgets_it": "no longer knows which program it was once that has ended",
     "stammers": "fails to answer every second question of a driver, except to start, find or stop a program",
 }
 
@@ -108,10 +109,11 @@ def hold(home):
         child = subprocess.Popen([fill(word) for word in role["argv"]], env=env, pass_fds=kept_open)
         (home / "running").write_text(json.dumps({"generation": f"{child.pid}-{n}", "urls": urls, "at": time.time()}))
         try:
-            code = child.wait(order["place"]["max_seconds"])
+            idle = order["place"].get("idle_seconds") if n else None
+            code = child.wait(idle or order["place"]["max_seconds"])
             ended = {"exit": code, "reason": f"exit {code}"}
         except subprocess.TimeoutExpired:
-            ended = {"reason": "time_limit"}
+            ended = {"reason": "idle" if idle else "time_limit", "generation": f"{child.pid}-{n}"}
     (home / "ended").write_text(json.dumps(ended))
     os.killpg(0, signal.SIGKILL)
 
@@ -163,7 +165,8 @@ def observe(home):
     if device == "tells_late" and "time_limit" in (ended or "") and not read(home / "stops"):
         return seen | {"phase": "starting", "reason": "terminating"}
     if (ended or not held) and not busy(home):
-        return seen | {"phase": "ended"} | json.loads(ended or '{"reason": "stopped"}')
+        ran = {"generation": json.loads(running)["generation"]} if running and device != "forgets_it" else {}
+        return seen | ran | {"phase": "ended"} | json.loads(ended or '{"reason": "stopped"}')
     if not running:
         return seen | {"phase": "starting"}
     running = json.loads(running)
@@ -216,7 +219,7 @@ def main():
     site = {"devices": list(DEVICES), "max_gpus": 1, "max_seconds": 3600, "images": False, "containment": "none"}
     ops = {
         "describe": lambda: (
-            site | {"enforces": []} | {name: root.with_name(name).exists() for name in ("together", "hub")}
+            site | {"enforces": []} | {name: root.with_name(name).exists() for name in ("together", "hub", "idle")}
         ),
         "quote": lambda: 10 * asked["place"]["max_seconds"],
         "submit": lambda: submit(root, asked),

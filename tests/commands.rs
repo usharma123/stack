@@ -51,6 +51,15 @@ impl Project {
         stack
     }
 
+    /// The model that answers for the run `r1`, once one does.
+    fn active(&self) -> Value {
+        let look = |_| {
+            std::thread::sleep(Duration::from_millis(10));
+            self.ok(&["status", "r1"]).get("active").cloned()
+        };
+        (0..500).find_map(look).expect("its engine answers")
+    }
+
     /// The exit code and the answer.
     fn call(&self, args: &[&str]) -> (i32, Value) {
         let out = self.stack(&[args, &["--json"]].concat()).output().unwrap();
@@ -236,6 +245,118 @@ fn a_served_engine_says_what_to_send_with_each_request() {
 }
 
 #[test]
+fn an_engine_says_which_weights_are_active_and_ends_by_itself_when_nobody_asks_it() {
+    let p = Project::new();
+    serve_until_idle(&p, "warms");
+    let active = p.active();
+    let end = p.ok(&["status", "r1", "--wait", "10"]);
+    assert_eq!((&end["state"], &end["end"]["reason"], end.get("active")), (&json!("succeeded"), &json!("idle"), None));
+    assert_eq!(active, json!({ "weights": p.ok(&["why", "r1"])["experiment"]["serve"]["weights"] }));
+}
+
+/// Serve the fake with this fault on this machine until nobody has asked it for a second.
+fn serve_until_idle(p: &Project, fault: &str) {
+    let mut recipe = fake(json!({}));
+    recipe["engine"]["options"] = json!({ "fault": fault });
+    let place = json!({ "backend": "local", "gpus": 0, "max_seconds": 20, "idle_seconds": 1 });
+    p.write("serve.json", json!({ "hypothesis": "h", "place": place, "serve": recipe }));
+    p.ok(&["run", "serve.json"]);
+}
+
+#[test]
+fn an_engine_that_is_not_what_was_asked_for_has_failed_also_if_it_ended_before_that_was_known() {
+    let p = Project::new();
+    serve_until_idle(&p, "ponders");
+    let run = p.ok(&["status", "r1", "--wait", "10"]);
+    let why = run["end"]["reason"].as_str().unwrap();
+    assert!(run["state"] == "failed" && why.contains("engine.options.ctx is 2048, not 4096"), "{run:#}");
+    assert_eq!(p.ok(&["why", "r1"])["launches"]["main-1"]["ended"], "idle");
+}
+
+#[test]
+fn an_engine_that_ended_before_it_was_known_to_be_ready_has_failed_also_if_it_was_what_was_asked_for() {
+    let p = Project::new();
+    serve_until_idle(&p, "dawdles");
+    let run = p.ok(&["status", "r1", "--wait", "10"]);
+    let why = run["end"]["reason"].as_str().unwrap();
+    assert!(run["state"] == "failed" && why.contains("before the engine was ready"), "{run:#}");
+    assert_eq!(p.ok(&["why", "r1"])["note"], Value::Null, "nobody was told of an engine that had ended");
+}
+
+#[test]
+fn no_weights_are_active_from_when_the_engine_takes_no_more_requests() {
+    let p = Project::new();
+    serve_until_idle(&p, "lingers");
+    p.active();
+    let look = |_| Some(p.ok(&["status", "r1"])).filter(|run| run["launches"]["main-1"]["seen"]["reason"] == "idle");
+    let run = (0..500).find_map(look).expect("it says that it ends while it still runs");
+    assert_eq!((&run["launches"]["main-1"]["seen"]["phase"], run.get("active")), (&json!("running"), None), "{run:#}");
+}
+
+#[test]
+fn only_an_engine_that_serves_may_end_when_nobody_asks_and_only_where_that_can_be_told() {
+    let p = Project::new();
+    let serve = |field: &str, place: Value| {
+        let mut all = json!({ "backend": "local", "gpus": 0, "max_seconds": 20, field: 1 });
+        all.as_object_mut().unwrap().extend(place.as_object().unwrap().clone());
+        json!({ "hypothesis": "h", "place": all, "serve": fake(json!({})) })
+    };
+    fs::create_dir_all(p.0.path().join(".stack/backends")).unwrap();
+    fs::copy(p.0.path().join("plain.py"), p.0.path().join(".stack/backends/plain")).unwrap();
+    let mut measure: Value = serde_json::from_slice(&fs::read(p.0.path().join("first.json")).unwrap()).unwrap();
+    measure["place"]["idle_seconds"] = 1.into();
+    let refused = [measure, serve("yield_seconds", json!({})), serve("idle_seconds", json!({ "backend": "plain" }))]
+        .map(|asked| {
+            p.write("refused.json", asked);
+            let error = p.call(&["plan", "refused.json"]).1["error"].take();
+            assert_eq!(error["code"], "experiment_invalid", "{error:#}");
+            error["message"].as_str().unwrap().to_string()
+        });
+    let why = ["are for serve", "needs a GPU to give", "cannot tell whether anybody asks"];
+    assert!(refused.iter().zip(why).all(|(told, why)| told.contains(why)), "{refused:#?}");
+}
+
+#[test]
+fn an_engine_that_ended_because_nobody_asked_it_is_not_started_again_by_the_next_driver() {
+    let p = Project::new();
+    serve_until_idle(&p, "none");
+    p.active();
+    let driver = fs::read_to_string(p.0.path().join(".stack/runs/r1.lock")).unwrap();
+    unsafe { libc::kill(driver.lines().last().unwrap().parse().unwrap(), libc::SIGKILL) };
+    let ended = |run: fs::DirEntry| fs::read_to_string(run.path().join("ended.json")).is_ok_and(|e| e.contains("idle"));
+    let look = |_: &u32| {
+        std::thread::sleep(Duration::from_millis(10));
+        fs::read_dir(p.0.path().join(".stack/runs")).unwrap().flatten().any(ended)
+    };
+    (0..500).find(look).expect("it ends without a driver");
+    assert_eq!(p.ok(&["status", "r1"]).get("active"), None);
+    let run = p.ok(&["status", "r1", "--wait", "10"]);
+    assert_eq!((&run["state"], &run["end"]["reason"]), (&json!("succeeded"), &json!("idle")), "{run:#}");
+    assert_eq!(p.ok(&["why", "r1"])["launches"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn an_engine_that_a_backend_calls_idle_has_failed_if_nobody_allowed_that() {
+    let p = Project::new();
+    fs::create_dir_all(p.0.path().join(".stack/backends")).unwrap();
+    let quiet = format!("\"idle\" if os.path.exists({:?})", p.0.path().join("quiet"));
+    let plain = fs::read_to_string(p.0.path().join("plain.py")).unwrap();
+    p.write("plain.py", plain.replace("\"stopped\" if (home / \"stop\").exists()", &quiet));
+    fs::copy(p.0.path().join("plain.py"), p.0.path().join(".stack/backends/plain")).unwrap();
+    let place = json!({ "backend": "plain", "gpus": 0, "max_seconds": 20 });
+    p.write("serve.json", json!({ "hypothesis": "h", "place": place, "serve": fake(json!({})) }));
+    p.ok(&["run", "serve.json"]);
+    p.active();
+    p.write("quiet", "");
+    let (_, told) = p.call(&["status", "r1", "--wait", "10"]);
+    let end = &told["data"]["end"];
+    assert!(
+        told["data"]["state"] == "failed" && end["reason"].as_str().unwrap().contains("engine ended: idle"),
+        "{told:#}"
+    );
+}
+
+#[test]
 fn an_engine_that_is_not_what_was_asked_for_is_not_served() {
     let p = Project::new();
     let mut recipe = fake(json!({}));
@@ -258,7 +379,9 @@ fn an_exam_asks_nothing_that_was_practised_and_finds_out_first_if_its_questions_
     let exam = json!({ "pool": { "items": "dev.jsonl" }, "scorer": { "program": "last_word.py" } });
     p.write("exam.json", exam);
     let sealed = p.seal(json!({}));
-    assert_eq!((&sealed["next_exam"]["round_items"], &sealed["no_exam_now"]), (&json!(39), &Value::Null));
+    assert_eq!((&sealed["next_exam"]["round_items"], &sealed["no_exam_now"]), (&json!(59), &Value::Null));
+    let lasts = &sealed["exams_without_a_pass"];
+    assert_eq!((&lasts["questions"], lasts["allowance"].as_u64() >= Some(26)), (&json!(1), true), "{sealed:#}");
     p.ok(&["run", "first.json", "--wait", "30"]);
     p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
     let (exit, told) = p.call(&["submit", "parity", "digits.json", "--wait", "30"]);
@@ -283,6 +406,67 @@ fn an_exam_asks_nothing_that_was_practised_and_finds_out_first_if_its_questions_
     assert!(sealed["no_exam_now"].as_str().unwrap().contains("its pool has 0"), "{sealed:#}");
 }
 
+#[test]
+fn an_audit_that_is_due_takes_its_questions_before_the_exams_that_are_forecast() {
+    let p = Project::new();
+    let made = Command::new("python3").args(["parity.py", "dev", "110"]).current_dir(&p.0).output().unwrap();
+    p.write("pool.jsonl", String::from_utf8(made.stdout).unwrap());
+    p.write("exam.json", json!({ "pool": { "items": "pool.jsonl" }, "scorer": { "program": "last_word.py" } }));
+    let paid = |sealed: Value| sealed["exams_without_a_pass"]["questions"].clone();
+    assert_eq!(paid(p.seal(json!({ "audit_every": 1 }))), 1, "no audit is due before one has passed");
+    p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+    let passed = p.ok(&["submit", "parity", "digits.json", "--wait", "30"]);
+    assert_eq!(passed["end"]["result"]["verdict"]["outcome"], "pass", "{passed:#}");
+    assert_eq!(paid(p.seal(json!({ "audit_every": 2 }))), 1, "51 are left, and the next exam needs fewer");
+    assert_eq!(paid(p.seal(json!({ "audit_every": 1 }))), 0, "the audit needs 59");
+}
+
+/// 59 of 169 questions are for the exam and 59 for the audit. While that is marked, it has its questions already. If the Line
+/// gets new rules meanwhile, it does not count, and there are too few for another.
+#[test]
+fn an_audit_that_has_begun_does_not_take_its_questions_twice() {
+    let check = |(change, during, after): (Value, u64, u64)| {
+        let p = Project::new();
+        let made = Command::new("python3").args(["parity.py", "dev", "169"]).current_dir(&p.0).output().unwrap();
+        p.write("pool.jsonl", String::from_utf8(made.stdout).unwrap());
+        p.write("exam.json", json!({ "pool": { "items": "pool.jsonl" }, "scorer": { "program": "last_word.py" } }));
+        let here = p.0.path().to_str().unwrap();
+        let wait = format!(
+            "import pathlib, time\nhere = pathlib.Path('{here}')\nif asked['answers'][0]['answer']:\n    \
+             (here / 'marks').touch()\n    while (here / 'hold').exists(): time.sleep(0.02)\nprint("
+        );
+        let scorer = fs::read_to_string(p.0.path().join("last_word.py")).unwrap();
+        p.program("last_word.py", &scorer.replace("\nprint(", &format!("\n{wait}")));
+        let paid = |change: &Value| {
+            let mut policy = json!({ "audit_every": 1 });
+            policy.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            p.seal(policy)["exams_without_a_pass"]["questions"].clone()
+        };
+        paid(&json!({}));
+        p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+        let passed = p.ok(&["submit", "parity", "digits.json", "--wait", "30"]);
+        assert_eq!(passed["end"]["result"]["verdict"]["outcome"], "pass", "{passed:#}");
+        assert_eq!(paid(&json!({})), 1);
+        fs::write(p.0.path().join("hold"), "").unwrap();
+        fs::remove_file(p.0.path().join("marks")).unwrap();
+        p.ok(&["audit", "parity"]);
+        let marked = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            p.0.path().join("marks").exists()
+        });
+        assert!(marked, "the audit is not marked");
+        assert_eq!(paid(&change), during, "{change}");
+        fs::remove_file(p.0.path().join("hold")).unwrap();
+        let audit = p.ok(&["status", "r2", "--wait", "30"]);
+        assert_eq!(audit["end"]["result"]["verdict"]["outcome"], "pass", "{audit:#}");
+        assert_eq!(paid(&change), after, "{change}");
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| check((json!({}), 1, 1)));
+        check((json!({ "floors": [{ "min_ppm": 600_000 }] }), 0, 0));
+    });
+}
+
 /// The engine waits in the rehearsal until all questions were practised. What it is asked there is no question.
 #[test]
 fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
@@ -296,13 +480,13 @@ fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
     let rules = fs::read_to_string(p.0.path().join("rules.py")).unwrap();
     let rules = rules.replace("say ready", "ready?").replace("            answer = next", &wait);
     p.program("rules.py", &rules);
-    let made = Command::new("python3").args(["parity.py", "dev", "38"]).current_dir(&p.0).output().unwrap();
+    let made = Command::new("python3").args(["parity.py", "dev", "58"]).current_dir(&p.0).output().unwrap();
     let questions = String::from_utf8(made.stdout).unwrap();
     let hello = "{\"input\": \"say ready\", \"reference\": \"ready\"}\n";
     p.write("dev.jsonl", format!("{questions}{hello}"));
     p.write("exam.json", json!({ "pool": { "items": "dev.jsonl" }, "scorer": { "program": "last_word.py" } }));
     let short = p.seal(json!({}));
-    assert!(short["no_exam_now"].as_str().unwrap().contains("38"), "a rehearsal asks one of the 39: {short:#}");
+    assert!(short["no_exam_now"].as_str().unwrap().contains("58"), "a rehearsal asks one of the 59: {short:#}");
 
     let one = "{\"input\": \"Is 7 even or odd?\", \"reference\": \"odd\"}\n";
     p.write("dev.jsonl", format!("{questions}{one}"));
@@ -320,7 +504,7 @@ fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
     assert!(told["data"]["end"]["reason"].as_str().unwrap().contains("its pool has 0"), "{told:#}");
 }
 
-/// The generator waits in the draw after the rehearsal until some of its 80 questions were practised.
+/// The generator waits in the draw after the rehearsal until some of its 100 questions were practised.
 #[test]
 fn what_is_measured_while_an_exam_draws_its_questions_is_not_asked_in_it() {
     let p = Project::new();
@@ -332,7 +516,7 @@ fn what_is_measured_while_an_exam_draws_its_questions_is_not_asked_in_it() {
     };
     let note = "            print(question, file=open('HERE/asked', 'a'))\n            answer = next";
     edit("rules.py", "            answer = next", &note.replace("HERE", here));
-    edit("parity.py", "random.Random(f\"{seed}:{n}\").randrange(1_000_000)", "n % 80");
+    edit("parity.py", "random.Random(f\"{seed}:{n}\").randrange(1_000_000)", "n % 100");
     let wait = "    from pathlib import Path\n    from time import sleep\n    here = Path('HERE')\n    \
                 rehearsed = (here / 'asked').exists() and 'say ready' in (here / 'asked').read_text()\n    \
                 if rehearsed: (here / 'draws').touch()\n    \

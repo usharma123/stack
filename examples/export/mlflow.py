@@ -88,7 +88,7 @@ def fields(run):
     tags = {"body": run["body"], "kind": "audit" if asked.get("audit") else kind, "parent": experiment.get("parent")}
     tags |= {"line": asked.get("line"), "policy": exam.get("policy"), "trust": result.get("trust")}
     tags |= {"verdict": verdict.get("outcome"), "reason": verdict.get("reason"), "output": end.get("output")}
-    params = {name: asked.get(name) for name in ("inputs", "starts", "items", "scorer", "load")}
+    params = {name: asked.get(name) for name in ("inputs", "starts", "max_seconds_in_all", "items", "scorer", "load")}
     params |= {"place": experiment["place"], "recipe": asked if kind == "serve" else asked.get("recipe")}
     numbers = {name: len(value) if name == "doubts" else value for name, value in result.items() if name != "record"}
     if end:

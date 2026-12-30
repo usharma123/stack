@@ -67,7 +67,7 @@ measurement in this project has asked. Stack cannot know what someone tried else
   "goal": { "metric": "good", "min_effect_ppm": 100000 },
   "free": ["subject", "sampling"],
   "alpha_ppb": 100000000,
-  "bet_ppm": 500000,
+  "bet_ppm": 100000,
   "disagree_ppm": 300000,
   "drift": { "z_milli": 4000, "speed_ppm": 300000 }
 }
@@ -89,7 +89,8 @@ measurement in this project has asked. Stack cannot know what someone tried else
 | `drift` | How far the best version may be from its own record. See [below](#when-the-best-version-changes) |
 | `audit_every` | After how many kept versions the best one must pass an [audit](#audits) before anyone can submit again. Optional |
 
-`stack seal policy.json` seals the exam too if the policy names its file. It answers with the size of the next exam as `next_exam`. If there can be no exam at the
+`stack seal policy.json` seals the exam too if the policy names its file. It answers with the size of the next exam as `next_exam`, and says as `exams_without_a_pass` how many exams in a row can fail before
+no other one is possible: `allowance` is how many [the allowance](#the-allowance) pays for, 1000 at most, and `questions` for how many the file has enough questions, if there is a file, after those of an [audit](#audits) that is due. The smaller number counts. If there can be no exam at the
 moment, for example because the family is taking one or there are too few questions, it says why as `no_exam_now`. The rules are sealed all the same.
 
 Before an exam is sealed, Stack asks its generator for one question and its scorer for one mark, or reads the whole file with
@@ -141,7 +142,7 @@ This policy asks for faster answers, lets only the engine's options change, and 
   "floors": [{ "min_ppm": 400000 }],
   "free": ["engine.options"],
   "alpha_ppb": 100000000,
-  "bet_ppm": 500000,
+  "bet_ppm": 100000,
   "disagree_ppm": 300000,
   "rounds": 5,
   "round_items": 40,
@@ -158,53 +159,71 @@ If ten candidates are no better than the best version, one of them may still win
 - `alpha_ppb` is how much luck you accept in the long run, in parts per billion. With 100000000, which is 0.1, the average number of versions that
   a family keeps although they bring nothing is at most 0.1 times one more than the number it keeps. So of nine kept versions, on average at most
   one brought nothing.
-- `bet_ppm` is how much of the allowance one exam puts at risk. 500000 is half of it.
+- `bet_ppm` is how much of the allowance one exam puts at risk. 100000 is a tenth of it.
 
 From these follows the **level** of each exam, `level_ppb`: a candidate that is no better may pass with at most this chance. The first exam of the
-example has a level of 4.1%. A candidate that fails uses up a part of the allowance, so the next exam is stricter and longer. A pass on the main
-Line gives the charge back and adds `alpha_ppb`, so the next exam is easier: in the example 8.0% and 167 questions.
+example has a level of 0.83%. A candidate that fails uses up a part of the allowance, so the next exam is stricter and longer. A pass on the main
+Line gives the charge back and adds `alpha_ppb`, so the next exam is easier: in the example 1.6% and 279 questions.
 
 This is what happens in the example if one candidate after the other fails:
 
 | Failed before | Level | Questions |
 |---|---|---|
-| 0 | 4.1% | 212 |
-| 1 | 2.2% | 255 |
-| 2 | 1.2% | 302 |
-| 4 | 0.30% | 395 |
-| 9 | 0.0096% | 631 |
-| 15 | 0.00015% | 910 |
-| 16 | The allowance is spent. Nobody can submit | |
+| 0 | 0.83% | 325 |
+| 1 | 0.76% | 332 |
+| 4 | 0.57% | 351 |
+| 9 | 0.35% | 384 |
+| 25 | 0.070% | 497 |
+| 40 | 0.015% | 602 |
+| 87 | 0.00010% | 933 |
+| 88 | The allowance is spent. Nobody can submit | |
+
+### How large a bet
+
+Most ideas bring nothing, so a Line must still be able to keep a good one after many that failed. A large bet makes the first exams short, and soon there are none. With `alpha_ppb` 100000000, a gain to find of 10
+in 100 and versions that differ on 30 in 100:
+
+| `bet_ppm` | First exam | If the first exam had only 212 questions, it would show the gain in | Exam after 25 fails | Exams without a pass |
+|---|---|---|---|---|
+| 500000 | 212 questions at 4.1% | 80 of 100 cases | none | 16 |
+| 200000 | 277 at 1.7% | 67 of 100 | 649 questions at 0.0074% | 45 |
+| 100000 | 325 at 0.83% | 57 of 100 | 497 at 0.070% | 88 |
+| 50000 | 374 at 0.41% | 47 of 100 | 454 at 0.13% | 166 |
+
+So 100000 costs half as many questions again in the first exam. Stack asks them, so that every exam shows the gain four times out of five. After four fails it is the other way round: the next exam has 351 questions, and with 500000
+it has 395. 25 fails in a row take 10140 questions. A program that makes questions has them. A file of a thousand or two is used up after a few exams, whatever the bet, so there a large one, with short first exams, is as good.
+What helps then is more questions, or a larger `min_effect_ppm`.
 
 If the allowance is spent, the owner can seal a policy for a new family, with a new Line. That starts a new count, so do it for a new question and not to get
 another try.
 
 ## What an exam costs in questions
 
-The first exam with `alpha_ppb` 100000000 and `bet_ppm` 500000:
+The first exam with `alpha_ppb` 100000000 and `bet_ppm` 100000:
 
 | Gain to find, `min_effect_ppm` | Differ on, `disagree_ppm` | Questions |
 |---|---|---|
-| 20 in 100 | 50 in 100 | 89 |
-| 10 in 100 | 30 in 100 | 212 |
-| 5 in 100 | 30 in 100 | 831 |
-| 5 in 100 | 10 in 100 | 287 |
-| 3 in 100 | 10 in 100 | 785 |
-| 2 in 100 | 10 in 100 | 1747 |
-| 1 in 100 | 5 in 100 | 3494 |
+| 20 in 100 | 50 in 100 | 136 |
+| 10 in 100 | 30 in 100 | 325 |
+| 5 in 100 | 30 in 100 | 1290 |
+| 5 in 100 | 10 in 100 | 435 |
+| 3 in 100 | 10 in 100 | 1209 |
+| 2 in 100 | 10 in 100 | 2697 |
+| 1 in 100 | 5 in 100 | 5394 |
 
 Half the gain takes about four times as many questions. An exam has at most 20000. `stack seal` refuses a policy that needs more, and
-`stack submit <line> <recipe> --plan` shows the size of the next exam without taking it.
+`stack submit <line> <recipe> --plan` shows the size of the next exam and `exams_without_a_pass` without taking it.
 
 ### How to choose the numbers
 
 - **`min_effect_ppm`**: the smallest gain that is worth a new version to you.
 - **`disagree_ppm`**: measure two recipes on the same practice questions, and count in their `answers` files the questions that only one of them
   got right. If you do not know, 300000 is a start. A wrong number makes exams too long or too weak. It does not let a worse version pass more often.
-- **`alpha_ppb`**: 100000000 is a start. With 50000000 the first exam of the example has 255 questions, with 200000000 it has 177.
-- **`floors`**: what a version must reach to be of any use. The candidate must do better than the floor to show it: of 212 questions at
-  the first level, it must get 180 right (85%) for a floor of 80%.
-- **`rounds`**, for speed: at a level of 4.1%, a candidate must win 5 of 5 rounds, or 7 of 8. If the level asks for more rounds than you wrote,
+- **`alpha_ppb`**: 100000000 is a start. With 50000000 the first exam of the example has 367 questions, with 200000000 it has 289.
+- **`bet_ppm`**: 100000 is a start, see [above](#how-large-a-bet). A family keeps it for good.
+- **`floors`**: what a version must reach to be of any use. The candidate must do better than the floor to show it: of 325 questions at
+  the first level, it must get 278 right (86%) for a floor of 80%.
+- **`rounds`**, for speed: at a level of 0.83%, a candidate must win 7 of 7 rounds, or 10 of 11. If the level asks for more rounds than you wrote,
   the exam has more.
 - **A file with questions**: it needs enough for all exams to come, not only for the first. When it has too few, the exam does not begin and
   nothing is charged.
@@ -250,20 +269,20 @@ This is the end of the exam that `recipe.json` took on our Mac, against `better.
 
 ```text
 verdict:
-  best_good: 79
-  candidate_good: 85
-  items: 167
-  level_ppb: 79831932
-  losses: 16
-  outcome: fail
-  p_ppb: 208846096
-  reason: no_gain_shown
-  wins: 22
+  best_good: 146
+  candidate_good: 169
+  items: 279
+  level_ppb: 15966386
+  losses: 27
+  outcome: pass
+  p_ppb: 5836361
+  reason: gain_shown
+  wins: 50
 ```
 
-Of 167 questions, the best version got 79 right and the candidate 85. They disagreed on 38 questions, and the candidate won 22 of them. Without a real
-gain, so many wins have a chance of 21%. A pass needs 8.0% or less, which is the level, so this is a fail. That does not show that the recipe is no better. In an
-earlier exam, with other questions, it had won 33 of 49 and passed. Its gain is about as large as the exam can find, and then luck decides.
+Of 279 questions, the best version got 146 right and the candidate 169. They disagreed on 77 questions, and the candidate won 50 of them. Without a real
+gain, so many wins have a chance of 0.58%. A pass needs 1.6% or less, which is the level, so this is a pass. In an earlier exam, with a `bet_ppm` of 500000 and 167 other questions, the same recipe had won only 22 of 38, a chance of 21%,
+and failed. That did not show that it is no better: its gain is about as large as the exam can find, and then luck decides.
 
 | Field | Meaning |
 |---|---|
@@ -324,18 +343,18 @@ of the example in the [guide to adapters](adapters.md):
 ```text
 audit:
   anchor:
-    good: 21
+    good: 30
   best:
-    good: 39
+    good: 59
   counted: true
   version: 1
 kept_as: 1
 verdict:
-  items: 39
+  items: 59
   losses: 0
   outcome: pass
   reason: gain_shown
-  wins: 18
+  wins: 29
 ```
 
 `audit` holds what both have reached: the good answers and, if the goal is speed, the metric of the goal in the middle round. `version` is the number of the audited version.
@@ -394,7 +413,8 @@ stack submit maths r2 --wait 1200
 ```
 
 - `questions.py` downloads the problems of one commit and checks that they are the right ones. It takes 100 from the training part to practise on,
-  and the whole test part for the exam. That is enough for four exams of this policy, even if nobody passes.
+  and the whole test part for the exam. That is enough for four exams of this policy, even if nobody passes, and `stack seal` says so. For this reason its `bet_ppm` is 500000: a smaller one would not
+  allow a fifth, only make the first longer. So this Line is for a few good candidates, not for a loop that tries dozens.
 - `score.py` marks as `strict-match` of the tool lm-eval does: only the first `####` with a number right after it counts, so `#### 1,234` is right for 1234, and
   `#### $42` is wrong for 42.
 
@@ -454,17 +474,17 @@ print(json.dumps({"answer": json.loads(input())["text"]}))
 | Linux as root, and Modal | The user `nobody`, with a network and processes of its own, by `setpriv` and `unshare`. What an agent starts ends with the question | Files that every user of the machine may read. The relay does not start if `.stack/judge` is one: `chmod 700 .stack/judge`. The user `nobody` must be able to enter the project. An agent can also write where every user may, such as in `/tmp`, and so leave something for its next question |
 | Linux without root | None | The relay does not start |
 
-On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 161 against 134 of 212, with 27 wins and no
+On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 249 against 211 of 325, with 38 wins and no
 loss, and the version was kept. The result also shows what that took:
 
 ```text
 used:
   best:
-    calls: 212
-    tokens: 9988
+    calls: 325
+    tokens: 15204
   candidate:
-    calls: 311
-    tokens: 10451
+    calls: 466
+    tokens: 15900
 ```
 
 ## What a pass does not say

@@ -17,6 +17,7 @@
       "--merge"
     ],
     "inputs": { "script": "sft.py", "model": "base", "items": "train.jsonl" },
-    "starts": 3
+    "starts": 3,
+    "max_seconds_in_all": 900
   }
 }

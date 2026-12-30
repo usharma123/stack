@@ -37,7 +37,8 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 | Field | Meaning |
 |---|---|
 | `backend` | `local` is this machine, and `modal` is a [rented one](#on-a-rented-machine). Any other name is a [backend of your own](adapters.md) |
-| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
+| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, and time in which it sleeps does not count. On Modal at most 86,000 seconds |
+| `idle_seconds`, `yield_seconds` | Only for `serve`, and not on `modal`: when an engine that nobody asks [ends before that](#an-engine-that-nobody-asks). Optional |
 | `gpus` | 1 if you leave it out. With 0, the program runs beside others. More than 1 are only on a [rented machine](#on-a-rented-machine) |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
 | `image` | The container image of a job, with its digest: `"name@sha256:…"`. Only on `modal`, see [there](#on-a-rented-machine). Optional |
@@ -165,6 +166,7 @@ A job runs a program that turns inputs into files.
 - `{out}` becomes a directory for the results. Only what the program writes there is kept, as one artifact.
 - `env` can set variables of the environment: `"env": { "NAME": "value" }`.
 - `starts` is how often the program may be started in all, see [below](#a-job-that-goes-on-after-it-was-killed). It is 1 if you leave it out.
+- `max_seconds_in_all` limits the time of all starts together, and the money that is held for them, see [there](#one-limit-for-all-starts) too. Optional.
 
 ```sh
 stack run job.json --wait 60
@@ -172,7 +174,8 @@ stack run job.json --wait 60
 
 Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"` in a later measurement means the file that this job made.
 
-A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed.
+A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. If its `result` has
+[`doubts`](#stored-files-that-changed), look at them before you use what it made.
 `stack logs r4` shows it at any time, also while the job runs, and `--bytes 100000` shows more. For an engine it works too, but not in
 an exam, because an engine could print the questions.
 
@@ -228,17 +231,38 @@ mv ../DONE .
   and `{out}` is empty again. So what the program still needs belongs into the checkpoint. Do not write there.
 - **At the end** the program deletes `{out}/ckpt`, or the checkpoints become a part of the result. It should also delete old ones on the way, because
   Stack copies all of `{out}` before it starts the program again.
-- **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them. You pay for the ones that are used.
+- **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them, unless the job has [one limit for all](#one-limit-for-all-starts). You pay for the time that is used.
 
 `stack status` shows the starts while the run is open, and `stack why` also later: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
 names the checkpoint. It is an artifact, so another experiment can begin from it: name it under `inputs`, such as `"before"`, and set `"STACK_RESUME": "{mount:before}"` under `env`.
+
+### One limit for all starts
+
+A job that goes on from its checkpoint seldom needs much more time than one that nobody ended. But with `"max_seconds": 900` and `"starts": 3`, the run holds the money for 2,700 seconds until it
+ends, and no other run can use it. Say in the `job` how long all starts together may take:
+
+```
+"starts": 3,
+"max_seconds_in_all": 900
+```
+
+Now the run holds the price of 900 seconds, and `stack plan` shows it. It must be above 0, and at most `starts` times `max_seconds`.
+
+- **How long a start may take:** `max_seconds`, or what is left of the time for all if that is less. A start uses up the time that the backend charges for, or on this machine the time that it ran.
+  If nobody can say how long it was, because the machine is gone, it counts as all that the start was allowed.
+- **When a start costs more than its time,** for example because the backend rounds up, the next one gets a little shorter, so that the run never costs more than it holds.
+- **When too little is left,** Stack starts nothing more. Too little is less than a minute and less than a tenth of `max_seconds`. The run fails with `time_limit`, and the reason names the last checkpoint, which is
+  kept. Another job can go on from it.
+- **While the run is open,** `note` in `stack status` shows after the first start what is left as `seconds_left`, and the limit of the start that runs now as `max_seconds`.
+
+Give it some more than one undisturbed run takes: each start needs time to begin, and the steps after the last checkpoint are done again.
 
 ## Serving
 
 ```json serve.json
 {
   "hypothesis": "The model says hello",
-  "place": { "backend": "local", "max_seconds": 600 },
+  "place": { "backend": "local", "max_seconds": 7200, "idle_seconds": 900, "yield_seconds": 60 },
   "serve": {
     "weights": "model",
     "engine": { "adapter": "mlx", "options": { "ctx": 2048 } }
@@ -260,6 +284,31 @@ It answers in the form of the chat API of OpenAI.
 - The engine gets exactly what you send. Stack does not add `system` and `sampling` of the recipe. `note` shows under `send` what a
   request needs so that the answers are those of the recipe: the system prompt, and the fields beside `messages`.
 - It has the GPU until it ends. Measurements and exams wait that long. Stop it when you are done, with `stack stop` and the name of the run.
+- `stack status` with the name of a run shows under `active` which weights answer now, by the name of their artifact. Once the engine is being ended, or its program was started again, there is no `active`.
+
+### An engine that nobody asks
+
+A server that you forget keeps the GPU until `max_seconds` are over. So the `place` above says when it may end before that:
+
+| Field | The engine ends once nobody has asked it for so many seconds |
+|---|---|
+| `idle_seconds` | in any case |
+| `yield_seconds` | and another run waits for the GPU, of any project on this machine |
+
+You can set one of them, or both. A run whose engine ended because of one of them has `succeeded` with the reason `idle`. To serve again, run the same file with another `--key`.
+
+Without these two fields the engine runs until `max_seconds`, whoever waits, and the reason is `time_limit`.
+
+- No answer is cut off by this. As long as a client has a connection to the engine, the engine counts as asked, also if the answer takes longer than these limits. A request is
+  answered to its end, or it is turned away because the engine has ended.
+- A client that keeps a connection open keeps the engine, but `mlx` closes it after each answer, and `llamacpp` after about 5 seconds.
+- A client that closes its connection in the normal way before the answer looks like one that still waits for it. If the engine then never says anything, because it hangs, it
+  keeps the GPU until `max_seconds`. End such a run with `stack stop`.
+- Choose more than the longest pause between your requests. While you think, nobody asks. Choose more than a tenth of the time that the engine takes to start, too. If the time
+  is over before the engine is ready, the run has failed and says so. It has also failed if one of the two ends an engine that the backend had started again after Stack
+  had checked it.
+- Jobs, measurements and exams never give way. A file that asks for that is refused. So is one for `modal`, which cannot tell whether somebody asks: choose a short
+  `max_seconds` there, and use `stack stop`. A [backend of your own](adapters.md#a-backend) can take these fields.
 
 ## Measuring
 
@@ -301,6 +350,10 @@ feel it. One whose deadline is over before its turn is not asked, and is not goo
 Either all lines have `at_ms` or none has. The order of the lines does not matter. The last question must be due before `max_seconds` is over. Because a file has each question
 only once, a prompt that was sent twice needs a difference, such as a number in front. Exams refuse `at_ms`, because they draw their questions in an order of their own.
 
+Do your prompts begin alike, for example with the same description of tools? Then set `prompt_cache` to true and look at `cached_ppm` in the result. Something that differs near the
+start, such as the time, spoils it: of 40 questions of about 1,600 tokens each, `llamacpp` had kept 89% of the tokens, and 1.7% with a time stamp near the start.
+Then the first text came after 297 ms and not 31. Put the stamp at the end.
+
 ### What the result means
 
 | Field | Meaning |
@@ -312,12 +365,15 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `total_p50_us`, `total_p95_us` | The same for the whole answer |
 | `good_per_ks` | Good answers in 1000 seconds |
 | `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
-| `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for. `none` is what you want |
+| `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for, or [stored files that changed](#stored-files-that-changed). `none` is what you want |
+| `cached_ppm` | How much of the questions the engine had kept from earlier ones and did not read again, in parts per million of their tokens. 0 if `prompt_cache` is false. Left out if the engine does not tell it |
 | `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
 `stack status r2` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
-itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
+itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it:
+its parent, the jobs that made its files, also if it names them by their artifact, and those that these came from. If several jobs made the same files, it is each that the
+experiment named, such as `r1`, which `named` tells, or else the last one before it.
 
 `stack status r2` also says how long the run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`. While the run is open, `launches` has each start of a
 program, and once that has `ended` the reason and what it cost. `so_far_usd_micro` is what all of them have cost until now, and is left out while that is not known of one. `doing` says what goes on while no program
@@ -329,12 +385,15 @@ measured twice. This prints the runs with 300 questions that no other one beats,
 
 ```sh
 for file in sweep/*.json; do stack run "$file" --wait 900; done
-stack status --json | jq -r '[.data.runs[] | select(.items == 300)] | .[] as $a | select(any(.[];
+stack status --json | jq -r '[.data.runs[] | select(.state == "succeeded" and .items == 300 and .total_p95_us)] | .[] as $a | select(any(.[];
   .good >= $a.good and .total_p95_us <= $a.total_p95_us and (.good > $a.good or .total_p95_us < $a.total_p95_us)) | not)
   | "\($a.run) \($a.good) \($a.total_p95_us)"'
 ```
 
-A request without a complete answer counts as endlessly slow. If there are many of those, a time shows as 9223372036854775807.
+A few questions without an answer are a result: they are not good, and `faults` counts them. But if the program of the engine ended while it was asked, no longer answered at all, or was started again, the run has `failed`. `reason` says
+how it ended, and the result shows what was measured until then. The same request starts a new run.
+
+A request without a complete answer counts as endlessly slow. If there are so many of those that a time would be one of them, nobody has measured it, and it is `none`, or `null` with `--json`.
 
 Times depend on what else the machine does. With few questions, small differences in `good` are chance: `better.json` got 44 of
 100 right with the practice questions of the README, and 58 of 100 with the ones that `job.json` makes.
@@ -352,6 +411,18 @@ stack run start.json --key again --wait 600
 
 The key makes a request safe to repeat. An agent that does not know whether its command arrived sends it again with the same key,
 and gets the same run, also if that run failed. `status`, `why`, `logs` and `stop` take the key in the place of the run's name, unless a run has that very name. The same key with another experiment is an error. A key cannot contain `#`.
+
+### Stored files that changed
+
+Stack keeps a copy of all files of an experiment in `.stack/artifacts`, under a name that follows from their bytes. Nobody should write there, but a program can. So after a
+measurement or a job, Stack reads the files that it named once more, which takes about a second for 3 GB. If they are not what their name says, the result has a doubt: `the files of … are not what they were`.
+A job still succeeds then, because its work may be worth hours. But what it made may come from other files than the experiment says, or the job itself has written to its inputs. Python does that when a program
+imports a module that lies beside it: start it with `python3 -B`.
+
+It is a doubt too if the copy was replaced while the run was open, also by the right files: `the files of … were replaced during the run`. An exam does not keep a version with such a doubt.
+
+To mend the copy, store the same files again: `stack put` does it, and so does every experiment that names them by their path. Files that came from the Hub are refused instead, and the message says what
+to remove. Then measure again with a new `--key`, because the same request gives the run with the doubt.
 
 ## Waiting and stopping
 

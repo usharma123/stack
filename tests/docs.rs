@@ -214,7 +214,7 @@ fn guide(change: impl Fn(String) -> String) {
     let good = |run: &str| ok(&dir, &["status", run])["end"]["result"]["good"].clone();
     assert_eq!((good("r1"), good("r2")), (53.into(), 100.into()));
     let verdict = ok(&dir, &["status", "r3"])["end"]["result"]["verdict"].clone();
-    assert_eq!((&verdict["outcome"], &verdict["items"]), (&"pass".into(), &39.into()), "{verdict:#}");
+    assert_eq!((&verdict["outcome"], &verdict["items"]), (&"pass".into(), &59.into()), "{verdict:#}");
 }
 
 #[test]

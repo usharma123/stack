@@ -268,7 +268,7 @@ def test_an_end_says_why(modal, seconds, ended, seen):
     modal.now += seconds
     sandbox.become("terminated", *ended[:3])
     last = modal.ask("observe", handle="k")
-    assert last.pop("usd_micro") == spent(seconds)
+    assert (last.pop("usd_micro"), last.pop("seconds")) == (spent(seconds), seconds)
     assert last == seen | {"phase": "ended", "device": "cpu", "generation": "sb-0"}
 
 
@@ -673,6 +673,17 @@ def test_a_program_that_nobody_saw_may_have_run_since_its_submit(modal, ended):
     modal.sandboxes[0].become("terminated", *ended)
     seen = modal.ask("observe", handle="k")
     assert (seen["phase"], seen["device"], seen["usd_micro"]) == ("ended", None, spent(50))
+    assert seen["seconds"] == 50, "the time that it is charged for"
+
+
+def test_a_start_counts_no_longer_than_it_is_charged_for(modal):
+    modal.ask("submit", **order(launch={"grace_s": 10}))
+    modal.now += 300
+    modal.sandboxes[0].become("running")
+    modal.now += 5
+    modal.sandboxes[0].become("terminated", "preempted")
+    seen = modal.ask("observe", handle="k")
+    assert (seen["usd_micro"], seen["seconds"]) == (spent(170), 170)
 
 
 def test_a_program_without_grace_is_killed_at_its_limit(modal):

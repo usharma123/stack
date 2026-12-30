@@ -198,7 +198,7 @@ fn an_agent_works_through_the_door_as_it_does_beside_the_project() {
 fn a_candidate_that_came_through_the_door_is_judged_and_kept() {
     let wall = Wall::new();
     write(wall.agent.join("digits.json"), json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
-    assert_eq!(wall.ok(&["submit", "parity", "digits.json", "--plan"])["starts"]["exam"]["round_items"], 39);
+    assert_eq!(wall.ok(&["submit", "parity", "digits.json", "--plan"])["starts"]["exam"]["round_items"], 59);
     let (exit, told) = wall.call(&["submit", "parity", "digits.json", "--wait", "30"]);
     assert_eq!((exit, &told["data"]["end"]["result"]["kept_as"]), (0, &json!(1)), "{told:#}");
     assert_eq!((&told["data"]["by"], &wall.ok(&["why", "parity"])["best"]), (&json!("alice"), &json!(1)));
@@ -285,6 +285,9 @@ fn a_file_is_sent_once_and_only_if_the_host_does_not_have_it() {
     assert_eq!(fs::read(stored.join("link")).unwrap(), b"abc", "a link is followed here and nothing of it is sent");
     let modes = ["sub/run", "link"].map(|file| fs::metadata(stored.join(file)).unwrap().permissions().mode() & 0o777);
     assert_eq!(modes, [0o555, 0o444]);
+    fs::remove_file(stored.join("link")).unwrap();
+    fs::write(stored.join("link"), "abd").unwrap();
+    assert_eq!((wall.ok(&["put", "model"]), fs::read(stored.join("link")).unwrap()), (told, b"abc".to_vec()), "mended");
     let names = json!([entry("x", "abc")]);
     let first = wall.put(&names, "abc");
     let again = wall.put(&names, "");

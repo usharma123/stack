@@ -39,11 +39,13 @@ State is what an append-only list of events adds up to. There are two lists, bec
 
 | Rule | |
 |---|---|
-| Accepted before any effect | A run's experiment, key and highest cost, and the origins of its artifacts, are written first |
+| Accepted before any effect | A run's experiment, key and highest cost, the origins of its artifacts and the runs that it named, are written first |
 | Same request, same run | The key is the caller's; the same key with another experiment is refused. Without a key, the same experiment is the same run until that run fails or is stopped |
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
+| No dead engine | A measurement has failed if the engine's program did not say once more what it is after the last answer, or was started again. An end after that, as by a time limit, harms nothing. It keeps what it measured. The same request without a key is then another run |
+| Files stay what they are | After a measurement or a job the files here that it named are hashed again. One that is not what its name says is a doubt in the result, and so is one that was replaced since the run first used it: `runs/<run>-copies` keeps the inode and the birth of each copy for that, also for the next driver. An exam does the same. The times of a file would be quicker to look at, but do not suffice: on APFS a write to mapped memory showed in none of them until it was synced |
 | Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. It never costs more than it was accepted with: a launch that does not fit into what is left of that is refused, also if the grant would cover it. The grant is looked at again when a launch is armed, and before it is sent if it may not exist yet, because it may have been lowered or have expired. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at. What it cost is what the backend says once it is `ended` or `lost`, and nothing it said before |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
@@ -57,7 +59,7 @@ except what hides its environment. Each has an end of its own at its time limit.
 
 | | |
 |---|---|
-| `stack put` | It asks for the commit, which must be one and not a name for another, and for the list of its files. The Hub has the SHA-256 of large ones. Small ones are read and hashed, and not stored. The record and the origin are written, and the files are not here. A later origin of the same artifact takes the place of the one before |
+| `stack put` | It asks for the commit, which must be one and not a name for another, and for the list of its files. The Hub has the SHA-256 of large ones. Small ones are read and hashed, and not stored. The record and the origin are written, and the files are not here. A later origin of the same artifact takes the place of the one before. If its files are here and changed, `put` is refused |
 | A run is accepted | It remembers the origins that its artifacts have at that moment. Only these it gets from the Hub at its price, whatever is put later. If the best version of a Line has changed since, the files of the new one are taken as the backend has them, or go there from here. `stack why` tells the origins. For a Line it tells those of the run that made the best version, and for version 0 those of the store |
 | Something here needs the files | They are brought to a new directory, and that becomes the artifact only if it has its name. A download that breaks off goes on from there |
 | A new launch needs them, at a backend with a `hub` | If the run was accepted with an origin and the backend does not `hold` the artifact, a launch of its own brings it: the same program, on a machine without a GPU, with a `network` of `huggingface.co`, `*.huggingface.co` and `*.hf.co`. It reads the list again, compares the SHA-256 of all files with the name, and ends with 0 only if they are right. Then `keep` gives its output the name. It is done before the launch that needs it, which gets no network by this. What a job of the run made, such as a checkpoint, goes there from here, also if the Hub has the same files |
@@ -145,6 +147,8 @@ of its best version, in the place of the candidate, against the anchor, in the p
 - **Record**: the best version misses it if its share of good answers differs by more than `z` standard errors, or, when
   the goal is speed, if its median round differs by more than a share and every round is slower, or every round faster, than all of the record.
   A record of another metric or made under other conditions says nothing and is replaced.
+- **How long it lasts**: `exams_without_a_pass`, in the answers to `stack seal` and `--plan`, follows from the same functions: level, charge and size of one exam after the other, until the allowance
+  is spent, there are 1000, or, for a file, its unused items are too few. An audit that is due comes first and takes its items too, unless it has begun and has them. It is a forecast that no verdict depends on. A measurement in between can take items as well.
 
 ### What must be equal
 
@@ -182,7 +186,7 @@ engine does not know in a recipe or a place, because it would run something else
 | `quote` | `{launch, place}` | the most it can cost, in `usd_micro` |
 | `submit` | `Order` | a handle. The same order again gives the same handle; another order under its key is refused with `conflict` |
 | `find` | `{key}` | the handles of the key, ended ones too. An empty list promises that nothing started and nothing will |
-| `observe` | `{handle}` | `Seen` |
+| `observe` | `{handle}` | `Seen`. Of a launch that has ended, `seconds` says how long it ran, or the time that it is charged for if that is longer. It can be left out |
 | `stop` | `{handle}` | `null`, once nothing of the launch runs. A failure if that is not certain |
 | `logs` | `{handle, bytes}` | the last bytes it printed, as text |
 | `fetch` | `{handle, into}` | `null`, once a new directory `into` holds what the program wrote to `{out}` |
@@ -195,9 +199,33 @@ to listen on so that the port is reached; and `{out}`.
 The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
 not count. Mounts are read-only where the backend can enforce it.
 
+If `Site` says `idle`, the backend also ends an engine that serves once it had no request for `place.idle_seconds`, or for `place.yield_seconds` while another launch waits for its
+GPU. The reason is then `idle`, and each request before was answered to its end. An experiment with these fields is refused if `Site` does not say `idle`, or if it is no `serve`, and
+so is a policy. Without them, `idle` is no good end, and neither is it before the run has noted that the engine is ready and what was asked for: then the
+run has failed, with what the check of the engine said, or because the time was over too early. The driver looks once more before it notes that, so it notes no engine that has ended. If the backend started the program again after the check,
+and that one ended as `idle`, the run has failed too, and the end of the launch says so. Either way it starts no other engine. The adapter of the engine is told neither of
+these fields nor of `idle` in `Site`.
+
+While a program runs, `reason` in `Seen` says why the backend is ending it. `stack status` tells the weights of an engine under `active` only without that, and only while `generation`
+is that of the program which was checked. A backend that gives no `generation` has no `active`.
+
+On this machine the holder of the program then stands in front of the engine, which has a port of its own: `urls.http` is where the holder listens. It passes on every byte in both
+directions and reads none, so `probe` and `identity` still ask the engine. A request is a connection, from when the holder takes it until the engine has said all or the connection of the client breaks.
+A client that has only said all still gets its answer. The holder takes
+connections and ends the engine under one lock: it either passes a request on and lets it be answered, or turns it away. Without these fields the engine is reached directly.
+Who waits for the GPU has a lock on `~/.cache/stack-gpu-wanted`, which ends with the process that waits. One that cannot have it waits all the same, but no engine gives way to it.
+
 **A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
-its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint, writes its name down as the note of
-the run, and only then ends the launch and starts the next one, which mounts it. The step is in the name of that launch, so each checkpoint is gone on from once, whichever driver does it.
+its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint and ends the launch. What
+the launch cost, the name of the checkpoint, its step, the number of starts and the seconds left are written down as one transaction, and only then the next launch starts and mounts the checkpoint. The step is in the
+name of that launch, so each checkpoint is gone on from once, whichever driver does it. A launch whose handle is written down, or that was allowed more than six days ago, is never sent again,
+because a backend may have forgotten its key. If it has, the launch counts with the most that it could cost.
+
+With `job.max_seconds_in_all` the run is accepted with the price of that time and not of all starts: the quote for `max_seconds` as often as it fits in, and the quote for the rest. A launch gets
+`max_seconds`, or what is left if that is less. What is left is the time for all less the `seconds` of each launch that ended, and a launch without `seconds` counts with its whole limit. If the quote
+for this limit is more than the run still holds, because a backend rounds or charges for more than time, the driver looks for the longest limit that fits, with at most 22 questions. Below a minute and a tenth of `max_seconds` the limit is 0, nothing is started,
+and the run fails with `time_limit`. The limit is added to the note before the launch is armed. A driver that finds a note without it works it out again, and one that finds it sends the same order. [`arm`](#runs)
+still refuses what does not fit.
 
 **Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
@@ -251,7 +279,8 @@ its launches, so there every question fails. A launch is one Sandbox. What a key
 What it cannot promise:
 
 - Modal forgets an entry that nobody read for seven days. From then on `find` says that nothing was started, and the key could be used again. No program is
-  running by then, but what a run cost is lost if no driver looked in that time.
+  running by then. So Stack never sends a launch again whose handle it has written down, nor one that was allowed more than six days ago: that it only looks for. If it does not find it, the launch counts with its quote, as it may have run, and the run fails, unless that launch
+  only had to bring files that are here too.
 - What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known. If it was stopped or given up and has no exit code, it only waited for a machine and cost
   nothing: each of 22 programs that we stopped while they started had one. The cost is never above the quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
 - An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts.
@@ -274,7 +303,7 @@ A request is one line, at most 4 MiB, and each answer is the line that `--json` 
 | op | in | data |
 |---|---|---|
 | `plan`, `run`, `submit`, `audit`, `status`, `logs`, `stop`, `why` | as over MCP, but an experiment or recipe is never a path. `logs` takes `bytes` | as over MCP |
-| `put` | `{files}`: `path`, `sha256`, `size` and `exec` of each, in byte order of the path | that of `stack put` if the host has the artifact. Or else `{send}`: then the bytes of all files follow in this order, and the end of the input, and then comes the answer |
+| `put` | `{files}`: `path`, `sha256`, `size` and `exec` of each, in byte order of the path | that of `stack put` if the host has the artifact and its files are what its name says. Or else `{send}`: then the bytes of all files follow in this order, and the end of the input, and then comes the answer |
 | `read` | `{name}`: a measurement or an artifact | `{files}`, and after the line their bytes in this order |
 
 | Promise | How it is kept |

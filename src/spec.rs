@@ -154,6 +154,12 @@ pub struct Place {
     pub gpus: u32,
     /// The hard limit of each program started, enforced where it runs.
     pub max_seconds: u64,
+    /// After how many seconds without a request an engine that serves ends by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
+    /// The same, but only while another run waits for the GPU that the engine has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_seconds: Option<u64>,
     /// The container image of a job, by its digest, where the backend has images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
@@ -165,6 +171,13 @@ fn one() -> u32 {
 
 fn is_one(n: &u32) -> bool {
     *n == 1
+}
+
+impl Place {
+    /// After how long without a request an engine may be ended, if anyone allowed it: at any time, and for another run.
+    pub fn patience(&self) -> Option<[Option<u64>; 2]> {
+        Some([self.idle_seconds, self.yield_seconds]).filter(|limits| limits.iter().any(Option::is_some))
+    }
 }
 
 /// One intent: exactly one of `job`, `serve`, `measure` and `submit`, at one place.
@@ -207,6 +220,9 @@ impl Experiment {
     pub fn check(&self) -> Result<()> {
         let intents = [self.job.is_some(), self.serve.is_some(), self.measure.is_some(), self.submit.is_some()];
         let concurrency = self.measure.as_ref().map_or(1, |m| m.load.concurrency);
+        let patience = self.place.patience();
+        let most = |job: &Job| self.place.max_seconds.saturating_mul(job.starts.into());
+        let in_all = self.job.as_ref().and_then(|job| Some((job.max_seconds_in_all?, most(job))));
         let wrong = [
             (
                 intents.iter().filter(|i| **i).count() != 1,
@@ -216,7 +232,14 @@ impl Experiment {
             (self.place.max_seconds == 0, "place.max_seconds must be above 0"),
             (concurrency == 0, "load.concurrency must be above 0"),
             (self.job.as_ref().is_some_and(|job| job.starts == 0), "job.starts must be above 0"),
+            (
+                in_all.is_some_and(|(all, most)| all == 0 || all > most),
+                "job.max_seconds_in_all must be above 0, and at most job.starts times place.max_seconds",
+            ),
             (self.job.is_none() && self.place.image.is_some(), "place.image is for a job: an engine names its own"),
+            (patience.is_some() && self.serve.is_none(), "place.idle_seconds and place.yield_seconds are for serve"),
+            (patience.is_some_and(|all| all.contains(&Some(0))), "idle_seconds and yield_seconds must be above 0"),
+            (self.place.yield_seconds.is_some() && self.place.gpus == 0, "place.yield_seconds needs a GPU to give"),
         ];
         refuse("experiment_invalid", &wrong)
     }
@@ -243,6 +266,9 @@ pub struct Job {
     /// How often the program may be started in all. It is started again only to go on from a new checkpoint.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub starts: u32,
+    /// How long all its starts together may take, if that is less than `place.max_seconds` for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds_in_all: Option<u64>,
 }
 
 /// A recipe tried on development items, as often as the agent likes.
@@ -421,6 +447,7 @@ impl Policy {
             (self.rounds == 0 || self.round_items == 0, "rounds and round_items must be above 0"),
             (self.audit_every == Some(0), "audit_every must be above 0"),
             (self.place.image.is_some(), "place.image is for a job: an engine names its own"),
+            (self.place.patience().is_some(), "place.idle_seconds and place.yield_seconds are for serve"),
             (self.free.is_empty(), "free must name at least one path a candidate may change"),
             (self.free.iter().any(|p| ["exam", "place", "load"].contains(&p.split('.').next().unwrap_or(""))), "exam, place and load can never be free: they are what both versions share"),
         ];
@@ -491,6 +518,12 @@ mod tests {
         assert_eq!(name(&policy), old);
         policy["audit_every"] = 3.into();
         assert_ne!(name(&policy), old);
+        policy["place"]["idle_seconds"] = 9.into();
+        assert_eq!(
+            serde_json::from_value::<Policy>(policy.clone()).unwrap().check().unwrap_err().code,
+            "policy_invalid"
+        );
+        policy["place"].as_object_mut().unwrap().remove("idle_seconds");
         policy["audit_every"] = 0.into();
         assert_eq!(serde_json::from_value::<Policy>(policy).unwrap().check().unwrap_err().code, "policy_invalid");
     }
@@ -506,8 +539,20 @@ mod tests {
         assert_eq!(read("").unwrap_err().code, "experiment_invalid");
         assert!(read(&format!(r#"{serve}, "job": {{"argv": ["true"]}}"#)).is_err());
         assert!(read(r#", "job": {"argv": ["true"], "starts": 0}"#).is_err());
+        let in_all = |all: &str| format!(r#", "job": {{"argv": ["true"], "starts": 3, "max_seconds_in_all": {all}}}"#);
+        assert!(["1", "15"].iter().all(|all| read(&in_all(all)).is_ok()));
+        assert!(["0", "16"].iter().all(|all| read(&in_all(all)).unwrap_err().code == "experiment_invalid"));
+        assert!(super::read::<Experiment>(&text(&in_all("-1"))).is_err());
+        assert!(super::read::<Experiment>(&text(&format!(r#"{serve}, "max_seconds_in_all": 5"#))).is_err());
         let mut imaged = super::read::<Experiment>(&text(&serve)).unwrap();
         imaged.place.image = Some("vllm@sha256:0".into());
         assert_eq!(imaged.check().unwrap_err().code, "experiment_invalid", "an engine names its own image");
+        let mut patient = super::read::<Experiment>(&text(&serve)).unwrap();
+        assert!(
+            !serde_json::to_string(&patient).unwrap().contains("_seconds\":null"),
+            "it keeps the name that it always had"
+        );
+        patient.place.idle_seconds = Some(0);
+        assert_eq!(patient.check().unwrap_err().code, "experiment_invalid");
     }
 }

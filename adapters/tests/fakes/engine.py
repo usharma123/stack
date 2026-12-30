@@ -12,9 +12,11 @@ import http.client
 import json
 import os
 import pathlib
+import signal
+import socketserver
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 FAULTS = {
     "none": "answers as it should",
@@ -38,6 +40,11 @@ FAULTS = {
     "garbage": "sends every tenth answer as something that is no event stream",
     "late": "takes longer for every tenth answer than any deadline allows",
     "blinks": "fails every other time that it is asked what it is",
+    "forks": "answers each request by a program in a session of its own",
+    "warms": "says for a little more than a second that it is not ready",
+    "ponders": "runs with another ctx than it was asked to, and its adapter takes longer than a second to say so",
+    "dawdles": "has an adapter that takes longer than a second to say what it is",
+    "lingers": "goes on when it is asked to end",
     "leaves_child": "leaves a program behind in a session of its own",
 }
 OPTIONS = {"ctx": 4096, "fault": "none", "token_us": 200}
@@ -49,6 +56,8 @@ def refuse(code, why, **more):
 
 
 def plan(asked):
+    if own := {"hub", "idle"} & asked.get("site", {}).keys():
+        refuse("unsupported", "that is between Stack and the backend, and not for an engine", field=f"site.{min(own)}")
     options = OPTIONS | asked["recipe"]["engine"].get("options", {})
     for name in options.keys() - OPTIONS.keys():
         refuse("unknown_option", f"there is no option {name}", field=name)
@@ -90,7 +99,10 @@ def probe(asked):
 
 
 def identity(asked):
-    return json.loads(get(asked["url"], "/identity"))
+    told = json.loads(get(asked["url"], "/identity"))
+    if told["record"]["engine.options.fault"] in ("ponders", "dawdles"):
+        time.sleep(1.5)
+    return told
 
 
 class Engine(BaseHTTPRequestHandler):
@@ -107,7 +119,7 @@ class Engine(BaseHTTPRequestHandler):
         swapped = o.fault == "swaps" and Engine.answered > 20
         record = {
             "engine.build": "fake 1",
-            "engine.options.ctx": o.ctx // 2 if o.fault == "other_option" else o.ctx,
+            "engine.options.ctx": o.ctx // 2 if o.fault in ("other_option", "ponders") else o.ctx,
             "engine.options.token_us": o.token_us,
             "engine.options.fault": o.fault,
             "subject.weights.file": "another file" if swapped else o.weights,
@@ -138,7 +150,7 @@ class Engine(BaseHTTPRequestHandler):
         Engine.answered += question != "say ready"
         tenth = Engine.answered % 10 == 9
         after = Engine.answered > 20
-        if o.fault == "never_ready":
+        if o.fault == "never_ready" or (o.fault == "warms" and time.monotonic() < self.server.warm):
             return self.reply(503, b"{}")
         if isinstance(ask.get("temperature", 0), str):
             return self.reply(400, b"{}")
@@ -167,12 +179,23 @@ class Engine(BaseHTTPRequestHandler):
             self.event({"choices": [{"index": 0, "delta": {"content": letter}, "finish_reason": None}]})
         self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
         if o.fault != "no_usage":
-            self.event({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": len(answer)}})
+            usage = {
+                "prompt_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": 1},
+                "completion_tokens": len(answer),
+            }
+            self.event({"choices": [], "usage": usage})
         self.event(b"[DONE]")
 
 
 class Server(ThreadingHTTPServer):
     request_queue_size = 128
+
+
+class Forks(socketserver.ForkingMixIn, HTTPServer):
+    def finish_request(self, request, client_address):
+        os.setsid()
+        super().finish_request(request, client_address)
 
 
 def serve(argv):
@@ -184,11 +207,13 @@ def serve(argv):
     options.skill = int((weights if weights.is_file() else next(weights.iterdir())).read_text())
     if options.fault == "exits":
         sys.exit(3)
+    if options.fault == "lingers":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if options.fault == "leaves_child" and os.fork() == 0:
         os.setsid()
         time.sleep(3600)
-    server = Server(("127.0.0.1", options.port), Engine)
-    server.options = options
+    server = (Forks if options.fault == "forks" else Server)(("127.0.0.1", options.port), Engine)
+    server.options, server.warm = options, time.monotonic() + 1.1
     server.serve_forever()
 
 
