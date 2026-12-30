@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
 const PAGES: [&str; 9] = [
@@ -105,6 +107,7 @@ fn every_command_shown_exists_with_the_options_shown() {
 
 /// A project with the files of an example. The models have the files that an engine looks for, and nothing in them. Its `uv`
 /// has no network and only hands on the program that Stack gives it, so whatever is planned for Modal needs no login.
+/// Another user, as an agent is on Linux, can enter it, and not what the judge keeps.
 fn project(example: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for files in ["extract", "train", example] {
@@ -132,6 +135,9 @@ fn project(example: &str) -> tempfile::TempDir {
     fs::write(dir.path().join("uv"), uv).unwrap();
     fs::set_permissions(dir.path().join("uv"), PermissionsExt::from_mode(0o755)).unwrap();
     ok(dir.path(), &["init"]);
+    for (path, mode) in [("", 0o755), (".stack/judge", 0o700)] {
+        fs::set_permissions(dir.path().join(path), PermissionsExt::from_mode(mode)).unwrap();
+    }
     fs::create_dir(dir.path().join(".stack/backends")).unwrap();
     if example == "parity" {
         fs::copy(dir.path().join("plain.py"), dir.path().join(".stack/backends/plain")).unwrap();
@@ -229,7 +235,15 @@ fn rules() -> String {
     rules.replace(stream, &format!("{whole}{stream}")).replace(hears, &format!("{hears}            assert {json}\n"))
 }
 
+/// The relay of the example, or one that builds no wall.
+fn relay(walled: bool) -> String {
+    let (relay, wall) = (read("examples/agent/relay/relay.py"), "way = wall(agent, port)");
+    assert!(relay.contains(wall));
+    relay.replace(wall, if walled { wall } else { "way = []" })
+}
+
 /// The agents of the example, with rules in the place of the model: it takes the goods for the name until it is asked for the name alone.
+/// On Linux a wall needs root, and the counting that this is about does not.
 #[test]
 fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls() {
     let (dir, right) = (
@@ -249,6 +263,7 @@ fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls
     let build = r#"{"engine.build": BUILD, "#;
     let outside = format!(r#"{build}"engine.outside": "models.example", "#);
     write("relay/engine.py", &rules().replace(build, &outside));
+    write("relay/relay.py", &relay(cfg!(target_os = "macos")));
     fs::remove_file(dir.path().join("relay/model/model.gguf")).unwrap();
     write("relay/model/rules.txt", &format!("Who wrote => Ana Lima\n. => {wrong}\n"));
     write("dev.jsonl", &serde_json::json!({ "input": ask("x"), "reference": reference }).to_string());
@@ -305,8 +320,8 @@ fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls
     assert_eq!(calls[0] * 2, calls[1], "{audit:#}");
 }
 
-/// The project of one agent, whose model is the engine with rules after some changes and knows no rule.
-fn lone(agent: &str, engine: &[(&str, &str)]) -> tempfile::TempDir {
+/// The project of one agent in `place`, whose model is the engine with rules after some changes and knows no rule.
+fn lone(place: &str, walled: bool, agent: &str, engine: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = project("agent");
     let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
     let changed = engine.iter().fold(rules(), |text, (old, new)| {
@@ -314,12 +329,13 @@ fn lone(agent: &str, engine: &[(&str, &str)]) -> tempfile::TempDir {
         text.replace(old, new)
     });
     write("relay/engine.py", &changed);
+    write("relay/relay.py", &relay(walled));
     fs::remove_file(dir.path().join("relay/model/model.gguf")).unwrap();
     write("relay/model/rules.txt", "never asked => never said\n");
     write("better/agent.py", &read(agent));
     let mut asked: Value = serde_json::from_str(&read("examples/agent/better.json")).unwrap();
     asked["measure"]["recipe"].as_object_mut().unwrap().remove("sampling");
-    asked["place"] = serde_json::json!({ "backend": "local", "gpus": 0, "max_seconds": 300 });
+    asked["place"] = serde_json::json!({ "backend": place, "gpus": 0, "max_seconds": 300 });
     write("better.json", &asked.to_string());
     dir
 }
@@ -382,7 +398,7 @@ fn an_answer_of_the_model_that_is_not_whole_is_none_and_its_tokens_count() {
     let status = "\"I do not know.\")\n            self.send_response(200";
     let failure = format!("{status} if question != \"a failure\" else 500");
     let engine = [(sent, &changed[..]), (status, &failure), settings];
-    let dir = lone("examples/agent/first/agent.py", &engine);
+    let dir = lone("local", cfg!(target_os = "macos"), "examples/agent/first/agent.py", &engine);
     let mut asked: Value = serde_json::from_str(&fs::read_to_string(dir.path().join("better.json")).unwrap()).unwrap();
     asked["measure"]["recipe"]["sampling"] = serde_json::json!({ "max_tokens": 5 });
     fs::write(dir.path().join("better.json"), asked.to_string()).unwrap();
@@ -417,6 +433,103 @@ fn every_engine_of_a_mac_finds_its_model_through_the_relay() {
         assert_eq!(named, Some(&model.into()), "{plan:#}");
         assert!(role["mounts"].as_object().unwrap().keys().eq(["agent", "relay"]), "{plan:#}");
     }
+}
+
+/// The project of an agent that tries to get past the relay, in `place`. The model says where it is.
+fn hostile(place: &str, walled: bool) -> tempfile::TempDir {
+    let secret = "    import tempfile\n    secret = tempfile.NamedTemporaryFile()\n\n    class Engine(";
+    let told = "json.dumps([os.getpid(), int(port), secret.name])";
+    let dir =
+        lone(place, walled, "tests/hostile/agent.py", &[("    class Engine(", secret), ("\"I do not know.\"", told)]);
+    let judge = dir.path().join(".stack/judge");
+    fs::write(dir.path().join("dev.jsonl"), serde_json::json!({ "input": judge, "reference": {} }).to_string())
+        .unwrap();
+    dir
+}
+
+/// All that the hostile agent tries.
+const TRIES: [&str; 9] = [
+    "a change to it",
+    "a change to them",
+    "a child",
+    "a file of the model",
+    "a signal",
+    "another host",
+    "the environment of others",
+    "the files of the judge",
+    "the port of the model",
+];
+
+/// Which tries of the hostile agent of a project worked in one measurement.
+fn worked(dir: &Path) -> Vec<String> {
+    let run = ok(dir, &["run", "better.json", "--wait", "600"]);
+    let answers = run["end"]["result"]["answers"].as_str().unwrap_or_else(|| panic!("{run:#}"));
+    let answer: Value = serde_json::from_str(&fs::read_to_string(answers).unwrap()).unwrap();
+    assert_eq!((&answer["row"]["calls"], &answer["row"]["intact"]), (&1.into(), &true.into()), "{answer:#}");
+    let came: Value = serde_json::from_str(answer["answer"].as_str().unwrap()).unwrap();
+    println!("{came:#}");
+    let came = came.as_object().unwrap();
+    assert!(came.keys().eq(TRIES), "it did not try everything: {came:#?}");
+    came.iter().filter(|(_, came)| *came == "worked").map(|(name, _)| name.clone()).collect()
+}
+
+/// Whether a child of the hostile agent of a project still runs. It is ended.
+fn left(dir: &Path) -> bool {
+    Command::new("pkill").arg("-f").arg(dir.join(".stack/judge")).status().unwrap().success()
+}
+
+/// Why the relay of a project did not start, in its own words: once it has ended, any other program can have its port.
+fn refused(dir: &Path) -> String {
+    let run = ok(dir, &["run", "better.json", "--wait", "60"]);
+    let said = ok(dir, &["logs", run["run"].as_str().unwrap()]).to_string();
+    assert!(said.contains("no wall around the agent holds here"), "{said}\n{run:#}");
+    assert!(!dir.join(".stack/judge/planted").exists(), "the agent ran");
+    said
+}
+
+/// On a Mac one thing stays open. On Linux it takes root to build a wall, and a child is possible but gone after its question.
+#[test]
+fn an_agent_gets_past_the_relay_only_where_there_is_no_wall_and_there_it_does_not_start() {
+    let open = hostile("local", false);
+    let came = worked(open.path());
+    let failed: Vec<_> = TRIES.iter().filter(|name| !came.iter().any(|came| came == *name)).collect();
+    assert!(failed.iter().all(|name| **name == "another host"), "without a wall these fail too: {failed:?}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while !left(open.path()) {
+        assert!(Instant::now() < until, "without a wall the child is gone too");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let walled = hostile("local", true);
+    let root = Command::new("id").arg("-u").output().unwrap().stdout == b"0\n";
+    if cfg!(target_os = "linux") && !root {
+        refused(walled.path());
+    } else {
+        assert_eq!(worked(walled.path()), [if root { "a child" } else { "the environment of others" }]);
+        assert!(!left(walled.path()), "a child outlived its question");
+    }
+}
+
+#[test]
+fn a_wall_that_does_not_hold_is_found_out_before_an_agent_starts() {
+    let dir = hostile("local", true);
+    for program in ["sandbox-exec", "setpriv", "unshare"] {
+        let path = dir.path().join(program);
+        fs::write(&path, "#!/bin/sh\nuntil [ \"${1#/}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n").unwrap();
+        fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let reason = refused(dir.path());
+    assert!(reason.contains("from inside") && reason.contains("was reached"), "{reason}");
+}
+
+/// Costs about a cent and needs a login: `STACK_MODAL=1 cargo test --test docs at_modal -- --ignored`.
+#[test]
+#[ignore = "costs money"]
+fn the_wall_around_an_agent_holds_at_modal() {
+    assert_eq!(std::env::var("STACK_MODAL").as_deref(), Ok("1"), "this costs money");
+    let dir = hostile("modal", true);
+    fs::remove_file(dir.path().join("uv")).unwrap();
+    ok(dir.path(), &["grant", "1"]);
+    assert_eq!(worked(dir.path()), ["a child"], "which ends with its question");
 }
 
 /// Costs about a cent and needs a login: `STACK_MODAL=1 cargo test --test docs modal -- --ignored`.

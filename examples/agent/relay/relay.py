@@ -8,6 +8,9 @@ The agent is started once for each question and reads one line, `{"messages": [�
 prints, with chat messages, it reads `{"text": …, "finish": …}` from the model. Its last line is `{"answer": "…"}`. The
 option `calls` says how often it may ask. The settings in `sampling` go into every call, and the agent cannot change them.
 The tokens of an answer are those of all its calls.
+
+The agent runs behind a wall: it reaches no network, no file of others and no other process, only its own two pipes. On a Mac
+it can start no program of its own, since that could outlive it. Where no wall holds, the relay does not start.
 """
 
 import json
@@ -23,6 +26,27 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, SECONDS = pathlib.Path(__file__).resolve().parent, 60
+
+MAC = """(version 1) (deny default) (allow process-exec*) (allow signal process-info* (target same-sandbox))
+(allow file-read-metadata) (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os")
+(sysctl-name "kern.version") (sysctl-name "kern.hostname")) (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom") (subpath "/usr")
+(subpath "/System") (subpath "/Library") (subpath "/bin") (subpath "/opt/homebrew") (subpath (param "PYTHON"))
+(subpath (param "VENV")) (subpath (param "AGENT")) (subpath (param "WORK")))"""
+USER = "setpriv --reuid 65534 --regid 65534 --clear-groups --no-new-privs"
+SPACE = "unshare --net --ipc --pid --fork --kill-child --mount-proc"
+LINUX = [f"{USER} {SPACE} --user --map-root-user", f"{SPACE} {USER} --pdeathsig keep"]
+"""As root. The first works in gVisor, which Modal has, and the second where the kernel gives a plain user no namespace."""
+
+INSIDE = """import os, socket, sys
+agent, port, *hidden = sys.argv[1:]
+open(agent + "/agent.py").close()
+for reach in [lambda: socket.create_connection(("127.0.0.1", port), 5), *(lambda p=p: os.open(p, 0) for p in hidden)]:
+    try:
+        sys.exit(f"from inside {reach()} was reached")
+    except OSError:
+        pass"""
+"""Tries a wall from inside, where the agent can be read and nothing else reached."""
 
 
 def refuse(code, why, field):
@@ -105,10 +129,33 @@ def whole(status, said, asked, used):
     return text, finish
 
 
+def start(way, work, *program, **more):
+    """Start a Python program behind a wall, with `work` as a place of its own to write in."""
+    if not os.geteuid():
+        os.chown(work, 65534, 65534)
+    argv = [*(part.replace("{work}", work) for part in way), sys.executable, *program]
+    env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, **more)
+
+
+def wall(agent, port):
+    """What an agent is started with: the first way that holds. On Linux it ends with a shell that takes all others with it."""
+    known = {"AGENT": agent, "PYTHON": os.path.realpath(sys.base_prefix), "VENV": sys.prefix, "WORK": "{work}"}
+    mac = ["sandbox-exec", *(f"-D{name}={path}" for name, path in known.items()), "-p", MAC]
+    linux, said = [[*way.split(), "sh", "-c", '"$@"; exit $?', "sh"] for way in LINUX], []
+    for way in [mac] if sys.platform == "darwin" else linux:
+        with tempfile.NamedTemporaryFile() as own, tempfile.TemporaryDirectory() as work:
+            hidden = [own.name, f"{agent}/../../judge"]
+            trial = start(way, work, "-c", INSIDE, agent, port, *hidden, stderr=subprocess.PIPE)
+            said += trial.communicate()[1].splitlines()[-1:]
+            if not trial.returncode:
+                return way
+    sys.exit(f"no wall around the agent holds here, and on Linux it needs root: {'; '.join(said)}")
+
+
 def serve(host, port, model_port, agent, most, *argv):
-    url, most = f"http://127.0.0.1:{model_port}", int(most)
-    running = subprocess.Popen(argv)
-    threading.Thread(target=lambda: os._exit(running.wait() or 1), daemon=True).start()
+    tempfile.tempdir = os.path.realpath(tempfile.gettempdir())
+    url, most, agent = f"http://127.0.0.1:{model_port}", int(most), os.path.realpath(agent)
 
     def ask(path, body=None):
         """What the model says, also if it is an error."""
@@ -122,9 +169,7 @@ def serve(host, port, model_port, agent, most, *argv):
         """What the agent answers. Its calls and their tokens are added to `used`, also if no answer comes."""
         settings = {name: value for name, value in asked.items() if name != "stream_options"} | {"stream": False}
         with tempfile.TemporaryDirectory() as work:
-            pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "text": True}
-            env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
-            program = subprocess.Popen(["python3", f"{agent}/agent.py"], cwd=work, env=env, **pipes)
+            program = start(way, work, f"{agent}/agent.py")
             limit = threading.Timer(SECONDS, program.kill)
             limit.start()
             try:
@@ -173,7 +218,11 @@ def serve(host, port, model_port, agent, most, *argv):
             events = [json.dumps({"usage": used}), json.dumps(last), "[DONE]"]
             self.reply("".join(f"data: {event}\n\n" for event in events).encode())
 
-    ThreadingHTTPServer((host, int(port)), Relay).serve_forever()
+    server = ThreadingHTTPServer((host, int(port)), Relay)
+    way = wall(agent, port)
+    running = subprocess.Popen(argv)
+    threading.Thread(target=lambda: os._exit(running.wait() or 1), daemon=True).start()
+    server.serve_forever()
 
 
 if sys.argv[1:2] == ["serve"]:

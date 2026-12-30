@@ -444,10 +444,28 @@ print(json.dumps({"answer": json.loads(input())["text"]}))
 - **The relay counts.** An agent may ask the model as often as the option `calls` says, four times if it is left out. One more, and the question has no answer. The `tokens` of an answer are
   those of all its calls. The settings in `sampling` go into every call. The result of the exam shows the calls and tokens of both versions under `used`.
   So the metric `tokens_per_ks` counts the output of all calls for a good answer: an agent that asks more often can win by it with the same answers. Do not choose it as the goal for agents.
-- **The relay is no wall.** On your own machine, an agent is a program like any other: it can reach the network and read your files. Submit only agents that you would run yourself.
+- **The relay puts a wall around the agent.** An agent has its two pipes to the relay, its own files to read, and an empty directory of its own to write in, which is gone after the question. It reaches no network, and so neither
+  another host nor the model past the relay. It cannot read what the judge keeps, or signal another process. When the relay starts, a small program tries the wall from inside. If no wall holds, the relay does not
+  start and says why. There is no option to do without it.
 
-On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 173 against 153 of 212, with 20 wins and no
-loss, and the version was kept.
+| Where | The wall | What stays open |
+|---|---|---|
+| Mac | `sandbox-exec`, which Apple calls deprecated. An agent can start no program of its own | The environment of your other processes can be read, so start none with a key in it. Programs and libraries of the system and of Homebrew can be read too, and for any path whether it exists |
+| Linux as root, and Modal | The user `nobody`, with a network and processes of its own, by `setpriv` and `unshare`. What an agent starts ends with the question | Files that every user of the machine may read. The relay does not start if `.stack/judge` is one: `chmod 700 .stack/judge`. The user `nobody` must be able to enter the project. An agent can also write where every user may, such as in `/tmp`, and so leave something for its next question |
+| Linux without root | None | The relay does not start |
+
+On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 161 against 134 of 212, with 27 wins and no
+loss, and the version was kept. The result also shows what that took:
+
+```text
+used:
+  best:
+    calls: 212
+    tokens: 9988
+  candidate:
+    calls: 311
+    tokens: 10451
+```
 
 ## What a pass does not say
 
