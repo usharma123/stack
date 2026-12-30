@@ -115,13 +115,13 @@ impl Stream {
 
     /// An engine may allow fewer tokens than the request, such as those for which its context has room, and says
     /// that nowhere else. Only an answer that ends at the limit of the request is as long as was asked. To some engines
-    /// null or -1 means no limit.
+    /// null, -1 or 0 means no limit.
     fn check_length(&mut self, settings: &Map<String, Value>) {
         let (true, None, Some(tokens)) = (self.full, &self.fault, self.tokens) else { return };
         let limit = ["max_completion_tokens", "max_tokens"].iter().find_map(|name| {
             let told = settings.get(*name)?;
             let limit = told.as_f64().or_else(|| told.as_str()?.parse().ok())?;
-            (limit >= 0.0).then_some((name, told, limit))
+            (limit >= 1.0).then_some((name, told, limit))
         });
         self.fault = match limit {
             Some((_, _, limit)) if f64::from(tokens) >= limit => None,
@@ -541,7 +541,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         let unlimited = "the engine cut it at 1 tokens, and max_tokens sets no limit";
         assert_eq!(ask(json!({})).unwrap(), unlimited);
         for name in ["max_tokens", "max_completion_tokens"] {
-            for none in [json!(null), json!(-1), json!("-1")] {
+            for none in [json!(null), json!(-1), json!("-1"), json!(0)] {
                 assert_eq!(ask(json!({ name: none })).unwrap(), unlimited);
             }
             assert_eq!(ask(json!({ name: 2 })).unwrap(), format!("the engine cut it at 1 tokens, and {name} is 2"));
