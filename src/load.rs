@@ -28,6 +28,8 @@ pub struct Target {
 pub struct Answer {
     pub row: Row,
     pub text: String,
+    /// Tokens of the question, and those of them that the engine had kept from earlier ones, if it says so.
+    pub cached: Option<(u64, u64)>,
     /// Why it did not come whole.
     pub fault: Option<String>,
 }
@@ -92,6 +94,7 @@ struct Stream {
     full: bool,
     tokens: Option<u32>,
     calls: Option<u32>,
+    cached: Option<(u64, u64)>,
     /// When it said that this was all.
     ended: Option<Instant>,
     /// What came that does not belong into the stream of one answer.
@@ -166,6 +169,10 @@ impl Stream {
             }
             let used = |name: &str| event["usage"][name].as_u64().and_then(|n| n.try_into().ok());
             (self.tokens, self.calls) = (used("completion_tokens").or(self.tokens), used("calls").or(self.calls));
+            let usage = &event["usage"];
+            let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+            let told = usage["prompt_tokens"].as_u64().zip(cached).filter(|(asked, kept)| kept <= asked);
+            self.cached = told.or(self.cached);
         }
     }
 }
@@ -228,7 +235,7 @@ pub fn run(target: &Target, items: &[Item], load: &Load, go_on: impl Fn() -> Res
         };
         let short = || (!row.intact).then(|| "it ended before the answer was whole".into());
         let fault = stream.fault.or_else(short);
-        Answer { row, text: stream.text, fault }
+        Answer { row, text: stream.text, cached: stream.cached, fault }
     };
     let mut answers: Vec<Option<Answer>> = items.iter().map(|_| None).collect();
     let mut queue: Vec<_> = asked.iter().zip(&mut answers).collect();

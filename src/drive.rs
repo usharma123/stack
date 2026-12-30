@@ -910,6 +910,8 @@ impl<'a> Drive<'a> {
         write(&path, items.iter().zip(&answers).map(line).collect::<String>().as_bytes())?;
         let mut faults = answers.iter().filter_map(|answer| answer.fault.as_deref());
         let faults = faults.next().map(|first| json!({ "first": first, "count": 1 + faults.count() }));
+        let told: Option<Vec<_>> = answers.iter().filter(|answer| answer.row.intact).map(|a| a.cached).collect();
+        let (asked, kept) = told.iter().flatten().fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let rows: Vec<Row> = answers.into_iter().map(|answer| answer.row).collect();
         let mut result =
             json!({ "items": rows.len(), "answers": path, "record": observed.record, "doubts": observed.doubts });
@@ -918,6 +920,9 @@ impl<'a> Drive<'a> {
             result[json!(metric).as_str().unwrap()] = json!(Metric::told(metric.of(&rows)));
         }
         result["good_ppm"] = (Metric::Good.of(&rows) * PPM / rows.len().max(1) as u64).into();
+        if asked > 0 {
+            result["cached_ppm"] = (kept * PPM / asked).into();
+        }
         let died = (!observed.lasted).then(|| self.failure(&up.handle, "the engine did not last").to_string());
         let outcome = if died.is_some() { Outcome::Failed } else { Outcome::Succeeded };
         Ok(End { outcome, result: Some(result), ..ended(died) })

@@ -313,6 +313,7 @@ fn a_better_version_is_kept_and_no_better_one_is_not() {
     let measured = p.measure(900, "none", Project::place("fake"));
     assert!(measured["end"]["result"]["good_ppm"].as_u64().unwrap() > 700_000, "{measured:#}");
     assert_eq!(measured["end"]["result"]["doubts"], json!([]));
+    assert_eq!(measured["end"]["result"]["cached_ppm"], 250_000);
     let better = p.ok(&["submit", "words", "r1", "--hypothesis", "more skill", "--wait", "60"]);
     assert_eq!(verdict(&better), ("pass", "gain_shown"), "{better:#}\n{}", p.log("r2"));
     assert_eq!(

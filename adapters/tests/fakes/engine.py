@@ -179,7 +179,12 @@ class Engine(BaseHTTPRequestHandler):
             self.event({"choices": [{"index": 0, "delta": {"content": letter}, "finish_reason": None}]})
         self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
         if o.fault != "no_usage":
-            self.event({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": len(answer)}})
+            usage = {
+                "prompt_tokens": 4,
+                "prompt_tokens_details": {"cached_tokens": 1},
+                "completion_tokens": len(answer),
+            }
+            self.event({"choices": [], "usage": usage})
         self.event(b"[DONE]")
 
 

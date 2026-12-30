@@ -350,6 +350,10 @@ feel it. One whose deadline is over before its turn is not asked, and is not goo
 Either all lines have `at_ms` or none has. The order of the lines does not matter. The last question must be due before `max_seconds` is over. Because a file has each question
 only once, a prompt that was sent twice needs a difference, such as a number in front. Exams refuse `at_ms`, because they draw their questions in an order of their own.
 
+Do your prompts begin alike, for example with the same description of tools? Then set `prompt_cache` to true and look at `cached_ppm` in the result. Something that differs near the
+start, such as the time, spoils it: of 40 questions of about 1,600 tokens each, `llamacpp` had kept 89% of the tokens, and 1.7% with a time stamp near the start.
+Then the first text came after 297 ms and not 31. Put the stamp at the end.
+
 ### What the result means
 
 | Field | Meaning |
@@ -362,6 +366,7 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `good_per_ks` | Good answers in 1000 seconds |
 | `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
 | `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for, or [stored files that changed](#stored-files-that-changed). `none` is what you want |
+| `cached_ppm` | How much of the questions the engine had kept from earlier ones and did not read again, in parts per million of their tokens. 0 if `prompt_cache` is false. Left out if the engine does not tell it |
 | `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
