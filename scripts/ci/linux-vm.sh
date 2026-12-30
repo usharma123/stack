@@ -42,8 +42,10 @@ finish() {
 
 send() {
   local commit=$1 name=${STACK_VM:-stack-suite} state steps held run status=0
-  steps=${STACK_VM_STEPS:-$(git show "$commit:.github/workflows/ci.yml" | sed -n '/os: ubuntu-/{n;s/^ *steps: //p;}')}
-  [ -n "$steps" ] || { echo "the ci.yml of $commit names no steps for Linux" >&2; return 2; }
+  local jobs='on = YAML.load(STDIN.read)["jobs"]["check"]["strategy"]["matrix"]["include"].select { |job| job["os"].start_with?("ubuntu") }
+    puts on[0]["steps"] if on.size == 1'
+  steps=${STACK_VM_STEPS:-$(git show "$commit:.github/workflows/ci.yml" | ruby -ryaml -e "$jobs" 2>/dev/null || true)}
+  [ -n "$steps" ] || { echo "the ci.yml of $commit does not name the steps of one Linux job" >&2; return 2; }
   boat=${BOAT:-$(command -v boat || echo "$HOME/.ascii/bin/boat")}
   while read -r id state < <("$boat" list --all --json | jq -r --arg name "$name" '.sandboxes[] | select(.name == $name) | "\(.id) \(.state)"') && [ "$state" = stopping ]; do sleep 1; done
   [ -n "${id:-}" ] || { echo "no Boat VM is named $name; make one: boat new --name $name --personal --no-env --ttl 3600" >&2; return 2; }
