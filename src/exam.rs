@@ -7,11 +7,11 @@ use crate::home::{write, Home};
 use crate::items::{draw, mark, read_items, try_out, Drawn};
 use crate::judge::{names, Judge, Terms};
 use crate::load::Answer;
-use crate::spec::{Exam, Id, Item, Names, Policy, Recipe, Record, Submit};
+use crate::spec::{Exam, Id, Item, Names, Policy, Pool, Recipe, Record, Submit};
 use crate::verdict::{self, differs, Accepted, Arm, Evidence, Metric, Verdict};
 use crate::work::{End, Outcome, Work};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What a verdict is worth: whoever ran the exam on this machine could also have written its history.
 pub const TRUST: &str = "self-judged";
@@ -347,11 +347,9 @@ fn practised(work: &Work) -> BTreeSet<Id> {
     work.runs.iter().filter_map(|run| Some(run.experiment.measure.as_ref()?.items.clone())).collect()
 }
 
-/// The questions of the exam that `terms` describe. None was in an earlier exam or in a measurement of this project.
-/// Nobody is shown them, so nothing is used up before the exam is opened with them.
-pub fn questions(home: &Home, state: &Judge, terms: &Terms) -> Result<Drawn> {
-    let id = &state.policies[&terms.policy].exam;
-    let (sealed, mut used) = (&state.exams[id], state.used.clone());
+/// What no exam may ask any more: what was in one, or in a measurement of this project.
+fn used(home: &Home, state: &Judge) -> Result<HashSet<Id>> {
+    let mut used = state.used.clone();
     used.insert(hello().id()?);
     for practice in practised(&home.work().read()?) {
         home.verify("artifacts", &practice)?;
@@ -359,6 +357,29 @@ pub fn questions(home: &Home, state: &Judge, terms: &Terms) -> Result<Drawn> {
             used.insert(item.id()?);
         }
     }
+    Ok(used)
+}
+
+/// How many exams of a Line can follow one another without a pass, by its family's allowance and by the questions that its
+/// pool has left. A program can always make more, so then nothing is said of them.
+pub fn without_a_pass(home: &Home, state: &Judge, line: &str) -> Result<Value> {
+    let (sizes, id) = (state.to_come(line)?, &state.policies[&state.line(line)?.policy].exam);
+    let mut told = json!({ "allowance": sizes.len() });
+    if let Pool::Items(pool) = &state.exams[id].exam.pool {
+        let (used, items) = (used(home, state)?, read_items(&home.path(STORE, pool)?)?);
+        let ids = items.iter().map(Item::id).collect::<Result<Vec<_>>>()?;
+        let mut left = ids.iter().filter(|id| !used.contains(*id)).count() as u64;
+        let paid = |size: &&u64| left.checked_sub(**size).map(|rest| left = rest).is_some();
+        told["questions"] = sizes.iter().take_while(paid).count().into();
+    }
+    Ok(told)
+}
+
+/// The questions of the exam that `terms` describe. None was in an earlier exam or in a measurement of this project.
+/// Nobody is shown them, so nothing is used up before the exam is opened with them.
+pub fn questions(home: &Home, state: &Judge, terms: &Terms) -> Result<Drawn> {
+    let id = &state.policies[&terms.policy].exam;
+    let (sealed, used) = (&state.exams[id], used(home, state)?);
     let (pool, dir) = (&sealed.exam.pool, home.path(STORE, sealed.exam.pool.id())?);
     draw(pool, &dir, &home.seed(id)?, &used, sealed.next, terms.rounds, terms.round_items)
 }

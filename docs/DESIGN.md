@@ -147,6 +147,8 @@ of its best version, in the place of the candidate, against the anchor, in the p
 - **Record**: the best version misses it if its share of good answers differs by more than `z` standard errors, or, when
   the goal is speed, if its median round differs by more than a share and every round is slower, or every round faster, than all of the record.
   A record of another metric or made under other conditions says nothing and is replaced.
+- **How long it lasts**: `exams_without_a_pass`, in the answers to `stack seal` and `--plan`, follows from the same functions: level, charge and size of one exam after the other, until the allowance
+  is spent, there are 1000, or, for a file, its unused items are too few. An audit that is due comes first and takes its items too, unless it has begun and has them. It is a forecast that no verdict depends on. A measurement in between can take items as well.
 
 ### What must be equal
 

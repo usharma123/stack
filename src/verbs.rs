@@ -182,7 +182,10 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64, BTreeMap
 
 /// Check an experiment and say what it would start, without starting anything.
 pub fn plan_only(home: &Home, experiment: &Experiment) -> Result<Value> {
-    let (seen, usd_micro, _) = foresee(home, experiment)?;
+    let (mut seen, usd_micro, _) = foresee(home, experiment)?;
+    if let Some(submit) = &experiment.submit {
+        seen["exams_without_a_pass"] = exam::without_a_pass(home, &home.judge().read()?, &submit.line)?;
+    }
     let body = digest(experiment)?;
     let before =
         home.work().read()?.runs.iter().filter(|run| run.body == body).map(|run| run.run.clone()).collect::<Vec<_>>();
@@ -498,7 +501,9 @@ pub fn seal(home: &Home, file: &Written) -> Result<Value> {
         Ok(terms) => (Some(terms), None),
         Err(e) => (None, Some(e.message)),
     };
-    Ok(json!({ "exam": exam, "policy": policy, "line": line, "next_exam": terms, "no_exam_now": not_now }))
+    let more = exam::without_a_pass(home, &state, &line).ok();
+    Ok(json!({ "exam": exam, "policy": policy, "line": line, "next_exam": terms, "no_exam_now": not_now,
+        "exams_without_a_pass": more }))
 }
 
 fn seal_exam(home: &Home, text: &str, dir: &Path) -> Result<Id> {

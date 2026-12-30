@@ -40,7 +40,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
    answers: they tell you what to change next. Then go back to step 2.
 5. **Confirm.** Repeat the best recipe and the Line's best version on practice questions that you have not used while you made changes.
    If the gain is much smaller than `min_effect_ppm` of the policy, do not submit.
-6. **Submit once.** `stack submit orders r7 --plan` shows the size of the exam and refuses what the policy does not allow. It costs nothing. Then:
+6. **Submit once.** `stack submit orders r7 --plan` shows the size of the exam and refuses what the policy does not allow. `exams_without_a_pass` says how many exams in a row the allowance and the questions still pay for. It costs nothing. Then:
    `stack submit orders r7 --hypothesis "why it is better" --wait 600`
 7. **Report the verdict as it is.** It is in `end`, `result`, `verdict`: `outcome` and `reason`. The `state` of a run whose exam failed is `succeeded`, because the exam took
    place. The candidate is a version of the Line only if `kept_as` has a number. A failed exam is a result. Measure something else before you submit again.

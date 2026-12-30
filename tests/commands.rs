@@ -379,7 +379,9 @@ fn an_exam_asks_nothing_that_was_practised_and_finds_out_first_if_its_questions_
     let exam = json!({ "pool": { "items": "dev.jsonl" }, "scorer": { "program": "last_word.py" } });
     p.write("exam.json", exam);
     let sealed = p.seal(json!({}));
-    assert_eq!((&sealed["next_exam"]["round_items"], &sealed["no_exam_now"]), (&json!(39), &Value::Null));
+    assert_eq!((&sealed["next_exam"]["round_items"], &sealed["no_exam_now"]), (&json!(59), &Value::Null));
+    let lasts = &sealed["exams_without_a_pass"];
+    assert_eq!((&lasts["questions"], lasts["allowance"].as_u64() >= Some(26)), (&json!(1), true), "{sealed:#}");
     p.ok(&["run", "first.json", "--wait", "30"]);
     p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
     let (exit, told) = p.call(&["submit", "parity", "digits.json", "--wait", "30"]);
@@ -404,6 +406,67 @@ fn an_exam_asks_nothing_that_was_practised_and_finds_out_first_if_its_questions_
     assert!(sealed["no_exam_now"].as_str().unwrap().contains("its pool has 0"), "{sealed:#}");
 }
 
+#[test]
+fn an_audit_that_is_due_takes_its_questions_before_the_exams_that_are_forecast() {
+    let p = Project::new();
+    let made = Command::new("python3").args(["parity.py", "dev", "110"]).current_dir(&p.0).output().unwrap();
+    p.write("pool.jsonl", String::from_utf8(made.stdout).unwrap());
+    p.write("exam.json", json!({ "pool": { "items": "pool.jsonl" }, "scorer": { "program": "last_word.py" } }));
+    let paid = |sealed: Value| sealed["exams_without_a_pass"]["questions"].clone();
+    assert_eq!(paid(p.seal(json!({ "audit_every": 1 }))), 1, "no audit is due before one has passed");
+    p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+    let passed = p.ok(&["submit", "parity", "digits.json", "--wait", "30"]);
+    assert_eq!(passed["end"]["result"]["verdict"]["outcome"], "pass", "{passed:#}");
+    assert_eq!(paid(p.seal(json!({ "audit_every": 2 }))), 1, "51 are left, and the next exam needs fewer");
+    assert_eq!(paid(p.seal(json!({ "audit_every": 1 }))), 0, "the audit needs 59");
+}
+
+/// 59 of 169 questions are for the exam and 59 for the audit. While that is marked, it has its questions already. If the Line
+/// gets new rules meanwhile, it does not count, and there are too few for another.
+#[test]
+fn an_audit_that_has_begun_does_not_take_its_questions_twice() {
+    let check = |(change, during, after): (Value, u64, u64)| {
+        let p = Project::new();
+        let made = Command::new("python3").args(["parity.py", "dev", "169"]).current_dir(&p.0).output().unwrap();
+        p.write("pool.jsonl", String::from_utf8(made.stdout).unwrap());
+        p.write("exam.json", json!({ "pool": { "items": "pool.jsonl" }, "scorer": { "program": "last_word.py" } }));
+        let here = p.0.path().to_str().unwrap();
+        let wait = format!(
+            "import pathlib, time\nhere = pathlib.Path('{here}')\nif asked['answers'][0]['answer']:\n    \
+             (here / 'marks').touch()\n    while (here / 'hold').exists(): time.sleep(0.02)\nprint("
+        );
+        let scorer = fs::read_to_string(p.0.path().join("last_word.py")).unwrap();
+        p.program("last_word.py", &scorer.replace("\nprint(", &format!("\n{wait}")));
+        let paid = |change: &Value| {
+            let mut policy = json!({ "audit_every": 1 });
+            policy.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            p.seal(policy)["exams_without_a_pass"]["questions"].clone()
+        };
+        paid(&json!({}));
+        p.write("digits.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+        let passed = p.ok(&["submit", "parity", "digits.json", "--wait", "30"]);
+        assert_eq!(passed["end"]["result"]["verdict"]["outcome"], "pass", "{passed:#}");
+        assert_eq!(paid(&json!({})), 1);
+        fs::write(p.0.path().join("hold"), "").unwrap();
+        fs::remove_file(p.0.path().join("marks")).unwrap();
+        p.ok(&["audit", "parity"]);
+        let marked = (0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            p.0.path().join("marks").exists()
+        });
+        assert!(marked, "the audit is not marked");
+        assert_eq!(paid(&change), during, "{change}");
+        fs::remove_file(p.0.path().join("hold")).unwrap();
+        let audit = p.ok(&["status", "r2", "--wait", "30"]);
+        assert_eq!(audit["end"]["result"]["verdict"]["outcome"], "pass", "{audit:#}");
+        assert_eq!(paid(&change), after, "{change}");
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| check((json!({}), 1, 1)));
+        check((json!({ "floors": [{ "min_ppm": 600_000 }] }), 0, 0));
+    });
+}
+
 /// The engine waits in the rehearsal until all questions were practised. What it is asked there is no question.
 #[test]
 fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
@@ -417,13 +480,13 @@ fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
     let rules = fs::read_to_string(p.0.path().join("rules.py")).unwrap();
     let rules = rules.replace("say ready", "ready?").replace("            answer = next", &wait);
     p.program("rules.py", &rules);
-    let made = Command::new("python3").args(["parity.py", "dev", "38"]).current_dir(&p.0).output().unwrap();
+    let made = Command::new("python3").args(["parity.py", "dev", "58"]).current_dir(&p.0).output().unwrap();
     let questions = String::from_utf8(made.stdout).unwrap();
     let hello = "{\"input\": \"say ready\", \"reference\": \"ready\"}\n";
     p.write("dev.jsonl", format!("{questions}{hello}"));
     p.write("exam.json", json!({ "pool": { "items": "dev.jsonl" }, "scorer": { "program": "last_word.py" } }));
     let short = p.seal(json!({}));
-    assert!(short["no_exam_now"].as_str().unwrap().contains("38"), "a rehearsal asks one of the 39: {short:#}");
+    assert!(short["no_exam_now"].as_str().unwrap().contains("58"), "a rehearsal asks one of the 59: {short:#}");
 
     let one = "{\"input\": \"Is 7 even or odd?\", \"reference\": \"odd\"}\n";
     p.write("dev.jsonl", format!("{questions}{one}"));
@@ -441,7 +504,7 @@ fn what_is_measured_while_an_exam_rehearses_is_not_asked_in_it() {
     assert!(told["data"]["end"]["reason"].as_str().unwrap().contains("its pool has 0"), "{told:#}");
 }
 
-/// The generator waits in the draw after the rehearsal until some of its 80 questions were practised.
+/// The generator waits in the draw after the rehearsal until some of its 100 questions were practised.
 #[test]
 fn what_is_measured_while_an_exam_draws_its_questions_is_not_asked_in_it() {
     let p = Project::new();
@@ -453,7 +516,7 @@ fn what_is_measured_while_an_exam_draws_its_questions_is_not_asked_in_it() {
     };
     let note = "            print(question, file=open('HERE/asked', 'a'))\n            answer = next";
     edit("rules.py", "            answer = next", &note.replace("HERE", here));
-    edit("parity.py", "random.Random(f\"{seed}:{n}\").randrange(1_000_000)", "n % 80");
+    edit("parity.py", "random.Random(f\"{seed}:{n}\").randrange(1_000_000)", "n % 100");
     let wait = "    from pathlib import Path\n    from time import sleep\n    here = Path('HERE')\n    \
                 rehearsed = (here / 'asked').exists() and 'say ready' in (here / 'asked').read_text()\n    \
                 if rehearsed: (here / 'draws').touch()\n    \

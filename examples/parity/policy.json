@@ -9,7 +9,7 @@
   "floors": [{ "min_ppm": 700000 }],
   "free": ["subject"],
   "alpha_ppb": 100000000,
-  "bet_ppm": 500000,
+  "bet_ppm": 100000,
   "disagree_ppm": 500000,
   "drift": { "z_milli": 4000, "speed_ppm": 300000 }
 }

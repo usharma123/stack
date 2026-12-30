@@ -198,7 +198,7 @@ fn an_agent_works_through_the_door_as_it_does_beside_the_project() {
 fn a_candidate_that_came_through_the_door_is_judged_and_kept() {
     let wall = Wall::new();
     write(wall.agent.join("digits.json"), json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
-    assert_eq!(wall.ok(&["submit", "parity", "digits.json", "--plan"])["starts"]["exam"]["round_items"], 39);
+    assert_eq!(wall.ok(&["submit", "parity", "digits.json", "--plan"])["starts"]["exam"]["round_items"], 59);
     let (exit, told) = wall.call(&["submit", "parity", "digits.json", "--wait", "30"]);
     assert_eq!((exit, &told["data"]["end"]["result"]["kept_as"]), (0, &json!(1)), "{told:#}");
     assert_eq!((&told["data"]["by"], &wall.ok(&["why", "parity"])["best"]), (&json!("alice"), &json!(1)));

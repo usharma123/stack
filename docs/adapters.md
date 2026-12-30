@@ -32,7 +32,7 @@ stack submit parity r2 --wait 300
 ```
 
 The first recipe always says "even" and gets 53 of 100 right. The second looks at the last digit and gets 100. It also runs on the new
-backend. The exam, with 39 questions, ends with a pass.
+backend. The exam, with 59 questions, ends with a pass.
 
 It also runs on a [rented machine](experiments.md#on-a-rented-machine), for about a cent. Do the same in another empty directory, without `plain.py`. Before
 `stack run`, write `"place": { "backend": "modal", "gpus": 0, "max_seconds": 120 }` in the three files that have a `place`, and allow the money with `stack grant 1`.

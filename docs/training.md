@@ -57,10 +57,10 @@ stack submit orders trained.json --wait 600
 
 After the README the best version of the Line is `better.json`, so that is what the trained model has to beat. These are the right answers that we got:
 
-| Recipe | Practice, 100 questions | Exam, 167 questions |
+| Recipe | Practice, 100 questions | Exam, 279 questions |
 |---|---|---|
-| `better.json`: the model as it was, and a prompt with a worked example | 44 | 95 |
-| `trained.json`: the trained model, and no such prompt | 99 | 167 |
+| `better.json`: the model as it was, and a prompt with a worked example | 44 | 146 |
+| `trained.json`: the trained model, and no such prompt | 99 | 276 |
 
 This task is easy to learn, because all its messages are made from a few forms. Expect less from your own.
 
