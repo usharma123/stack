@@ -8,12 +8,12 @@ description: Measure language models with their prompts, engines and settings, a
 Stack runs experiments and keeps a new version only if it wins an exam on new questions. You may measure as often as you
 like. Every exam is charged to the project's allowance, and one that fails makes the next exam harder. So measure first, and submit rarely.
 
-Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `submit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
+Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
 `run` or `submit`, call `status` with the run's name and `wait` until its `state` is no longer `open`.
 
 ## The loop
 
-1. **Look.** `stack status` lists the Lines and the last runs. `stack why orders` shows the best `recipe` of a Line, what each candidate `changed` in
+1. **Look.** `stack status` lists the Lines and the last runs, each with its parent and how it did: `good` of `items`, or the verdict. `stack why orders` shows the best `recipe` of a Line, what each candidate `changed` in
    the version it had to beat and its verdict, and the policy: its `goal`, its `floors`, and in `free` what you may change. Do not try again what has failed.
 2. **Write an experiment** with one change and a `hypothesis` that says what you expect. Set `parent` to the run it follows from.
 

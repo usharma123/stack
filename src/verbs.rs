@@ -214,9 +214,15 @@ fn state(run: &Run) -> Value {
 pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
     let Some(name) = name else {
         let (work, judge) = (home.work().read()?, home.judge().read()?);
-        let runs = work.runs.iter().rev().take(50).map(
-            |run| json!({ "run": run.run, "state": state(run), "by": run.by, "hypothesis": run.experiment.hypothesis }),
-        );
+        let runs = work.runs.iter().rev().take(50).map(|run| {
+            let result = run.end.as_ref().and_then(|end| end.result.clone()).unwrap_or_default();
+            let mut told = brief(run);
+            told["end"] = Value::Null;
+            (told["good"], told["items"]) = (result["good"].clone(), result["items"].clone());
+            told["verdict"] = result["verdict"]["outcome"].clone();
+            told.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+            told
+        });
         let lines = judge.lines.iter().map(|(name, line)| {
             let family = &judge.families[&judge.policies[&line.policy].family];
             json!({ "line": name, "best": line.best, "serving": line.serving, "allowance_ppb": family.allowance_ppb })
@@ -313,8 +319,7 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
 /// to [`why`].
 fn brief(run: &Run) -> Value {
     let e = &run.experiment;
-    let mut told =
-        json!({ "run": run.run, "state": state(run), "by": run.by, "hypothesis": e.hypothesis, "end": run.end });
+    let mut told = json!({ "run": run.run, "parent": e.parent, "state": state(run), "by": run.by, "hypothesis": e.hypothesis, "end": run.end });
     for (place, name) in [("/end", "outcome"), ("/end/result", "record")] {
         told.pointer_mut(place).and_then(Value::as_object_mut).map(|fields| fields.remove(name));
     }

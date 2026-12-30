@@ -43,7 +43,7 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         wait: Option<u64>,
     },
-    /// Show one run with its result, or all Lines and the last 50 runs
+    /// Show one run with its result, or all Lines and the last 50 runs, what each came from and how it did
     Status {
         /// A run, such as r7. Without it, all Lines and the last 50 runs
         run: Option<String>,

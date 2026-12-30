@@ -440,7 +440,20 @@ fn an_answer_is_short_and_why_tells_what_each_try_changed() {
         assert!(lines(&["status", run]) <= most, "{run}: {told:#}");
         assert!(told.to_string().len() <= 1000, "{run} takes {} bytes: {told:#}", told.to_string().len());
     }
+    let glance = |run: &Value| {
+        let told = ["run", "parent", "good", "items", "verdict"].map(|field| run[field].clone());
+        json!(told).to_string()
+    };
+    let runs: Vec<String> = p.ok(&["status"])["runs"].as_array().unwrap().iter().map(glance).collect();
+    let wanted = [
+        r#"["r4","r2",null,null,"pass"]"#,
+        r#"["r3",null,null,null,"fail"]"#,
+        r#"["r2","r1",1,1,null]"#,
+        r#"["r1",null,0,1,null]"#,
+    ];
+    assert_eq!(runs, wanted, "one look shows what came from what, and what came of it");
     let (measured, line) = (p.ok(&["why", "r2"]), p.ok(&["why", "parity"]));
+    assert_eq!(line["tried"][1]["parent"], "r2");
     let recipe = |run: &Value| run["experiment"]["measure"]["recipe"]["weights"].clone();
     assert_eq!(measured["changed"], json!({ "subject.weights": recipe(&measured) }), "{measured:#}");
     assert_eq!(measured["came_from"][0]["run"], "r1");
