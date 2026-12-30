@@ -278,6 +278,17 @@ count as good. Without it the limit is 60 seconds. The same question may be in a
 `stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
 itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
 
+`stack status` without a run lists the last 50, newest first, and for a measurement `good`, `items`, `ttft_p50_us`, `total_p95_us` and `good_per_ks`. So a
+search for the best settings needs no more than a file for each and a loop. If it breaks off, start it again: what was measured is not
+measured twice. This prints the runs with 300 questions that no other one beats, because it is better in one of both and no worse in the other:
+
+```sh
+for file in sweep/*.json; do stack run "$file" --wait 900; done
+stack status --json | jq -r '[.data.runs[] | select(.items == 300)] | .[] as $a | select(any(.[];
+  .good >= $a.good and .total_p95_us <= $a.total_p95_us and (.good > $a.good or .total_p95_us < $a.total_p95_us)) | not)
+  | "\($a.run) \($a.good) \($a.total_p95_us)"'
+```
+
 A request without a complete answer counts as endlessly slow. If there are many of those, a time shows as 9223372036854775807.
 
 Times depend on what else the machine does. With few questions, small differences in `good` are chance: `better.json` got 44 of

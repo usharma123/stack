@@ -458,6 +458,9 @@ fn an_answer_is_short_and_why_tells_what_each_try_changed() {
         r#"["r1",null,0,1,null]"#,
     ];
     assert_eq!(runs, wanted, "one look shows what came from what, and what came of it");
+    let (one, all) = (p.ok(&["status", "r1"])["end"]["result"].clone(), p.ok(&["status"])["runs"][3].clone());
+    let speeds = |of: &Value| ["ttft_p50_us", "total_p95_us", "good_per_ks"].map(|field| of[field].as_u64().unwrap());
+    assert_eq!(speeds(&all), speeds(&one), "a search needs no look at each run");
     let (measured, line) = (p.ok(&["why", "r2"]), p.ok(&["why", "parity"]));
     assert_eq!(line["tried"][1]["parent"], "r2");
     let recipe = |run: &Value| run["experiment"]["measure"]["recipe"]["weights"].clone();

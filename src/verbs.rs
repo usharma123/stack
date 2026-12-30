@@ -240,7 +240,9 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
             let result = run.end.as_ref().and_then(|end| end.result.clone()).unwrap_or_default();
             let mut told = brief(run);
             told["end"] = Value::Null;
-            (told["good"], told["items"]) = (result["good"].clone(), result["items"].clone());
+            for field in ["good", "items", "ttft_p50_us", "total_p95_us", "good_per_ks"] {
+                told[field] = result[field].clone();
+            }
             told["verdict"] = result["verdict"]["outcome"].clone();
             told.as_object_mut().unwrap().retain(|_, value| !value.is_null());
             told

@@ -42,7 +42,13 @@ fn commands(page: &str) -> Vec<String> {
     let inline = text.split('`').skip(1).step_by(2).filter(|span| !span.contains('\n')).map(str::to_string);
     let lines: Vec<String> = shell.flat_map(|text| text.lines().map(str::to_string).collect::<Vec<_>>()).collect();
     let own = |line: &str| line.rsplit(" -- ").next().filter(|line| line.starts_with("stack ")).map(str::to_string);
-    lines.iter().chain(&inline.collect::<Vec<_>>()).flat_map(|line| line.split(" && ")).filter_map(own).collect()
+    lines
+        .iter()
+        .chain(&inline.collect::<Vec<_>>())
+        .flat_map(|line| line.split(" | "))
+        .flat_map(|line| line.split(" && "))
+        .filter_map(own)
+        .collect()
 }
 
 fn stack(dir: &Path, args: &[&str]) -> Output {
