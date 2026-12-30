@@ -229,8 +229,8 @@ What it cannot promise:
 
 - Modal forgets an entry that nobody read for seven days. From then on `find` says that nothing was started, and the key could be used again. No program is
   running by then, but what a run cost is lost if no driver looked in that time.
-- What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known, even if it only waited for a machine. It is never above the
-  quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
+- What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known. If it was stopped or given up and has no exit code, it only waited for a machine and cost
+  nothing: each of 22 programs that we stopped while they started had one. The cost is never above the quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
 - An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts.
 - Files in `{out}` lose the permission to execute, but keep it where a kept output is mounted at Modal. `fetch` fails if there are links, or names that differ only in a way that this machine does not see, such as `A` and `a` on a Mac.
 - We could not make a sandbox wait for a machine, so we do not know whether Modal's own limit counts that time. If it does, a program can end early,

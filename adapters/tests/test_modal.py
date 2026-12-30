@@ -631,7 +631,28 @@ def test_only_a_launch_that_names_its_output_gets_a_volume_for_it(modal, tmp_pat
     assert list(modal.volumes) == ["stack-out"]
 
 
-@pytest.mark.parametrize("ended", [("user_terminated", None), ("preempted", None)])
+def test_a_wait_that_ends_without_a_machine_costs_nothing(modal):
+    modal.ask("submit", **order())
+    modal.now += 1260
+    modal.sandboxes[0].become("terminated", "scheduling_timeout", None, "no capacity")
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["reason"], seen["usd_micro"]) == ("ended", "scheduling_timeout: no capacity", 0)
+
+
+def test_what_is_stopped_while_it_waits_costs_nothing_unless_it_was_seen_to_run(modal):
+    modal.ask("submit", **order())
+    modal.now += 600
+    assert modal.ask("stop", handle="k") is None
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["reason"], seen["usd_micro"]) == ("ended", "stopped", 0)
+    sandbox = running(modal, key="l")
+    modal.ask("observe", handle="l")
+    modal.now += 50
+    sandbox.become("terminated", "user_terminated")
+    assert modal.ask("observe", handle="l")["usd_micro"] == spent(50)
+
+
+@pytest.mark.parametrize("ended", [("user_terminated", 130), ("user_terminated", 0), ("preempted", None)])
 def test_a_program_that_nobody_saw_may_have_run_since_its_submit(modal, ended):
     modal.ask("submit", **order())
     modal.now += 50

@@ -290,6 +290,12 @@ def limited(key):
     return False
 
 
+def never_ran(status):
+    """Whether it was given up or stopped while it waited for a machine. A program that had started leaves an exit code."""
+    why = status.termination_reason_name
+    return why == "scheduling_timeout" or why == "user_terminated" and status.exit_code is None
+
+
 def observe(key):
     entry, sandbox, why = known(key)
     if why:
@@ -313,7 +319,7 @@ def observe(key):
                 raise
             return observe(key)
     until = status.since.timestamp() if ended else time.time()
-    seconds = max(0, until - (ran["since"] if ran else entry["at"]))
+    seconds = 0 if ended and not ran and never_ran(status) else max(0, until - (ran["since"] if ran else entry["at"]))
     cost = min(entry["most"], price(entry["place"], seconds))
     seen = {"generation": sandbox.object_id, "device": ran and ran["device"], "usd_micro": cost}
     if not ended:
