@@ -2,6 +2,7 @@
 //! backend and an engine that need no GPU and misbehave on request.
 
 use serde_json::{json, Value};
+use stack::hash::hmac;
 use stack::procinfo::{process, Process};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -544,16 +545,15 @@ fn a_driver_that_dies_while_answers_are_marked_leaves_no_program_and_no_open_exa
 }
 
 #[test]
-fn a_run_whose_driver_died_costs_no_more_than_was_granted() {
+fn a_run_whose_driver_died_costs_no_more_than_it_was_accepted_with() {
     let p = Project::new();
-    p.ok(&["grant", "0.0002"]);
     let measure =
         json!({ "recipe": Project::recipe(900, "none"), "items": "dev.jsonl", "scorer": { "program": "questions" } });
     let experiment = json!({ "hypothesis": "once is enough", "place": Project::place("fake"), "measure": measure });
     p.killed("r1", &["run", &p.write("measure.json", experiment)]);
     fs::remove_file(p.path("hold-score")).unwrap();
     let run = p.end("r1");
-    assert!(run["end"]["reason"].as_str().unwrap().contains("grant_spent"), "{run:#}");
+    assert!(run["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{run:#}");
     assert_eq!(p.ok(&["why", "r1"])["launches"].as_object().unwrap().len(), 1, "{run:#}");
 }
 
@@ -561,7 +561,11 @@ fn a_run_whose_driver_died_costs_no_more_than_was_granted() {
 fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     let p = Project::new();
     p.seal("good", Project::recipe(600, "none"), 100_000);
-    assert_eq!(p.call(&["grant", "2", "--for-exams", "2.01"])["error"]["code"], "usage");
+    for wrong in
+        [["2", "--for-exams", "2.01"], ["2", "--days", "213503982334602"], ["18446744073709.551616", "--days", "7"]]
+    {
+        assert_eq!(p.call(&[&["grant"][..], &wrong].concat())["error"]["code"], "usage", "{wrong:?}");
+    }
     assert_eq!(p.ok(&["grant", "2", "--for-exams", "2"])["for_exams_usd_micro"], 2_000_000);
     let job = json!({ "hypothesis": "it is cheap", "place": Project::place("fake"), "job": { "argv": ["true"] } });
     let job = p.write("job.json", job);
@@ -569,6 +573,31 @@ fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
     p.ok(&["grant", "2", "--for-exams", "1.9"]);
     p.ok(&["run", &job]);
+    let long = json!({ "backend": "fake", "device": "fake", "max_seconds": 1_800_000_000_000_000_000_u64 });
+    p.reseal(json!({ "place": long }));
+    let other = p.write("other.json", Project::recipe(500, "none"));
+    assert_eq!(p.call(&["submit", "words", &other])["error"]["code"], "grant_spent", "no sum is too large");
+}
+
+#[test]
+fn an_exam_whose_money_runs_out_says_nothing_about_the_candidate() {
+    let p = Project::new();
+    let quoted = r#"if [[ "$asked" == *'"op":"quote"'* ]]; then echo '{"ok":10}'; exit 0; fi"#;
+    let backend = fs::read_to_string(p.path(".stack/backends/fake")).unwrap();
+    p.script(".stack/backends/fake", &backend.replace("exec 3<>", &format!("{quoted}\nexec 3<>")));
+    p.seal("good", Project::recipe(500, "none"), 100_000);
+    let best_first =
+        |seed: &[u8; 32]| (0..3).all(|n| hmac(seed, format!("order:r1:{n}").as_bytes()).as_bytes()[0] % 2 == 1);
+    let seed = (0..=u8::MAX).map(|n| [n; 32]).find(best_first).unwrap();
+    let seeds = fs::read_dir(p.path(".stack/judge/seeds")).unwrap();
+    seeds.for_each(|file| fs::write(file.unwrap().path(), seed).unwrap());
+    let lock = held(&p, "r1");
+    let run = p.submit(Project::recipe(900, "none"));
+    drop(lock);
+    kill(&p, &run, "work.jsonl", 3, 1);
+    let ended = p.end(&run);
+    assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
+    assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
 }
 
 /// Wait until `there` says so, for ten seconds at most.

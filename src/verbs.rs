@@ -137,7 +137,7 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
             let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
-            let usd = (best_usd + usd) * (1 + terms.rounds);
+            let usd = best_usd.saturating_add(usd).saturating_mul(1 + terms.rounds);
             Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
         }
         _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
@@ -422,9 +422,10 @@ pub fn grant(home: &Home, usd: &str, for_exams: &str, days: u64) -> Result<Value
     if for_exams_usd_micro > usd_micro {
         return Err(StackError::new("usage", format!("{for_exams} dollars for exams are more than {usd} in all")));
     }
-    let expires_unix = now_ms() / 1000 + days * 86_400;
-    let event = crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix };
-    home.work().update("owner", |_: &Work| Ok((vec![event], ())))?;
+    let expires_unix = home.work().update("owner", |_: &Work| {
+        let expires_unix = now_ms() / 1000 + days * 86_400;
+        Ok((vec![crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix }], expires_unix))
+    })?;
     Ok(json!({ "usd_micro": usd_micro, "for_exams_usd_micro": for_exams_usd_micro, "expires_unix": expires_unix }))
 }
 

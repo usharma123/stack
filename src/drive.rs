@@ -326,8 +326,8 @@ impl<'a> Drive<'a> {
             let name = if open { last } else { format!("{role}-{}", count + 1) };
             let key = self.key(&name)?;
             let order = Order { key, launch: launch.clone(), place: self.place.clone(), paths: paths.clone() };
-            let (id, now) = (digest(&order)?, now_ms() / 1000);
-            self.home.work().update("driver", |work| work.arm(&self.run, &name, id, usd, now))?;
+            let id = digest(&order)?;
+            self.home.work().update("driver", |work| work.arm(&self.run, &name, id, usd, now_ms() / 1000))?;
             let (handles, error) = match self.backend.submit(&order) {
                 Ok(handle) => (vec![handle], None),
                 Err(e) => (self.wait(|| Ok(self.answered(self.backend.find(&order.key))))?, Some(e)),
@@ -384,8 +384,13 @@ impl<'a> Drive<'a> {
                 |(_, usd, n), handle| {
                     self.backend.stop(handle)?;
                     let seen = self.backend.observe(handle)?;
+                    if !matches!(seen.phase, Phase::Ended | Phase::Lost) {
+                        let phase = format!("{:?}", seen.phase).to_lowercase();
+                        return Err(StackError::new("still_running", format!("{handle} was stopped and is {phase}")));
+                    }
                     let code = seen.exit.map(|code| format!("exit {code}"));
-                    Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd + seen.usd_micro, n + 1))
+                    let usd = u64::saturating_add(usd, seen.usd_micro);
+                    Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd, n + 1))
                 },
             )
         };
@@ -600,5 +605,72 @@ impl<'a> Drive<'a> {
         }
         result["good_ppm"] = (Metric::Good.of(&rows) * PPM / rows.len().max(1) as u64).into();
         Ok(End { result: Some(result), ..ended(None) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Starts nothing, and gives these answers to `observe`, one after the other.
+    struct Says(RefCell<Vec<Value>>);
+
+    impl Backend for Says {
+        fn call(&self, op: &str, _: Value) -> Result<Value> {
+            Ok(match op {
+                "quote" => json!(5),
+                "submit" => json!("one"),
+                "find" => json!(["one", "two"]),
+                "observe" => self.0.borrow_mut().remove(0),
+                _ => Value::Null,
+            })
+        }
+    }
+
+    /// The driver of a run that may cost 5 until `expires_unix`, and what it starts.
+    fn drive(home: &Home, expires_unix: u64, says: Vec<Value>) -> (Drive<'_>, Launch) {
+        let job = json!({ "argv": ["true"] });
+        let place = json!({ "backend": "local", "max_seconds": 5 });
+        let experiment = json!({ "hypothesis": "h", "place": place, "job": job });
+        let experiment: Experiment = serde_json::from_value(experiment).unwrap();
+        let (place, launch) =
+            (experiment.place.clone(), Launch::of(experiment.job.as_ref().unwrap(), &experiment.place, None));
+        let granted = Event::GrantSet { usd_micro: 5, for_exams_usd_micro: 0, expires_unix };
+        home.work().update("owner", |_| Ok((vec![granted], ()))).unwrap();
+        let run = home.work().update("agent", |work| work.accept(None, experiment, 5, 0)).unwrap();
+        let backend = Box::new(Says(RefCell::new(says)));
+        (Drive { backend, ..Drive::new(home, &run, &place).unwrap() }, launch)
+    }
+
+    #[test]
+    fn what_a_launch_cost_is_written_down_once_all_of_it_has_ended() {
+        let seen = |phase: &str, usd: u64| json!({ "phase": phase, "usd_micro": usd });
+        let late = vec![seen("ended", 3), seen("running", 2), seen("ended", 3), seen("lost", 4)];
+        for (says, cost) in [(late, 7), (vec![seen("ended", u64::MAX), seen("ended", 1)], u64::MAX)] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::init(dir.path()).unwrap();
+            let (drive, launch) = drive(&home, u64::MAX, says);
+            let (name, ..) = drive.launch("main", &launch, false).unwrap();
+            assert_eq!(drive.down(&name).unwrap(), 2);
+            assert_eq!(home.work().read().unwrap().runs[0].launches[&name].usd_micro, cost);
+        }
+    }
+
+    #[test]
+    fn a_grant_that_ends_while_the_driver_waits_for_the_history_pays_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::init(dir.path()).unwrap();
+        let ends = now_ms() / 1000 + 1;
+        let (drive, launch) = drive(&home, ends, vec![]);
+        let reader = File::open(home.root.join("work.jsonl")).unwrap();
+        reader.lock_shared().unwrap();
+        let read = thread::spawn(move || {
+            while now_ms() / 1000 < ends {
+                sleep(LOOK);
+            }
+            drop(reader);
+        });
+        assert_eq!(drive.launch("main", &launch, false).unwrap_err().code, "grant_spent");
+        read.join().unwrap();
     }
 }

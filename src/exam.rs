@@ -181,8 +181,8 @@ impl Drive<'_> {
         Ok(records)
     }
 
-    /// Show every round to both versions. An error is a fault of the exam. What a candidate does wrong is
-    /// no fault: it counts against it.
+    /// Show every round to both versions. An error is a fault of the exam, and so is money that does not suffice. What a
+    /// candidate does wrong is no fault: it counts against it.
     fn rounds(&self, exam: &Exam, seed: &[u8; 32], drawn: &Drawn, sides: &mut [Side; 2]) -> Result<()> {
         let scorer = exam.scorer.program().map(|id| self.home.path(STORE, id)).transpose()?;
         for (n, items) in drawn.rounds.iter().enumerate() {
@@ -198,7 +198,7 @@ impl Drive<'_> {
                         side.saw(observed);
                         answers
                     }
-                    Err(e) if i == 1 => {
+                    Err(e) if i == 1 && !["grant_spent", "reservation_spent"].contains(&e.code) => {
                         side.doubts.push(e.to_string());
                         self.stop_all()?;
                         Vec::new()

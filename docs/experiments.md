@@ -333,13 +333,14 @@ Each run has a driver, a process in the background that carries it from step to 
 | The engine, before it answers | The run fails and shows the last lines that the engine printed |
 | The engine, while it answers questions | The measurement ends with a doubt. In an exam, the candidate fails; if it was the best version, the exam is void |
 | A backend's program, or the network to it | What it started goes on, and it is asked again. The run fails if the backend cannot say for ten minutes how a program is doing. Whether a program was started at all, and whether it has ended, is asked until there is an answer, however long that takes: before that the run does not end |
-| The machine | A job that was running fails, or [goes on from its last checkpoint](#a-job-that-goes-on-after-it-was-killed). A measurement starts its engine again |
+| The machine | A job that was running fails, or [goes on from its last checkpoint](#a-job-that-goes-on-after-it-was-killed). A measurement starts its engine again, if its [money](#money) is enough for that |
 
 ## Money
 
 A backend can ask for money. A run is accepted only if the most it can cost fits into what the owner allowed with `stack grant 12.50 --days 7`.
 The amount covers everything, also what was spent before. Each program that a run starts needs it too, so a run can fail when the grant
-has expired or was lowered. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
+has expired or was lowered. A run never costs more than it was accepted with. If its engine has to be started once more after Stack or the machine died, that may not
+be enough. Then it fails with `reservation_spent`, and you can ask for the same again. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
 nothing and needs no grant.
 
 An agent that tries many things can spend everything before its best idea is examined. `stack grant 20 --for-exams 5` prevents that: the last 5 of the
