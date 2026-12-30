@@ -143,6 +143,9 @@ engine does not know in a recipe or a place, because it would run something else
 | `logs` | `{handle, bytes}` | the last bytes it printed, as text |
 | `fetch` | `{handle, into}` | `null`, once a new directory `into` holds what the program wrote to `{out}` |
 
+In `argv` and `env` of a launch the backend fills in `{mount:NAME}`, the directory of an artifact; `{port:NAME}`; `{host}`, the address
+to listen on so that the port is reached; and `{out}`.
+
 The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
 not count. Mounts are read-only where the backend can enforce it.
 
@@ -171,6 +174,35 @@ policy is sealed, the items of its next exam are drawn to see that there are eno
 
 `adapters/tests/fakes/` holds a backend and an engine that keep these contracts and, when told to, break them in the ways that
 Stack has to survive.
+
+### Modal
+
+The backend `modal` (`adapters/modal.py`) keeps on this machine only in which environment of which Modal workspace the project is. In another one nothing is known of
+its launches, so there every question fails. A launch is one Sandbox. What a key stands for is an entry in a Dict, which Modal writes only if there is none: of all who try, one wins.
+
+| Promise | How it is kept |
+|---|---|
+| One start per key | `submit` uploads what is needed and then tries to write the entry. Only who wrote it makes a sandbox, writes that down too, and tells it to go. A sandbox starts nothing until then, and ends after 60 s if nobody tells it |
+| `find` | It tries to write that the key is given up. If that wins, no `submit` can win any more, and none has made anything |
+| A sandbox that comes too late | Who made the sandbox looks at the clock and then writes it down. Whoever looks 60 s or more after the entry can only write down that the launch gets none. What was written first counts, and who made a sandbox in vain ends it. Such a launch is lost, never starts, and is charged for those 60 s |
+| A `submit` that dies | Before the entry it made nothing. After it, the next `submit` or `observe` tells the sandbox to go, if it was written down |
+| The files | Each upload goes to a new volume. That gets the name of the artifact only if the files here have that name afterwards and none of them was touched since before the upload, not even to be changed back. A volume with such a name is never written to |
+| The limit | `timeout` in the sandbox, counted from the go. If it ends the program it writes that down beside the log, and only that counts as `time_limit`. The sandbox itself ends 60 s and `grace_s` later, counted by Modal from when it has a machine |
+| The device | Every GPU is asked for its name, whether or not the place names one. The launch is `starting` until they have answered. The device is the one ordered only if there are as many as ordered |
+| `stop` | A launch that has no sandbox yet gets none any more, whatever the clocks say. Otherwise it is done when Modal says `terminated`. An answer that does not come is a failure of the call, never an end |
+| `quote` | The price of the sandbox's longest life. It cannot use more cores or memory than it asked for |
+| `network`, mounts | Only the hosts of `launch.network` are reached, over TLS. Volumes are mounted read-only |
+
+What it cannot promise:
+
+- Modal forgets an entry that nobody read for seven days. From then on `find` says that nothing was started, and the key could be used again. No program is
+  running by then, but what a run cost is lost if no driver looked in that time.
+- What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known, even if it only waited for a machine. It is never above the
+  quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
+- An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts.
+- Files in `{out}` lose the permission to execute. `fetch` fails if there are links, or names that differ only in a way that this machine does not see, such as `A` and `a` on a Mac.
+- We could not make a sandbox wait for a machine, so we do not know whether Modal's own limit counts that time. If it does, a program can end early,
+  with the reason `timeout`.
 
 ## Files
 

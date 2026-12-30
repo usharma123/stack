@@ -56,8 +56,9 @@ def test_the_same_question_gives_the_same_bytes_wherever_it_is_asked(name, tmp_p
         "{mount:weights}",
         "{port:http}",
         "{out}",
+        "{host}",
     }
-    assert "127.0.0.1" in role["argv"]
+    assert "{host}" in role["argv"]
 
 
 @pytest.mark.parametrize("name", FILES)

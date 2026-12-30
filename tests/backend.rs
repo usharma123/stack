@@ -1,13 +1,17 @@
 //! What every backend promises, written once and run for each of them, and what the one for this
 //! machine promises beyond that. The faults of the fake one show what the contract lets a caller see.
+//!
+//! The one for Modal costs about a cent and needs a login:
+//! `STACK_MODAL=1 cargo test --test backend modal:: -- --ignored --test-threads 4`.
 
 use serde_json::{from_value, json, Value};
 use stack::adapter::{Backend, Order, Phase, Program, Seen};
+use stack::hash::{tree, tree_digest};
 use stack::local::Local;
 use stack::process::capture;
 use stack::procinfo::{process, Process};
 use std::fs;
-use std::net::{TcpStream, UdpSocket};
+use std::net::UdpSocket;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Command;
@@ -15,7 +19,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const LIMIT: Duration = Duration::from_secs(10);
+/// How long to wait for anything. Modal has to find a machine first, and to fetch the image if that has none.
+fn limit() -> Duration {
+    Duration::from_secs(if std::env::var("STACK_MODAL").is_ok() { 90 } else { 10 })
+}
 
 /// The backend `name`, which keeps all it has in `dir`, the lock of the GPU too.
 fn backend(name: &str, dir: &Path) -> Box<dyn Backend> {
@@ -23,8 +30,15 @@ fn backend(name: &str, dir: &Path) -> Box<dyn Backend> {
     let (home, runs) = (format!("HOME={}", dir.display()), dir.join("runs"));
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/adapters/tests/fakes/backend.py");
     match name {
+        "modal" => {
+            assert_eq!(std::env::var("STACK_MODAL").as_deref(), Ok("1"), "this costs money");
+            let path = dir.join("backend.py");
+            fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/adapters/modal.py"), &path).unwrap();
+            let argv = texts(&["uv", "run", "--quiet", "--script", path.to_str().unwrap()]);
+            Box::new(Program { argv, timeout: limit() })
+        }
         "local" => Box::new(Local { runs, hold: texts(&["env", &home, env!("CARGO_BIN_EXE_stack"), "hold"]) }),
-        _ => Box::new(Program { argv: texts(&["python3", fake, runs.to_str().unwrap()]), timeout: LIMIT }),
+        _ => Box::new(Program { argv: texts(&["python3", fake, runs.to_str().unwrap()]), timeout: limit() }),
     }
 }
 
@@ -54,6 +68,14 @@ impl Site {
         format!("{name}{}", self.dir.path().file_name().unwrap().to_str().unwrap())
     }
 
+    /// The order as this backend is to have it: on Modal without a GPU.
+    fn here(&self, mut order: Order) -> Order {
+        if self.name == "modal" {
+            order.place.gpus = 0;
+        }
+        order
+    }
+
     fn until(&self, handle: &str, phase: Phase) -> Seen {
         let look = || Some(self.observe(handle).unwrap()).filter(|seen| seen.phase == phase);
         wait(&format!("{handle} {phase:?}"), look)
@@ -69,6 +91,12 @@ impl Site {
         })
     }
 
+    /// Whether the process whose number the program wrote to the file `name` runs. On another machine nobody can say.
+    fn runs(&self, handle: &str, name: &str) -> bool {
+        let pid = self.output(handle, name).trim().parse().unwrap();
+        self.name != "modal" && process(pid).is_some_and(|program| program.alive())
+    }
+
     /// The process whose number the program wrote to the file `name`.
     fn process(&self, handle: &str, name: &str) -> Process {
         process(self.output(handle, name).trim().parse().unwrap()).expect("it runs")
@@ -82,7 +110,7 @@ fn wait<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
         if let Some(found) = look() {
             return found;
         }
-        assert!(began.elapsed() < LIMIT, "it never came: {what}");
+        assert!(began.elapsed() < limit(), "it never came: {what}");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -119,6 +147,10 @@ fn code<T: std::fmt::Debug>(refused: stack::error::Result<T>) -> Value {
     refused.unwrap_err().details[0]["code"].clone()
 }
 
+fn answers(url: &str) -> bool {
+    ureq::get(url).config().timeout_global(Some(Duration::from_secs(5))).build().call().is_ok()
+}
+
 macro_rules! conformance {
     ($($promise:ident)*) => {
         mod local {
@@ -126,6 +158,9 @@ macro_rules! conformance {
         }
         mod fake {
             $(#[test] fn $promise() { super::$promise(super::Site::new("fake")) })*
+        }
+        mod modal {
+            $(#[test] #[ignore = "costs money"] fn $promise() { super::$promise(super::Site::new("modal")) })*
         }
     };
 }
@@ -141,10 +176,10 @@ conformance! {
 
 fn a_key_names_one_program_and_another_order_under_it_is_a_conflict(site: Site) {
     let key = &site.key("k");
-    let asked = sh(key, "echo started >> {out}/starts; exec sleep 0.3");
+    let asked = site.here(sh(key, "echo started >> {out}/starts; exec sleep 0.3"));
     let handle = &site.submit(&asked).unwrap();
     assert_eq!(site.submit(&asked).unwrap(), *handle);
-    assert_eq!(code(site.submit(&order(key, &["true"], json!({ "gpus": 2 })))), "conflict");
+    assert_eq!(code(site.submit(&site.here(sh(key, "true")))), "conflict");
     site.until(handle, Phase::Ended);
     assert_eq!((site.submit(&asked).unwrap(), site.find(key).unwrap()), (handle.clone(), vec![handle.clone()]));
     assert_eq!(ending(&site.observe(handle).unwrap()), (Phase::Ended, Some(0), "exit 0"));
@@ -154,60 +189,72 @@ fn a_key_names_one_program_and_another_order_under_it_is_a_conflict(site: Site) 
 fn a_key_that_was_not_found_can_never_start_anything(site: Site) {
     let key = &site.key("k");
     assert!(site.find(key).unwrap().is_empty());
-    assert_eq!(code(site.submit(&sh(key, "true"))), "conflict");
+    assert_eq!(code(site.submit(&site.here(sh(key, "true")))), "conflict");
     assert!(site.find(key).unwrap().is_empty());
 }
 
 fn a_program_that_exits_at_once_is_seen_with_its_code_and_all_it_left(site: Site) {
-    let weights = site.dir.path().join("w").display().to_string();
-    fs::write(&weights, "weights\n").unwrap();
-    let script = "echo first; echo $TOLD; cat {mount:in} >&2; mkdir {out}/a; echo made > {out}/a/b; exit 7";
-    let mut asked = sh(&site.key("k"), script);
-    asked.launch.roles[0].env.insert("TOLD".into(), "from {mount:in}".into());
-    asked.launch.roles[0].mounts.insert("in".into(), "id".into());
-    asked.paths.insert("id".into(), weights.clone());
+    let model = site.dir.path().join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("w"), "weights\n").unwrap();
+    let script = "echo first; cat {mount:in}/w $TOLD >&2; mkdir {out}/a; echo made > {out}/a/b; exit 7";
+    let mut asked = site.here(sh(&site.key("k"), script));
+    asked.launch.roles[0].env.insert("TOLD".into(), "{mount:in}/w".into());
+    let id = tree_digest(&tree(&model).unwrap());
+    asked.launch.roles[0].mounts.insert("in".into(), id.clone());
+    asked.paths.insert(id, model.display().to_string());
     let handle = &site.submit(&asked).unwrap();
     assert_eq!(ending(&site.until(handle, Phase::Ended)), (Phase::Ended, Some(7), "exit 7"));
-    assert_eq!(site.logs(handle, 1000).unwrap(), format!("first\nfrom {weights}\nweights\n"));
+    assert_eq!(site.logs(handle, 1000).unwrap(), "first\nweights\nweights\n");
     assert_eq!(site.logs(handle, 8).unwrap(), "weights\n");
     assert_eq!(site.output(handle, "a/b"), "made\n");
 }
 
 fn a_running_program_is_reached_at_its_port_until_it_is_stopped(site: Site) {
-    let serve = "echo $$ > {out}/pid; exec python3 -m http.server --bind 127.0.0.1 {port:http}";
-    let mut asked = sh(&site.key("k"), serve);
+    let serve = "echo $$ > {out}/pid; exec python3 -m http.server --bind {host} {port:http}";
+    let mut asked = site.here(sh(&site.key("k"), serve));
     asked.launch.roles[0].ports.push("http".into());
     let handle = &site.submit(&asked).unwrap();
-    let program = site.process(handle, "pid");
     let seen = site.until(handle, Phase::Running);
-    let address = seen.urls["http"].strip_prefix("http://").unwrap();
-    let reach = || TcpStream::connect(address);
-    wait("an answer at its port", || reach().ok());
+    let url = &seen.urls["http"];
+    wait("an answer at its port", || answers(url).then_some(()));
     assert!(site.describe().unwrap().devices.contains(seen.device.as_ref().unwrap()));
     assert!(seen.generation.is_some());
-    assert_eq!(site.observe(handle).unwrap(), seen);
-    let taken = || UdpSocket::bind(address).is_err();
-    assert!(taken(), "another launch could get its port");
+    let again = site.observe(handle).unwrap();
+    assert_eq!(Seen { usd_micro: seen.usd_micro, ..again }, seen);
+    let taken = || UdpSocket::bind(url.strip_prefix("http://").unwrap()).is_err();
+    assert!(site.name == "modal" || taken(), "another launch could get its port");
     site.stop(handle).unwrap();
-    assert!(!program.alive() && reach().is_err());
+    assert!(!site.runs(handle, "pid") && !answers(url));
     assert_eq!(ending(&site.observe(handle).unwrap()), (Phase::Ended, None, "stopped"));
     site.stop(handle).unwrap();
 }
 
 fn a_program_outlives_who_launched_it_and_ends_at_its_time_limit(site: Site) {
     let key = &site.key("k");
-    let asked = order(key, &["sh", "-c", "echo $$ > {out}/pid; exec sleep 20"], json!({ "max_seconds": 1 }));
+    let script = "echo $$ > {out}/pid; exec sleep 20";
+    let asked = site.here(order(key, &["sh", "-c", script], json!({ "max_seconds": 1 })));
     let mut launcher = Command::new(std::env::current_exe().unwrap());
     launcher.args(["--exact", "launches_and_dies", "--ignored"]).env("DIR", site.dir.path());
     launcher.env("NAME", site.name).env("ORDER", serde_json::to_string(&asked).unwrap());
-    let died = capture(&mut launcher, Vec::new(), LIMIT, 10_000).unwrap().status.unwrap();
+    let died = capture(&mut launcher, Vec::new(), limit(), 10_000).unwrap().status.unwrap();
     assert_eq!(died.signal(), Some(libc::SIGKILL));
     let handle = &site.find(key).unwrap()[0];
     assert_eq!(ending(&site.until(handle, Phase::Ended)), (Phase::Ended, None, "time_limit"));
-    assert!(process(site.output(handle, "pid").trim().parse().unwrap()).is_none());
+    assert!(!site.runs(handle, "pid"));
 }
 
 fn what_left_the_session_is_ended_by_stop_or_reported(site: Site) {
+    if site.name == "modal" {
+        let script = "setsid python3 -m http.server --bind {host} {port:http} & exec sleep 20";
+        let mut asked = site.here(sh(&site.key("k"), script));
+        asked.launch.roles[0].ports.push("http".into());
+        let handle = &site.submit(&asked).unwrap();
+        let url = &site.until(handle, Phase::Running).urls["http"];
+        wait("an answer of the child", || answers(url).then_some(()));
+        site.stop(handle).unwrap();
+        return assert!(!answers(url));
+    }
     let asked = helper(&site.key("k"), "starts_a_child_and_sleeps", &[("CHILD", "{out}/child")]);
     let handle = &site.submit(&asked).unwrap();
     let child = site.process(handle, "child");

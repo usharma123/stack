@@ -27,8 +27,12 @@ Stack works on one machine, a Mac or a Linux computer, with these engines:
 You can also [write an engine or a backend yourself](https://github.com/usharma123/stack/blob/main/docs/adapters.md). A
 backend is a place where programs run.
 
-Two things are planned and are not there: cloud GPUs, and support for training. The two engines above were tried with
-real models on a Mac only. On Linux, Stack is tested with a small engine that has no model.
+Programs can also run on [machines rented from Modal](https://github.com/usharma123/stack/blob/main/docs/experiments.md#on-a-rented-machine).
+Neither engine uses a GPU there yet, only the CPU.
+
+Two things are planned and are not there: an engine for rented GPUs, and support for training. The two engines above were tried
+with real models on a Mac, and `llamacpp` once with a small model on Modal. On Linux, Stack is tested with a small engine that has
+no model.
 
 ## Build it from source
 

@@ -31,7 +31,7 @@ class Running:
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             port = str(free.getsockname()[1])
-        values = {"{out}": str(tmp_path), "{port:http}": port}
+        values = {"{out}": str(tmp_path), "{port:http}": port, "{host}": "127.0.0.1"}
         values |= {f"{{mount:{mount}}}": str(paths[artifact]) for mount, artifact in role["mounts"].items()}
 
         def fill(text):

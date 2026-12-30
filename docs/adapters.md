@@ -23,16 +23,19 @@ From an empty directory beside the source of Stack, with `stack` built as in the
 cp ../stack/examples/parity/* .
 ./parity.py dev 100 > dev.jsonl
 stack init
-stack run first.json --wait 60
+stack run first.json --wait 300
 mkdir .stack/backends
 cp plain.py .stack/backends/plain
-stack run better.json --wait 60
+stack run better.json --wait 300
 stack seal policy.json
-stack submit parity r2 --wait 60
+stack submit parity r2 --wait 300
 ```
 
 The first recipe always says "even" and gets 53 of 100 right. The second looks at the last digit and gets 100. It also runs on the new
 backend. The exam, with 39 questions, ends with a pass.
+
+It also runs on a [rented machine](experiments.md#on-a-rented-machine), for about a cent. Do the same in another empty directory, without `plain.py`. Before
+`stack run`, write `"place": { "backend": "modal", "gpus": 0, "max_seconds": 120 }` in the three files that have a `place`, and allow the money with `stack grant 1`.
 
 ## How Stack calls a program
 
@@ -119,7 +122,7 @@ file. Stack asks the adapter three things:
 
 | `op` | What the example does |
 |---|---|
-| `plan` | Returns the command that starts the server. `{mount:weights}` and `{port:http}` in it become a directory and a port. It refuses what the server would ignore |
+| `plan` | Returns the command that starts the server. `{mount:weights}`, `{host}` and `{port:http}` in it become a directory, the address to listen on, and a port. It refuses what the server would ignore |
 | `probe` | Asks the server `say ready`, and says whether an answer came. No exam has that question |
 | `identity` | Asks the server what it runs |
 
@@ -147,8 +150,8 @@ A recipe uses it with `"engine": { "adapter": "rules.py" }`:
 }
 ```
 
-The server in the example is started from the file's place on this machine. For a backend on another machine, the command has to bring its
-program along, as the built-in engines do.
+The server may run on another machine, which does not have your file. So the plan brings the text of `rules.py` along in a variable, as the built-in engines do,
+and starts it with `python3 -c`.
 
 ## A backend
 
@@ -167,6 +170,9 @@ These are the promises that Stack builds on, and how the example keeps them:
 | `quote` says the most that a launch can cost | 0 |
 
 If the keeper itself is killed, nobody ends the program in time. The backend `local` sets an alarm in the program for this case. The example leaves it out.
+
+[`modal.py`](../adapters/modal.py) is a backend for machines far away. Its state is at Modal, and each promise holds even if the network fails in the middle. The
+[design](DESIGN.md#modal) says how.
 
 The tests in [`tests/backend.rs`](../tests/backend.rs) check these promises for each backend of this repository. To test your own, add it there.
 [`adapters/tests/fakes`](../adapters/tests/fakes) has a backend and an engine that break the contract in many ways, to show what Stack must survive.

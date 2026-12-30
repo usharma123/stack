@@ -32,6 +32,7 @@ const TRIES: u32 = 5;
 /// How long a backend may fail to answer before the run ends for that reason.
 const PATIENCE: Duration = Duration::from_secs(600);
 
+const MODAL: &str = include_str!("../adapters/modal.py");
 const ADAPTERS: [(&str, &str); 2] =
     [("mlx", include_str!("../adapters/mlx.py")), ("llamacpp", include_str!("../adapters/llamacpp.py"))];
 
@@ -148,20 +149,38 @@ fn ended(reason: Option<String>) -> End {
     End { outcome: Outcome::Succeeded, reason, output: None, result: None }
 }
 
-/// The backend `name`: this machine, or the program `backends/<name>` of the project.
+/// The path of a program that comes with Stack, whose text it is.
+fn built_in(home: &Home, name: &str, text: &str) -> Result<String> {
+    let dir = home.root.join("adapters");
+    let path = dir.join(format!("{name}-{}.py", &sha256(text.as_bytes())[..16]));
+    if !path.is_file() {
+        make_dir(&dir)?;
+        write(&path, text.as_bytes())?;
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The backend `name`: this machine, Modal, or the program `backends/<name>` of the project. `submit` to Modal
+/// may have a model to upload; what is quick there has a limit of its own.
 pub fn backend(home: &Home, name: &str) -> Result<Box<dyn Backend>> {
     if name == "local" {
         let me = std::env::current_exe().map_err(|e| io_error("the path of stack", e))?;
         let hold = vec![me.to_string_lossy().into_owned(), "hold".into()];
         return Ok(Box::new(Local { runs: home.root.join("runs"), hold }));
     }
+    let program = |argv: &[&str], seconds| {
+        let argv = ["env", "-u", DRIVER].iter().chain(argv).map(|word| word.to_string()).collect();
+        Ok(Box::new(Program { argv, timeout: Duration::from_secs(seconds) }) as Box<dyn Backend>)
+    };
+    if name == "modal" {
+        return program(&["uv", "run", "--quiet", "--script", &built_in(home, name, MODAL)?], 3600);
+    }
     let path = home.root.join("backends").join(name);
     if name.contains('/') || !path.is_file() {
         return Err(StackError::new("backend_unknown", format!("there is no backend {name}"))
-            .hint("local is built in; any other is a program in .stack/backends"));
+            .hint("local and modal are built in; any other is a program in .stack/backends"));
     }
-    let argv = ["env", "-u", DRIVER, &path.to_string_lossy()].map(String::from).into();
-    Ok(Box::new(Program { argv, timeout: Duration::from_secs(120) }))
+    program(&[&path.to_string_lossy()], 120)
 }
 
 /// The adapter of a recipe's engine: one that comes with Stack, or an artifact.
@@ -170,13 +189,7 @@ fn engine(home: &Home, recipe: &Recipe) -> Result<Program> {
     let Some((_, text)) = ADAPTERS.iter().find(|(built_in, _)| built_in == name) else {
         return program(&home.path("artifacts", name)?);
     };
-    let dir = home.root.join("adapters");
-    let path = dir.join(format!("{name}-{}.py", &sha256(text.as_bytes())[..16]));
-    if !path.is_file() {
-        make_dir(&dir)?;
-        write(&path, text.as_bytes())?;
-    }
-    Ok(Program { argv: vec!["python3".into(), path.to_string_lossy().into_owned()], timeout: Duration::from_secs(60) })
+    Ok(Program { argv: vec!["python3".into(), built_in(home, name, text)?], timeout: Duration::from_secs(60) })
 }
 
 /// Whether something accepts connections at `url`, if that can be told without a look at names or certificates.

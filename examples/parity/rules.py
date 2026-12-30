@@ -2,14 +2,15 @@
 """An engine without a model. Its weights are one text file with a rule on each line: a pattern, " => " and
 an answer. The first pattern that is found in the question decides."""
 
+import base64
 import json
-import os
 import re
 import sys
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BUILD = "rules 1"
+THIS_FILE = "import base64, os; exec(base64.b64decode(os.environ['STACK_ADAPTER']))"
 
 
 def refuse(code, why, **more):
@@ -27,8 +28,10 @@ def plan(asked):
     files = asked["files"][recipe["weights"]]
     if len(files) != 1:
         refuse("wrong_format", "the weights must be one file", needs="a text file with rules")
-    argv = [sys.executable, os.path.abspath(__file__), "serve", "{port:http}", "{mount:weights}/" + files[0]["path"]]
-    role = {"name": "engine", "argv": argv, "ports": ["http"], "mounts": {"weights": recipe["weights"]}}
+    argv = ["python3", "-I", "-c", THIS_FILE, "serve", "{host}", "{port:http}", "{mount:weights}/" + files[0]["path"]]
+    with open(__file__, "rb") as file:
+        env = {"STACK_ADAPTER": base64.b64encode(file.read()).decode()}
+    role = {"name": "engine", "argv": argv, "env": env, "ports": ["http"], "mounts": {"weights": recipe["weights"]}}
     return {"launch": {"grace_s": 1, "roles": [role]}, "expect": {"engine.build": BUILD}}
 
 
@@ -48,7 +51,7 @@ def identity(asked):
     return json.loads(get(asked["url"] + "/identity"))
 
 
-def serve(port, path):
+def serve(host, port, path):
     with open(path) as file:
         rules = [line.rstrip("\n").split(" => ") for line in file]
 
@@ -73,7 +76,7 @@ def serve(port, path):
                 self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
 
-    ThreadingHTTPServer(("127.0.0.1", int(port)), Engine).serve_forever()
+    ThreadingHTTPServer((host, int(port)), Engine).serve_forever()
 
 
 if sys.argv[1:2] == ["serve"]:

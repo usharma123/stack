@@ -36,8 +36,8 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 
 | Field | Meaning |
 |---|---|
-| `backend` | `local` is this machine. Any other name is a [backend of your own](adapters.md) |
-| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days |
+| `backend` | `local` is this machine, and `modal` is a [rented one](#on-a-rented-machine). Any other name is a [backend of your own](adapters.md) |
+| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
 | `gpus` | 1 if you leave it out. With 0, the program runs beside others |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
 
@@ -290,6 +290,43 @@ A backend can ask for money. A run is accepted only if the most it can cost fits
 The amount covers everything, also what was spent before. Each program that a run starts needs it too, so a run can fail when the grant
 has expired or was lowered. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
 nothing and needs no grant.
+
+## On a rented machine
+
+[Modal](https://modal.com) rents machines by the second. With `"backend": "modal"` in `place`, each program that a run starts gets a
+container there, and nothing else in the file changes. To log in once, and to allow the money:
+
+```sh
+uvx modal token new
+stack grant 5 --days 7
+```
+
+`stack plan` shows under `usd_micro` the most that an experiment can cost, in millionths of a dollar.
+
+| `gpus` | What a program gets | Price per hour, on 2026-12-29 |
+|---|---|---|
+| 0 | 2 cores of a CPU and 4 GiB of memory | $0.38 |
+| 1 to 8 | That many GPUs of the kind `device`, with 2 cores and 16 GiB. Without `device` it is an `L4` | With one GPU: $1.21 for a `T4`, $1.41 for an `L4`, $4.96 for an `H100` |
+
+The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`, `RTX-PRO-6000`, `H100`, `H200` and `B200`.
+
+- **Engines.** `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0. It does not use a GPU there, and `mlx` needs a Mac.
+  An engine of your own can use a GPU.
+- **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. It cannot name another image yet.
+- **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35
+  and 400 milliseconds to each answer, the same for all answers of one program. So do not seal a policy with a goal of speed there.
+- **Privacy.** The files that a program uses are uploaded, and the questions of an exam pass through Modal. The address of an engine is on
+  the public internet. It is long and random, but whoever knows it can ask the engine while it runs.
+- **What stays there.** The files of each artifact stay in a volume `stack-in-<name>`, so that the next run need not upload them, and
+  what programs wrote stays in the volume `stack-out`. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
+  `uvx modal volume delete` deletes one. Do that only when no run is open.
+- **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic
+  beyond what is free, is not in it.
+- **Results.** What a job writes comes back without the permission to execute it. Links in it are an error, and so are two names that are one on your machine,
+  such as `A` and `a` on a Mac.
+- **One account.** A project keeps to the login and the environment of Modal that it first used, because its programs are known only there. With another one
+  every question about them fails, and its open runs wait until the first one is back.
+- **GPUs** can be taken away by Modal while a program runs. The run then fails with `preempted`.
 
 ## Where things are
 
