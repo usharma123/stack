@@ -356,7 +356,7 @@ measured twice. This prints the runs with 300 questions that no other one beats,
 
 ```sh
 for file in sweep/*.json; do stack run "$file" --wait 900; done
-stack status --json | jq -r '[.data.runs[] | select(.state == "succeeded" and .items == 300)] | .[] as $a | select(any(.[];
+stack status --json | jq -r '[.data.runs[] | select(.state == "succeeded" and .items == 300 and .total_p95_us)] | .[] as $a | select(any(.[];
   .good >= $a.good and .total_p95_us <= $a.total_p95_us and (.good > $a.good or .total_p95_us < $a.total_p95_us)) | not)
   | "\($a.run) \($a.good) \($a.total_p95_us)"'
 ```
@@ -364,7 +364,7 @@ stack status --json | jq -r '[.data.runs[] | select(.state == "succeeded" and .i
 A few questions without an answer are a result: they are not good, and `faults` counts them. But if the program of the engine ended while it was asked, no longer answered at all, or was started again, the run has `failed`. `reason` says
 how it ended, and the result shows what was measured until then. The same request starts a new run.
 
-A request without a complete answer counts as endlessly slow. If there are many of those, a time shows as 9223372036854775807.
+A request without a complete answer counts as endlessly slow. If there are so many of those that a time would be one of them, nobody has measured it, and it is `none`, or `null` with `--json`.
 
 Times depend on what else the machine does. With few questions, small differences in `good` are chance: `better.json` got 44 of
 100 right with the practice questions of the README, and 58 of 100 with the ones that `job.json` makes.

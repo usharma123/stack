@@ -106,6 +106,11 @@ impl Metric {
         }
     }
 
+    /// A value as it is told: none for a time that nobody measured.
+    pub fn told(value: u64) -> Option<u64> {
+        Some(value).filter(|value| *value != NEVER)
+    }
+
     /// Whether `ours` beats `theirs` by at least `effect_ppm`.
     fn beats(self, ours: u64, theirs: u64, effect_ppm: u64) -> bool {
         let (ours, theirs, whole, effect) =

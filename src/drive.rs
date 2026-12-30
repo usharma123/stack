@@ -818,7 +818,7 @@ impl<'a> Drive<'a> {
             json!({ "items": rows.len(), "answers": path, "record": observed.record, "doubts": observed.doubts });
         faults.into_iter().for_each(|faults| result["faults"] = faults);
         for metric in Metric::ALL {
-            result[json!(metric).as_str().unwrap()] = metric.of(&rows).into();
+            result[json!(metric).as_str().unwrap()] = json!(Metric::told(metric.of(&rows)));
         }
         result["good_ppm"] = (Metric::Good.of(&rows) * PPM / rows.len().max(1) as u64).into();
         let died = (!observed.lasted).then(|| self.failure(&up.handle, "the engine did not last").to_string());

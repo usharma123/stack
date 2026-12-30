@@ -524,6 +524,30 @@ fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
     });
 }
 
+/// Of 40 questions an engine that `hangs` answers 20.
+#[test]
+fn a_time_that_nobody_measured_is_told_as_none() {
+    let p = Project::new();
+    let dev = fs::read_to_string(p.path("dev.jsonl")).unwrap();
+    fs::write(p.path("dev.jsonl"), dev.replace("10000", "300")).unwrap();
+    let run = p.measure(900, "hangs", Project::place("fake"));
+    let result = &run["end"]["result"];
+    assert!(result["total_p50_us"].is_u64() && result["total_p95_us"].is_null(), "{run:#}");
+    assert_eq!(p.ok(&["status"])["runs"][0].get("total_p95_us"), None);
+}
+
+/// An engine that `cuts` breaks off one answer in ten, so nobody measured the slowest one in twenty.
+#[test]
+fn an_audit_tells_a_time_that_nobody_measured_as_none() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "cuts"), 100_000);
+    assert_eq!(verdict(&p.end(&p.submit(Project::recipe(900, "none")))).0, "pass");
+    p.reseal(json!({ "goal": { "metric": "total_p95_us", "min_effect_ppm": 200_000 }, "round_items": 12 }));
+    let audit = p.ok(&["audit", "words", "--wait", "60"]);
+    let speed = |side: &str| audit["end"]["result"]["audit"][side]["total_p95_us"].clone();
+    assert!(speed("anchor").is_null() && speed("best").is_u64(), "{audit:#}");
+}
+
 #[test]
 fn a_measurement_whose_engine_died_has_failed_and_one_whose_engine_lives_has_not() {
     each(&[("dies", "failed"), ("refuses", "succeeded")], |p, &(fault, state)| {

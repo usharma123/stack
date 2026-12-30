@@ -8,7 +8,7 @@ use crate::items::{draw, mark, read_items, try_out, Drawn};
 use crate::judge::{names, Judge, Terms};
 use crate::load::Answer;
 use crate::spec::{Exam, Id, Item, Names, Policy, Recipe, Record, Submit};
-use crate::verdict::{self, differs, Accepted, Arm, Evidence, Verdict};
+use crate::verdict::{self, differs, Accepted, Arm, Evidence, Metric, Verdict};
 use crate::work::{End, Outcome, Work};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -301,7 +301,8 @@ pub fn settle(home: &Home, run: &str, end: End) -> Result<End> {
     }
     if audit {
         let metric = json!(state.policies[&sitting.policy].goal.metric);
-        let score = |side: &Accepted| json!({ "good": side.good, (metric.as_str().unwrap()): side.median() });
+        let score =
+            |side: &Accepted| json!({ "good": side.good, (metric.as_str().unwrap()): Metric::told(side.median()) });
         result["audit"] = json!({ "version": sitting.version, "counted": sitting.counted });
         if let (Some(Verdict { fault: None, .. }), Some([anchor, best])) = (&sitting.verdict, &sitting.scored) {
             (result["audit"]["anchor"], result["audit"]["best"]) = (score(anchor), score(best));
