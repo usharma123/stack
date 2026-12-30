@@ -1,0 +1,496 @@
+//! Carrying one run from its first launch to its end. A driver keeps nothing to itself: it writes down
+//! what it is about to do and what came of it, so that another can go on from there.
+
+use crate::adapter::{Backend, Identity, Launch, Order, Phase, Plan, Program, Role, Seen, Site};
+use crate::error::{io_error, Result, StackError};
+use crate::exam;
+use crate::hash::{canon, digest, sha256};
+use crate::home::{make_dir, write, Home};
+use crate::items::{mark, program, read_items};
+use crate::ledger::now_ms;
+use crate::load::{self, Answer, Target};
+use crate::local::Local;
+use crate::process::{self, detach, DRIVER};
+use crate::procinfo;
+use crate::spec::{Experiment, Id, Item, Job, Load, Measure, Place, Recipe, Record};
+use crate::verdict::{Metric, Row, PPM};
+use crate::work::{End, Event, Outcome};
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How often a wait looks again.
+const LOOK: Duration = Duration::from_millis(50);
+/// How often a program that did not start is started again.
+const TRIES: u32 = 5;
+
+const ADAPTERS: [(&str, &str); 2] =
+    [("mlx", include_str!("../adapters/mlx.py")), ("llamacpp", include_str!("../adapters/llamacpp.py"))];
+
+/// One run and what it takes to carry it forward.
+pub struct Drive<'a> {
+    pub home: &'a Home,
+    pub run: String,
+    pub place: Place,
+    backend: Box<dyn Backend>,
+    /// What the history was when it was last searched for a stop.
+    searched: Cell<Option<(u64, SystemTime)>>,
+    /// The plan of each recipe that was asked for. The same question has the same answer.
+    plans: RefCell<BTreeMap<Id, Plan>>,
+}
+
+/// An engine that answers.
+pub struct Up {
+    launch: String,
+    handle: String,
+    target: Target,
+    reach: Value,
+    seen: Seen,
+    adapter: Program,
+    plan: Plan,
+    identity: Identity,
+}
+
+/// What an engine was seen to be while it answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observed {
+    pub record: Record,
+    /// Why it cannot be trusted to have been what was asked for. Empty when it can.
+    pub doubts: Vec<String>,
+}
+
+/// Start a driver for every open run that has none.
+pub fn revive(home: &Home) -> Result<()> {
+    for run in home.work().read()?.runs.iter().filter(|run| run.end.is_none()) {
+        if lock(home, &run.run)?.is_some() || orphaned(home, &run.run) {
+            let path = home.root.join("runs").join(format!("{}.log", run.run));
+            let log = OpenOptions::new().create(true).append(true).open(&path);
+            let me = std::env::current_exe().map_err(|e| io_error("the path of stack", e))?;
+            let mut driver = Command::new(me);
+            driver.args(["work", &run.run]).env("STACK_HOME", &home.root).env_remove(DRIVER).current_dir(&home.root);
+            driver.stdin(Stdio::null()).stdout(Stdio::null());
+            driver.stderr(log.map_err(|e| io_error(path.display(), e))?);
+            let mut driver = detach(&mut driver).spawn().map_err(|e| io_error("stack work", e))?;
+            thread::spawn(move || driver.wait());
+        }
+    }
+    Ok(())
+}
+
+fn lock_file(home: &Home, name: &str) -> Result<File> {
+    let path = home.root.join("runs").join(format!("{name}.lock"));
+    OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io_error(path.display(), e))
+}
+
+/// The lock `name`, or `None` while someone else holds it. It is let go when the file is closed.
+pub fn lock(home: &Home, name: &str) -> Result<Option<File>> {
+    lock_file(home, name).map(|file| file.try_lock().is_ok().then_some(file))
+}
+
+/// Whether the last driver of `run` is gone. A program that it was starting when it was killed can have its lock for a
+/// moment longer.
+fn orphaned(home: &Home, run: &str) -> bool {
+    let drivers = fs::read_to_string(home.root.join("runs").join(format!("{run}.lock"))).unwrap_or_default();
+    let last = drivers.lines().last().and_then(|pid| pid.parse().ok());
+    last.is_some_and(|pid| procinfo::process(pid).is_none())
+}
+
+/// End the programs that a driver of `run` runs itself, such as a scorer.
+pub fn quit(home: &Home, run: &str) -> Result<()> {
+    let mark = format!("{DRIVER}={}-{run}", home.id()?);
+    process::stop(|p| p.carries(&mark), Duration::ZERO).map(drop).map_err(|e| io_error("processes", e))
+}
+
+/// Carry `run` to its end. Returns at once if another driver does, or if it has ended. Each driver leaves its number in
+/// the lock, so the next one knows that there was one before. It does so before it waits for the lock of one that is gone,
+/// so nobody starts yet another.
+pub fn work(home: &Home, run: &str) -> Result<()> {
+    let io = |e| io_error(format!("the lock of {run}"), e);
+    let mut lock = lock_file(home, run)?;
+    let free = lock.try_lock().is_ok();
+    if !free && !orphaned(home, run) {
+        return Ok(());
+    }
+    let another = lock.metadata().map_err(io)?.len() > 0;
+    writeln!(lock, "{}", std::process::id()).map_err(io)?;
+    if !free {
+        lock.lock().map_err(io)?;
+    }
+    let found = home.work().read()?.run(run)?.clone();
+    if found.end.is_some() {
+        return Ok(());
+    }
+    if another {
+        quit(home, run)?;
+    }
+    std::env::set_var(DRIVER, format!("{}-{run}", home.id()?));
+    let end = Drive::new(home, run, &found.experiment.place).and_then(|drive| {
+        let end = drive.intent(&found.experiment).or_else(|e| drive.go_on().and(Err(e)));
+        drive.stop_all().map(|()| end).and_then(|end| end)
+    });
+    let end = end.unwrap_or_else(|e| End { outcome: Outcome::Failed, ..ended(Some(e.to_string())) });
+    let mut end = if found.experiment.submit.is_some() { exam::settle(home, run, end)? } else { end };
+    if end.outcome == Outcome::Failed && home.work().read()?.run(run)?.stop {
+        end.outcome = Outcome::Stopped;
+    }
+    home.work().update("driver", |work| work.finish(run, end))
+}
+
+fn ended(reason: Option<String>) -> End {
+    End { outcome: Outcome::Succeeded, reason, output: None, result: None }
+}
+
+/// The backend `name`: this machine, or the program `backends/<name>` of the project.
+pub fn backend(home: &Home, name: &str) -> Result<Box<dyn Backend>> {
+    if name == "local" {
+        let me = std::env::current_exe().map_err(|e| io_error("the path of stack", e))?;
+        let hold = vec![me.to_string_lossy().into_owned(), "hold".into()];
+        return Ok(Box::new(Local { runs: home.root.join("runs"), hold }));
+    }
+    let path = home.root.join("backends").join(name);
+    if name.contains('/') || !path.is_file() {
+        return Err(StackError::new("backend_unknown", format!("there is no backend {name}"))
+            .hint("local is built in; any other is a program in .stack/backends"));
+    }
+    let argv = ["env", "-u", DRIVER, &path.to_string_lossy()].map(String::from).into();
+    Ok(Box::new(Program { argv, timeout: Duration::from_secs(120) }))
+}
+
+/// The adapter of a recipe's engine: one that comes with Stack, or an artifact.
+fn engine(home: &Home, recipe: &Recipe) -> Result<Program> {
+    let name = &recipe.engine.adapter;
+    let Some((_, text)) = ADAPTERS.iter().find(|(built_in, _)| built_in == name) else {
+        return program(&home.path("artifacts", name)?);
+    };
+    let dir = home.root.join("adapters");
+    let path = dir.join(format!("{name}-{}.py", &sha256(text.as_bytes())[..16]));
+    if !path.is_file() {
+        make_dir(&dir)?;
+        write(&path, text.as_bytes())?;
+    }
+    Ok(Program { argv: vec!["python3".into(), path.to_string_lossy().into_owned()], timeout: Duration::from_secs(60) })
+}
+
+/// Whether something accepts connections at `url`, if that can be told without a look at names or certificates.
+/// Much cheaper than a probe, so an engine that needs time to start is looked at more often.
+fn listens(url: &str) -> bool {
+    let address = url.trim_start_matches("http://").parse::<SocketAddr>();
+    address.map_or(true, |address| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
+}
+
+/// How the engine of `recipe` would be started at a place. Starts nothing. A plan that leaves out something of
+/// the recipe is an error: what would be kept is not what would have run.
+pub fn plan(home: &Home, site: &Site, place: &Place, recipe: &Recipe) -> Result<Plan> {
+    let mut files = BTreeMap::new();
+    for id in std::iter::once(&recipe.weights).chain(&recipe.lora) {
+        let listed = home.files("artifacts", id)?;
+        files.insert(id, listed.iter().map(|f| json!({ "path": f.path, "size": f.size })).collect::<Vec<_>>());
+    }
+    let question = json!({ "recipe": recipe, "place": place, "site": site, "files": files });
+    let plan: Plan = engine(home, recipe)?.ask("plan", question)?;
+    let mounted: Vec<&Id> = plan.launch.roles.iter().flat_map(|role| role.mounts.values()).collect();
+    let mut wanted = recipe.record();
+    wanted.retain(|path, value| match path.as_str() {
+        "subject.weights" | "subject.lora" => !mounted.iter().any(|id| *value == **id),
+        path => path.starts_with("engine.options.") && plan.expect.get(path) != Some(value),
+    });
+    match wanted.first_key_value() {
+        Some((path, value)) => Err(StackError::new(
+            "adapter_failed",
+            format!("the plan of {} does not have {path} as {value}", recipe.engine.adapter),
+        )),
+        None => Ok(plan),
+    }
+}
+
+impl<'a> Drive<'a> {
+    fn new(home: &'a Home, run: &str, place: &Place) -> Result<Self> {
+        let backend = backend(home, &place.backend)?;
+        let (searched, plans) = (Cell::new(None), RefCell::default());
+        Ok(Self { home, run: run.into(), place: place.clone(), backend, searched, plans })
+    }
+
+    fn intent(&self, experiment: &Experiment) -> Result<End> {
+        match experiment {
+            Experiment { job: Some(job), .. } => self.job(job),
+            Experiment { serve: Some(recipe), .. } => self.serve(recipe),
+            Experiment { measure: Some(measure), .. } => self.measure(measure),
+            Experiment { submit: Some(submit), .. } => self.sit(submit).map(|()| ended(None)),
+            _ => experiment.check().map(|()| ended(None)),
+        }
+    }
+
+    fn write(&self, event: Event) -> Result<()> {
+        self.home.work().update("driver", |_| Ok((vec![event], ())))
+    }
+
+    pub fn note(&self, note: Value) -> Result<()> {
+        self.write(Event::Noted { run: self.run.clone(), note })
+    }
+
+    /// Look until `look` finds something. Ends with an error when the run is asked to stop. What takes long is
+    /// looked at less often the longer the wait gets, so that it keeps nothing busy.
+    pub fn wait<T>(&self, mut look: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+        let since = Instant::now();
+        loop {
+            self.go_on()?;
+            let began = Instant::now();
+            if let Some(found) = look()? {
+                return Ok(found);
+            }
+            sleep(LOOK.max((began.elapsed() * 4).min(since.elapsed() / 10)));
+        }
+    }
+
+    /// An error once someone has asked the run to stop.
+    pub fn go_on(&self) -> Result<()> {
+        let (work, last) = (self.home.work(), self.searched.take());
+        self.searched.set(work.stamp());
+        if self.searched.get() != last && work.read()?.run(&self.run)?.stop {
+            self.searched.set(None);
+            return Err(StackError::new("stopped", "someone asked the run to stop"));
+        }
+        Ok(())
+    }
+
+    fn key(&self, launch: &str) -> Result<String> {
+        Ok(format!("{}-{}-{launch}", self.home.id()?, self.run))
+    }
+
+    /// Start `launch` as the next one with this role, and return its name, its handle and `true`. One that an
+    /// earlier driver left open, or with `once` any earlier one that ran, is taken over instead.
+    fn launch(&self, role: &str, launch: &Launch, once: bool) -> Result<(String, String, bool)> {
+        let mut paths = BTreeMap::new();
+        for id in launch.roles.iter().flat_map(|role| role.mounts.values()) {
+            paths.insert(id.clone(), self.home.path("artifacts", id)?.to_string_lossy().into_owned());
+        }
+        let mut launch = launch.clone();
+        launch.roles.iter_mut().for_each(|role| _ = role.env.remove(DRIVER));
+        let usd = self.backend.quote(&launch, &self.place)?;
+        let mut tries = 0;
+        loop {
+            let started = self.home.work().read()?.run(&self.run)?.launches.clone();
+            let count = started.keys().filter(|name| name.rsplit_once('-').is_some_and(|(r, _)| r == role)).count();
+            let last = format!("{role}-{count}");
+            let open = started.get(&last).is_some_and(|l| l.ended.is_none() || once && l.handle.is_some());
+            let name = if open { last } else { format!("{role}-{}", count + 1) };
+            let key = self.key(&name)?;
+            let order = Order { key, launch: launch.clone(), place: self.place.clone(), paths: paths.clone() };
+            let (id, now) = (digest(&order)?, now_ms() / 1000);
+            self.home.work().update("driver", |work| work.arm(&self.run, &name, id, usd, now))?;
+            let (handles, error) = match self.backend.submit(&order) {
+                Ok(handle) => (vec![handle], None),
+                Err(e) => (self.wait(|| Ok(self.answered(self.backend.find(&order.key))))?, Some(e)),
+            };
+            let run = self.run.clone();
+            match (&handles[..], error) {
+                ([handle], _) => {
+                    self.write(Event::LaunchSeen { run, launch: name.clone(), handle: handle.clone() })?;
+                    return Ok((name, handle.clone(), !open));
+                }
+                ([], Some(e)) => {
+                    let reason = "never started".into();
+                    self.write(Event::LaunchEnded { run, launch: name, reason, usd_micro: 0 })?;
+                    let refused = e.code == "refused" && e.details.iter().any(|refusal| refusal["code"] != "conflict");
+                    tries += 1;
+                    if refused || tries == TRIES {
+                        return Err(e);
+                    }
+                }
+                _ => return Err(StackError::new("started_twice", format!("the backend started {name} twice"))),
+            }
+            sleep(LOOK * 4 * tries);
+        }
+    }
+
+    /// What a backend said, or `None` after a moment if it failed to say anything.
+    fn answered<T>(&self, said: Result<T>) -> Option<T> {
+        said.map_err(|e| {
+            eprintln!("{}: {e}", self.run);
+            sleep(Duration::from_secs(1));
+        })
+        .ok()
+    }
+
+    /// End a launch for certain and write down what it cost, however long that takes. Returns how many
+    /// programs the backend had started for it.
+    fn down(&self, launch: &str) -> Result<usize> {
+        let key = self.key(launch)?;
+        let end = || {
+            self.backend.find(&key)?.iter().try_fold(("never started".to_string(), 0, 0), |(_, usd, n), handle| {
+                self.backend.stop(handle)?;
+                let seen = self.backend.observe(handle)?;
+                let code = seen.exit.map(|code| format!("exit {code}"));
+                Ok((seen.reason.or(code).unwrap_or_else(|| "stopped".into()), usd + seen.usd_micro, n + 1))
+            })
+        };
+        let (reason, usd_micro, programs) = loop {
+            if let Some(ended) = self.answered(end()) {
+                break ended;
+            }
+        };
+        self.write(Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason, usd_micro })?;
+        Ok(programs)
+    }
+
+    /// End every launch of the run that may still be running.
+    pub fn stop_all(&self) -> Result<()> {
+        let launches = self.home.work().read()?.run(&self.run)?.launches.clone();
+        launches.iter().filter(|(_, l)| l.ended.is_none()).try_for_each(|(name, _)| self.down(name).map(drop))
+    }
+
+    /// What went wrong with a launch, with the last it said.
+    fn failure(&self, handle: &str, what: &str) -> StackError {
+        let seen = self.backend.observe(handle);
+        let why = match &seen {
+            Ok(Seen { exit: Some(code), .. }) => format!("exit code {code}"),
+            Ok(Seen { reason: Some(reason), .. }) => reason.clone(),
+            Ok(seen) => format!("{:?}", seen.phase).to_lowercase(),
+            Err(e) => e.to_string(),
+        };
+        let said = self.backend.logs(handle, 2000).unwrap_or_default();
+        StackError::new("program_ended", format!("{what}: {why}\n{}", said.trim()))
+    }
+
+    fn job(&self, job: &Job) -> Result<End> {
+        let (argv, env, mounts) = (job.argv.clone(), job.env.clone(), job.inputs.clone());
+        let role = Role { name: "main".into(), argv, env, ports: vec![], mounts };
+        let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
+        let (_, handle, _) = self.launch("main", &launch, true)?;
+        let seen = self.wait(|| {
+            let seen = self.backend.observe(&handle)?;
+            Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
+        })?;
+        if seen.exit != Some(0) {
+            return Err(self.failure(&handle, "the job failed"));
+        }
+        let made = self.home.root.join("runs").join(format!("{}-made", self.run));
+        _ = fs::remove_dir_all(&made);
+        self.backend.fetch(&handle, &made.to_string_lossy())?;
+        let some = fs::read_dir(&made).map_err(|e| io_error(made.display(), e))?.next().is_some();
+        let output = some.then(|| self.home.put("artifacts", &made)).transpose()?;
+        _ = fs::remove_dir_all(&made);
+        Ok(End { output, ..ended(None) })
+    }
+
+    /// Start the engine of `recipe` and wait until it answers.
+    pub fn up(&self, role: &str, recipe: &Recipe) -> Result<Up> {
+        let adapter = engine(self.home, recipe)?;
+        let id = digest(recipe)?;
+        let known = self.plans.borrow().get(&id).cloned();
+        let plan = known.map_or_else(|| plan(self.home, &self.backend.describe()?, &self.place, recipe), Ok)?;
+        self.plans.borrow_mut().insert(id, plan.clone());
+        let (launch, handle) = loop {
+            let (launch, handle, fresh) = self.launch(role, &plan.launch, false)?;
+            if fresh || !matches!(self.backend.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
+                break (launch, handle);
+            }
+            self.down(&launch)?;
+        };
+        let answers = || {
+            let seen = self.backend.observe(&handle)?;
+            let url = seen.urls.get("http").cloned();
+            match (seen.phase, url) {
+                (Phase::Ended | Phase::Lost, _) => Err(self.failure(&handle, "the engine did not start")),
+                (Phase::Running, Some(url)) if listens(&url) => {
+                    let reach = json!({ "url": url, "request": plan.request });
+                    Ok(adapter.ask::<bool>("probe", reach.clone())?.then_some((seen, url, reach)))
+                }
+                _ => Ok(None),
+            }
+        };
+        let (seen, url, reach) = self.wait(answers)?;
+        let identity: Identity = adapter.ask("identity", reach.clone())?;
+        canon(&identity.record)?;
+        if !identity.record.get("engine.build").is_some_and(Value::is_string) {
+            return Err(StackError::new("adapter_failed", "the engine does not say which engine.build it is"));
+        }
+        let (system, sampling, request) = (recipe.system.clone(), recipe.sampling.clone(), plan.request.clone());
+        let target = Target { url, request, system, sampling };
+        Ok(Up { launch, handle, target, reach, seen, adapter, plan, identity })
+    }
+
+    /// Ask `items` of an engine that is up, end it, and say what it was seen to be.
+    pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
+        let answers = load::run(&up.target, items, load)?;
+        let after: Result<Identity> = up.adapter.ask("identity", up.reach.clone());
+        let seen = self.backend.observe(&up.handle)?;
+        let mut doubts = Vec::new();
+        if self.down(&up.launch)? > 1 {
+            doubts.push("the backend started it more than once".into());
+        }
+        self.go_on()?;
+        for (path, wanted) in &up.plan.expect {
+            let got = up.identity.record.get(path).unwrap_or(&Value::Null);
+            if got != wanted {
+                doubts.push(format!("{path} is {got}, not {wanted}"));
+            }
+        }
+        if let Some(device) = self.place.device.as_ref().filter(|device| seen.device.as_ref() != Some(device)) {
+            doubts
+                .push(format!("it ran on {}, not on {device}", seen.device.as_deref().unwrap_or("an unknown device")));
+        }
+        if up.identity.mutable {
+            doubts.push("a request can change what the engine runs".into());
+        }
+        match after {
+            Err(e) => doubts.push(format!("the engine did not last: {e}")),
+            Ok(after) if after != up.identity => doubts.push("the engine changed while it answered".into()),
+            Ok(_) => {}
+        }
+        if (seen.phase, &seen.generation) != (Phase::Running, &up.seen.generation) || seen.generation.is_none() {
+            doubts.push("the engine's program ended or may have been started again".into());
+        }
+        let mut record = recipe.record();
+        record.extend(up.identity.record);
+        record.insert("place.backend".into(), self.place.backend.clone().into());
+        record.insert("place.device".into(), seen.device.into());
+        record.insert("load.concurrency".into(), load.concurrency.into());
+        Ok((answers, Observed { record, doubts }))
+    }
+
+    fn serve(&self, recipe: &Recipe) -> Result<End> {
+        let up = self.up("main", recipe)?;
+        let send = json!({ "system": recipe.system, "request": up.target.settings() });
+        self.note(json!({ "url": up.target.url, "send": send, "record": up.identity.record }))?;
+        let seen = self.wait(|| {
+            let seen = self.backend.observe(&up.handle)?;
+            Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
+        })?;
+        match seen.reason.as_deref() {
+            Some("time_limit") => Ok(ended(seen.reason)),
+            _ => Err(self.failure(&up.handle, "the engine ended")),
+        }
+    }
+
+    fn measure(&self, measure: &Measure) -> Result<End> {
+        let store = |id: &Id| self.home.path("artifacts", id);
+        let items = read_items(&store(&measure.items)?)?;
+        let up = self.up("main", &measure.recipe)?;
+        self.note(json!({ "asking": items.len() }))?;
+        let (mut answers, observed) = self.ask(up, &measure.recipe, &items, &measure.load)?;
+        let scorer = measure.scorer.program().map(store).transpose()?;
+        mark(&measure.scorer, scorer.as_deref(), &items, &mut answers)?;
+        self.go_on()?;
+        let path = self.home.root.join("runs").join(format!("{}-answers.jsonl", self.run));
+        let line = |(item, answer): (&Item, &Answer)| {
+            let (row, text) = (&answer.row, &answer.text);
+            json!({ "input": item.input, "reference": item.reference, "answer": text, "row": row }).to_string() + "\n"
+        };
+        write(&path, items.iter().zip(&answers).map(line).collect::<String>().as_bytes())?;
+        let rows: Vec<Row> = answers.into_iter().map(|answer| answer.row).collect();
+        let mut result =
+            json!({ "items": rows.len(), "answers": path, "record": observed.record, "doubts": observed.doubts });
+        for metric in Metric::ALL {
+            result[json!(metric).as_str().unwrap()] = metric.of(&rows).into();
+        }
+        result["good_ppm"] = (Metric::Good.of(&rows) * PPM / rows.len().max(1) as u64).into();
+        Ok(End { result: Some(result), ..ended(None) })
+    }
+}

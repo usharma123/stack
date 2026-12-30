@@ -1,0 +1,701 @@
+//! The whole way from an experiment to a kept version, through the program as agents use it, with a
+//! backend and an engine that need no GPU and misbehave on request.
+
+use serde_json::{json, Value};
+use stack::procinfo::{process, Process};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::thread::{scope, sleep};
+use std::time::{Duration, Instant};
+
+const REPO: &str = env!("CARGO_MANIFEST_DIR");
+/// An exam's own program: words after numbers, and the marks for them. An engine of skill 700 knows 700 of 1000.
+/// It fails while there is a file `fail-<op>`, and from its call number n on it hangs while `hold-<op>` holds n. The call
+/// that tries it out before the exam is sealed does not count.
+const EXAM: &str = r#"#!/usr/bin/env -S python3 -S -E
+import json, os, pathlib, sys, time
+told, here = json.load(sys.stdin), pathlib.Path("HERE")
+op, asked = told["op"], told["in"]
+if (here / f"fail-{op}").exists():
+    sys.exit(f"{asked} secret")
+calls, hold = here / f"calls-{op}", here / f"hold-{op}"
+tried = asked.get("seed") == "0" * 64 or [a["answer"] for a in asked.get("answers", [])] == [""]
+with calls.open("a") as file:
+    file.write("" if tried else "x")
+while not tried and hold.exists() and len(calls.read_text()) >= int(hold.read_text()):
+    (here / "held").write_text(f"{os.getpid()}\n")
+    time.sleep(0.01)
+words = lambda n: {"input": f"{n} w{n % 97}", "reference": f"w{n % 97}", "deadline_ms": 10000}
+right = lambda a: a["answer"] == a["reference"]
+print(json.dumps({"ok": [*map(words, asked["numbers"])] if op == "items" else [*map(right, asked["answers"])]}))
+"#;
+
+/// Asks a fake that `ready.py` runs, as if this were the fake itself.
+const ASK: &str = r#"#!/bin/bash
+[ -e 'HERE/down' ] && exit 1
+read -rd '' asked
+exec 3<>/dev/tcp/127.0.0.1/PORT
+printf '%s\n%s\n%s\0' "$STACK_DRIVER" 'WORDS' "$asked" >&3
+read -r code <&3
+IFS= read -rd '' told <&3
+[ "$code" = 0 ] && printf %s "$told" || { printf %s "$told" >&2; exit 1; }
+"#;
+
+/// The port of the `ready.py` that all projects of this process share. It ends by itself soon after.
+static READY: LazyLock<String> = LazyLock::new(|| {
+    let mut ready = Command::new("python3");
+    ready.arg(format!("{REPO}/adapters/tests/fakes/ready.py")).stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut port = String::new();
+    BufReader::new(ready.spawn().unwrap().stdout.unwrap()).read_line(&mut port).unwrap();
+    port.trim().into()
+});
+
+struct Project {
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let mark = self.dir.path().to_string_lossy().into_owned();
+        _ = Command::new("pkill").args(["-9", "-f", &mark]).status();
+    }
+}
+
+fn answer(out: &[u8]) -> Value {
+    serde_json::from_slice(out).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(out)))
+}
+
+impl Project {
+    fn new() -> Self {
+        let project = Self { dir: tempfile::tempdir().unwrap() };
+        project.ok(&["init"]);
+        let here = project.path("").display().to_string();
+        let ask = |words: &str| ASK.replace("PORT", &READY).replace("WORDS", words).replace("HERE", &here);
+        project.script(".stack/backends/fake", &ask(&format!("backend.py {here}started")));
+        project.script("engine", &ask("engine.py"));
+        project.script("questions/exam.py", &EXAM.replace("HERE", &here));
+        for skill in [500, 600, 900] {
+            fs::write(project.path(&format!("w{skill}")), skill.to_string()).unwrap();
+        }
+        let item = |n| json!({ "input": format!("dev {n} w{n}"), "reference": format!("w{n}"), "deadline_ms": 10_000 });
+        fs::write(project.path("dev.jsonl"), (0..40).map(|n| format!("{}\n", item(n))).collect::<String>()).unwrap();
+        project.ok(&["grant", "5"]);
+        project
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    /// Written by a shell: a file this process still had open for writing could not be started.
+    fn script(&self, name: &str, text: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = "printf '%s' \"$1\" > \"$0\" && chmod +x \"$0\"";
+        assert!(Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
+    }
+
+    fn stack(&self, args: &[&str]) -> Command {
+        let mut stack = Command::new(env!("CARGO_BIN_EXE_stack"));
+        stack.args(args).current_dir(self.dir.path()).env_remove("STACK_HOME").env_remove("STACK_AGENT");
+        stack
+    }
+
+    fn call(&self, args: &[&str]) -> Value {
+        let out = self.stack(&["--json"]).args(args).output().unwrap();
+        let told = answer(&out.stdout);
+        assert_eq!(told["command"], args[0]);
+        assert_eq!(matches!(out.status.code(), Some(0 | 1)), told["ok"] == true, "{told}");
+        told
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let mut told = self.call(args);
+        assert_eq!(told["ok"], true, "{args:?}: {told:#}");
+        told["data"].take()
+    }
+
+    fn write(&self, name: &str, value: Value) -> String {
+        fs::write(self.path(name), value.to_string()).unwrap();
+        name.into()
+    }
+
+    /// A run waited for to its end.
+    fn end(&self, run: &str) -> Value {
+        let run = self.ok(&["status", run, "--wait", "60"]);
+        assert!(run["end"].is_object(), "still open: {run:#}\n{}", self.log(run["run"].as_str().unwrap()));
+        run
+    }
+
+    fn log(&self, run: &str) -> String {
+        fs::read_to_string(self.path(&format!(".stack/runs/{run}.log"))).unwrap_or_default()
+    }
+
+    fn place(device: &str) -> Value {
+        json!({ "backend": "fake", "device": device, "max_seconds": 20 })
+    }
+
+    fn recipe(skill: u32, fault: &str) -> Value {
+        json!({ "weights": format!("w{skill}"), "engine": { "adapter": "engine", "options": { "fault": fault } } })
+    }
+
+    fn paced(skill: u32, token_us: u32) -> Value {
+        let mut recipe = Self::recipe(skill, "none");
+        recipe["engine"]["options"]["token_us"] = token_us.into();
+        recipe
+    }
+
+    fn measure(&self, skill: u32, fault: &str, place: Value) -> Value {
+        let load = json!({ "concurrency": 8 });
+        let measure =
+            json!({ "recipe": Self::recipe(skill, fault), "items": "dev.jsonl", "scorer": "exact", "load": load });
+        let experiment = json!({ "hypothesis": "it knows its words", "place": place, "measure": measure });
+        let name = format!("{skill}-{fault}-{}.json", place["device"].as_str().unwrap_or("any"));
+        let run = self.ok(&["run", &self.write(&name, experiment)]);
+        self.end(run["run"].as_str().unwrap())
+    }
+
+    /// Seal an exam and the Line `words`, with `anchor` as its first version and a floor.
+    fn seal(&self, metric: &str, anchor: Value, floor: u32) -> Value {
+        self.seal_with(json!("exact"), metric, anchor, floor)
+    }
+
+    fn seal_with(&self, scorer: Value, metric: &str, anchor: Value, floor: u32) -> Value {
+        let exam = json!({ "pool": { "generator": "questions" }, "scorer": scorer, "load": { "concurrency": 16 } });
+        let exam = self.ok(&["seal", &self.write("exam.json", exam)])["exam"].clone();
+        let policy = json!({
+            "line": "words", "family": "words", "main": true, "exam": exam, "anchor": anchor,
+            "place": Self::place("fake"), "goal": { "metric": metric, "min_effect_ppm": 200000 }, "floors": [{ "min_ppm": floor }],
+            "free": ["subject", "sampling", "engine.options"], "alpha_ppb": 200000000,
+            "bet_ppm": 500000, "disagree_ppm": 500000, "rounds": 3, "round_items": 24,
+            "drift": { "z_milli": 4000, "speed_ppm": 300000 },
+        });
+        self.ok(&["seal", &self.write("policy.json", policy)])
+    }
+
+    fn submit(&self, recipe: Value) -> String {
+        let name = self.write(&format!("{}-{}.json", recipe["weights"], recipe["engine"]["options"]), recipe);
+        self.ok(&["submit", "words", &name])["run"].as_str().unwrap().into()
+    }
+
+    /// Nothing that any launch started is alive: the programs name files of the project.
+    fn quiet(&self) {
+        let left = Command::new("pgrep").arg("-fl").arg(self.dir.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+    }
+
+    /// The program of the exam that hangs, once it does.
+    fn hanging(&self) -> Process {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let pid = fs::read_to_string(self.path("held")).ok().and_then(|text| text.strip_suffix('\n')?.parse().ok());
+            if let Some(program) = pid.and_then(process) {
+                return program;
+            }
+            assert!(Instant::now() < until, "the exam's program was never asked");
+            sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Accept an experiment, start its driver here, and kill it while the exam's program hangs.
+    fn killed(&self, ask: &[&str]) -> Process {
+        fs::write(self.path("hold-score"), "1").unwrap();
+        let lock = held(self, "r1");
+        assert_eq!(self.ok(ask)["run"], "r1");
+        drop(lock);
+        let mut driver = self.stack(&["work", "r1"]).spawn().unwrap();
+        let program = self.hanging();
+        driver.kill().unwrap();
+        driver.wait().unwrap();
+        program
+    }
+
+    fn attempts(&self) -> Value {
+        self.ok(&["why", "words"])["family"]["attempts"].take()
+    }
+}
+
+fn verdict(run: &Value) -> (&str, &str) {
+    let verdict = &run["end"]["result"]["verdict"];
+    (verdict["outcome"].as_str().unwrap_or("none"), verdict["reason"].as_str().unwrap_or("none"))
+}
+
+#[test]
+fn a_better_version_is_kept_and_no_better_one_is_not() {
+    let p = Project::new();
+    let sealed = p.seal("good", Project::recipe(500, "none"), 200_000);
+    assert_eq!(sealed["next_exam"]["rounds"], 1, "{sealed:#}");
+    let measured = p.measure(900, "none", Project::place("fake"));
+    assert!(measured["end"]["result"]["good_ppm"].as_u64().unwrap() > 700_000, "{measured:#}");
+    assert_eq!(measured["end"]["result"]["doubts"], json!([]));
+    let better = p.ok(&["submit", "words", "r1", "--hypothesis", "more skill", "--wait", "60"]);
+    assert_eq!(verdict(&better), ("pass", "gain_shown"), "{better:#}\n{}", p.log("r2"));
+    assert_eq!(
+        (&better["end"]["result"]["kept_as"], &p.ok(&["why", "r2"])["came_from"][0]["run"]),
+        (&json!(1), &json!("r1"))
+    );
+    let evidence = fs::read_dir(p.path(".stack/judge/evidence")).unwrap().next().unwrap().unwrap().path();
+    let evidence = answer(&fs::read(evidence).unwrap());
+    assert_eq!(evidence["candidate"]["record"]["exam.id"], sealed["exam"], "another exam is no drift");
+    let same = p.end(&p.submit(Project::paced(900, 100)));
+    assert_eq!(verdict(&same), ("fail", "no_gain_shown"), "{same:#}");
+    let why = p.ok(&["why", "words"]);
+    assert_eq!((&why["best"], &why["serving"], why["tried"].as_array().unwrap().len()), (&json!(1), &json!(1), 2));
+    assert_eq!((&why["versions"][1]["run"], &why["tried"][0]["hypothesis"]), (&json!("r2"), &json!("more skill")));
+    p.ok(&["export", "words", "out"]);
+    assert_eq!(fs::read_to_string(p.path("out/weights/w900")).unwrap(), "900");
+    assert_eq!(p.ok(&["revert", "words", "0"])["serving"], 0);
+    p.quiet();
+}
+
+#[test]
+fn a_faster_version_is_kept_when_the_goal_is_speed_and_a_fast_wrong_one_is_not() {
+    let cases = [
+        (Project::paced(500, 2_000), "fail below_floor"),
+        (Project::paced(900, 1_000), "pass gain_shown"),
+        (Project::paced(900, 55_000), "fail no_gain_shown"),
+    ];
+    each(&cases, |p, (candidate, wanted)| {
+        p.seal("total_p50_us", Project::paced(900, 40_000), 700_000);
+        let run = p.end(&p.submit(candidate.clone()));
+        let (outcome, reason) = verdict(&run);
+        assert_eq!(format!("{outcome} {reason}"), *wanted, "{run:#}");
+    });
+}
+
+#[test]
+fn an_exam_that_goes_wrong_on_its_own_side_is_void_and_the_next_can_begin() {
+    each(&["swaps", "dies"], |p, fault| {
+        p.seal("good", Project::recipe(500, fault), 200_000);
+        let run = p.end(&p.submit(Project::recipe(900, "none")));
+        assert_eq!((verdict(&run), &run["state"]), (("void", "best_unverified"), &json!("failed")), "{run:#}");
+        let again = p.submit(Project::recipe(900, "none"));
+        assert_eq!(again, "r2");
+        let until = Instant::now() + Duration::from_secs(30);
+        while lines(&p.path(".stack/judge.jsonl")) < 5 {
+            assert!(Instant::now() < until, "the exam did not open: {}", p.log("r2"));
+            sleep(Duration::from_millis(5));
+        }
+        p.ok(&["stop", "r2"]);
+        let stopped = p.end("r2");
+        assert_eq!((verdict(&stopped), &stopped["state"]), (("void", "broken_off"), &json!("stopped")), "{stopped:#}");
+        assert_eq!(p.ok(&["why", "words"])["family"]["attempts"], 2);
+    });
+}
+
+/// Do `check` for every case at the same time, each in a project of its own.
+fn each<T: Sync>(cases: &[T], check: impl Fn(&Project, &T) + Sync) {
+    scope(|scope| {
+        for case in cases {
+            scope.spawn(|| {
+                let p = Project::new();
+                check(&p, case);
+                p.quiet();
+            });
+        }
+    });
+}
+
+/// The faulty engine knows the same words as the best version, so it can only lose by its fault.
+#[test]
+fn what_an_engine_does_wrong_never_passes() {
+    let faults = [
+        ("exits", "exit code 3"),
+        ("other_option", "unverified: candidate: engine.options.ctx is 2048, not 4096"),
+        ("mutable", "unverified: candidate: a request can change"),
+        ("swaps", "fail unverified"),
+        ("dies", "fail unverified"),
+        ("hangs", "fail"),
+        ("cuts", "fail no_gain_shown"),
+        ("late", "fail no_gain_shown"),
+        ("no_usage", "unverified: candidate: it gave no whole answer"),
+        ("garbage", "fail no_gain_shown"),
+        ("refuses", "fail no_gain_shown"),
+    ];
+    each(&faults, |p, (fault, wanted)| {
+        if ["hangs", "late"].contains(fault) {
+            let exam = fs::read_to_string(p.path("questions/exam.py")).unwrap();
+            p.script("questions/exam.py", &exam.replace("10000", "1000"));
+        }
+        p.seal("good", Project::recipe(900, "none"), 200_000);
+        let run = p.end(&p.submit(Project::recipe(900, fault)));
+        let reason = run["end"]["reason"].as_str().unwrap_or_default();
+        let (outcome, why) = verdict(&run);
+        assert!(
+            reason.contains(wanted) || format!("{outcome} {why}").starts_with(wanted),
+            "{fault}: {run:#}\n{}",
+            p.log("r1")
+        );
+        let good = |side: &str| run["end"]["result"]["verdict"][side].as_u64();
+        assert!(
+            !["fail", "fail no_gain_shown"].contains(wanted) || good("candidate_good") < good("best_good"),
+            "{fault}: {run:#}"
+        );
+    });
+}
+
+#[test]
+fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
+    let faults = [
+        ("loses_reply", ""),
+        ("starts_twice", "the backend started it more than once"),
+        ("stops_late", ""),
+        ("loses_request", "adapter_failed"),
+        ("gives_other", "it ran on slower, not on gives_other"),
+        ("nowhere", "there is no device nowhere"),
+    ];
+    each(&faults, |p, (device, wanted)| {
+        let run = p.measure(900, "none", Project::place(device));
+        let doubts = run["end"]["result"]["doubts"].to_string();
+        let reason = run["end"]["reason"].as_str().unwrap_or(&doubts);
+        assert!(reason.contains(wanted), "{device}: {run:#}");
+        assert_eq!(wanted.is_empty(), run["state"] == "succeeded" && doubts == "[]", "{device}: {run:#}");
+    });
+}
+
+#[test]
+fn a_recipe_that_does_not_run_as_written_is_refused_before_its_exam_opens() {
+    let with = |fault: &str, field: &str, value: Value| {
+        let mut recipe = Project::recipe(900, fault);
+        recipe[field] = value;
+        recipe
+    };
+    let options = |fault: &str| json!({ "adapter": "engine", "options": { "fault": fault, "ctx": 8192 } });
+    let cases = [
+        (
+            with("none", "sampling", json!({ "temperature": "oops" })),
+            "candidate: it gave no whole answer to a first question",
+        ),
+        (with("ignores_lora", "lora", json!("w500")), "does not have subject.lora as"),
+        (with("other_plan", "engine", options("other_plan")), "does not have engine.options.ctx as 8192"),
+        (Project::recipe(900, "no_build"), "does not say which engine.build it is"),
+        (Project::recipe(900, "decimal"), "not a 64-bit integer"),
+    ];
+    each(&cases, |p, (recipe, wanted)| {
+        p.seal("good", Project::recipe(500, "none"), 200_000);
+        let told = p.call(&["submit", "words", &p.write("candidate.json", recipe.clone()), "--wait", "60"]);
+        assert!(told.to_string().contains(wanted), "{wanted}: {told:#}");
+        assert_eq!(p.attempts(), 0, "{wanted}");
+    });
+}
+
+#[test]
+fn what_is_stopped_has_no_result_and_an_exam_costs_nothing_before_it_opens() {
+    let measure = |p: &Project| {
+        let scorer = json!({ "program": "questions" });
+        let measure = json!({ "recipe": Project::recipe(900, "none"), "items": "dev.jsonl", "scorer": scorer });
+        p.write("m.json", json!({ "hypothesis": "h", "place": Project::place("fake"), "measure": measure }))
+    };
+    each(&[("items", 1, 0), ("score", 2, 1), ("score", 1, 0)], |p, &(op, call, attempts)| {
+        p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 200_000);
+        fs::write(p.path(&format!("hold-{op}")), call.to_string()).unwrap();
+        let run = match (op, call) {
+            ("score", 1) => p.ok(&["run", &measure(p)])["run"].as_str().unwrap().to_string(),
+            _ => p.submit(Project::recipe(900, "none")),
+        };
+        p.hanging();
+        scope(|scope| {
+            scope.spawn(|| p.ok(&["stop", &run]));
+            while p.ok(&["status", &run])["state"] != "stopping" {}
+            fs::remove_file(p.path(&format!("hold-{op}"))).unwrap();
+        });
+        assert_eq!(p.end(&run)["state"], "stopped");
+        assert_eq!((&p.ok(&["why", "words"])["best"], p.attempts()), (&json!(0), json!(attempts)));
+    });
+}
+
+#[test]
+fn what_the_programs_of_an_exam_say_when_they_fail_is_for_the_owner() {
+    each(&[("items", 0), ("score", 1)], |p, &(op, attempts)| {
+        p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 200_000);
+        fs::write(p.path(&format!("fail-{op}")), "").unwrap();
+        let run = p.end(&p.submit(Project::recipe(900, "none")));
+        assert_eq!((&run["state"], p.attempts()), (&json!("failed"), json!(attempts)));
+        assert!(run["end"]["reason"].as_str().unwrap().contains("judge/r1.log says why"), "{run:#}");
+        assert!(!run.to_string().contains("secret") && !p.log("r1").contains("secret"));
+        assert!(fs::read_to_string(p.path(".stack/judge/r1.log")).unwrap().contains("secret"));
+    });
+}
+
+#[test]
+fn a_driver_that_dies_while_answers_are_marked_leaves_no_program_and_no_open_exam() {
+    each(&[false, true], |p, &down| {
+        let seal = |floor| p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), floor);
+        seal(200_000);
+        let recipe = &p.write("better.json", Project::recipe(900, "none"));
+        let scorer = p.killed(&["submit", "words", recipe]);
+        if down {
+            fs::write(p.path("down"), "").unwrap();
+            assert!(p.stack(&["work", "r1"]).status().unwrap().success());
+            fs::remove_file(p.path("down")).unwrap();
+        } else {
+            let lock = held(p, "r1");
+            let sealed = seal(100_000);
+            drop(lock);
+            assert!(sealed["no_exam_now"].as_str().unwrap().contains("the exam of r1"), "{sealed:#}");
+            assert_eq!(p.ok(&["submit", "words", recipe])["run"], "r1", "the same request finds its run");
+        }
+        let run = p.end("r1");
+        assert_eq!((verdict(&run), &run["state"]), (("void", "broken_off"), &json!("failed")), "{run:#}");
+        assert!(!scorer.alive());
+        assert!(run["end"]["result"]["verdict"].get("best_good").is_none(), "nothing was counted: {run:#}");
+        fs::remove_file(p.path("hold-score")).unwrap();
+        let again = p.ok(&["submit", "words", recipe, "--wait", "60"]);
+        assert_eq!((verdict(&again).0, p.attempts()), ("pass", json!(2)), "{again:#}");
+    });
+}
+
+#[test]
+fn a_run_whose_driver_died_costs_no_more_than_was_granted() {
+    let p = Project::new();
+    p.ok(&["grant", "0.0002"]);
+    let measure =
+        json!({ "recipe": Project::recipe(900, "none"), "items": "dev.jsonl", "scorer": { "program": "questions" } });
+    let experiment = json!({ "hypothesis": "once is enough", "place": Project::place("fake"), "measure": measure });
+    p.killed(&["run", &p.write("measure.json", experiment)]);
+    fs::remove_file(p.path("hold-score")).unwrap();
+    let run = p.end("r1");
+    assert!(run["end"]["reason"].as_str().unwrap().contains("grant_spent"), "{run:#}");
+    assert_eq!(p.ok(&["why", "r1"])["launches"].as_object().unwrap().len(), 1, "{run:#}");
+}
+
+#[test]
+fn an_engine_goes_on_when_its_driver_is_replaced_even_if_it_has_the_mark_of_that() {
+    let p = Project::new();
+    let recipe = Project::recipe(900, "copies_mark");
+    let serve = json!({ "hypothesis": "it serves", "place": Project::place("fake"), "serve": recipe });
+    let lock = held(&p, "r1");
+    p.ok(&["run", &p.write("serve.json", serve)]);
+    drop(lock);
+    let noted = || fs::read_to_string(p.path(".stack/work.jsonl")).unwrap().matches("\"noted\"").count();
+    let until = Instant::now() + Duration::from_secs(30);
+    let wait = |count| {
+        while noted() < count {
+            assert!(Instant::now() < until, "it does not serve: {}", p.log("r1"));
+            sleep(Duration::from_millis(5));
+        }
+    };
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    wait(1);
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    p.ok(&["why", "r1"]);
+    wait(2);
+    let (run, all) = (p.ok(&["status", "r1"]), p.ok(&["why", "r1"]));
+    assert_eq!(all["launches"].as_object().unwrap().len(), 1, "{all:#}");
+    assert_eq!(run["launches"]["main-1"]["seen"]["phase"], "running", "{run:#}");
+    p.ok(&["stop", "r1"]);
+    p.quiet();
+}
+
+#[test]
+fn a_run_stays_open_until_its_backend_can_say_that_its_programs_ended() {
+    let p = Project::new();
+    let recipe = Project::recipe(900, "none");
+    let serve = json!({ "hypothesis": "it serves", "place": Project::place("fake"), "serve": recipe });
+    let lock = held(&p, "r1");
+    p.ok(&["run", &p.write("serve.json", serve)]);
+    drop(lock);
+    kill(&p, "r1", "work.jsonl", 3, 1);
+    fs::write(p.path("down"), "").unwrap();
+    let mut driver = p.stack(&["work", "r1"]).stderr(Stdio::null()).spawn().unwrap();
+    sleep(Duration::from_millis(500));
+    assert!(driver.try_wait().unwrap().is_none(), "the engine still runs");
+    fs::remove_file(p.path("down")).unwrap();
+    p.call(&["stop", "r1"]);
+    driver.wait().unwrap();
+    assert!(p.end("r1")["state"].is_string());
+    p.quiet();
+}
+
+#[test]
+fn a_job_does_not_need_the_judge() {
+    let p = Project::new();
+    fs::write(p.path(".stack/judge.jsonl"), "broken\n").unwrap();
+    let job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": { "argv": ["true"] } });
+    assert_eq!(p.ok(&["run", &p.write("job.json", job), "--wait", "30"])["state"], "succeeded");
+}
+
+fn lines(path: &Path) -> usize {
+    fs::read_to_string(path).unwrap_or_default().lines().count()
+}
+
+/// Start a driver for `run` and kill it once `history` has `step` more lines, `times` over.
+fn kill(p: &Project, run: &str, history: &str, step: usize, times: usize) {
+    let (history, until) = (p.path(".stack").join(history), Instant::now() + Duration::from_secs(30));
+    for _ in 0..times {
+        let target = lines(&history) + step;
+        let mut driver = p.stack(&["work", run]).stderr(Stdio::null()).spawn().unwrap();
+        while lines(&history) < target {
+            assert!(driver.try_wait().unwrap().is_none() && Instant::now() < until, "{run} did not get that far");
+            sleep(Duration::from_millis(1));
+        }
+        driver.kill().unwrap();
+        driver.wait().unwrap();
+    }
+}
+
+/// Accept an experiment and keep its driver from starting. Dropping the file lets others start one.
+fn held(p: &Project, run: &str) -> File {
+    let lock = OpenOptions::new().create(true).append(true).open(p.path(&format!(".stack/runs/{run}.lock"))).unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+#[test]
+fn a_run_goes_on_wherever_its_driver_is_killed() {
+    let cases = [("work.jsonl", 1, 8, "pass"), ("work.jsonl", 4, 3, "pass"), ("judge.jsonl", 1, 1, "void")];
+    each(&cases, |p, &(history, step, times, wanted)| {
+        p.seal("good", Project::recipe(500, "none"), 200_000);
+        let lock = held(p, "r1");
+        let recipe = p.write("better.json", Project::recipe(900, "none"));
+        let run = p.ok(&["submit", "words", &recipe])["run"].as_str().unwrap().to_string();
+        drop(lock);
+        kill(p, &run, history, step, times);
+        let run = p.end(&run);
+        assert_eq!(verdict(&run).0, wanted, "{history} {step}: {run:#}");
+        let all = p.ok(&["why", run["run"].as_str().unwrap()]);
+        let launches = all["launches"].as_object().unwrap();
+        assert!(launches.values().all(|launch| launch["ended"].is_string()), "{launches:#?}");
+        let programs = launches.values().filter(|launch| launch["ended"] != "never started").count();
+        let started =
+            fs::read_dir(p.path("started")).unwrap().filter(|key| key.as_ref().unwrap().path().join("0").exists());
+        assert_eq!(started.count(), programs, "{launches:#?}");
+        if wanted == "void" {
+            let again = p.ok(&["submit", "words", &recipe, "--wait", "60"]);
+            assert_eq!(verdict(&again).0, "pass", "{again:#}");
+        }
+    });
+}
+
+/// The lock of a dead driver can live on for a moment in a program that it was starting.
+#[test]
+fn a_run_gets_a_driver_when_its_last_one_is_gone_and_while_someone_waits() {
+    let p = Project::new();
+    let job = |why: &str| {
+        let job = json!({ "hypothesis": why, "place": Project::place("fake"), "job": { "argv": ["true"] } });
+        p.ok(&["run", &p.write("job.json", job)]);
+    };
+    let mut lock = held(&p, "r2");
+    let lock = {
+        let first = held(&p, "r1");
+        job("one");
+        job("two");
+        let mut dead = Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        writeln!(lock, "{}", dead.id()).unwrap();
+        scope(|scope| {
+            scope.spawn(|| {
+                sleep(Duration::from_millis(2500));
+                drop(lock);
+            });
+            (0..5).for_each(|_| _ = p.ok(&["why", "r2"]));
+        });
+        first
+    };
+    let (history, until) = (p.path(".stack/work.jsonl"), Instant::now() + Duration::from_secs(20));
+    while !fs::read_to_string(&history).unwrap().contains("\"run_ended\"") {
+        assert!(Instant::now() < until, "one command starts a driver: {}", fs::read_to_string(&history).unwrap());
+        sleep(Duration::from_millis(20));
+    }
+    let waits = p.stack(&["status", "r1", "--wait", "20", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
+    sleep(Duration::from_millis(500));
+    drop(lock);
+    let told = answer(&waits.wait_with_output().unwrap().stdout)["data"].take();
+    assert_eq!(told["state"], "succeeded", "{told:#}");
+}
+
+#[test]
+fn a_stop_ends_what_runs_and_two_who_ask_the_same_share_one_run() {
+    let p = Project::new();
+    let serve =
+        json!({ "hypothesis": "it serves", "place": Project::place("fake"), "serve": Project::recipe(900, "none") });
+    let file = p.write("serve.json", serve);
+    let runs: Vec<Value> = scope(|scope| {
+        let asked: Vec<_> = (0..4).map(|_| scope.spawn(|| p.ok(&["run", &file])["run"].take())).collect();
+        asked.into_iter().map(|run| run.join().unwrap()).collect()
+    });
+    assert_eq!(runs, ["r1"; 4]);
+    let until = Instant::now() + Duration::from_secs(20);
+    let url = loop {
+        let run = p.ok(&["status", "r1"]);
+        if let Some(url) = run["note"]["url"].as_str() {
+            break url.to_string();
+        }
+        assert!(run["end"].is_null() && Instant::now() < until, "{run:#}");
+        sleep(Duration::from_millis(50));
+    };
+    assert!(url.starts_with("http://127.0.0.1:"));
+    let stopped = p.ok(&["stop", "r1"]);
+    assert_eq!(stopped["state"], "stopped", "{stopped:#}");
+    assert_eq!(p.ok(&["run", &file])["run"], "r2", "a stopped run can be asked for again");
+    p.ok(&["stop", "r2"]);
+    p.quiet();
+}
+
+#[test]
+fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 200_000);
+    let argv = ["sh", "-c", "tr 5 9 < {mount:from}/w500 > {out}/w900"];
+    let job = json!({ "argv": argv, "inputs": { "from": "w500" } });
+    let job = json!({ "hypothesis": "nine is more than five", "place": Project::place("fake"), "job": job });
+    let made = p.ok(&["run", &p.write("job.json", job), "--wait", "30"]);
+    assert!(made["end"]["output"].is_string(), "{made:#}");
+    let recipe = |fault: &str| json!({ "weights": "r1", "engine": Project::recipe(0, fault)["engine"] });
+    let asked = [p.submit(recipe("none")), p.submit(Project::recipe(600, "none"))];
+    let ended = asked.map(|run| p.end(&run));
+    let attempts = ended.each_ref().map(|run| run["end"]["result"]["attempt"].as_u64().unwrap());
+    assert_eq!(attempts.iter().sum::<u64>(), 3, "{ended:#?}");
+    assert!(ended.iter().any(|run| verdict(run).0 == "pass"), "{ended:#?}");
+    p.quiet();
+}
+
+#[test]
+fn the_same_commands_work_over_mcp() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 200_000);
+    let mut server = p.stack(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut to, mut from) = (server.stdin.take().unwrap(), BufReader::new(server.stdout.take().unwrap()).lines());
+    let mut ask = |method: &str, params: Value| {
+        writeln!(to, "{}", json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params })).unwrap();
+        answer(from.next().unwrap().unwrap().as_bytes())["result"].take()
+    };
+    let hello = ask("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {} }));
+    assert_eq!((&hello["protocolVersion"], &hello["serverInfo"]["name"]), (&json!("2025-06-18"), &json!("stack")));
+    let tools = ask("tools/list", json!({}))["tools"].take();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["plan", "put", "run", "status", "submit", "stop", "why"]);
+    let mut call = |tool: &str, arguments: Value| {
+        let told = ask("tools/call", json!({ "name": tool, "arguments": arguments }));
+        let said = answer(told["content"][0]["text"].as_str().unwrap().as_bytes());
+        assert_eq!(told["isError"], said["ok"] == false);
+        said
+    };
+    let recipe = Project::recipe(900, "none");
+    let plan = call("submit", json!({ "line": "words", "recipe": recipe, "plan": true }));
+    assert_eq!(plan["data"]["starts"]["exam"]["attempt"], 1, "{plan:#}");
+    let run = call("submit", json!({ "line": "words", "recipe": recipe }))["data"]["run"].take();
+    let ended = call("status", json!({ "name": run, "wait": 50 }))["data"].take();
+    assert_eq!(verdict(&ended).0, "pass", "{ended:#}");
+    assert_eq!(call("why", json!({ "name": "words" }))["data"]["best"], 1);
+    assert_eq!(call("stop", json!({ "name": "r9" }))["error"]["code"], "run_unknown");
+    assert_eq!(call("grant", json!({}))["error"]["code"], "usage");
+    assert_eq!(call("plan", json!({ "experiment": "-" }))["error"]["code"], "io", "its input is the connection");
+    let zombies = || {
+        let all = Command::new("ps").args(["-A", "-o", "ppid=,stat="]).output().unwrap().stdout;
+        let all = String::from_utf8(all).unwrap();
+        let mine = |line: &&str| line.trim().starts_with(&format!("{} ", server.id())) && line.contains('Z');
+        all.lines().filter(mine).count()
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while zombies() > 0 {
+        assert!(Instant::now() < until, "it does not wait for the drivers it started");
+        sleep(Duration::from_millis(20));
+    }
+    drop(to);
+    assert!(server.wait().unwrap().success());
+}
