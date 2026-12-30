@@ -37,7 +37,7 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 | Field | Meaning |
 |---|---|
 | `backend` | `local` is this machine, and `modal` is a [rented one](#on-a-rented-machine). Any other name is a [backend of your own](adapters.md) |
-| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
+| `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, and time in which it sleeps does not count. On Modal at most 86,000 seconds |
 | `idle_seconds`, `yield_seconds` | Only for `serve`, and not on `modal`: when an engine that nobody asks [ends before that](#an-engine-that-nobody-asks). Optional |
 | `gpus` | 1 if you leave it out. With 0, the program runs beside others. More than 1 are only on a [rented machine](#on-a-rented-machine) |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
@@ -166,6 +166,7 @@ A job runs a program that turns inputs into files.
 - `{out}` becomes a directory for the results. Only what the program writes there is kept, as one artifact.
 - `env` can set variables of the environment: `"env": { "NAME": "value" }`.
 - `starts` is how often the program may be started in all, see [below](#a-job-that-goes-on-after-it-was-killed). It is 1 if you leave it out.
+- `max_seconds_in_all` limits the time of all starts together, and the money that is held for them, see [there](#one-limit-for-all-starts) too. Optional.
 
 ```sh
 stack run job.json --wait 60
@@ -230,10 +231,31 @@ mv ../DONE .
   and `{out}` is empty again. So what the program still needs belongs into the checkpoint. Do not write there.
 - **At the end** the program deletes `{out}/ckpt`, or the checkpoints become a part of the result. It should also delete old ones on the way, because
   Stack copies all of `{out}` before it starts the program again.
-- **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them. You pay for the ones that are used.
+- **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them, unless the job has [one limit for all](#one-limit-for-all-starts). You pay for the time that is used.
 
 `stack status` shows the starts while the run is open, and `stack why` also later: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
 names the checkpoint. It is an artifact, so another experiment can begin from it: name it under `inputs`, such as `"before"`, and set `"STACK_RESUME": "{mount:before}"` under `env`.
+
+### One limit for all starts
+
+A job that goes on from its checkpoint seldom needs much more time than one that nobody ended. But with `"max_seconds": 900` and `"starts": 3`, the run holds the money for 2,700 seconds until it
+ends, and no other run can use it. Say in the `job` how long all starts together may take:
+
+```
+"starts": 3,
+"max_seconds_in_all": 900
+```
+
+Now the run holds the price of 900 seconds, and `stack plan` shows it. It must be above 0, and at most `starts` times `max_seconds`.
+
+- **How long a start may take:** `max_seconds`, or what is left of the time for all if that is less. A start uses up the time that the backend charges for, or on this machine the time that it ran.
+  If nobody can say how long it was, because the machine is gone, it counts as all that the start was allowed.
+- **When a start costs more than its time,** for example because the backend rounds up, the next one gets a little shorter, so that the run never costs more than it holds.
+- **When too little is left,** Stack starts nothing more. Too little is less than a minute and less than a tenth of `max_seconds`. The run fails with `time_limit`, and the reason names the last checkpoint, which is
+  kept. Another job can go on from it.
+- **While the run is open,** `note` in `stack status` shows after the first start what is left as `seconds_left`, and the limit of the start that runs now as `max_seconds`.
+
+Give it some more than one undisturbed run takes: each start needs time to begin, and the steps after the last checkpoint are done again.
 
 ## Serving
 

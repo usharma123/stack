@@ -71,6 +71,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
   the best again: look at the Line before you submit, and run the next audit if `audit_due` comes again.
 - A run that waits for the GPU says `queued behind` and a name. Do not stop runs that are not yours.
 - `"weights": "r7"` means the files that job `r7` made.
+- A job with `"starts": 3` holds the money for three times `max_seconds`. If it writes checkpoints, add `"max_seconds_in_all"` to the `job`, a little more than one whole training takes: only that is held, and the rest pays for another run.
 - To try a public model of Hugging Face, run `stack put hf://ORG/REPO@COMMIT` with all 40 digits of the commit and use the name that it prints. For one GGUF file add `/FILE`. Nothing is downloaded until
   a run needs it, and Modal gets it directly from there. Private and gated models are refused. Never put a token into an experiment.
 - An error has a `code`, a `message` and often a `hint`. Repeat the command only if `retryable` is true.

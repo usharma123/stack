@@ -15,7 +15,7 @@ use crate::process::{self, detach, DRIVER};
 use crate::procinfo;
 use crate::spec::{Experiment, Id, Item, Job, Load, Measure, Place, Recipe, Record};
 use crate::verdict::{Metric, Row, PPM};
-use crate::work::{End, Event, Outcome, Run};
+use crate::work::{End, Event, Launched, Outcome, Run};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,8 +32,13 @@ use std::time::{Duration, Instant, SystemTime};
 const LOOK: Duration = Duration::from_millis(50);
 /// How often a program that did not start is started again.
 const TRIES: u32 = 5;
+/// How many limits are tried to find the longest that a run can still pay for.
+const PROBES: u32 = 20;
 /// How long a backend may fail to answer before the run ends for that reason.
 const PATIENCE: Duration = Duration::from_secs(600);
+/// How long a backend surely knows a key that nobody asks for, in milliseconds. Modal keeps one for seven days.
+const KEPT_MS: u64 = 6 * 86_400_000;
+const FORGOTTEN: &str = "the backend may have forgotten it";
 
 const MODAL: &str = include_str!("../adapters/modal.py");
 const ADAPTERS: [(&str, &str); 4] = [
@@ -172,6 +177,16 @@ pub fn work(home: &Home, run: &str) -> Result<()> {
         end.outcome = Outcome::Stopped;
     }
     home.work().update("driver", |work| work.finish(run, end))
+}
+
+/// Whether a backend that says nothing of `launch` may have forgotten it although it ran: its handle was known, or it was
+/// allowed days ago.
+fn forgettable(launch: &Launched) -> bool {
+    launch.handle.is_some() || now_ms().saturating_sub(launch.at) > KEPT_MS
+}
+
+fn twice(launch: &str) -> StackError {
+    StackError::new("started_twice", format!("the backend started {launch} twice"))
 }
 
 fn ended(reason: Option<String>) -> End {
@@ -351,27 +366,47 @@ impl<'a> Drive<'a> {
 
     /// Start `launch` as the next one with this role, and return its name, its handle and `true`. One that an
     /// earlier driver left open, or with `once` any earlier one that ran, is taken over instead, and needs no files any more.
+    /// One whose handle is known is never sent again, and one that nobody saw for days is only looked for: a backend that has
+    /// forgotten its key would start it anew.
     fn launch(&self, role: &str, launch: &Launch, place: &Place, once: bool) -> Result<(String, String, bool)> {
         let path = |id: &Id| self.home.root.join("artifacts").join(id).to_string_lossy().into_owned();
         let mounted = launch.roles.iter().flat_map(|role| role.mounts.values());
         let paths: BTreeMap<Id, String> = mounted.map(|id| (id.clone(), path(id))).collect();
         let mut launch = launch.clone();
         launch.roles.iter_mut().for_each(|role| _ = role.env.remove(DRIVER));
-        let usd = self.patient(|| self.backend.quote(&launch, place))?;
         let mut tries = 0;
         loop {
-            let started = self.home.work().read()?.run(&self.run)?.launches.clone();
+            let work = self.home.work().read()?;
+            let started = &work.run(&self.run)?.launches;
             let count = started.keys().filter(|name| plays(name, role)).count();
-            let last = format!("{role}-{count}");
-            let open = started.get(&last).is_some_and(|l| l.ended.is_none() || once && l.handle.is_some());
-            let name = if open { last } else { format!("{role}-{}", count + 1) };
-            if !open {
+            let last = started.get(&format!("{role}-{count}"));
+            let lost = |l: &Launched| l.handle.is_none() && l.ended.as_deref() == Some(FORGOTTEN);
+            let last = last.filter(|l| l.ended.is_none() || once && l.handle.is_some() || lost(l));
+            let name = format!("{role}-{}", if last.is_some() { count } else { count + 1 });
+            let handle = last.and_then(|l| l.handle.clone());
+            if handle.is_none() && last.is_some_and(forgettable) {
+                let key = self.key(&name)?;
+                let handle = match &self.patient(|| self.backend.find(&key))?[..] {
+                    [handle] => handle.clone(),
+                    [] => {
+                        return Err(StackError::new("forgotten", format!("nobody saw for days whether {name} started")))
+                    }
+                    _ => return Err(twice(&name)),
+                };
+                self.write(Event::LaunchSeen { run: self.run.clone(), launch: name, handle })?;
+                continue;
+            }
+            let usd = if handle.is_some() { 0 } else { self.patient(|| self.backend.quote(&launch, place))? };
+            if last.is_none() {
                 paths.keys().try_for_each(|id| self.bring(id))?;
             }
             let key = self.key(&name)?;
             let order = Order { key, launch: launch.clone(), place: place.clone(), paths: paths.clone() };
             let id = digest(&order)?;
             self.home.work().update("driver", |work| work.arm(&self.run, &name, id, usd, now_ms() / 1000))?;
+            if let Some(handle) = handle {
+                return Ok((name, handle, false));
+            }
             let (handles, error) = match self.backend.submit(&order) {
                 Ok(handle) => (vec![handle], None),
                 Err(e) => (self.wait(|| Ok(self.answered(self.backend.find(&order.key))))?, Some(e)),
@@ -380,8 +415,9 @@ impl<'a> Drive<'a> {
             match (&handles[..], error) {
                 ([handle], _) => {
                     self.write(Event::LaunchSeen { run, launch: name.clone(), handle: handle.clone() })?;
-                    return Ok((name, handle.clone(), !open));
+                    return Ok((name, handle.clone(), last.is_none()));
                 }
+                ([], _) if self.home.work().read()?.run(&run)?.launches.get(&name).is_some_and(forgettable) => continue,
                 ([], Some(e)) => {
                     let reason = "never started".into();
                     self.write(Event::LaunchEnded { run, launch: name, reason, usd_micro: 0 })?;
@@ -391,7 +427,7 @@ impl<'a> Drive<'a> {
                         return Err(e);
                     }
                 }
-                _ => return Err(StackError::new("started_twice", format!("the backend started {name} twice"))),
+                _ => return Err(twice(&name)),
             }
             sleep(LOOK * 4 * tries);
         }
@@ -502,6 +538,12 @@ impl<'a> Drive<'a> {
     /// End a launch for certain and write down what it cost, however long that takes, unless the project is deleted.
     /// Returns how many programs the backend had started for it, and why the last one ended.
     fn down(&self, launch: &str) -> Result<(usize, String)> {
+        self.pay(launch, None)
+    }
+
+    /// The same, and with the cost write down what follows from the end, so that no driver finds the one without the other.
+    /// One that the backend may have forgotten counts with the most that it could cost.
+    fn pay(&self, launch: &str, note: Option<Value>) -> Result<(usize, String)> {
         let end = || {
             self.backend.find(&self.key(launch)?)?.iter().try_fold(
                 ("never started".to_string(), 0, 0),
@@ -526,9 +568,13 @@ impl<'a> Drive<'a> {
                 return Err(io_error("the project", e));
             }
         };
+        let work = self.home.work().read()?;
+        let forgotten = work.run(&self.run)?.launches.get(launch).filter(|l| programs == 0 && forgettable(l));
+        let (reason, usd_micro) = forgotten.map_or((reason, usd_micro), |l| (FORGOTTEN.into(), l.usd_micro));
         let ended =
             Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason: reason.clone(), usd_micro };
-        self.write(ended)?;
+        let note = note.map(|note| Event::Noted { run: self.run.clone(), note });
+        self.home.work().update("driver", |_| Ok(([ended].into_iter().chain(note).collect(), ())))?;
         Ok((programs, reason))
     }
 
@@ -575,16 +621,64 @@ impl<'a> Drive<'a> {
         Some(files.filter_map(below).collect())
     }
 
+    /// How long the next start of a job may take: `left` seconds, or less if the run does not hold the price of that. 0 if this
+    /// is too short to be of use, which is less than a minute and less than a tenth of `max_seconds`.
+    fn next_limit(&self, launch: &Launch, left: u64) -> Result<u64> {
+        let unspent = self.home.work().read()?.run(&self.run)?.unspent();
+        let quote = |max_seconds| {
+            let place = Place { max_seconds, ..self.place.clone() };
+            self.patient(|| self.backend.quote(launch, &place)).map(u128::from)
+        };
+        let (least, most) = (self.place.max_seconds.div_ceil(10).min(60), left.min(self.place.max_seconds));
+        if most < least {
+            return Ok(0);
+        }
+        let mut over = (most, quote(most)?);
+        if over.1 <= unspent {
+            return Ok(most);
+        }
+        let mut fits = (least, quote(least)?);
+        if fits.1 > unspent {
+            return Ok(0);
+        }
+        for n in 0..PROBES {
+            let between = over.0 - fits.0;
+            if between < 2 {
+                break;
+            }
+            let in_line = u128::from(between) * (unspent - fits.1) / (over.1 - fits.1);
+            let more = if n % 2 == 0 { in_line as u64 } else { between / 2 };
+            let seconds = fits.0 + more.clamp(1, between - 1);
+            let usd = quote(seconds)?;
+            *(if usd <= unspent { &mut fits } else { &mut over }) = (seconds, usd);
+        }
+        Ok(fits.0)
+    }
+
     /// Run a job until its program ends by itself. One that is ended from outside is started again if it may be and left a new
-    /// checkpoint. The note says from which one it goes on before it does, so that the next driver does the same. What the
-    /// program made is copied to `made`.
+    /// checkpoint. That is noted together with the cost of the last start, and how long the next one may take before that is
+    /// sent, so that another driver does the same. What the program made is copied to `made`.
     fn job(&self, job: &Job, made: &Path) -> Result<End> {
         loop {
-            let note = self.home.work().read()?.run(&self.run)?.note.clone().unwrap_or_default();
+            let mut note = self.home.work().read()?.run(&self.run)?.note.clone().unwrap_or_default();
             let (step, starts) = (note["step"].as_u64(), note["starts"].as_u64().unwrap_or(1));
-            let role = step.map_or("main".into(), |step| format!("main-from-{step}"));
+            let left = job.max_seconds_in_all.map(|all| note["seconds_left"].as_u64().unwrap_or(all));
             let launch = Launch::of(job, &self.place, note["checkpoint"].as_str());
-            let (name, handle, _) = self.launch(&role, &launch, &self.place, true)?;
+            if let Some(left) = left.filter(|_| step.is_some() && note["max_seconds"].is_null()) {
+                note["max_seconds"] = self.next_limit(&launch, left)?.into();
+                self.note(note.clone())?;
+            }
+            let first = left.unwrap_or(u64::MAX).min(self.place.max_seconds);
+            let place = Place { max_seconds: note["max_seconds"].as_u64().unwrap_or(first), ..self.place.clone() };
+            if let (Some(all), Some(left), 0) = (job.max_seconds_in_all, left, place.max_seconds) {
+                let why =
+                    format!("{left} of the {all} seconds for all starts are left, and no useful start fits into that");
+                let hint =
+                    format!("another job can go on from the checkpoint of its last step, {}", note["checkpoint"]);
+                return Err(StackError::new("time_limit", why + " and into the money that the run holds").hint(hint));
+            }
+            let role = step.map_or("main".into(), |step| format!("main-from-{step}"));
+            let (name, handle, _) = self.launch(&role, &launch, &place, true)?;
             let seen = self.gone(&handle)?;
             if seen.exit.map_or(starts >= job.starts.into(), |code| code != 0) {
                 return Err(self.failure(&handle, "the job failed"));
@@ -609,8 +703,11 @@ impl<'a> Drive<'a> {
             };
             let checkpoint = self.home.put("artifacts", &whole)?;
             _ = fs::remove_dir_all(made);
-            self.note(json!({ "checkpoint": checkpoint, "step": step, "starts": starts + 1 }))?;
-            self.down(&name)?;
+            let mut note = json!({ "checkpoint": checkpoint, "step": step, "starts": starts + 1 });
+            if let Some(left) = left {
+                note["seconds_left"] = left.saturating_sub(seen.seconds.unwrap_or(place.max_seconds)).into();
+            }
+            self.pay(&name, Some(note))?;
         }
     }
 
@@ -849,18 +946,28 @@ mod tests {
         }
     }
 
-    /// The driver of a run that may cost 5 until `expires_unix`, and what it starts.
-    fn drive(home: &Home, expires_unix: u64, says: Vec<Value>) -> (Drive<'_>, Launch) {
+    /// Asks 100 for each start and 1 for each second, or each ten seconds begun.
+    struct Priced(u64);
+
+    impl Backend for Priced {
+        fn call(&self, op: &str, input: Value) -> Result<Value> {
+            assert_eq!(op, "quote");
+            Ok(json!(100 + input["place"]["max_seconds"].as_u64().unwrap().div_ceil(self.0) * self.0))
+        }
+    }
+
+    /// The driver of a run that may cost `most` until `expires_unix`, and what it starts.
+    fn drive(home: &Home, most: u64, expires_unix: u64, says: Vec<Value>) -> (Drive<'_>, Launch) {
         let job = json!({ "argv": ["true"] });
         let place = json!({ "backend": "local", "max_seconds": 5 });
         let experiment = json!({ "hypothesis": "h", "place": place, "job": job });
         let experiment: Experiment = serde_json::from_value(experiment).unwrap();
         let launch = Launch::of(experiment.job.as_ref().unwrap(), &experiment.place, None);
-        let granted = Event::GrantSet { usd_micro: 5, for_exams_usd_micro: 0, expires_unix };
+        let granted = Event::GrantSet { usd_micro: most, for_exams_usd_micro: 0, expires_unix };
         home.work().update("owner", |_| Ok((vec![granted], ()))).unwrap();
         let run = home
             .work()
-            .update("agent", |work| work.accept(None, experiment, BTreeMap::new(), BTreeMap::new(), 5, 0))
+            .update("agent", |work| work.accept(None, experiment, BTreeMap::new(), BTreeMap::new(), most, 0))
             .unwrap();
         let run = home.work().read().unwrap().run(&run).unwrap().clone();
         let backend = Box::new(Says(RefCell::new(says)));
@@ -874,18 +981,75 @@ mod tests {
         for (says, cost) in [(late, 7), (vec![seen("ended", u64::MAX), seen("ended", 1)], u64::MAX)] {
             let dir = tempfile::tempdir().unwrap();
             let home = Home::init(dir.path()).unwrap();
-            let (drive, launch) = drive(&home, u64::MAX, says);
+            let (drive, launch) = drive(&home, 5, u64::MAX, says);
             let (name, ..) = drive.launch("main", &launch, &drive.place, false).unwrap();
             assert_eq!(drive.down(&name).unwrap().0, 2);
             assert_eq!(home.work().read().unwrap().runs[0].launches[&name].usd_micro, cost);
         }
     }
 
+    /// Loses the reply to `submit`, and is asked for days before it says that it knows nothing.
+    struct Forgets(PathBuf);
+
+    impl Backend for Forgets {
+        fn call(&self, op: &str, _: Value) -> Result<Value> {
+            match op {
+                "quote" => Ok(json!(5)),
+                "find" => {
+                    let history = fs::read_to_string(&self.0).unwrap();
+                    let earlier = |line: &str| {
+                        let mut line: Value = serde_json::from_str(line).unwrap();
+                        line["at"] = (line["at"].as_u64().unwrap() - 2 * KEPT_MS).into();
+                        line.to_string() + "\n"
+                    };
+                    fs::write(&self.0, history.lines().map(earlier).collect::<String>()).unwrap();
+                    Ok(json!([]))
+                }
+                _ => Err(StackError::new("adapter_failed", "no reply")),
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_whose_reply_was_lost_counts_if_nobody_could_ask_for_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::init(dir.path()).unwrap();
+        let (mut drive, launch) = drive(&home, 5, u64::MAX, vec![]);
+        drive.backend = Box::new(Forgets(home.root.join("work.jsonl")));
+        assert_eq!(drive.launch("main", &launch, &drive.place, true).unwrap_err().code, "forgotten");
+        drive.stop_all(None).unwrap();
+        let launches = home.work().read().unwrap().runs[0].launches.clone();
+        assert_eq!((launches.len(), launches["main-1"].usd_micro), (1, 5));
+    }
+
+    /// Whatever a start costs beside its seconds, the next one is as long as what is left pays for, or there is none.
+    #[test]
+    fn a_start_that_does_not_fit_into_what_the_run_holds_gets_shorter() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::init(dir.path()).unwrap();
+        let (mut drive, launch) = drive(&home, 700, u64::MAX, vec![]);
+        let (run, name) = (drive.run.clone(), "main-1".to_string());
+        let mut next_of = |max_seconds, step, spent, left| {
+            (drive.place.max_seconds, drive.backend) = (max_seconds, Box::new(Priced(step)));
+            let (run, launch_name) = (run.clone(), name.clone());
+            let armed = Event::LaunchArmed { run, launch: launch_name, order: "o".into(), usd_micro: spent };
+            drive.write(armed).unwrap();
+            drive.next_limit(&launch, left).unwrap()
+        };
+        assert_eq!((next_of(21, 1, 0, 2), next_of(21, 1, 0, 3)), (0, 3), "a tenth, rounded up");
+        let mut next = |step, spent, left| next_of(600, step, spent, left);
+        assert_eq!((next(1, 0, 900), next(1, 0, 600), next(1, 0, 70)), (600, 600, 70));
+        assert_eq!((next(1, 300, 400), next(1, 300, 250)), (300, 250), "the second start costs 100 beside its time");
+        assert_eq!((next(1, 540, 160), next(1, 541, 160), next(1, 900, 600)), (60, 0, 0));
+        assert_eq!((next(1, 0, 60), next(1, 0, 59), next(1, 0, 0)), (60, 0, 0));
+        assert_eq!((next(10, 305, 400), next(60, 61, 540)), (290, 480), "a price for each ten seconds, or each minute");
+    }
+
     #[test]
     fn an_engine_that_nobody_asked_is_not_started_again_if_its_place_let_it_end() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::init(dir.path()).unwrap();
-        let (mut drive, _) = drive(&home, u64::MAX, vec![]);
+        let (mut drive, _) = drive(&home, 5, u64::MAX, vec![]);
         let (run, launch) = (drive.run.clone(), "main-1".to_string());
         drive
             .write(Event::LaunchArmed { run: run.clone(), launch: launch.clone(), order: "o".into(), usd_micro: 0 })
@@ -921,7 +1085,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::init(dir.path()).unwrap();
         let ends = now_ms() / 1000 + 1;
-        let (drive, launch) = drive(&home, ends, vec![]);
+        let (drive, launch) = drive(&home, 5, ends, vec![]);
         let reader = File::open(home.root.join("work.jsonl")).unwrap();
         reader.lock_shared().unwrap();
         let read = thread::spawn(move || {

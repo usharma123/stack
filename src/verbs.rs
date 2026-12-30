@@ -10,7 +10,7 @@ use crate::hub;
 use crate::items::{program, read_items};
 use crate::judge::{Judge, Version};
 use crate::ledger::now_ms;
-use crate::spec::{self, Exam, Experiment, Id, Names, Policy, Recipe, Record, Submit, BUILT_IN};
+use crate::spec::{self, Exam, Experiment, Id, Names, Place, Policy, Recipe, Record, Submit, BUILT_IN};
 use crate::work::{Named, Run, Work};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -103,7 +103,8 @@ pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<St
 }
 
 /// What `experiment` would start, and the most it can cost. An exam starts both versions for each round, and one of them once
-/// more if the backend does not run them together. With the money for one start to spare it can lose one and go on. What brings
+/// more if the backend does not run them together. A job with one limit for all its starts counts as if each but the last took
+/// `max_seconds`. With the money for one start to spare it can lose one and go on. What brings
 /// files from the Hub to the backend is counted once, also if the backend has them. Returns also the origins of all it needs.
 fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64, BTreeMap<Id, String>)> {
     let place = &experiment.place;
@@ -135,7 +136,14 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64, BTreeMap
     let (mut starts, mut usd, launches) = match experiment {
         Experiment { job: Some(job), .. } => {
             let launch = Launch::of(job, place, None);
-            let usd = quote(&launch)?.saturating_mul(job.starts.into());
+            let (whole, rest) = job
+                .max_seconds_in_all
+                .map_or((job.starts.into(), 0), |all| (all / place.max_seconds, all % place.max_seconds));
+            let mut usd = if whole > 0 { quote(&launch)?.saturating_mul(whole) } else { 0 };
+            if rest > 0 {
+                let place = Place { max_seconds: rest, ..place.clone() };
+                usd = usd.saturating_add((*backend).quote(&launch, &place)?);
+            }
             Ok((json!({ "launch": brief(launch.clone()) }), usd, vec![launch]))
         }
         Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),

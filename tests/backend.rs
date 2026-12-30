@@ -259,7 +259,9 @@ fn a_program_outlives_who_launched_it_and_ends_at_its_time_limit(site: Site) {
     let died = capture(&mut launcher, Vec::new(), limit(), 10_000).unwrap().status.unwrap();
     assert_eq!(died.signal(), Some(libc::SIGKILL));
     let handle = &site.find(key).unwrap()[0];
-    assert_eq!(ending(&site.until(handle, Phase::Ended)), (Phase::Ended, None, "time_limit"));
+    let seen = site.until(handle, Phase::Ended);
+    assert_eq!(ending(&seen), (Phase::Ended, None, "time_limit"));
+    assert!(seen.seconds.map_or(site.name == "fake", |seconds| (1..limit().as_secs()).contains(&seconds)), "{seen:?}");
     assert!(!site.runs(handle, "pid"));
 }
 
@@ -395,7 +397,12 @@ fn a_launch_whose_holder_was_killed_is_lost_and_nothing_of_it_runs() {
         site.until(key, Phase::Lost);
         assert!(!child.alive());
         assert_eq!(site.submit(&asked).unwrap(), *key);
-        assert_eq!(site.observe(key).unwrap().phase, Phase::Lost, "it is never started again");
+        let seen = site.observe(key).unwrap();
+        assert_eq!(
+            (seen.phase, seen.seconds),
+            (Phase::Lost, None),
+            "it is never started again, and nobody saw its end"
+        );
     }
 }
 
@@ -496,7 +503,7 @@ fn a_number_that_another_process_has_now_harms_nobody() {
         fs::create_dir_all(&launch).unwrap();
         fs::write(launch.join("order.json"), json!(sh(key, "true")).to_string()).unwrap();
         let seen = json!({ "phase": "running", "usd_micro": 0 });
-        let running = json!({ "program": program, "boot": boot, "started_ms": 1, "seen": seen });
+        let running = json!({ "program": program, "boot": boot, "seen": seen });
         fs::write(launch.join("running.json"), running.to_string()).unwrap();
         assert_eq!(site.observe(key).unwrap().phase, Phase::Lost);
         assert!(orphan.alive() && there.alive());

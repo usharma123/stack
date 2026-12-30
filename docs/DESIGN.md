@@ -186,7 +186,7 @@ engine does not know in a recipe or a place, because it would run something else
 | `quote` | `{launch, place}` | the most it can cost, in `usd_micro` |
 | `submit` | `Order` | a handle. The same order again gives the same handle; another order under its key is refused with `conflict` |
 | `find` | `{key}` | the handles of the key, ended ones too. An empty list promises that nothing started and nothing will |
-| `observe` | `{handle}` | `Seen` |
+| `observe` | `{handle}` | `Seen`. Of a launch that has ended, `seconds` says how long it ran, or the time that it is charged for if that is longer. It can be left out |
 | `stop` | `{handle}` | `null`, once nothing of the launch runs. A failure if that is not certain |
 | `logs` | `{handle, bytes}` | the last bytes it printed, as text |
 | `fetch` | `{handle, into}` | `null`, once a new directory `into` holds what the program wrote to `{out}` |
@@ -216,8 +216,16 @@ connections and ends the engine under one lock: it either passes a request on an
 Who waits for the GPU has a lock on `~/.cache/stack-gpu-wanted`, which ends with the process that waits. One that cannot have it waits all the same, but no engine gives way to it.
 
 **A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
-its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint, writes its name down as the note of
-the run, and only then ends the launch and starts the next one, which mounts it. The step is in the name of that launch, so each checkpoint is gone on from once, whichever driver does it.
+its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint and ends the launch. What
+the launch cost, the name of the checkpoint, its step, the number of starts and the seconds left are written down as one transaction, and only then the next launch starts and mounts the checkpoint. The step is in the
+name of that launch, so each checkpoint is gone on from once, whichever driver does it. A launch whose handle is written down, or that was allowed more than six days ago, is never sent again,
+because a backend may have forgotten its key. If it has, the launch counts with the most that it could cost.
+
+With `job.max_seconds_in_all` the run is accepted with the price of that time and not of all starts: the quote for `max_seconds` as often as it fits in, and the quote for the rest. A launch gets
+`max_seconds`, or what is left if that is less. What is left is the time for all less the `seconds` of each launch that ended, and a launch without `seconds` counts with its whole limit. If the quote
+for this limit is more than the run still holds, because a backend rounds or charges for more than time, the driver looks for the longest limit that fits, with at most 22 questions. Below a minute and a tenth of `max_seconds` the limit is 0, nothing is started,
+and the run fails with `time_limit`. The limit is added to the note before the launch is armed. A driver that finds a note without it works it out again, and one that finds it sends the same order. [`arm`](#runs)
+still refuses what does not fit.
 
 **Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
@@ -271,7 +279,8 @@ its launches, so there every question fails. A launch is one Sandbox. What a key
 What it cannot promise:
 
 - Modal forgets an entry that nobody read for seven days. From then on `find` says that nothing was started, and the key could be used again. No program is
-  running by then, but what a run cost is lost if no driver looked in that time.
+  running by then. So Stack never sends a launch again whose handle it has written down, nor one that was allowed more than six days ago: that it only looks for. If it does not find it, the launch counts with its quote, as it may have run, and the run fails, unless that launch
+  only had to bring files that are here too.
 - What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known. If it was stopped or given up and has no exit code, it only waited for a machine and cost
   nothing: each of 22 programs that we stopped while they started had one. The cost is never above the quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
 - An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts.

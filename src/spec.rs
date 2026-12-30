@@ -221,6 +221,8 @@ impl Experiment {
         let intents = [self.job.is_some(), self.serve.is_some(), self.measure.is_some(), self.submit.is_some()];
         let concurrency = self.measure.as_ref().map_or(1, |m| m.load.concurrency);
         let patience = self.place.patience();
+        let most = |job: &Job| self.place.max_seconds.saturating_mul(job.starts.into());
+        let in_all = self.job.as_ref().and_then(|job| Some((job.max_seconds_in_all?, most(job))));
         let wrong = [
             (
                 intents.iter().filter(|i| **i).count() != 1,
@@ -230,6 +232,10 @@ impl Experiment {
             (self.place.max_seconds == 0, "place.max_seconds must be above 0"),
             (concurrency == 0, "load.concurrency must be above 0"),
             (self.job.as_ref().is_some_and(|job| job.starts == 0), "job.starts must be above 0"),
+            (
+                in_all.is_some_and(|(all, most)| all == 0 || all > most),
+                "job.max_seconds_in_all must be above 0, and at most job.starts times place.max_seconds",
+            ),
             (self.job.is_none() && self.place.image.is_some(), "place.image is for a job: an engine names its own"),
             (patience.is_some() && self.serve.is_none(), "place.idle_seconds and place.yield_seconds are for serve"),
             (patience.is_some_and(|all| all.contains(&Some(0))), "idle_seconds and yield_seconds must be above 0"),
@@ -260,6 +266,9 @@ pub struct Job {
     /// How often the program may be started in all. It is started again only to go on from a new checkpoint.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub starts: u32,
+    /// How long all its starts together may take, if that is less than `place.max_seconds` for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds_in_all: Option<u64>,
 }
 
 /// A recipe tried on development items, as often as the agent likes.
@@ -530,6 +539,11 @@ mod tests {
         assert_eq!(read("").unwrap_err().code, "experiment_invalid");
         assert!(read(&format!(r#"{serve}, "job": {{"argv": ["true"]}}"#)).is_err());
         assert!(read(r#", "job": {"argv": ["true"], "starts": 0}"#).is_err());
+        let in_all = |all: &str| format!(r#", "job": {{"argv": ["true"], "starts": 3, "max_seconds_in_all": {all}}}"#);
+        assert!(["1", "15"].iter().all(|all| read(&in_all(all)).is_ok()));
+        assert!(["0", "16"].iter().all(|all| read(&in_all(all)).unwrap_err().code == "experiment_invalid"));
+        assert!(super::read::<Experiment>(&text(&in_all("-1"))).is_err());
+        assert!(super::read::<Experiment>(&text(&format!(r#"{serve}, "max_seconds_in_all": 5"#))).is_err());
         let mut imaged = super::read::<Experiment>(&text(&serve)).unwrap();
         imaged.place.image = Some("vllm@sha256:0".into());
         assert_eq!(imaged.check().unwrap_err().code, "experiment_invalid", "an engine names its own image");

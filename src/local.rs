@@ -16,7 +16,6 @@ use crate::adapter::{Backend, Launch, Order, Phase, Seen, Site};
 use crate::error::{io_error, Result, StackError};
 use crate::front::Front;
 use crate::home::{make_dir, write};
-use crate::ledger::now_ms;
 use crate::process::{self, DRIVER};
 use crate::procinfo::{self, Process};
 use crate::spec::Place;
@@ -74,7 +73,6 @@ struct Launched {
 struct Running {
     program: Process,
     boot: String,
-    started_ms: u64,
     seen: Seen,
 }
 
@@ -151,7 +149,16 @@ fn check(launch: &Launch, place: &Place) -> Result<()> {
 }
 
 fn seen(phase: Phase, reason: Option<String>) -> Seen {
-    Seen { phase, exit: None, reason, device: None, urls: BTreeMap::new(), generation: None, usd_micro: 0 }
+    Seen {
+        phase,
+        exit: None,
+        reason,
+        device: None,
+        urls: BTreeMap::new(),
+        generation: None,
+        seconds: None,
+        usd_micro: 0,
+    }
 }
 
 fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -351,10 +358,11 @@ impl Launched {
     }
 
     /// Write down how the launch ended. Nothing of it may run any more.
-    fn end(&self, phase: Phase, exit: Option<i32>, reason: String) -> Result<Seen> {
+    fn end(&self, phase: Phase, exit: Option<i32>, reason: String, ran: Option<Duration>) -> Result<Seen> {
+        let seconds = ran.map(|ran| ran.as_millis().div_ceil(1000) as u64);
         let started = self.running()?.map(|running| running.seen);
         let (device, generation) = started.map_or((None, None), |seen| (seen.device, seen.generation));
-        let seen = Seen { exit, device, generation, ..seen(phase, Some(reason)) };
+        let seen = Seen { exit, device, generation, seconds, ..seen(phase, Some(reason)) };
         write(&self.dir.join("ended.json"), &serde_json::to_vec(&seen).expect("it serializes"))?;
         Ok(seen)
     }
@@ -379,7 +387,7 @@ impl Launched {
                         why += &format!("; {near:?} may be left of it, but do not carry its mark");
                     }
                 }
-                return self.end(Phase::Lost, None, why);
+                return self.end(Phase::Lost, None, why, None);
             }
             if Instant::now() > limit {
                 let all = procinfo::all().map_err(|e| io_error("processes", e))?;
@@ -444,7 +452,7 @@ impl Launched {
         let waits = open(&wanted).ok().filter(|_| gpu.is_some());
         loop {
             if self.asked() {
-                return self.end(Phase::Ended, None, "stopped".into()).map(drop);
+                return self.end(Phase::Ended, None, "stopped".into(), None).map(drop);
             }
             if gpu.as_ref().map_or(Ok(true), |gpu| self.take(&path, gpu))? {
                 break;
@@ -453,17 +461,25 @@ impl Launched {
             thread::sleep(STEP);
         }
         drop(waits);
-        let (exit, reason) = match self.start() {
-            Ok((program, _ports, front)) => self.watch(program, front, &wanted)?,
-            Err(e) => (None, format!("it did not start: {}", e.message)),
+        let begun = Instant::now();
+        let ((exit, reason), ran) = match self.start() {
+            Ok((program, _ports, front)) => (self.watch(program, begun, front, &wanted)?, Some(begun.elapsed())),
+            Err(e) => ((None, format!("it did not start: {}", e.message)), None),
         };
-        self.end(Phase::Ended, exit, reason)?;
+        self.end(Phase::Ended, exit, reason, ran)?;
         gpu.map_or(Ok(()), |gpu| gpu.set_len(0)).map_err(|e| io_error(path.display(), e))
     }
 
     /// Wait until the program ends or has to, and end all of it. Its number stays reserved until it is waited
     /// for, after that. Its exit code, if it ended by itself, and why. Who waits for the GPU has the file `wanted` locked.
-    fn watch(&self, mut program: Child, front: Option<Front>, wanted: &Path) -> Result<(Option<i32>, String)> {
+    /// Its time counts from `begun`, whatever happens to the clock of this machine.
+    fn watch(
+        &self,
+        mut program: Child,
+        begun: Instant,
+        front: Option<Front>,
+        wanted: &Path,
+    ) -> Result<(Option<i32>, String)> {
         let running = self.running()?.expect("written before the program started");
         let waited = || open(wanted).and_then(|file| lock(&file)).is_ok_and(|free| !free);
         let [idle, gives_way] = self.order.place.patience().unwrap_or_default();
@@ -475,7 +491,6 @@ impl Launched {
             let over = |limit: u64| quiet >= Duration::from_secs(limit);
             (idle.is_some_and(over) || gives_way.is_some_and(over) && waited()) && ending("idle").is_some()
         };
-        let limit_ms = running.started_ms + self.order.place.max_seconds * 1000;
         let reason = loop {
             if !running.program.alive() {
                 break None;
@@ -483,7 +498,7 @@ impl Launched {
             if self.asked() {
                 break ending("stopped");
             }
-            if now_ms() >= limit_ms {
+            if begun.elapsed() >= Duration::from_secs(self.order.place.max_seconds) {
                 break ending("time_limit");
             }
             if front.as_ref().is_some_and(|front| front.shut(idle)) {
@@ -579,7 +594,7 @@ impl Launched {
             let generation = Some(format!("{}-{}", program.pid, program.started));
             let (device, urls) = (device.clone(), urls.clone());
             let seen = Seen { device, urls, generation, ..seen(Phase::Running, None) };
-            let running = Running { program, boot: procinfo::boot(), started_ms: now_ms(), seen };
+            let running = Running { program, boot: procinfo::boot(), seen };
             match create(&path, &running) {
                 Ok(true) => Ok(()),
                 _ => Err(io::Error::from_raw_os_error(libc::EEXIST)),

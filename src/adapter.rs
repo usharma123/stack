@@ -130,6 +130,10 @@ pub struct Seen {
     /// Tells one start of the program from another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// How long it ran, once it has ended, or the time that `usd_micro` is for if that is longer. Without it nobody knows,
+    /// and it counts as all of `max_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u64>,
     pub usd_micro: u64,
 }
 

@@ -1250,15 +1250,179 @@ fn a_job_that_is_killed_goes_on_from_its_last_whole_checkpoint_and_ends_as_if_no
     });
 }
 
+/// `file` with one limit for the time of all starts.
+fn in_all(p: &Project, file: &str, seconds: u64) -> String {
+    let mut job = answer(&fs::read(p.path(file)).unwrap());
+    job["job"]["max_seconds_in_all"] = seconds.into();
+    p.write(&format!("{seconds}-{file}"), job)
+}
+
+/// The limit of each launch of `run`, as the fake was told.
+fn limits(p: &Project, run: &str) -> Vec<u64> {
+    let launches = p.ok(&["why", run])["launches"].as_object().unwrap().clone();
+    let order = |launch: &Value| {
+        answer(&fs::read(p.path("started").join(launch["handle"].as_str().unwrap()).join("order.json")).unwrap())
+    };
+    launches.values().map(|launch| order(launch)["place"]["max_seconds"].as_u64().unwrap()).collect()
+}
+
+/// The fake does not say how long a program ran, so each start counts in full.
+#[test]
+fn a_job_with_one_limit_for_all_starts_holds_the_price_of_that_and_never_takes_longer() {
+    let p = Project::new();
+    let file = training(&p, "fake", 3, json!({ "0": 5, "4": 8 }));
+    let most = |file: &str| p.ok(&["plan", file])["usd_micro"].as_u64().unwrap();
+    let files = [20, 50, 60, 7].map(|seconds| in_all(&p, &file, seconds));
+    assert_eq!((most(&file), files.each_ref().map(|file| most(file))), (600, [200, 500, 600, 70]));
+    p.ok(&["grant", "0.000199"]);
+    let refused = p.call(&["run", &files[0]])["error"].take();
+    assert!(refused["code"] == "grant_spent" && refused["message"].as_str().unwrap().contains("200 more"), "{refused}");
+    p.ok(&["grant", "5"]);
+    let [one, all] = [&files[0], &files[1]].map(|file| p.ok(&["run", file])["run"].as_str().unwrap().to_string());
+
+    let (told, why) = (p.end(&one), p.ok(&["why", &one]));
+    let (reason, checkpoint) = (told["end"]["reason"].as_str().unwrap(), why["note"]["checkpoint"].as_str().unwrap());
+    assert!(told["state"] == "failed" && reason.starts_with("time_limit: 0 of the 20 seconds"), "{told:#}");
+    assert!(reason.contains(checkpoint) && why["note"]["step"] == 4 && p.has(&checkpoint.into()), "{why:#}");
+    assert_eq!(limits(&p, &one), [20]);
+
+    assert_eq!(p.end(&all)["state"], "succeeded", "{}", p.log(&all));
+    assert_eq!(limits(&p, &all), [20, 20, 10]);
+}
+
+#[test]
+fn a_start_that_was_ended_early_leaves_the_rest_of_the_time_to_the_next() {
+    let p = Project::new();
+    let file = in_all(&p, &training(&p, "local", 3, json!({ "0": 5, "4": 8 })), 20);
+    let run = p.ok(&["run", &file, "--wait", "30"]);
+    assert_eq!(run["state"], "succeeded", "{run:#}");
+    let note = p.ok(&["why", "r1"])["note"].take();
+    let left = note["seconds_left"].as_u64().unwrap();
+    assert!((1..=18).contains(&left) && note["max_seconds"] == left, "two starts took a second or more: {note}");
+}
+
+/// Run the job `file` at the fake until its driver asks what `asked` fits, and kill the driver then. Returns what was written
+/// down until then, and the lock that keeps the next driver away. That one is answered, and `submits` has a line for each
+/// start that the backend was asked for.
+fn dies_at(p: &Project, file: &str, asked: &str) -> (Value, File) {
+    let script = r#"[[ "$asked" == ASKED && ! -e HERE/asking ]] && touch HERE/asking && while [ ! -e HERE/go ]; do sleep 0.01; done && [ ! -e HERE/late ] && exit 1
+        [[ "$asked" == *'"op":"submit"'* ]] && echo >> HERE/submits
+        [[ -e HERE/forgotten && "$asked" == *main-1*'"op":"fetch"'* ]] &&
+            echo '{"refuse":{"code":"conflict","why":"there is no such launch"}}' && exit"#;
+    p.first_at_the_fake(&script.replace("HERE", &p.path("").display().to_string()).replace("ASKED", asked));
+    let lock = held(p, "r1");
+    p.ok(&["run", file]);
+    drop(lock);
+    let mut driver = p.stack(&["work", "r1"]).spawn().unwrap();
+    until("the question", || p.path("asking").exists());
+    driver.kill().unwrap();
+    driver.wait().unwrap();
+    let lock = held(p, "r1");
+    fs::write(p.path("go"), "").unwrap();
+    (p.ok(&["why", "r1"]), lock)
+}
+
+/// The same for a job of at most two starts and 30 seconds in all, whose first start ends early. Then the backend forgets that.
+fn forgotten(p: &Project, asked: &str) -> Value {
+    let (why, _lock) = dies_at(p, &in_all(p, &training(p, "fake", 2, json!({ "0": 5 })), 30), asked);
+    let first = why["launches"]["main-1"]["handle"].as_str().unwrap().strip_suffix("/0").unwrap().to_string();
+    fs::rename(p.path("started").join(first), p.path("forgotten")).unwrap();
+    why
+}
+
+/// The first driver dies while it asks for the start, which the fake then makes, or not. After eight days nobody can know
+/// that, and the grant is spent.
+#[test]
+fn a_start_that_nobody_saw_for_days_is_only_looked_for_and_counts_in_full_if_it_is_not_there() {
+    for (made, state, cost) in [(false, "failed", 200), (true, "succeeded", 10)] {
+        let p = Project::new();
+        made.then(|| fs::write(p.path("late"), "").unwrap());
+        let (why, lock) = dies_at(&p, &training(&p, "fake", 2, json!({})), r#"*'"op":"submit"'*"#);
+        let first = &why["launches"]["main-1"];
+        assert!(first["handle"].is_null(), "{why:#}");
+        let starts = || fs::read_dir(p.path("started")).into_iter().flatten().map(|start| start.unwrap().path());
+        until("the start", || starts().any(|start| start.join("0").exists()) == made);
+        let at = first["at"].as_u64().unwrap();
+        let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+        let earlier = history.replace(&at.to_string(), &(at - 8 * 86_400_000).to_string());
+        fs::write(p.path(".stack/work.jsonl"), earlier).unwrap();
+        p.ok(&["grant", "0.000001"]);
+        drop(lock);
+        let run = p.end("r1");
+        assert_eq!((&run["state"], &run["usd_micro"]), (&json!(state), &json!(cost)), "{run:#}");
+        let reason = run["end"]["reason"].as_str().unwrap_or_default();
+        assert_eq!(reason.starts_with("forgotten: "), !made, "{run:#}");
+        let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+        fs::write(p.path(".stack/work.jsonl"), history.trim_end().rsplit_once('\n').unwrap().0.to_string() + "\n")
+            .unwrap();
+        assert_eq!(p.end("r1")["end"], run["end"], "another driver died before it could close the run");
+        assert_eq!((launches(&p, "r1").len(), lines(&p.path("submits"))), (1, usize::from(made)));
+    }
+}
+
+#[test]
+fn a_start_that_was_forgotten_before_it_was_paid_counts_in_full_and_is_not_sent_again() {
+    let p = Project::new();
+    let why = forgotten(&p, r#"*'"op":"find"'*"#);
+    assert!(why["note"].is_null() && why["launches"]["main-1"]["ended"].is_null(), "{why:#}");
+    let run = p.end("r1");
+    assert_eq!((&run["state"], &run["usd_micro"]), (&json!("failed"), &json!(200)), "{run:#}\n{}", p.log("r1"));
+    assert_eq!((launches(&p, "r1"), lines(&p.path("submits"))), (vec!["main-1".to_string()], 1));
+}
+
+/// The first driver dies while it asks for the price of the next start. Then another dies with the cost of the last start
+/// written down and nothing after it.
+#[test]
+fn a_start_that_is_paid_is_never_sent_again_also_if_the_backend_has_forgotten_it() {
+    let p = Project::new();
+    let why = forgotten(&p, r#"*'{mount:checkpoint'*'"op":"quote"'*"#);
+    assert_eq!((&why["note"]["step"], &why["note"]["seconds_left"]), (&json!(4), &json!(10)), "{why:#}");
+    let run = p.end("r1");
+    assert_eq!((&run["state"], &run["usd_micro"]), (&json!("succeeded"), &json!(20)), "{run:#}\n{}", p.log("r1"));
+    assert_eq!(launches(&p, "r1"), ["main-1", "main-from-4-1"]);
+    assert_eq!(p.ok(&["why", "r1"])["note"]["max_seconds"], 10);
+
+    let history = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
+    let paid = |line: &&str| line.contains("launch_ended") && line.contains("main-1");
+    assert!(history.lines().find(paid).unwrap().contains(r#""type":"noted""#), "one transaction: {history}");
+    let (before, last) = history.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains("run_ended"), "{last}");
+    fs::write(p.path(".stack/work.jsonl"), format!("{before}\n")).unwrap();
+    assert_eq!(p.end("r1")["end"], run["end"]);
+    assert_eq!(lines(&p.path("submits")), 2);
+}
+
+#[test]
+fn a_backend_that_refuses_the_next_start_leaves_the_checkpoint_in_the_note() {
+    let p = Project::new();
+    let refusal = r#"[[ "$asked" == *'{mount:checkpoint'*'"op":"quote"'* ]] && echo '{"refuse":{"code":"over_limit","why":"no"}}' && exit"#;
+    p.first_at_the_fake(refusal);
+    let run = p.ok(&["run", &in_all(&p, &training(&p, "fake", 2, json!({ "0": 5 })), 40), "--wait", "30"]);
+    assert!(run["end"]["reason"].as_str().unwrap().starts_with("refused: no"), "{run:#}");
+    let note = p.ok(&["why", "r1"])["note"].take();
+    assert!(note["step"] == 4 && p.has(&note["checkpoint"]), "{note:#}");
+}
+
+#[test]
+fn a_plan_asks_only_for_the_price_of_what_can_be_started() {
+    let p = Project::new();
+    let refusal = r#"[[ "$asked" == *'"max_seconds":20'*'"op":"quote"'* ]] && echo '{"refuse":{"code":"over_limit","why":"no"}}' && exit"#;
+    p.first_at_the_fake(refusal);
+    let file = training(&p, "fake", 3, json!({}));
+    assert_eq!(p.call(&["plan", &file])["error"]["code"], "refused");
+    assert_eq!(p.ok(&["plan", &in_all(&p, &file, 7)])["usd_micro"], 70);
+}
+
 #[test]
 fn a_job_goes_on_from_the_same_checkpoint_whoever_drives_it() {
     let p = Project::new();
     let unbroken = p.ok(&["run", &training(&p, "fake", 1, json!({})), "--wait", "30"]);
     let (lock, file) = (held(&p, "r2"), training(&p, "fake", 3, json!({ "0": 5, "4": 8 })));
-    p.ok(&["run", &file]);
+    p.ok(&["run", &in_all(&p, &file, 50)]);
     drop(lock);
-    kill(&p, "r2", "work.jsonl", 1, 9);
+    kill(&p, "r2", "work.jsonl", 1, 11);
     let run = p.end("r2");
+    assert_eq!(limits(&p, "r2"), [20, 20, 10], "{}", p.log("r2"));
     assert_eq!(run["end"]["output"], unbroken["end"]["output"], "{run:#}\n{}", p.log("r2"));
     assert_eq!(p.ok(&["why", "r2"])["launches"].as_object().unwrap().len(), 3);
     let started: Vec<_> = fs::read_dir(p.path("started")).unwrap().map(|key| key.unwrap().path()).collect();

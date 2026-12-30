@@ -95,6 +95,8 @@ pub struct Launched {
     pub ended: Option<String>,
     /// What it cost, or until it has ended the most it can.
     pub usd_micro: u64,
+    /// When it was first allowed.
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +140,11 @@ impl Run {
             used.max(self.reserved_usd_micro.into())
         }
     }
+
+    /// What is left for more launches of what it was accepted with.
+    pub fn unspent(&self) -> u128 {
+        u128::from(self.reserved_usd_micro).saturating_sub(cost(self.launches.values()))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -170,7 +177,9 @@ impl State for Work {
                 end: None,
             }),
             Event::LaunchArmed { run, launch, order, usd_micro } => {
-                self.open(&run)?.launches.insert(launch, Launched { order, usd_micro, ..Launched::default() });
+                let launches = &mut self.open(&run)?.launches;
+                let at = launches.get(&launch).map_or(at, |armed| armed.at);
+                launches.insert(launch, Launched { order, usd_micro, at, ..Launched::default() });
             }
             Event::LaunchSeen { run, launch, handle } => {
                 self.open(&run)?.launches.get_mut(&launch)?.handle = Some(handle);

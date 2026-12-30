@@ -315,7 +315,8 @@ def project(tmp_path_factory):
     policy |= {"anchor": recipe | {"weights": "none.txt"}, "exam": made.write(f"{EXAM[1]}.json", exam)}
     made.stack("seal", made.write("policy.json", policy))
     made.stack("run", made.write("rules.json", {"hypothesis": "Two rules suffice", "place": place, "measure": measure}))
-    made.job("fails.json", f"echo {PRACTICE[0]} >&2; exit 3", env={"WORD": PRACTICE[1]}, inputs={"rules": "rules.txt"})
+    more = {"env": {"WORD": PRACTICE[1]}, "inputs": {"rules": "rules.txt"}, "max_seconds_in_all": 50}
+    made.job("fails.json", f"echo {PRACTICE[0]} >&2; exit 3", **more)
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
         made.away = made.start(f"http://127.0.0.1:{closed.getsockname()[1]}", "away")
@@ -359,6 +360,7 @@ def test_what_mlflow_shows_is_what_stack_says_and_nothing_that_was_asked(project
     assert numbers.items() <= {key: value for key, (value,) in seen["r1"]["metrics"].items()}.items()
     assert seen["r1"]["metrics"]["doubts"] == [0]
     assert seen["r2"]["params"]["inputs.rules"] == recipe["weights"]
+    assert seen["r2"]["params"]["max_seconds_in_all"] == "50"
 
     result, tags, metrics = exam["end"]["result"], seen["r3"]["tags"], seen["r3"]["metrics"]
     assert (tags["stack.verdict"], tags["stack.reason"]) == ("pass", "gain_shown")

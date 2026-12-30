@@ -179,13 +179,15 @@ which one, and so which version of everything.
       "--merge"
     ],
     "inputs": { "script": "sft.py", "model": "base", "items": "train.jsonl" },
-    "starts": 3
+    "starts": 3,
+    "max_seconds_in_all": 900
   }
 }
 ```
 
 It needs the login and the grant that are described there. A training cost about 2 cents and took 75 to 96 seconds. The first one took two and a half
-minutes longer, because Modal had to fetch the image. The most it can cost is $1.14, for three starts of 15 minutes each.
+minutes longer, because Modal had to fetch the image. The most it can cost is $0.38, because its three starts [together](experiments.md#one-limit-for-all-starts)
+may take 15 minutes. Without `max_seconds_in_all` the run would hold $1.14 until it ends, for 15 minutes each.
 
 `grpo.json` becomes a job for a rented GPU with the same `place`. A training cost 7 cents and took three and a half minutes, and its model had 292 of 300 practice questions right. With `"--reuse", "4"` the
 training ended at step 3, and the run says why: `an answer is 2 updates old, and --max-lag allows 1`.
@@ -212,7 +214,7 @@ So a small model gains nothing from a second GPU. It can pay when each step take
 
 All these trainings have `"starts": 3`. If the machine is taken away or the time is up, Stack starts the trainer again, and it goes on from its last checkpoint with the same
 weights, optimizer, random numbers and place in the items. At most `--save-every` steps are lost. [Experiments](experiments.md#a-job-that-goes-on-after-it-was-killed)
-describes the rules.
+describes the rules. On a rented GPU, [`max_seconds_in_all`](experiments.md#one-limit-for-all-starts) keeps the starts from holding three times the money.
 
 We tried this by ending the trainer from outside, at step 40 on a Mac and at step 26 on an `L4`. Both went on from the last checkpoint, and both ended with the
 same file of weights, bit for bit, as a training with the same seed that nobody had ended.

@@ -53,11 +53,14 @@ def refuse(code, field, why):
     sys.exit()
 
 
-def price(place, seconds):
-    """What a launch costs in that time. It cannot use more than it asks for, so this is also the most."""
+def rate(place):
+    """What a launch costs in a second, in hundredths of a millionth of a dollar. It cannot use more than it asks for."""
     (cores, gib), gpus = size(place), place.get("gpus", 1)
-    second = cores * CORE + gib * GIB + (gpus and 100 * gpus * GPUS[place.get("device") or "L4"])
-    return math.ceil(second * seconds / 100)
+    return cores * CORE + gib * GIB + (gpus and 100 * gpus * GPUS[place.get("device") or "L4"])
+
+
+def price(place, seconds):
+    return math.ceil(rate(place) * seconds / 100)
 
 
 def size(place):
@@ -326,6 +329,7 @@ def observe(key):
         if not ran["device"]:
             return {"phase": "starting", "reason": "its GPUs are not known yet", "usd_micro": cost}
         return seen | {"phase": "running", "urls": ran["urls"]}
+    seen["seconds"] = min(math.ceil(seconds), 100 * entry["most"] // rate(entry["place"]))
     why, code = status.termination_reason_name, status.exit_code
     if why == "failed" and code in (124, 137) and limited(key):
         return seen | {"phase": "ended", "reason": "time_limit"}
