@@ -1,7 +1,7 @@
 {
   "name": "@ushawarma/stack",
   "version": "0.3.1",
-  "description": "Reusable development stacks for people and agents",
+  "description": "Experiments that agents can run, compare and keep, from a Mac to many GPUs",
   "repository": { "type": "git", "url": "git+https://github.com/usharma123/stack.git" },
   "homepage": "https://github.com/usharma123/stack#readme",
   "bin": { "stack": "bin/stack" },
