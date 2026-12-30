@@ -205,7 +205,7 @@ mv ../DONE .
   Stack copies all of `{out}` before it starts the program again.
 - **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them. You pay for the ones that are used.
 
-`stack why` shows the starts: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
+`stack status` shows the starts while the run is open, and `stack why` also later: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
 names the checkpoint. It is an artifact, so another experiment can begin from it: name it under `inputs`, such as `"before"`, and set `"STACK_RESUME": "{mount:before}"` under `env`.
 
 ## Serving
@@ -291,10 +291,12 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
-`stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
+`stack status r2` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
 itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
 
-`stack status` also says how long a run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`.
+`stack status r2` also says how long the run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`. While the run is open, `launches` has each start of a
+program, and once that has `ended` the reason and what it cost. `so_far_usd_micro` is what all of them have cost until now, and is left out while that is not known of one. `doing` says what goes on while no program
+runs: `giving … to the backend`, which can mean an upload, or `copying the output` of a job. After the end, `stack why` has the starts.
 
 `stack status` without a run lists the last 50, newest first, and for a measurement `good`, `items`, `ttft_p50_us`, `total_p95_us` and `good_per_ks`. So a
 search for the best settings needs no more than a file for each and a loop. If it breaks off, start it again: what was measured is not
@@ -324,7 +326,7 @@ stack run start.json --key again --wait 600
 ```
 
 The key makes a request safe to repeat. An agent that does not know whether its command arrived sends it again with the same key,
-and gets the same run, also if that run failed. The same key with another experiment is an error. A key cannot contain `#`.
+and gets the same run, also if that run failed. `status`, `why`, `logs` and `stop` take the key in the place of the run's name, unless a run has that very name. The same key with another experiment is an error. A key cannot contain `#`.
 
 ## Waiting and stopping
 

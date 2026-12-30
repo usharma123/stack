@@ -60,7 +60,7 @@ fn tools() -> Value {
         "the experiment, or the path of a JSON file that holds it: hypothesis, place (backend, max_seconds), optionally parent, and one of job (argv, inputs, env), serve (a recipe), measure (recipe, items, scorer, load) and submit (line, recipe). A recipe has weights and engine (adapter, options), optionally system, sampling and lora. Files are paths, runs such as r7, or names of artifacts",
     );
     let key = text("a name for this request: asking again with it is the same run, so it is safe to repeat");
-    let run = text("a run, such as r7");
+    let run = text("a run, such as r7, or its key");
     let tool = |name: &str, what: &str, fields: Value, required: Value| {
         json!({ "name": name, "description": what, "inputSchema": {
             "type": "object", "properties": fields, "required": required, "additionalProperties": false } })
@@ -74,7 +74,7 @@ fn tools() -> Value {
         tool("submit", "Ask for the exam of a Line. A pass makes the recipe its best version: then the result has a number as kept_as. Every exam is charged to the allowance, so submit only what your own measurements support. Answers at once; ask for the verdict with status.", json!({ "line": text("the Line"), "recipe": written("a run whose recipe to submit, a recipe, or the path of a JSON file that holds one"), "hypothesis": text("why it should be better"), "key": key, "plan": { "type": "boolean", "description": "only say how large the exam would be; costs nothing" } }), json!(["line", "recipe"])),
         tool("audit", "Measure the best version of a Line against its first one, the anchor, on new questions. submit asks for it with audit_due. It costs no allowance, but a best version that is no better gives way to the one before it. Answers at once; ask for the verdict with status.", json!({ "line": text("the Line"), "key": key }), json!(["line"])),
         tool("stop", "Stop a run and everything it started. If its state is still stopping when this answers, ask again with status.", json!({ "name": run }), json!(["name"])),
-        tool("why", "All about a run: its experiment, what it changed and which runs it came from. Or about a Line: its best recipe, its policy, and what each candidate changed with its verdict.", json!({ "name": text("a run or a Line") }), json!(["name"])),
+        tool("why", "All about a run: its experiment, what it changed and which runs it came from. Or about a Line: its best recipe, its policy, and what each candidate changed with its verdict.", json!({ "name": text("a Line, a run or its key") }), json!(["name"])),
     ])
 }
 

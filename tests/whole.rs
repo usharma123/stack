@@ -610,6 +610,56 @@ fn what_a_run_cost_how_long_it_took_and_what_is_left_is_there_at_a_glance() {
     assert_eq!([&grant["usd_micro"], &grant["spent_or_held_usd_micro"]], [&json!(0), &json!(spent)], "{grant:#}");
 }
 
+/// The first start leaves a checkpoint and is killed. The second ends once there is a file `go`. The backend is slow to do what it is asked
+/// while there is a file `slow-<op>`, and fails while there is `broken-<op>`.
+#[test]
+fn the_status_of_a_run_tells_all_its_starts_what_they_cost_and_what_it_does_between_them() {
+    let p = Project::new();
+    let here = p.path("").display().to_string();
+    let slow = r#"while [[ "$asked" =~ \"op\":\"([a-z]*) && -e HERE/slow-${BASH_REMATCH[1]} ]]; do sleep 0.02; done"#;
+    let backend = fs::read_to_string(p.path(".stack/backends/fake")).unwrap();
+    let slow = format!("{slow}\n[ -e HERE/broken-${{BASH_REMATCH[1]}} ] && exit 1\nexec 3<>").replace("HERE", &here);
+    p.script(".stack/backends/fake", &backend.replace("exec 3<>", &slow));
+    ["slow-submit", "slow-fetch"].iter().for_each(|name| fs::write(p.path(name), "").unwrap());
+    let script = r#"
+        [ -n "$STACK_RESUME" ] && { while [ ! -e "$1/go" ]; do sleep 0.02; done; echo done; exit; }
+        mkdir -p "$2/ckpt/1" && cd "$2/ckpt/1" && echo a > state && echo "HASH  state" > DONE; kill -KILL 0"#;
+    let script = script.replace("HASH", &stack::hash::sha256(b"a\n"));
+    let job = json!({ "argv": ["sh", "-c", script, "sh", here, "{out}"], "starts": 2 });
+    let file = p.write("job.json", json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job }));
+    let most = p.ok(&["run", &file, "--key", "train-1"])["usd_micro"].clone();
+    let told = || p.ok(&["status", "train-1"]);
+    let doing = |what: &str| until(what, || told()["doing"].as_str().is_some_and(|doing| doing.contains(what)));
+    doing("main-1");
+    fs::remove_file(p.path("slow-submit")).unwrap();
+    doing("copying the output");
+    fs::write(p.path("slow-submit"), "").unwrap();
+    fs::remove_file(p.path("slow-fetch")).unwrap();
+    doing("main-from-1-1");
+    assert_eq!(told().get("so_far_usd_micro"), None, "the second start may cost something already");
+    fs::remove_file(p.path("slow-submit")).unwrap();
+    until("the second start", || told()["launches"]["main-from-1-1"]["seen"]["phase"] == "running");
+    let run = told();
+    assert_eq!(run["launches"]["main-1"], json!({ "ended": "stopped", "usd_micro": 10 }), "{run:#}");
+    assert_eq!(
+        (&run["so_far_usd_micro"], &run["usd_micro"], &run["doing"]),
+        (&json!(20), &most, &Value::Null),
+        "{run:#}"
+    );
+    assert_eq!(run["note"]["step"], 1, "{run:#}");
+    fs::write(p.path("broken-observe"), "").unwrap();
+    assert_eq!(told().get("so_far_usd_micro"), None, "a part of the cost is not told as if it were all");
+    fs::remove_file(p.path("broken-observe")).unwrap();
+    let other = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": { "argv": ["true"] } });
+    assert_eq!(p.ok(&["run", &p.write("other.json", other), "--key", "r1"])["run"], "r2");
+    assert_eq!(p.ok(&["status", "r1"])["run"], "r1", "a run's own name goes first");
+    fs::write(p.path("go"), "").unwrap();
+    let run = p.end("train-1");
+    assert_eq!((&run["usd_micro"], run.get("launches")), (&json!(20), None), "the rest is in why: {run:#}");
+    assert_eq!(p.ok(&["logs", "train-1"])["main-from-1-1"], "done\n");
+    assert_eq!((&p.ok(&["why", "train-1"])["run"], &p.ok(&["stop", "train-1"])["run"]), (&json!("r1"), &json!("r1")));
+}
+
 #[test]
 fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     let p = Project::new();
