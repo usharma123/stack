@@ -4,7 +4,7 @@ use crate::procinfo::{self, Process};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,15 @@ pub struct Captured {
     pub status: Option<ExitStatus>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Whether output past the limit was dropped.
+    /// Whether output past the limit was dropped, of either kind.
     pub cut: bool,
 }
 
 /// How long output that was already written may take to arrive once the program is gone.
 const DRAIN: Duration = Duration::from_millis(500);
+
+/// How long a process may take to be gone after `SIGKILL`.
+const KILLED: Duration = Duration::from_secs(2);
 
 /// Run `command` in a session of its own with `input` on stdin, keeping at most `limit` bytes of
 /// each output. The program and its group are killed when it ends or after `timeout`. A child that
@@ -46,32 +49,29 @@ pub fn capture(command: &mut Command, input: Vec<u8>, timeout: Duration, limit: 
     child.kill()?;
     let status = child.wait()?;
     let end = Instant::now() + DRAIN;
-    let ((stdout, cut), (stderr, _)) = (stdout(end), stderr(end));
-    Ok(Captured { status: ended?.then_some(status), stdout, stderr, cut })
+    let ((stdout, long), (stderr, also)) = (stdout(end), stderr(end));
+    Ok(Captured { status: ended?.then_some(status), stdout, stderr, cut: long || also })
 }
 
-/// Read `from` to its end on another thread. The answer is what had come by a given time, and
-/// whether that was more than `limit` bytes.
+/// Read `from` to its end on another thread. The answer is what had come by a given time, at most
+/// `limit` bytes of it, and whether there was more.
 fn keep(mut from: impl Read + Send + 'static, limit: usize) -> impl FnOnce(Instant) -> (Vec<u8>, bool) {
-    let (send, pieces) = mpsc::channel();
+    let output = Arc::new(Mutex::new(Some((Vec::new(), false))));
+    let (shared, (reading, ended)) = (output.clone(), mpsc::channel::<()>());
     thread::spawn(move || {
+        let _reading = reading;
         let mut buf = vec![0; 1 << 16];
         while let Ok(n @ 1..) = from.read(&mut buf) {
-            if send.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
+            let mut output = shared.lock().unwrap();
+            let Some((kept, cut)) = output.as_mut() else { break };
+            let fits = n.min(limit - kept.len());
+            kept.extend_from_slice(&buf[..fits]);
+            *cut |= fits < n;
         }
     });
     move |end| {
-        let mut kept = Vec::new();
-        while let Ok(piece) = pieces.recv_timeout(end.saturating_duration_since(Instant::now())) {
-            if kept.len() + piece.len() > limit {
-                kept.extend_from_slice(&piece[..limit - kept.len()]);
-                return (kept, true);
-            }
-            kept.extend(piece);
-        }
-        (kept, false)
+        _ = ended.recv_timeout(end.saturating_duration_since(Instant::now()));
+        output.lock().unwrap().take().expect("it is taken once")
     }
 }
 
@@ -90,11 +90,13 @@ fn exited(pid: u32) -> io::Result<bool> {
 }
 
 /// Stop every process `ours` recognises, and every one it once recognised: `SIGTERM` first,
-/// `SIGKILL` once `grace` has passed. Returns what is still there two seconds after that, or an
-/// error when the processes could not be listed. Gone means that two searches in a row found nothing.
+/// `SIGKILL` once `grace` has passed. Returns what is still there two seconds after that or after the
+/// last find, ten seconds at most, or an error when the processes could not be listed. Gone means that
+/// two searches in a row found nothing, however long they take: what starts during one may escape it.
 pub fn stop(ours: impl Fn(&Process) -> bool, grace: Duration) -> io::Result<Vec<Process>> {
     let began = Instant::now();
     let (mut known, mut empty): (Vec<Process>, u8) = (Vec::new(), 0);
+    let mut limit = grace + KILLED;
     loop {
         let listed = procinfo::all();
         let late = began.elapsed() > grace;
@@ -106,13 +108,14 @@ pub fn stop(ours: impl Fn(&Process) -> bool, grace: Duration) -> io::Result<Vec<
             if !known.contains(process) {
                 process.signal(if late { libc::SIGKILL } else { libc::SIGTERM });
                 known.push(process.clone());
+                limit = limit.max((began.elapsed() + KILLED).min(grace + 5 * KILLED));
             }
         }
         empty = if known.is_empty() && listed.is_ok() { empty + 1 } else { 0 };
         if empty == 2 {
             return Ok(known);
         }
-        if began.elapsed() > grace + Duration::from_secs(2) {
+        if empty == 0 && began.elapsed() > limit {
             return listed.map(|_| known);
         }
         thread::sleep(Duration::from_millis(20));
@@ -141,6 +144,21 @@ mod tests {
         let ran = sh("printf '{}{}'", b"", 10_000, 2);
         assert_eq!((&ran.stdout[..], ran.cut), (&b"{}"[..], true));
         assert!(!sh("printf '{}'", b"", 10_000, 2).cut);
+        let ran = sh("printf abcd >&2", b"", 10_000, 2);
+        assert_eq!((&ran.stderr[..], ran.cut), (&b"ab"[..], true));
+    }
+
+    #[test]
+    fn output_past_the_limit_takes_no_memory() {
+        let peak = || {
+            let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut used) };
+            used.ru_maxrss as usize / if cfg!(target_os = "macos") { 1 << 20 } else { 1 << 10 }
+        };
+        let before = peak();
+        let ran = sh("dd if=/dev/zero bs=1048576 count=512 2>/dev/null", b"", 30_000, 1024);
+        assert_eq!((ran.stdout.len(), ran.cut, ran.status.unwrap().success()), (1024, true, true));
+        assert!(peak() < before + 256, "{} MiB more were held", peak() - before);
     }
 
     #[test]
@@ -184,6 +202,23 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         let reaper = thread::spawn(move || deaf.wait());
         assert!(stop(|p| p.group == group, Duration::from_millis(300)).unwrap().is_empty());
+        reaper.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_shows_itself_only_in_the_second_search_is_stopped_after_a_slow_first() {
+        let mut late = Command::new("sleep").arg("60").spawn().unwrap();
+        let (pid, slow) = (late.id(), std::cell::Cell::new(true));
+        let reaper = thread::spawn(move || late.wait());
+        let ours = |p: &Process| {
+            if p.pid == pid && slow.replace(false) {
+                thread::sleep(Duration::from_millis(2100));
+                return false;
+            }
+            p.pid == pid
+        };
+        assert!(stop(ours, Duration::ZERO).unwrap().is_empty());
+        assert!(procinfo::process(pid).is_none(), "it still runs");
         reaper.join().unwrap().unwrap();
     }
 

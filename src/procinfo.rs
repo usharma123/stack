@@ -211,7 +211,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "started by the test above"]
+    fn the_list_holds_every_process_that_ps_sees_before_and_after() {
+        let user = unsafe { libc::geteuid() }.to_string();
+        let seen = || -> Vec<u32> {
+            let out = Command::new("ps").args(["-axo", "uid=,pid=,stat="]).output().unwrap().stdout;
+            let out = String::from_utf8(out).unwrap();
+            let fields = out.lines().map(|line| line.split_whitespace().collect::<Vec<_>>());
+            let mine =
+                fields.filter(|f| f[0] == user && !f[2].starts_with('Z') && f[1] != std::process::id().to_string());
+            mine.map(|f| f[1].parse().unwrap()).collect()
+        };
+        let (before, listed, after) = (seen(), all().unwrap(), seen());
+        let lasting = before.iter().filter(|pid| after.contains(pid));
+        let missed: Vec<_> = lasting.filter(|pid| listed.iter().all(|p| p.pid != **pid)).collect();
+        assert!(missed.is_empty(), "{missed:?} are missing among {}", listed.len());
+    }
+
+    #[test]
+    #[ignore = "started by the first test"]
     fn sleeps() {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
