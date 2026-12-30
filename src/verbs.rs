@@ -1,6 +1,6 @@
 //! What agents and owners can do. The command line and the MCP server both call these.
 
-use crate::adapter::{Launch, Role};
+use crate::adapter::Launch;
 use crate::drive::{backend, plan, quit, revive};
 use crate::error::{io_error, Result, StackError};
 use crate::exam::{self, STORE, TRUST};
@@ -122,10 +122,8 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
     let told = |(launch, expect, usd): (Launch, Record, u64)| (json!({ "launch": launch, "expect": expect }), usd);
     match experiment {
         Experiment { job: Some(job), .. } => {
-            let (argv, env, mounts) = (job.argv.clone(), job.env.clone(), job.inputs.clone());
-            let role = Role { name: "main".into(), argv, env, ports: vec![], mounts };
-            let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
-            let usd = quote(&launch)?;
+            let launch = Launch::of(job, place, None);
+            let usd = quote(&launch)?.saturating_mul(job.starts.into());
             Ok((json!({ "launch": brief(launch) }), usd))
         }
         Experiment { serve: Some(recipe), .. } => engine(recipe).map(told),

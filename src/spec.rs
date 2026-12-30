@@ -154,6 +154,9 @@ pub struct Place {
     pub gpus: u32,
     /// The hard limit of each program started, enforced where it runs.
     pub max_seconds: u64,
+    /// The container image of a job, by its digest, where the backend has images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 fn one() -> u32 {
@@ -212,6 +215,8 @@ impl Experiment {
             (self.hypothesis.trim().is_empty(), "hypothesis must say what this run is expected to show"),
             (self.place.max_seconds == 0, "place.max_seconds must be above 0"),
             (concurrency == 0, "load.concurrency must be above 0"),
+            (self.job.as_ref().is_some_and(|job| job.starts == 0), "job.starts must be above 0"),
+            (self.job.is_none() && self.place.image.is_some(), "place.image is for a job: an engine names its own"),
         ];
         refuse("experiment_invalid", &wrong)
     }
@@ -235,6 +240,9 @@ pub struct Job {
     pub inputs: BTreeMap<String, Id>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// How often the program may be started in all. It is started again only to go on from a new checkpoint.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub starts: u32,
 }
 
 /// A recipe tried on development items, as often as the agent likes.
@@ -409,6 +417,7 @@ impl Policy {
             (self.floors.iter().any(|f| !part(f.min_ppm, 1_000_000)), "a floor's min_ppm must be above 0 and below 1000000"),
             (self.rounds == 0 || self.round_items == 0, "rounds and round_items must be above 0"),
             (self.audit_every == Some(0), "audit_every must be above 0"),
+            (self.place.image.is_some(), "place.image is for a job: an engine names its own"),
             (self.free.is_empty(), "free must name at least one path a candidate may change"),
             (self.free.iter().any(|p| ["exam", "place", "load"].contains(&p.split('.').next().unwrap_or(""))), "exam, place and load can never be free: they are what both versions share"),
         ];
@@ -485,13 +494,17 @@ mod tests {
 
     #[test]
     fn an_experiment_has_one_intent_and_a_hypothesis() {
-        let read = |intent: &str| {
-            let text = format!(r#"{{"hypothesis": "h", "place": {{"backend": "local", "max_seconds": 5}}{intent}}}"#);
-            read::<Experiment>(&text).unwrap().check()
+        let text = |intent: &str| {
+            format!(r#"{{"hypothesis": "h", "place": {{"backend": "local", "max_seconds": 5}}{intent}}}"#)
         };
+        let read = |intent: &str| read::<Experiment>(&text(intent)).unwrap().check();
         let serve = format!(r#", "serve": {RECIPE}"#);
         assert!(read(&serve).is_ok());
         assert_eq!(read("").unwrap_err().code, "experiment_invalid");
         assert!(read(&format!(r#"{serve}, "job": {{"argv": ["true"]}}"#)).is_err());
+        assert!(read(r#", "job": {"argv": ["true"], "starts": 0}"#).is_err());
+        let mut imaged = super::read::<Experiment>(&text(&serve)).unwrap();
+        imaged.place.image = Some("vllm@sha256:0".into());
+        assert_eq!(imaged.check().unwrap_err().code, "experiment_invalid", "an engine names its own image");
     }
 }

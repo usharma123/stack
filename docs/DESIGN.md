@@ -165,6 +165,10 @@ to listen on so that the port is reached; and `{out}`.
 The backend ends a program `place.max_seconds` after it started, even if nobody is left to watch. Waiting for a free device does
 not count. Mounts are read-only where the backend can enforce it.
 
+**A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
+its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint, writes its name down as the note of
+the run, and only then ends the launch and starts the next one, which mounts it. The step is in the name of that launch, so each checkpoint is gone on from once, whichever driver does it.
+
 **Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
 `tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. One that ends with `length` before it has the

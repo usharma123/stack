@@ -40,6 +40,7 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 | `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
 | `gpus` | 1 if you leave it out. With 0, the program runs beside others |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
+| `image` | The container image of a job, with its digest: `"name@sha256:…"`. Only on `modal`, see [there](#on-a-rented-machine). Optional |
 
 Programs with `gpus` 1 take turns: one at a time for all your projects on this machine. The others wait, and `stack status` says
 `queued behind` and the name of the one before. Waiting does not count as part of `max_seconds`.
@@ -140,6 +141,7 @@ A job runs a program that turns inputs into files.
 - `inputs` gives names to files. `{mount:questions}` becomes the directory that holds the input `questions`. Do not write there.
 - `{out}` becomes a directory for the results. Only what the program writes there is kept, as one artifact.
 - `env` can set variables of the environment: `"env": { "NAME": "value" }`.
+- `starts` is how often the program may be started in all, see [below](#a-job-that-goes-on-after-it-was-killed). It is 1 if you leave it out.
 
 ```sh
 stack run job.json --wait 60
@@ -177,6 +179,34 @@ If that is run `r5`, a recipe can say `"weights": "r5"`. A commit always gives t
 
 `hf download` works too, but with `--local-dir` it leaves a hidden file with the time of the download beside the model. Then each download
 has another name, and Stack takes the same model for a different one.
+
+### A job that goes on after it was killed
+
+Training can take longer than one program may run, and a rented machine can be taken away. A program that writes checkpoints loses little then.
+With `"starts": 5` in its `job`, Stack starts it up to five times until it is done.
+
+A checkpoint is a directory `{out}/ckpt/<step>`, named by a whole number that grows, such as `0` or `300` but not `0300`. When all its files are
+written, add a file `DONE` that has the hash of each, as `sha256sum` prints them. In a shell:
+
+```sh
+cd "$out/ckpt/300"
+find . -type f -exec sha256sum {} + | sed 's|  \./|  |' > ../DONE
+mv ../DONE .
+```
+
+- **When it goes on.** The program was ended from outside, by its time limit or because its machine is gone, and there is a whole checkpoint that is newer
+  than the one it began from. If a file is missing, is there but not in `DONE`, or has another hash, Stack takes the checkpoint before.
+  Names of files must have no line break and no `\`. A link in `{out}` that leads nowhere makes the run fail, because then nothing can be copied.
+- **When it does not.** The program ended by itself with an error, or there is no newer checkpoint, or it has the same files as the one in `STACK_RESUME`. The run fails, as it
+  would without `starts`.
+- **How the program knows.** The variable `STACK_RESUME` has the path of the checkpoint. The first time it is not set. The arguments are the same each time,
+  and `{out}` is empty again. So what the program still needs belongs into the checkpoint. Do not write there.
+- **At the end** the program deletes `{out}/ckpt`, or the checkpoints become a part of the result. It should also delete old ones on the way, because
+  Stack copies all of `{out}` before it starts the program again.
+- **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them. You pay for the ones that are used.
+
+`stack why` shows the starts: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
+names the checkpoint. It is an artifact, so another experiment can begin from it: name it under `inputs`, such as `"before"`, and set `"STACK_RESUME": "{mount:before}"` under `env`.
 
 ## Serving
 
@@ -292,7 +322,7 @@ Each run has a driver, a process in the background that carries it from step to 
 | The engine, before it answers | The run fails and shows the last lines that the engine printed |
 | The engine, while it answers questions | The measurement ends with a doubt. In an exam, the candidate fails; if it was the best version, the exam is void |
 | A backend's program, or the network to it | What it started goes on, and it is asked again. The run fails if the backend cannot say for ten minutes how a program is doing. Whether a program was started at all, and whether it has ended, is asked until there is an answer, however long that takes: before that the run does not end |
-| The machine | A job that was running fails. A measurement starts its engine again |
+| The machine | A job that was running fails, or [goes on from its last checkpoint](#a-job-that-goes-on-after-it-was-killed). A measurement starts its engine again |
 
 ## Money
 
@@ -328,7 +358,7 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
 - **Time to start.** The first run with an engine or a model takes longer, because Modal has to fetch the image, for which we saw five to six minutes, and the model is
   uploaded. That cost us less than a cent. After it, on an `L4` and with a model of 1 GB, `vllm` answered after about two and a half minutes and `sglang` after three.
   That counts towards `max_seconds`, and costs money. A measurement with 40 questions cost 6 cents with `vllm` and 7 cents with `sglang`.
-- **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. It cannot name another image yet.
+- **Jobs.** A job gets Linux on x64 with Python 3.12, and no network. For other programs name a public image with its digest in `place`: `"image": "name@sha256:…"`.
 - **Speed.** Each request goes over the internet, and each program may land in another region. In our trials the way added between 35
   and 400 milliseconds to each answer, the same for all answers of one program. So do not seal a policy with a goal of speed there.
 - **Privacy.** The files that a program uses are uploaded, and the questions of an exam pass through Modal. The address of an engine is on
@@ -342,7 +372,8 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
   such as `A` and `a` on a Mac.
 - **One account.** A project keeps to the login and the environment of Modal that it first used, because its programs are known only there. With another one
   every question about them fails, and its open runs wait until the first one is back.
-- **GPUs** can be taken away by Modal while a program runs. The run then fails with `preempted`.
+- **GPUs** can be taken away by Modal while a program runs. The run then fails with `preempted`, unless it is a job that
+  [goes on from its last checkpoint](#a-job-that-goes-on-after-it-was-killed). The checkpoint is copied to your machine and back.
 
 ## Where things are
 

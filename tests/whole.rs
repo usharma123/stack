@@ -693,6 +693,168 @@ fn a_run_stays_open_until_its_backend_can_say_that_its_programs_ended() {
     p.quiet();
 }
 
+/// Twelve steps of training, each of which depends on all before it, with a checkpoint after every second one. The last argument
+/// says after which step a start is ended, by the step that it began from: killed, or by itself if the number is negative. The
+/// checkpoint that would be the next one is then there too, but its file was cut off. The one it began from it writes again.
+const TRAINER: &str = r#"
+import hashlib, json, os, pathlib, shutil, sys
+out, ends = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2])
+before = os.environ.get("STACK_RESUME")
+step, state = json.loads(pathlib.Path(before, "state").read_text()) if before else (0, "")
+end = ends.get(str(step), 0)
+def save(step, state):
+    text, dir = json.dumps([step, state]), out / "ckpt" / str(step)
+    dir.mkdir(parents=True)
+    (dir / "state").write_text(text)
+    (dir / "part").write_text(hashlib.sha256(text.encode()).hexdigest() + "  state\n")
+    (dir / "part").rename(dir / "DONE")
+    return dir / "state"
+if before:
+    save(step, state)
+while step < 12:
+    step, state = step + 1, hashlib.sha256(f"{state} {step}".encode()).hexdigest()
+    if step % 2 == 0:
+        save(step, state)
+    if step == abs(end):
+        save(step + 1 + step % 2, state).write_text("[")
+        sys.exit(3) if end < 0 else os.killpg(0, 9)
+shutil.rmtree(out / "ckpt")
+(out / "model").write_text(state)
+"#;
+
+fn training(p: &Project, backend: &str, starts: u32, ends: Value) -> String {
+    let argv = ["python3", "-c", TRAINER, "{out}", &ends.to_string()];
+    let place = json!({ "backend": backend, "gpus": 0, "max_seconds": 20 });
+    let job = json!({ "hypothesis": "it learns", "place": place, "job": { "argv": argv, "starts": starts } });
+    p.write(&format!("{backend}-{starts}-{}.json", ends.to_string().replace('"', "")), job)
+}
+
+#[test]
+fn a_job_that_is_killed_goes_on_from_its_last_whole_checkpoint_and_ends_as_if_nothing_had_happened() {
+    each(&["fake", "local"], |p, backend| {
+        let model = p.ok(&["run", &training(p, backend, 1, json!({})), "--wait", "30"])["end"]["output"].clone();
+        assert!(model.is_string());
+        let cases = [
+            (3, json!({ "0": 5, "4": 8 }), "", 3),
+            (2, json!({ "0": 5, "4": 8 }), "the job failed: ", 2),
+            (3, json!({ "0": 1 }), "left no new checkpoint", 1),
+            (3, json!({ "0": 5, "4": 5 }), "left no new checkpoint", 2),
+            (3, json!({ "0": -5 }), "exit code 3", 1),
+        ];
+        let runs = cases.clone().map(|(starts, ends, ..)| p.ok(&["run", &training(p, backend, starts, ends)]));
+        for ((_, _, why, count), run) in cases.iter().zip(runs) {
+            let (told, all) = (p.end(run["run"].as_str().unwrap()), p.ok(&["why", run["run"].as_str().unwrap()]));
+            let names: Vec<&String> = all["launches"].as_object().unwrap().keys().collect();
+            assert_eq!(names, ["main-1", "main-from-4-1", "main-from-8-1"][..*count], "{backend}: {told:#}");
+            assert_eq!(told["end"]["output"] == model, why.is_empty(), "{backend}: {told:#}");
+            let reason = told["end"]["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains(why), "{backend}: {told:#}");
+        }
+    });
+}
+
+#[test]
+fn a_job_goes_on_from_the_same_checkpoint_whoever_drives_it() {
+    let p = Project::new();
+    let unbroken = p.ok(&["run", &training(&p, "fake", 1, json!({})), "--wait", "30"]);
+    let (lock, file) = (held(&p, "r2"), training(&p, "fake", 3, json!({ "0": 5, "4": 8 })));
+    p.ok(&["run", &file]);
+    drop(lock);
+    kill(&p, "r2", "work.jsonl", 1, 9);
+    let run = p.end("r2");
+    assert_eq!(run["end"]["output"], unbroken["end"]["output"], "{run:#}\n{}", p.log("r2"));
+    assert_eq!(p.ok(&["why", "r2"])["launches"].as_object().unwrap().len(), 3);
+    let started: Vec<_> = fs::read_dir(p.path("started")).unwrap().map(|key| key.unwrap().path()).collect();
+    assert_eq!(started.iter().filter(|key| key.join("0").exists()).count(), 4, "{started:?}");
+}
+
+/// Kills itself after `$3`, in which `made N` makes the checkpoint of a step. Later it tells what it was given.
+const KILLED: &str = r#"
+[ -z "$STACK_RESUME" ] || [ -n "$4" ] || exec cat "$STACK_RESUME/state" "$2" "$5" "$6" > "$1/told"
+made() { mkdir "$1" && echo whole > "$1/state" && echo "HASH  state" > "$1/DONE"; }
+mkdir "$1/ckpt" && cd "$1/ckpt" && eval "$3" && kill -KILL $$
+"#;
+
+#[test]
+fn a_job_takes_only_a_checkpoint_of_its_own_and_leaves_nothing_behind() {
+    let p = Project::new();
+    fs::copy(format!("{REPO}/examples/parity/plain.py"), p.path(".stack/backends/plain")).unwrap();
+    let sum = stack::hash::sha256(b"whole\n");
+    for seed in ["seed", "seeds/5"] {
+        fs::create_dir_all(p.path(seed)).unwrap();
+        fs::write(p.path(seed).join("state"), "whole\n").unwrap();
+        fs::write(p.path(seed).join("DONE"), format!("{sum}  state\n")).unwrap();
+    }
+    fs::write(p.path("state"), "given\n").unwrap();
+    let same = p.ok(&["put", "seed"])["artifact"].as_str().unwrap().to_string();
+    let run = |(n, (backend, makes, seeded)): (usize, &(&str, &str, &str))| {
+        let script = KILLED.replace("HASH", &sum);
+        let argv = [
+            "sh",
+            "-c",
+            &script,
+            "sh",
+            "{out}",
+            "{mount:STACK_RESUME}/state",
+            makes,
+            seeded,
+            "{mount:checkpoint0}/state",
+            &format!("{{mount:{same}}}/state"),
+        ];
+        let place = json!({ "backend": backend, "gpus": 0, "max_seconds": 20 });
+        let inputs =
+            json!({ "STACK_RESUME": "state", "checkpoint0": "state", (same.clone()): "state", "same": "seed" });
+        let mut job = json!({ "argv": argv, "inputs": inputs, "starts": 3 });
+        if !seeded.is_empty() {
+            (job["inputs"]["seed"], job["env"]) = ("seed".into(), json!({ "STACK_RESUME": seeded }));
+            job["inputs"]["seeds"] = "seeds".into();
+        }
+        let file = p.write(&format!("{n}.json"), json!({ "hypothesis": "h", "place": place, "job": job }));
+        let out = p.stack(&["run", &file, "--json"]).env("STACK_RESUME", p.path("seed")).output().unwrap();
+        answer(&out.stdout)["data"]["run"].as_str().unwrap().to_string()
+    };
+    let cases = [
+        ("local", "made 1", ""),
+        ("plain", "made 1", ""),
+        ("local", "made 0", ""),
+        ("local", "made 1; mkdir 01 001; echo cut > 01/state", ""),
+        ("local", "cp -R \"$STACK_RESUME\" 5", "{mount:seed}"),
+        ("local", "cp -R \"$STACK_RESUME\" 5", "{mount:seeds}/5"),
+        ("local", "mkdir 1; echo cut > 1/state", ""),
+    ];
+    let runs: Vec<String> = cases.iter().enumerate().map(run).collect();
+    for (run, case) in runs.iter().zip(cases) {
+        let told = p.end(run);
+        let goes_on = case.1.starts_with("made");
+        let launches = p.ok(&["why", run])["launches"].as_object().unwrap().len();
+        assert_eq!((launches, told["state"] == "succeeded"), (1 + usize::from(goes_on), goes_on), "{case:?}: {told:#}");
+        if goes_on {
+            let made = p.path(".stack/artifacts").join(told["end"]["output"].as_str().unwrap());
+            assert_eq!(
+                fs::read_to_string(made.join("told")).unwrap(),
+                "whole\n".to_string() + &"given\n".repeat(3),
+                "{case:?}"
+            );
+        } else {
+            assert!(told["end"]["reason"].as_str().unwrap().contains("left no new checkpoint"), "{case:?}: {told:#}");
+        }
+        assert!(!p.path(&format!(".stack/runs/{run}-made")).exists(), "{case:?}");
+    }
+}
+
+#[test]
+fn a_job_pays_for_all_its_starts_and_takes_the_image_of_its_place() {
+    let p = Project::new();
+    let most = |starts| p.ok(&["plan", &training(&p, "fake", starts, json!({}))])["usd_micro"].as_u64().unwrap();
+    assert_eq!(most(3), 3 * most(1));
+    let mut job = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": { "argv": ["true"] } });
+    job["place"]["image"] = "trainer@sha256:0".into();
+    let image = |job: &Value| p.ok(&["plan", &p.write("job.json", job.clone())])["starts"]["launch"]["image"].clone();
+    assert_eq!(image(&job), job["place"]["image"]);
+    job["place"] = json!({ "backend": "local", "max_seconds": 5, "image": "trainer@sha256:0" });
+    assert_eq!(p.call(&["plan", &p.write("job.json", job)])["error"]["code"], "refused");
+}
+
 #[test]
 fn a_job_does_not_need_the_judge() {
     let p = Project::new();

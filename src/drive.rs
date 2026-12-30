@@ -1,10 +1,10 @@
 //! Carrying one run from its first launch to its end. A driver keeps nothing to itself: it writes down
 //! what it is about to do and what came of it, so that another can go on from there.
 
-use crate::adapter::{Backend, Identity, Launch, Order, Phase, Plan, Program, Role, Seen, Site};
+use crate::adapter::{Backend, Identity, Launch, Order, Phase, Plan, Program, Role, Seen, Site, RESUME};
 use crate::error::{io_error, Result, StackError};
 use crate::exam;
-use crate::hash::{canon, digest, sha256};
+use crate::hash::{canon, digest, sha256, tree};
 use crate::home::{make_dir, write, Home};
 use crate::items::{mark, program, read_items};
 use crate::ledger::now_ms;
@@ -17,10 +17,11 @@ use crate::verdict::{Metric, Row, PPM};
 use crate::work::{End, Event, Outcome};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant, SystemTime};
@@ -80,7 +81,8 @@ pub fn revive(home: &Home) -> Result<()> {
             let log = OpenOptions::new().create(true).append(true).open(&path);
             let me = std::env::current_exe().map_err(|e| io_error("the path of stack", e))?;
             let mut driver = Command::new(me);
-            driver.args(["work", &run.run]).env("STACK_HOME", &home.root).env_remove(DRIVER).current_dir(&home.root);
+            driver.args(["work", &run.run]).env("STACK_HOME", &home.root).current_dir(&home.root);
+            driver.env_remove(DRIVER).env_remove(RESUME);
             driver.stdin(Stdio::null()).stdout(Stdio::null());
             driver.stderr(log.map_err(|e| io_error(path.display(), e))?);
             let mut driver = detach(&mut driver).spawn().map_err(|e| io_error("stack work", e))?;
@@ -203,6 +205,24 @@ fn listens(url: &str) -> bool {
     address.map_or(true, |address| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
 }
 
+/// The last whole checkpoint in `dir` that is newer than `step`. Each is a directory named by its step. In it `DONE` was written
+/// last, and has the other files as `sha256sum` prints them.
+fn checkpoint(dir: &Path, step: Option<u64>) -> Option<(u64, PathBuf)> {
+    let whole = |path: &Path| {
+        let done = fs::read_to_string(path.join("DONE")).unwrap_or_default();
+        let named: BTreeSet<String> = done.lines().map(str::to_string).collect();
+        let files = tree(path).unwrap_or_default().into_iter().filter(|file| file.path != "DONE");
+        !named.is_empty() && named == files.map(|file| format!("{}  {}", file.sha256, file.path)).collect()
+    };
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let at =
+            entry.file_name().to_str().and_then(|name| name.parse().ok().filter(|at: &u64| at.to_string() == name));
+        at.filter(|at| Some(*at) > step).map(|at| found.insert(at, entry.path()));
+    }
+    found.into_iter().rev().find(|(_, path)| whole(path))
+}
+
 /// How the engine of `recipe` would be started at a place. Starts nothing. A plan that leaves out something of
 /// the recipe is an error: what would be kept is not what would have run.
 pub fn plan(home: &Home, site: &Site, place: &Place, recipe: &Recipe) -> Result<Plan> {
@@ -237,7 +257,12 @@ impl<'a> Drive<'a> {
 
     fn intent(&self, experiment: &Experiment) -> Result<End> {
         match experiment {
-            Experiment { job: Some(job), .. } => self.job(job),
+            Experiment { job: Some(job), .. } => {
+                let made = self.home.root.join("runs").join(format!("{}-made", self.run));
+                let told = self.job(job, &made);
+                _ = fs::remove_dir_all(&made);
+                told
+            }
             Experiment { serve: Some(recipe), .. } => self.serve(recipe),
             Experiment { measure: Some(measure), .. } => self.measure(measure),
             Experiment { submit: Some(submit), .. } => self.sit(submit).map(|()| ended(None)),
@@ -395,27 +420,49 @@ impl<'a> Drive<'a> {
         StackError::new("program_ended", format!("{what}: {why}\n{}", said.trim()))
     }
 
-    fn job(&self, job: &Job) -> Result<End> {
-        let (argv, env, mounts) = (job.argv.clone(), job.env.clone(), job.inputs.clone());
-        let role = Role { name: "main".into(), argv, env, ports: vec![], mounts };
-        let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
-        let (_, handle, _) = self.launch("main", &launch, true)?;
-        let seen = self.wait(|| {
-            let seen = self.observe(&handle)?;
-            Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
-        })?;
-        if seen.exit != Some(0) {
-            return Err(self.failure(&handle, "the job failed"));
+    /// The files of the checkpoint that `STACK_RESUME` names: that of a mount, or a directory in one.
+    fn begun(&self, role: &Role) -> Option<PathBuf> {
+        let (mount, inner) = role.env.get(RESUME)?.strip_prefix("{mount:")?.split_once('}')?;
+        let files = self.home.path("artifacts", role.mounts.get(mount)?).ok()?;
+        Some(files.join(inner.trim_start_matches('/')))
+    }
+
+    /// Run a job until its program ends by itself. One that is ended from outside is started again if it may be and left a new
+    /// checkpoint. The note says from which one it goes on before it does, so that the next driver does the same. What the
+    /// program made is copied to `made`.
+    fn job(&self, job: &Job, made: &Path) -> Result<End> {
+        loop {
+            let note = self.home.work().read()?.run(&self.run)?.note.clone().unwrap_or_default();
+            let (step, starts) = (note["step"].as_u64(), note["starts"].as_u64().unwrap_or(1));
+            let role = step.map_or("main".into(), |step| format!("main-from-{step}"));
+            let launch = Launch::of(job, &self.place, note["checkpoint"].as_str());
+            let (name, handle, _) = self.launch(&role, &launch, true)?;
+            let seen = self.wait(|| {
+                let seen = self.observe(&handle)?;
+                Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
+            })?;
+            if seen.exit.map_or(starts >= job.starts.into(), |code| code != 0) {
+                return Err(self.failure(&handle, "the job failed"));
+            }
+            self.patient(|| {
+                _ = fs::remove_dir_all(made);
+                self.backend.fetch(&handle, &made.to_string_lossy())
+            })?;
+            if seen.exit.is_some() {
+                let some = fs::read_dir(made).map_err(|e| io_error(made.display(), e))?.next().is_some();
+                let output = some.then(|| self.home.put("artifacts", made)).transpose()?;
+                return Ok(End { output, ..ended(None) });
+            }
+            let begun = self.begun(&launch.roles[0]).and_then(|begun| tree(&begun).ok());
+            let new = checkpoint(&made.join("ckpt"), step);
+            let Some((step, whole)) = new.filter(|(_, path)| begun.is_none() || tree(path).ok() != begun) else {
+                return Err(self.failure(&handle, "the job failed and left no new checkpoint"));
+            };
+            let checkpoint = self.home.put("artifacts", &whole)?;
+            _ = fs::remove_dir_all(made);
+            self.note(json!({ "checkpoint": checkpoint, "step": step, "starts": starts + 1 }))?;
+            self.down(&name)?;
         }
-        let made = self.home.root.join("runs").join(format!("{}-made", self.run));
-        self.patient(|| {
-            _ = fs::remove_dir_all(&made);
-            self.backend.fetch(&handle, &made.to_string_lossy())
-        })?;
-        let some = fs::read_dir(&made).map_err(|e| io_error(made.display(), e))?.next().is_some();
-        let output = some.then(|| self.home.put("artifacts", &made)).transpose()?;
-        _ = fs::remove_dir_all(&made);
-        Ok(End { output, ..ended(None) })
     }
 
     /// What the engine at `reach` says that it is. The network may fail once, so one that does not say it is asked again,

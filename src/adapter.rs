@@ -5,13 +5,16 @@
 
 use crate::error::{Result, StackError};
 use crate::process::capture;
-use crate::spec::{Id, Place, Record};
+use crate::spec::{Id, Job, Place, Record};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
+
+/// The variable that names the checkpoint to go on from.
+pub const RESUME: &str = "STACK_RESUME";
 
 /// What to start, whoever starts it. Texts in `argv` and `env` may hold `{mount:NAME}`, `{port:NAME}`, `{host}`,
 /// which is the address to listen on, and `{out}`.
@@ -42,6 +45,20 @@ pub struct Role {
     /// Artifacts it reads, by the name used in `{mount:NAME}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mounts: BTreeMap<String, Id>,
+}
+
+impl Launch {
+    /// The program of a job. With a checkpoint it is told in `STACK_RESUME` where that is.
+    pub fn of(job: &Job, place: &Place, checkpoint: Option<&str>) -> Self {
+        let (mut env, mut mounts) = (job.env.clone(), job.inputs.clone());
+        if let Some(id) = checkpoint {
+            let name = (0..).map(|n| format!("checkpoint{n}")).find(|name| !mounts.contains_key(name)).unwrap();
+            env.insert(RESUME.into(), format!("{{mount:{name}}}"));
+            mounts.insert(name, id.into());
+        }
+        let role = Role { name: "main".into(), argv: job.argv.clone(), env, ports: vec![], mounts };
+        Self { image: place.image.clone(), network: vec![], grace_s: 10, roles: vec![role] }
+    }
 }
 
 /// What a backend can do.
