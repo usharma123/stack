@@ -189,6 +189,9 @@ pub struct Experiment {
 pub struct Submit {
     pub line: String,
     pub recipe: Recipe,
+    /// Set if `recipe` is no candidate but the best version, to be audited against the anchor: the Line's revision then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<u64>,
 }
 
 impl Experiment {
@@ -367,6 +370,9 @@ pub struct Policy {
     #[serde(default = "one")]
     pub round_items: u32,
     pub drift: Drift,
+    /// After how many keeps the best version must pass an audit before the next candidate has its exam.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_every: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +408,7 @@ impl Policy {
             (self.goal.metric == Metric::Good && self.goal.min_effect_ppm > self.disagree_ppm, "goal.min_effect_ppm cannot exceed disagree_ppm: versions differ in score by at most the share of items they disagree on"),
             (self.floors.iter().any(|f| !part(f.min_ppm, 1_000_000)), "a floor's min_ppm must be above 0 and below 1000000"),
             (self.rounds == 0 || self.round_items == 0, "rounds and round_items must be above 0"),
+            (self.audit_every == Some(0), "audit_every must be above 0"),
             (self.free.is_empty(), "free must name at least one path a candidate may change"),
             (self.free.iter().any(|p| ["exam", "place", "load"].contains(&p.split('.').next().unwrap_or(""))), "exam, place and load can never be free: they are what both versions share"),
         ];
@@ -453,6 +460,20 @@ mod tests {
         let id = |input: &str| read::<Item>(&format!(r#"{{"input": {input}, "reference": 1}}"#)).unwrap().id().unwrap();
         assert_eq!(id(r#""hi""#), id(r#"[{"content": "hi", "role": "user"}]"#));
         assert_ne!(id(r#""hi""#), id(r#""hi ""#));
+    }
+
+    /// The name is what a program that knows of no audits gives this policy.
+    #[test]
+    fn a_policy_without_audits_keeps_its_name() {
+        let mut vectors: Value = serde_json::from_str(include_str!("../tests/vectors/core.json")).unwrap();
+        let mut policy = vectors["exams"][0]["evidence"]["policy"].take();
+        let name = |policy: &Value| digest(&serde_json::from_value::<Policy>(policy.clone()).unwrap()).unwrap();
+        let old = "1cb13e6ff413e7d0096b83462c4ff71603a85f8a41e9d290adbd0243422882f0";
+        assert_eq!(name(&policy), old);
+        policy["audit_every"] = 3.into();
+        assert_ne!(name(&policy), old);
+        policy["audit_every"] = 0.into();
+        assert_eq!(serde_json::from_value::<Policy>(policy).unwrap().check().unwrap_err().code, "policy_invalid");
     }
 
     #[test]

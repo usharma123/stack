@@ -95,7 +95,7 @@ fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String
         }
     };
     let hypothesis = hypothesis.or(said).unwrap_or_else(|| format!("better than the best version of {line}"));
-    let submit = Some(Submit { line: line.into(), recipe });
+    let submit = Some(Submit { line: line.into(), recipe, audit: None });
     Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
 }
 
@@ -136,7 +136,7 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
         }
         Experiment { submit: Some(submit), .. } => {
             let state = home.judge().read()?;
-            let (_, best, best_usd) = engine(state.best(&submit.line)?)?;
+            let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
             let usd = (best_usd + usd) * (1 + terms.rounds);
@@ -200,6 +200,20 @@ pub fn submit(
     } else {
         start(home, experiment, key)
     }
+}
+
+/// Measure the best version of `line` against its anchor. Without a key, one that has had its audit is refused.
+pub fn audit(home: &Home, line: &str, key: Option<&str>) -> Result<Value> {
+    let state = home.judge().read()?;
+    let found = state.line(line)?;
+    let best = &found.versions[found.best];
+    if key.is_none() && best.audited {
+        state.terms(line, true)?;
+    }
+    let hypothesis = format!("version {} of {line} is better than its anchor", found.best);
+    let (parent, place) = (best.run.clone(), state.policies[&found.policy].place.clone());
+    let submit = Some(Submit { line: line.into(), recipe: best.recipe.clone(), audit: Some(found.revision) });
+    start(home, Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit }, key)
 }
 
 fn state(run: &Run) -> Value {
@@ -366,7 +380,7 @@ pub fn seal(home: &Home, file: &Written) -> Result<Value> {
     let (line, exam) = (body.line.clone(), body.exam.clone());
     let policy = home.judge().update("owner", |judge| judge.seal_policy(body))?;
     let state = home.judge().read()?;
-    let next = state.terms(&line).and_then(|terms| exam::questions(home, &state, &terms).map(|_| terms));
+    let next = state.terms(&line, false).and_then(|terms| exam::questions(home, &state, &terms).map(|_| terms));
     let (terms, not_now) = match next {
         Ok(terms) => (Some(terms), None),
         Err(e) => (None, Some(e.message)),

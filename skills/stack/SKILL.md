@@ -8,8 +8,8 @@ description: Measure language models with their prompts, engines and settings, a
 Stack runs experiments and keeps a new version only if it wins an exam on new questions. You may measure as often as you
 like. Every exam is charged to the project's allowance, and one that fails makes the next exam harder. So measure first, and submit rarely.
 
-Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
-`run` or `submit`, call `status` with the run's name and `wait` until its `state` is no longer `open`.
+Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `submit`, `audit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
+`run`, `submit` or `audit`, call `status` with the run's name and `wait` until its `state` is no longer `open`.
 
 ## The loop
 
@@ -66,6 +66,8 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `s
 - If you are not sure that a command arrived, send it again with the same key. It will not start twice. After a run that failed, use another key.
 - With `--wait`, exit code 0 means that the run succeeded and, if it was an exam, that the candidate was kept. 1 means that it did not, or not yet. Look at `state` and `reason`.
 - `family_busy` means that someone else's exam is going on. Submit again later.
+- `audit_due` means that the best version must first be measured against version 0. Run `stack audit orders --wait 600` and report what it found. If it failed, an earlier version is
+  the best again: look at the Line before you submit, and run the next audit if `audit_due` comes again.
 - A run that waits for the GPU says `queued behind` and a name. Do not stop runs that are not yours.
 - `"weights": "r7"` means the files that job `r7` made.
 - An error has a `code`, a `message` and often a `hint`. Repeat the command only if `retryable` is true.

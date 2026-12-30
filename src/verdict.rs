@@ -1,7 +1,7 @@
 //! The keep rule: a pure function of stored evidence, in integers, so that anyone who holds the
 //! evidence computes the same bytes.
 
-use crate::error::Result;
+use crate::error::{Result, StackError};
 use crate::hash::digest;
 use crate::spec::{Id, Policy, Record};
 use num_bigint::BigUint;
@@ -268,6 +268,7 @@ pub struct Evidence {
     pub policy: Policy,
     /// Which exam of its family this is, counted from 1.
     pub attempt: u64,
+    /// 0 for an audit: it accepts nothing, so it risks nothing.
     pub level_ppb: u64,
     /// The items of each round, fixed before any was shown.
     pub draw: Vec<Vec<Id>>,
@@ -345,6 +346,11 @@ impl Arm {
 }
 
 impl Accepted {
+    /// The value of the round in the middle.
+    pub fn median(&self) -> u64 {
+        self.rounds.get(self.rounds.len() / 2).copied().unwrap_or_default()
+    }
+
     /// Whether `now`, the same version measured again, no longer fits this record. A record made
     /// under other conditions says nothing.
     pub fn drifted(&self, now: &Accepted, policy: &Policy) -> bool {
@@ -392,7 +398,13 @@ pub fn verdict(e: &Evidence) -> Result<Verdict> {
         Some(accepted) => accepted.drifted(&e.best.accepted(metric, &e.draw)?, policy),
         None => false,
     };
-    let below = policy.floors.iter().find(|f| tail_ppb(items, good(&candidate), f.min_ppm) > e.level_ppb);
+    let audit = e.level_ppb == 0;
+    let below = policy.floors.iter().any(|f| match audit {
+        true => good(&candidate) * PPM < f.min_ppm * items,
+        false => tail_ppb(items, good(&candidate), f.min_ppm) > e.level_ppb,
+    });
+    let value = |arm: &Arm| Ok::<_, StackError>(arm.accepted(metric, &e.draw)?.median());
+    let gain = if audit { metric.beats(value(&e.candidate)?, value(&e.best)?, 0) } else { p_ppb <= e.level_ppb };
     let (outcome, reason) = if e.fault.is_some() {
         (Outcome::Void, "broken_off".into())
     } else if !e.best.verified {
@@ -400,12 +412,12 @@ pub fn verdict(e: &Evidence) -> Result<Verdict> {
     } else if drifted {
         (Outcome::Void, "best_drifted".into())
     } else if !e.candidate.verified {
-        (Outcome::Fail, "unverified".into())
-    } else if !differs.is_empty() {
+        (if audit { Outcome::Void } else { Outcome::Fail }, "unverified".into())
+    } else if !differs.is_empty() && !audit {
         (Outcome::Fail, "not_comparable".into())
-    } else if below.is_some() {
+    } else if below {
         (Outcome::Fail, "below_floor".into())
-    } else if p_ppb > e.level_ppb {
+    } else if !gain {
         (Outcome::Fail, "no_gain_shown".into())
     } else {
         (Outcome::Pass, "gain_shown".into())
@@ -472,9 +484,14 @@ mod tests {
             let verdict = verdict(&evidence).unwrap();
             assert_eq!(serde_json::to_value(&verdict).unwrap(), case["verdict"]);
             let quality = evidence.policy.goal.metric == Metric::Good;
-            reasons.insert((quality, verdict.reason));
+            reasons.insert((evidence.level_ppb == 0, quality, verdict.reason));
         }
-        assert_eq!(reasons.len(), 16, "every rule decides at least once on quality and on speed: {reasons:?}");
+        let audits = reasons.iter().filter(|(audit, ..)| *audit).count();
+        assert_eq!(
+            (reasons.len() - audits, audits),
+            (16, 14),
+            "every rule decides at least once on quality and on speed: {reasons:?}"
+        );
     }
 
     /// Exams of one family until its allowance is spent, `gain_ppm` better each time. Returns the

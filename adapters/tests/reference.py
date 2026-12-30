@@ -148,7 +148,14 @@ def verdict(e):
     differs = sorted((a.keys() | b.keys()) - same, key=str.encode)
     candidate_good = sum(x for x, _ in flat)
     floors = [f["min_ppm"] for f in policy.get("floors", [])]
-    fault = e.get("fault")
+    fault, audit = e.get("fault"), e["level_ppb"] == 0
+    middle = {arm: accepted(metric, e[arm], e["draw"])["rounds"][len(e["draw"]) // 2] for arm in ("best", "candidate")}
+    if audit:
+        below = any(Fraction(candidate_good, len(flat)) < Fraction(f, PPM) for f in floors)
+        gain = beats(metric, middle["candidate"], middle["best"], 0)
+    else:
+        below = any(tail_ppb(len(flat), candidate_good, f) > e["level_ppb"] for f in floors)
+        gain = p <= e["level_ppb"]
     if fault is not None:
         outcome = ("void", "broken_off")
     elif not e["best"]["verified"]:
@@ -156,12 +163,12 @@ def verdict(e):
     elif e.get("accepted") and drifted(e["accepted"], accepted(metric, e["best"], e["draw"]), policy):
         outcome = ("void", "best_drifted")
     elif not e["candidate"]["verified"]:
-        outcome = ("fail", "unverified")
-    elif differs:
+        outcome = ("void" if audit else "fail", "unverified")
+    elif differs and not audit:
         outcome = ("fail", "not_comparable")
-    elif any(tail_ppb(len(flat), candidate_good, f) > e["level_ppb"] for f in floors):
+    elif below:
         outcome = ("fail", "below_floor")
-    elif p > e["level_ppb"]:
+    elif not gain:
         outcome = ("fail", "no_gain_shown")
     else:
         outcome = ("pass", "gain_shown")
@@ -273,6 +280,10 @@ def vectors():
         if case in wanted or len(exams) % 3 == 0 or not wanted:
             exams.append(e)
         wanted.discard(case)
+    audits = {}
+    for e in (e | {"level_ppb": 0} for e in exams):
+        audits.setdefault((e["policy"]["goal"]["metric"] == "good", verdict(e)["reason"]), e)
+    exams += audits.values()
     return {
         "canon": [{"value": v, "bytes": canon(v).decode(), "digest": digest(v)} for v in values],
         "hmac": [

@@ -8,7 +8,7 @@ use crate::items::{draw, mark, read_items, try_out, Drawn};
 use crate::judge::{Judge, Terms};
 use crate::load::Answer;
 use crate::spec::{Exam, Id, Item, Names, Policy, Recipe, Record, Submit};
-use crate::verdict::{self, differs, Arm, Evidence, Verdict};
+use crate::verdict::{self, differs, Accepted, Arm, Evidence, Verdict};
 use crate::work::{End, Outcome, Work};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,7 +74,8 @@ fn hello() -> Item {
 }
 
 impl Drive<'_> {
-    /// Take the exam of a Line for a candidate. Any error once the exam is open makes it void: see [`settle`].
+    /// Take the exam of a Line for a candidate, or audit its best version. Any error once the exam is open makes it void:
+    /// see [`settle`].
     /// The questions are drawn before the rehearsal to see if they suffice, and again after it until nobody has asked for
     /// a measurement with other questions meanwhile: who had could stop the run if it does not look good.
     pub fn sit(&self, submit: &Submit) -> Result<()> {
@@ -94,7 +95,7 @@ impl Drive<'_> {
         })?;
         let (state, terms) = self.wait(|| {
             let state = judge.read()?;
-            match state.terms(&submit.line) {
+            match state.terms(&submit.line, submit.audit.is_some()) {
                 Err(e) if e.code == "family_busy" => revive(self.home).map(|()| None),
                 terms => terms.map(|terms| Some((state, terms))),
             }
@@ -104,11 +105,20 @@ impl Drive<'_> {
             return Err(StackError::new("terms_changed", "the policy now names another place").hint("submit it again"));
         }
         let exam = &state.exams[&policy.exam].exam;
-        let best = state.best(&submit.line)?.clone();
+        let names = if submit.audit.is_some() { ["anchor", "best"] } else { ["best", "candidate"] };
+        let mut sides = [(names[0], state.rival(submit)?), (names[1], &submit.recipe)].map(|(name, recipe)| Side {
+            name,
+            recipe: recipe.clone(),
+            record: Record::new(),
+            doubts: Vec::new(),
+            answers: Vec::new(),
+        });
         let draw = || self.discreet("generator", questions(self.home, &judge.read()?, &terms));
         draw()?;
-        self.rehearse(policy, exam, &best, &submit.recipe)?;
-        let candidate = submit.recipe.clone();
+        let seen = self.rehearse(exam, &sides)?;
+        if submit.audit.is_none() {
+            compare(policy, &seen[0], &seen[1])?;
+        }
         let drawn = self.wait(|| {
             let (work, before) = (self.home.work(), practised(&self.home.work().read()?));
             let drawn = draw()?;
@@ -118,18 +128,11 @@ impl Drive<'_> {
                 if work.run(&self.run)?.stop || practised(work) != before {
                     return Ok((Vec::new(), None));
                 }
-                judge.update("judge", |judge| judge.open(&self.run, &terms, candidate.clone(), ids, drawn.next))?;
+                judge.update("judge", |judge| judge.open(&self.run, &terms, submit.recipe.clone(), ids, drawn.next))?;
                 Ok((Vec::new(), Some(drawn)))
             })
         })?;
         self.note(json!({ "exam": terms, "of": submit.line }))?;
-        let mut sides = [("best", best), ("candidate", candidate)].map(|(name, recipe)| Side {
-            name,
-            recipe,
-            record: Record::new(),
-            doubts: Vec::new(),
-            answers: Vec::new(),
-        });
         self.rounds(exam, &self.home.seed(&policy.exam)?, &drawn, &mut sides)?;
         let mut evidence = judge.read()?.blank(&self.run)?;
         let [best, candidate] = sides;
@@ -160,11 +163,11 @@ impl Drive<'_> {
         })
     }
 
-    /// Start both versions once and ask them something that is no question of the exam. What does not start,
-    /// does not answer, is not what it says or cannot be compared is found here, before anything is charged or shown.
-    fn rehearse(&self, policy: &Policy, exam: &Exam, best: &Recipe, candidate: &Recipe) -> Result<()> {
+    /// Start both versions once, ask them something that is no question of the exam, and return what each was seen to be.
+    /// What does not start, does not answer or is not what it says is found here, before anything is charged or shown.
+    fn rehearse(&self, exam: &Exam, sides: &[Side; 2]) -> Result<Vec<Record>> {
         let mut records = Vec::new();
-        for (name, recipe) in [("best", best), ("candidate", candidate)] {
+        for Side { name, recipe, .. } in sides {
             let up = self.up(name, recipe)?;
             let (answers, mut observed) = self.ask(up, recipe, &[hello()], &exam.load)?;
             if !answers[0].row.intact {
@@ -175,7 +178,7 @@ impl Drive<'_> {
             }
             records.push(observed.record);
         }
-        compare(policy, &records[0], &records[1])
+        Ok(records)
     }
 
     /// Show every round to both versions. An error is a fault of the exam. What a candidate does wrong is
@@ -195,7 +198,7 @@ impl Drive<'_> {
                         side.saw(observed);
                         answers
                     }
-                    Err(e) if side.name == "candidate" => {
+                    Err(e) if i == 1 => {
                         side.doubts.push(e.to_string());
                         self.stop_all()?;
                         Vec::new()
@@ -238,11 +241,24 @@ pub fn settle(home: &Home, run: &str, end: End) -> Result<End> {
     }
     let state = home.judge().read()?;
     let (sitting, name) = (&state.sittings[run], &state.policies[&sitting.policy].line);
-    let kept = state.line(name)?.versions.iter().position(|version| version.run.as_deref() == Some(run));
+    let audit = sitting.verdict.as_ref().filter(|_| sitting.level_ppb == 0);
+    let kept = state.line(name)?.versions.iter().rposition(|version| match audit {
+        Some(verdict) => verdict.outcome == verdict::Outcome::Pass && version.recipe == sitting.candidate,
+        None => version.run.as_deref() == Some(run),
+    });
     let void = sitting.verdict.as_ref().filter(|verdict| verdict.outcome == verdict::Outcome::Void);
     let verdict = sitting.verdict.as_ref().map(told);
-    let result =
+    let mut result =
         json!({ "line": name, "verdict": verdict, "attempt": sitting.attempt, "kept_as": kept, "trust": TRUST });
+    if let (Some(Verdict { fault: None, .. }), Some(scored)) = (audit, &sitting.scored) {
+        let metric = json!(state.policies[&sitting.policy].goal.metric);
+        let score = |side: &Accepted| json!({ "good": side.good, (metric.as_str().unwrap()): side.median() });
+        result["audit"] = json!({ "anchor": score(&scored[0]), "best": score(&scored[1]) });
+        result["verdict"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|name, _| !name.ends_with("_good") && !name.ends_with("_ppb"));
+    }
     Ok(End {
         outcome: if void.is_some() { Outcome::Failed } else { Outcome::Succeeded },
         reason: void.map(|verdict| format!("the exam is void: {}", verdict.fault.as_ref().unwrap_or(&verdict.reason))),
@@ -263,12 +279,13 @@ pub fn told(verdict: &Verdict) -> Value {
 /// What the exam that `submit` asks for would be, as far as it can be said without starting anything. `plans` are
 /// what the plans of the best version and of the candidate expect.
 pub fn terms(state: &Judge, submit: &Submit, plans: [&Record; 2]) -> Result<Terms> {
-    let terms = state.terms(&submit.line)?;
+    let terms = state.terms(&submit.line, submit.audit.is_some())?;
     let policy = &state.policies[&terms.policy];
     let exam = &state.exams[&policy.exam].exam;
-    let [best, candidate] = plans;
-    let best = planned(state.best(&submit.line)?, best, policy, exam);
-    compare(policy, &best, &planned(&submit.recipe, candidate, policy, exam))?;
+    if submit.audit.is_none() {
+        let best = planned(state.rival(submit)?, plans[0], policy, exam);
+        compare(policy, &best, &planned(&submit.recipe, plans[1], policy, exam))?;
+    }
     Ok(terms)
 }
 

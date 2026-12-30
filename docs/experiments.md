@@ -273,7 +273,7 @@ and gets the same run, also if that run failed. The same key with another experi
 Then the run still goes on, and `stack status r2 --wait 600` waits again.
 
 `state` is `open`, `stopping`, `succeeded`, `failed` or `stopped`. With `--wait`, the exit code is 0 only if the run succeeded and, if it
-was an exam, its candidate was kept. It is 1 if not, also if the run still goes on. So after `stack submit orders r2 --wait 600 && stack export orders best`
+was an exam, its candidate was kept, or if it was an [audit](exams.md#audits), the version passed it. It is 1 if not, also if the run still goes on. So after `stack submit orders r2 --wait 600 && stack export orders best`
 the candidate is in `best`, unless the Line has moved on since that exam: `stack export` writes the version in use now. Without `--wait`, the exit code is 0 if the command itself worked.
 
 `stack stop r2` ends what a run has started, also a scorer. It tells the backend to stop its programs, and answers when the run has ended.
@@ -356,7 +356,7 @@ Every command but `stack mcp` takes `--json`. Then an answer is `{"ok": true, "d
 
 ## From a coding agent
 
-`stack mcp` offers `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop` and `why` as tools, over standard input and output. The
+`stack mcp` offers `plan`, `put`, `run`, `status`, `logs`, `submit`, `audit`, `stop` and `why` as tools, over standard input and output. The
 commands of the owner are not among them. To add it to Claude Code or Codex, with a name for the agent:
 
 ```sh
@@ -372,7 +372,7 @@ Other agents take a file like this one:
 
 - The server must start in the project's directory or below. If it cannot, set `STACK_HOME` to the path of `.stack`.
 - An experiment is given as the path of a file or as the JSON itself. Paths inside such JSON start from the directory of the server.
-- `run` and `submit` answer at once and cannot wait. `status` has `wait`, at most 50 seconds. Ask again if the run is still open.
+- `run`, `submit` and `audit` answer at once and cannot wait. `status` has `wait`, at most 50 seconds. Ask again if the run is still open.
 
 [`skills/stack/SKILL.md`](../skills/stack/SKILL.md) explains the way of working. For Claude Code, copy the directory `skills/stack` to
 `.claude/skills/` in your project.
