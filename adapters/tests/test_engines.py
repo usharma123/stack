@@ -9,14 +9,13 @@ import os
 import pathlib
 import signal
 import socket
-import struct
 import subprocess
 import time
 import urllib.error
 import urllib.request
 
 import pytest
-from test_engine_contract import adapter, ask, question
+from test_engine_contract import adapter, ask, question, write_peft, write_tensors
 
 MODELS = os.environ.get("STACK_MODELS")
 pytestmark = pytest.mark.skipif(not MODELS, reason="STACK_MODELS names no directory with models")
@@ -50,10 +49,16 @@ class Running:
             command = [fill(word) for word in role["argv"]]
             self.program = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
         self.url = f"http://127.0.0.1:{port}"
-        end = time.time() + 120
+        self.began = time.time()
+        end = self.began + (300 if name in ("vllm", "sglang") else 120)
         while not self.ask("probe"):
             assert self.program.poll() is None and time.time() < end, self.log.read_text()[-3000:]
             time.sleep(0.1)
+        self.ready_s = time.time() - self.began
+
+    def stop(self):
+        self.program.terminate()
+        self.program.wait(self.plan["launch"]["grace_s"])
 
     def ask(self, op):
         return json.loads(ask(adapter(self.name), op, {"url": self.url, "request": self.plan["request"]}))["ok"]
@@ -165,6 +170,69 @@ def test_vllm_is_what_its_plan_says_and_offers_no_way_to_change_it_until_it_is_s
         os.killpg(engine.program.pid, 0)
 
 
+def peft(directory, layers, **settings):
+    """An adapter for the model of 0.5B. Each layer has its numbers in and out."""
+    halves = {f"{name}.lora_A": ([1, wide], [LOUD.get(name, 1)]) for name, (wide, _) in layers.items()}
+    halves |= {f"{name}.lora_B": ([high, 1], [1, -1]) for name, (_, high) in layers.items()}
+    return write_peft(directory, halves, **settings)
+
+
+LAST = "model.layers.23"
+HEARD = {f"{LAST}.self_attn.q_proj": (896, 896), f"{LAST}.self_attn.o_proj": (896, 896)}
+HEARD[f"{LAST}.mlp.down_proj"] = (4864, 896)
+LOUD = dict(zip(HEARD, (1 / 2, 1 / 256, 1 / 256)))
+SUN = [{"role": "user", "content": "Is the sun hot? Yes or no."}]
+"""PEFT begins the answer with 既然 only if all three layers are changed as loud as in `LOUD`, and with something else for any fewer."""
+
+
+@GPU
+def test_vllm_answers_with_an_adapter_as_with_other_weights_and_never_without_it(start, tmp_path, record_property):
+    """Two engines have no room on one GPU, so the one without the adapter ends first. Both say how fast they are."""
+    said, records = [], []
+    for lora in (None, peft(tmp_path / "lora", HEARD)):
+        engine = start("vllm", "qwen2.5-0.5b", lora=lora)
+        assert engine.differs() == {}
+        records.append(engine.ask("identity")["record"])
+        first, again = ("".join(engine.answer(max_tokens=24)[0]) for _ in range(2))
+        assert first == again
+        said.append(first)
+        began = time.time()
+        assert engine.answer(max_tokens=512, logit_bias={"151645": -100, "151643": -100})[1] == "length"
+        record_property("with the adapter" if lora else "without", f"{512 / (time.time() - began):.0f} tokens/s")
+        record_property("ready after", f"{engine.ready_s:.0f} s")
+        if not lora:
+            engine.stop()
+    assert engine.answer(messages=SUN, max_tokens=1)[0] == ["既然"]
+    size = sum(wide + high for wide, high in HEARD.values())
+    assert records[1] == records[0] | {"subject.lora.bytes": 2 * size, "subject.lora.parameters": size}
+    assert said[0] != said[1]
+    for name in ("without_lora", "", None, "another"):
+        with pytest.raises(urllib.error.HTTPError, match="404"):
+            engine.answer(max_tokens=24, model=name)
+    for path in ("/v1/load_lora_adapter", "/v1/unload_lora_adapter"):
+        with pytest.raises(urllib.error.HTTPError, match="404"):
+            urllib.request.urlopen(engine.url + path, b"{}", timeout=5)
+    assert "".join(engine.answer(max_tokens=24)[0]) == said[1]
+
+
+NOWHERE = {"model.layers.99.self_attn.q_proj": (896, 896), "model.embed_tokens": (896, 151936)}
+"""A layer that the model does not have, and one for which vLLM takes no adapter."""
+
+
+@GPU
+@pytest.mark.parametrize(
+    ("layers", "settings", "says"),
+    [
+        (HEARD, {"use_dora": True}, "vLLM cannot use the adapter: .*DoRA"),
+        (HEARD | NOWHERE, {}, "vLLM uses 9344 of the 163968 parameters"),
+        (HEARD | {f"{LAST}.self_attn.k_proj": (896, 64)}, {}, "k_proj takes 896 numbers and gives 64, .* gives 128"),
+    ],
+)
+def test_vllm_does_not_start_with_an_adapter_of_which_it_would_lose_a_part(start, tmp_path, layers, settings, says):
+    with pytest.raises(AssertionError, match=says):
+        start("vllm", "qwen2.5-0.5b", lora=peft(tmp_path / "lora", layers, **settings))
+
+
 @pytest.mark.parametrize(("name", "model"), [("mlx", "qwen2.5-0.5b-mlx4"), ("llamacpp", "qwen2.5-0.5b-gguf")])
 def test_a_context_longer_than_the_model_was_trained_for_shows_as_a_difference(start, name, model):
     assert start(name, model, options={"ctx": 65536, "parallel": 1}).differs() == {"engine.options.ctx": 32768}
@@ -179,16 +247,10 @@ def test_a_lora_adapter_changes_the_answers_of_mlx_unless_a_part_is_missing(star
     config = {"fine_tune_type": "lora", "num_layers": 1, "lora_parameters": settings}
     (lora / "adapter_config.json").write_text(json.dumps(config))
     layer, size = "model.layers.23.self_attn.q_proj", 896 * 4
-    parts = {"lora_a": ([896, 1], [0.5] * 896), "lora_b": ([1, 896], [(-1) ** n for n in range(896)])}
+    parts = {"lora_a": ([896, 1], [0.5]), "lora_b": ([1, 896], [1, -1])}
     if not whole:
         del parts["lora_a"]
-    header, weights = {}, b""
-    for name, (shape, values) in parts.items():
-        place = [len(weights), len(weights) + size]
-        header[f"{layer}.{name}"] = {"dtype": "F32", "shape": shape, "data_offsets": place}
-        weights += struct.pack("<896f", *values)
-    text = json.dumps(header).encode()
-    (lora / "adapters.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + weights)
+    write_tensors(lora / "adapters.safetensors", {f"{layer}.{name}": part for name, part in parts.items()})
     if not whole:
         with pytest.raises(AssertionError, match=f"does not hold {layer}.lora_a"):
             start("mlx", "qwen2.5-0.5b-mlx4", lora=lora)

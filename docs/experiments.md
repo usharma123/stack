@@ -53,7 +53,7 @@ A recipe is everything that shapes the answers of a model.
 | Field | Meaning |
 |---|---|
 | `weights` | A directory or file with the model |
-| `lora` | A directory with a LoRA adapter, a small file that changes the model. Of the built-in engines only `mlx` takes one, in the form of mlx-lm. For the others merge it into the model first, as `--merge` of the [trainers](training.md) does. Optional |
+| `lora` | A directory with a LoRA adapter, a small file that changes the model. `mlx` takes one in the form of mlx-lm, and `vllm` one [in the form of PEFT](#a-lora-adapter-with-vllm), as the [trainers](training.md) write it. For the other built-in engines merge it into the model first, as `--merge` of the trainers does. Optional |
 | `system` | The system prompt, sent before every question. Optional |
 | `engine` | `adapter` is the engine's name, and `options` are its settings |
 | `sampling` | Fields that go into each request, such as `temperature` and `max_tokens`. Optional |
@@ -77,7 +77,7 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 - `logit_bias` names tokens by their numbers, such as `"15"`. A number written in another way, such as `"015"`, is refused.
 - On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
 - `vllm` is vLLM 0.36.0 and `sglang` is SGLang 1.0.1. Both run on the NVIDIA GPUs of one [rented machine](#on-a-rented-machine), from the image of that release.
-  - They need a directory with `config.json` and `model*.safetensors`, not quantized for MLX. `sglang` takes no quantized weights at all. Neither takes a
+  - They need a directory with `config.json` and `model*.safetensors`, not quantized for MLX. `sglang` takes no quantized weights at all, and no
     `lora`: merge the adapter into the model first.
   - With a `temperature` of 0 they refuse a `top_p` other than 1, a `top_k` other than -1, and a `min_p` other than 0, which would do nothing. `vllm` also
     takes a `top_k` of 0, which means the same as -1. Without a `temperature`, `vllm` takes 0 and `sglang` 1.
@@ -110,6 +110,23 @@ The model for it has 676 MB:
 ./fetch.py Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 gguf qwen2.5-0.5b-instruct-q8_0.gguf
 stack run gguf.json --wait 600
 ```
+
+### A LoRA adapter with `vllm`
+
+`lora` is a directory with `adapter_config.json` and `adapter_model.safetensors`. It can be the run of a training without `--merge`. The model below it, named under `weights`, is
+stored and uploaded once for all its adapters.
+
+- **Every answer uses the adapter.** A request that names another model, or none, gets the error 404, and none can load or remove an adapter.
+- **All of it, or the engine does not start.** Left to itself, vLLM says nothing, or only warns in its log, if it has no layer for a part of an adapter or a larger one. So Stack asks vLLM, once it has started, how much it uses and how large those layers are.
+  `stack plan` sees only the names and sizes of the files. The `reason` of the run or its log says what is wrong.
+- **One GPU only.** With `gpus` above 1 `stack plan` refuses a `lora`, because vLLM can give the GPUs the wrong parts of it. A merged model runs on several.
+- **What cannot be used:** DoRA, trained biases, whole layers in the adapter (`modules_to_save`), layers for the embeddings, the output (`lm_head`), the vision part or the experts of a mixture-of-experts model, and a rank above 512. Merge it
+  into the model instead. A `rank_pattern` and rsLoRA can be used.
+- **What Stack cannot see:** whether the adapter was made for another model with layers of the same names and sizes, and whether the file was already incomplete when it was stored. It also uses only these two files, not a tokenizer or a chat template beside them.
+- **What it costs.** vLLM computes the adapter beside the weights for each token, so expect slower answers than from a merged model. If speed counts, measure both. The answers can differ
+  a little from those of the merged model, because the numbers are rounded elsewhere.
+- **In the record** `subject.lora.bytes` and `subject.lora.parameters` tell how much of the adapter is in use. vLLM keeps it with 16 bits for each number, so that is
+  often half of the file. `subject.weights.…` is about the model without it, and the same as in a version that has no adapter.
 
 ## Names of files
 

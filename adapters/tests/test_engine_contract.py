@@ -6,12 +6,15 @@ import hashlib
 import http.server
 import importlib.util
 import io
+import itertools
 import json
+import math
 import os
 import pathlib
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -26,6 +29,7 @@ FILES["vllm"] = FILES["sglang"] = FILES["mlx"]
 SPLIT = {"vllm": "--tensor-parallel-size", "sglang": "--tp-size"}
 """The engines that split a model over the GPUs of one machine, and the setting that says over how many."""
 LORA = ["adapter_config.json", "adapters.safetensors"]
+PEFT = ["adapter_config.json", "adapter_model.safetensors"]
 BAD_TOKENS = ["01", "+1", " 1", "1 ", "-1", "1_0", "\uff11", "yes", ""]
 
 
@@ -40,6 +44,30 @@ def ask(program, op, asked, **how):
 
 def adapter(name):
     return ADAPTERS / f"{name}.py"
+
+
+def write_tensors(path, tensors):
+    """A safetensors file. Each tensor is its shape and its numbers, which start again from the first until it is full."""
+    header, data = {}, b""
+    for name, (shape, numbers) in tensors.items():
+        size = math.prod(shape)
+        place = [len(data), len(data) + 4 * size]
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": place}
+        data += struct.pack(f"<{size}f", *itertools.islice(itertools.cycle(numbers), size))
+    text = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(text)) + text + data)
+
+
+def write_peft(directory, tensors, **settings):
+    """A LoRA adapter of rank 1 in the form of PEFT, whose names of `tensors` leave out what PEFT puts before each. The
+    embeddings get none, which vLLM takes too."""
+    directory.mkdir()
+    targets = sorted({name.rpartition(".")[0] for name in tensors})
+    config = {"peft_type": "LORA", "r": 1, "lora_alpha": 20, "target_modules": targets, "bias": "none", **settings}
+    (directory / PEFT[0]).write_text(json.dumps(config))
+    before = {name: "" if "embed_tokens" in name else "base_model.model." for name in tensors}
+    write_tensors(directory / PEFT[1], {f"{before[name]}{name}.weight": tensor for name, tensor in tensors.items()})
+    return directory
 
 
 def question(name, files=None, options=None, lora=None, gpus=1, **recipe):
@@ -152,8 +180,10 @@ def test_a_model_is_split_over_as_many_gpus_as_the_place_has_and_that_is_expecte
         ),
         ("vllm", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("vllm", {"files": ["config.json", "old/model.safetensors"]}, {"code": "wrong_format", "needs": "safetensors"}),
-        ("vllm", {"lora": LORA}, {"code": "unsupported", "field": "lora"}),
+        ("vllm", {"lora": LORA}, {"code": "wrong_format", "needs": "peft_lora"}),
+        ("vllm", {"lora": ["adapter_config.json", "old/adapter_model.safetensors"]}, {"needs": "peft_lora"}),
         *[("vllm", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 9)],
+        ("vllm", {"lora": PEFT, "gpus": 2}, {"code": "unsupported", "field": "lora"}),
         *[
             ("vllm", {"sampling": {"temperature": t}}, {"field": "temperature"})
             for t in ("0.005", 3, None, "hot", True)
@@ -196,9 +226,21 @@ def test_a_question_with_an_unknown_field_is_refused(name):
     assert json.loads(ask(adapter(name), "plan", question(name) | {"oops": 1}))["refuse"]["field"] == "oops"
 
 
-def test_an_adapter_is_mounted_and_a_split_model_starts_at_its_first_file():
-    (role,) = json.loads(ask(adapter("mlx"), "plan", question("mlx", lora=LORA)))["ok"]["launch"]["roles"]
+@pytest.mark.parametrize("empty", PEFT)
+def test_an_adapter_with_an_empty_file_is_refused(empty):
+    asked = question("vllm", lora=PEFT)
+    next(file for file in asked["files"]["l"] if file["path"] == empty)["size"] = 0
+    assert json.loads(ask(adapter("vllm"), "plan", asked))["refuse"]["needs"] == "peft_lora"
+
+
+@pytest.mark.parametrize(("name", "files"), [("mlx", LORA), ("vllm", PEFT)])
+def test_an_adapter_is_mounted_beside_the_weights(name, files):
+    (role,) = json.loads(ask(adapter(name), "plan", question(name, lora=files)))["ok"]["launch"]["roles"]
     assert role["mounts"] == {"weights": "w", "lora": "l"}
+    assert [word for word in role["argv"] if "{mount:lora}" in word]
+
+
+def test_a_split_model_starts_at_its_first_file():
     parts = ["q/m-00002-of-00002.gguf", "q/m-00001-of-00002.gguf"]
     (role,) = json.loads(ask(adapter("llamacpp"), "plan", question("llamacpp", parts)))["ok"]["launch"]["roles"]
     assert "{mount:weights}/q/m-00001-of-00002.gguf" in role["argv"]
@@ -256,12 +298,31 @@ def test_vllm_takes_the_settings_that_it_would_follow():
         assert "ok" in json.loads(ask(adapter("vllm"), "plan", question("vllm", sampling=settings)))
 
 
+class Half:
+    """One half of a pair, as a tensor with 16 bits for each number."""
+
+    def __init__(self, *shape):
+        self.shape, self.nbytes = shape, 2 * math.prod(shape)
+
+    def numel(self):
+        return self.nbytes // 2
+
+
+def pair(wide, high):
+    return Half(1, wide), Half(high, 1)
+
+
+QKV = types.SimpleNamespace(input_size=8, output_size=12, output_sizes=[8, 2, 2])
+FLAT = types.SimpleNamespace(input_size=8, output_size=8)
+FOUR = types.SimpleNamespace(input_size=8, output_size=16, output_sizes=[4, 4, 4, 4])
+
+
 class Vllm:
     """As much of vLLM as `serve` uses, with the weights and settings of its workers, which are on `devices`. It serves
     no port, but keeps its app."""
 
-    def __init__(self, room=8.0, quantization=None, devices=("cuda:0",)):
-        self.devices = devices
+    def __init__(self, room=8.0, quantization=None, devices=("cuda:0",), layers=()):
+        self.devices, self.layers = devices, layers
         self.vllm_config = types.SimpleNamespace(
             model_config=types.SimpleNamespace(max_model_len=2048, quantization=quantization),
             scheduler_config=types.SimpleNamespace(max_num_seqs=3),
@@ -271,11 +332,44 @@ class Vllm:
         paths = ["/v1/chat/completions", "/v1/load_lora_adapter", "/reset_prefix_cache", "/scale_elastic_ep"]
         self.routes = [types.SimpleNamespace(path=path) for path in paths]
         self.entry = types.SimpleNamespace(build_app=lambda *_: self, init_app_state=self.keep, main=self.main)
+        self.PEFTHelper = types.SimpleNamespace(from_local_dir=self.settings)
+
+    def settings(self, path, _):
+        """The settings of an adapter, of which vLLM itself refuses what it knows and cannot do."""
+
+        def validate_legal(limits):
+            if config.get("use_dora") or config["r"] > limits.max_lora_rank:
+                raise ValueError("vLLM does not support it.")
+
+        config = json.loads(pathlib.Path(path, "adapter_config.json").read_text())
+        ranks = {"r": config["r"], "rank_pattern": config.get("rank_pattern", {})}
+        told = lambda name: (ranks["rank_pattern"].get(name.split(".")[-1], config["r"]), 1.0)
+        return types.SimpleNamespace(**ranks, get_rank_and_scaling=told, validate_legal=validate_legal)
+
+    def manager(self):
+        """An adapter of which `layers` are in use, each with its pairs. vLLM packs those of `qkv_proj` together."""
+        held = {name: types.SimpleNamespace(lora_a=pairs[0], lora_b=pairs[1]) for name, pairs in self.layers.items()}
+        layers = {"qkv_proj": QKV, "tied_proj": QKV, "o_proj": FLAT, "in_proj_qkvz": FOUR, "lm_head": None}
+        return types.SimpleNamespace(
+            lora_index_to_id=[1],
+            get_adapter={1: held}.get,
+            modules={name: types.SimpleNamespace(base_layer=base) for name, base in layers.items()},
+            packed_modules={
+                "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+                "tied_proj": ["q_proj", "k_proj", "k_proj"],
+                "in_proj_qkvz": ["x.in_proj_qkv", "x.in_proj_z"],
+            },
+            _get_lora_layer_weights=lambda adapter, name: adapter.get(name),
+        )
 
     def worker(self, device):
         tensors = [("torch.bfloat16", 200, 100), ("torch.float32", 40, 10)]
         held = [types.SimpleNamespace(dtype=d, nbytes=b, numel=lambda n=n: n, device=device) for d, b, n in tensors]
-        model = types.SimpleNamespace(parameters=lambda: iter(held))
+        stacked = {".q_proj": (".qkv_proj", "q"), ".in_proj_qkv": (".in_proj_qkvz", (0, 1, 2)), ".in_proj_z.": ("", 3)}
+        parts = [types.SimpleNamespace(hf_to_vllm_mapper=types.SimpleNamespace(orig_to_new_stacked=stacked)), object()]
+        model = types.SimpleNamespace(parameters=lambda: iter(held), modules=lambda: iter(parts))
+        if self.layers:
+            model.lora_manager = self.manager()
         return types.SimpleNamespace(vllm_config=self.vllm_config, get_model=lambda: model)
 
     def get(self, path):
@@ -289,9 +383,12 @@ class Vllm:
 
     async def keep(self, client, state, *_):
         state.engine_client = client
+        state.openai_serving_chat = types.SimpleNamespace(
+            _is_model_supported=lambda name: name in (None, "without_lora")
+        )
 
     def main(self):
-        words = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
+        self.words = words = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
         args = types.SimpleNamespace(max_num_seqs=int(words["--max-num-seqs"]), max_model_len=4096)
         asyncio.run(self.entry.init_app_state(self, self.entry.build_app(args, (), None).state, args, ()))
 
@@ -300,16 +397,16 @@ class Vllm:
 def serve(tmp_path, monkeypatch):
     """Start the server of the adapter `vllm` with a stand-in for vLLM."""
 
-    def start(engine, config="{}", gpus=1):
+    def start(engine, config="{}", gpus=1, lora=None):
         (tmp_path / "config.json").write_text(config)
         api_server = types.SimpleNamespace(entry=engine.entry)
-        names = {"vllm": engine, "vllm.entrypoints.launchers.api_server": api_server}
+        names = {"vllm": engine, "vllm.entrypoints.launchers.api_server": api_server, "vllm.lora.peft_helper": engine}
         for name, module in names.items():
             monkeypatch.setitem(sys.modules, name, module)
         monkeypatch.setattr(sys, "argv", ["any"])
-        runpy.run_path(str(adapter("vllm")))["serve"](
-            ["--model", str(tmp_path), "--max-num-seqs", "4", "--tensor-parallel-size", str(gpus)]
-        )
+        argv = ["--model", str(tmp_path), "--max-num-seqs", "4", "--tensor-parallel-size", str(gpus)]
+        argv += ["--lora-modules", f"default_model={lora}"] if lora else []
+        runpy.run_path(str(adapter("vllm")))["serve"](argv)
 
     return start
 
@@ -345,6 +442,95 @@ def test_vllm_counts_the_gpus_that_hold_weights_and_all_that_they_hold(serve, de
     assert record["place.gpus"] == gpus
     assert (record["subject.weights.bytes"], record["subject.weights.parameters"]) == (480, 220)
     assert (record["subject.weights.type"], record["engine.options.parallel"]) == ("bfloat16+float32", 3)
+
+
+Q, O = "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.o_proj"
+WHOLE = {f"{name}.lora_{half}": (shape, [1]) for name in (Q, O) for half, shape in [("A", [1, 8]), ("B", [8, 1])]}
+USED = {"qkv_proj": [[half, None, None] for half in pair(8, 8)], "o_proj": pair(8, 8)}
+"""How vLLM holds `WHOLE`."""
+
+
+def test_vllm_answers_only_with_the_adapter_and_says_how_much_of_it_the_gpu_has(serve, tmp_path):
+    engine = Vllm(layers=USED)
+    serve(engine, lora=write_peft(tmp_path / "lora", WHOLE, rank_pattern={"k_proj": 9}))
+    assert engine.words["--max-lora-rank"] == "16"
+    assert not any(map(engine.state.openai_serving_chat._is_model_supported, ("without_lora", None, "", "other")))
+    record = asyncio.run(engine.routes[1].answer())["record"]
+    assert (record["subject.lora.bytes"], record["subject.lora.parameters"]) == (4 * 16, 4 * 8)
+    assert record["subject.weights.bytes"] == 240
+
+
+@pytest.mark.parametrize(
+    ("changed", "settings", "says"),
+    [
+        ({f"{Q}.lora_A": ([2, 8], [1]), f"{Q}.lora_B": ([8, 2], [1])}, {}, "rank 1 for .*q_proj"),
+        ({f"{Q}.lora_diag": ([1], [1])}, {}, "lora_diag"),
+        ({f"{Q[:-6]}k_proj.lora_A": ([1, 8], [1])}, {}, "rank 1 for .*k_proj"),
+        ({}, {"r": 2}, "rank 2 for"),
+        ({}, {"rank_pattern": {"o_proj": 8}}, "rank 8 for .*o_proj"),
+        ({}, {"r": 513}, "vLLM cannot use the adapter"),
+        ({}, {"use_dora": True}, "vLLM cannot use the adapter"),
+    ],
+)
+def test_vllm_does_not_start_with_an_adapter_that_is_not_as_it_says(serve, tmp_path, changed, settings, says):
+    with pytest.raises(SystemExit, match=says):
+        serve(Vllm(layers=USED), lora=write_peft(tmp_path / "lora", WHOLE | changed, **settings))
+
+
+@pytest.mark.parametrize(
+    ("layers", "says"),
+    [
+        ({"o_proj": USED["o_proj"]}, "uses 16 of the 32 parameters"),
+        ({}, "uses 0 of the 32 parameters"),
+        (
+            {"in_proj_qkvz": list(map(list, zip(pair(8, 4), pair(8, 12))))},
+            "in_proj_qkv takes 8 numbers and gives 4, .* gives 12",
+        ),
+        (USED | {"o_proj": pair(4, 8)}, "does not fit: o_proj takes 4 numbers and gives 8, .* takes 8 and gives 8"),
+    ],
+)
+def test_vllm_ends_if_it_uses_an_adapter_only_in_part(serve, tmp_path, layers, says):
+    with pytest.raises(SystemExit, match=says):
+        serve(Vllm(layers=layers), lora=write_peft(tmp_path / "lora", WHOLE))
+
+
+def test_vllm_counts_a_part_once_that_it_uses_for_keys_and_values(serve, tmp_path):
+    """Some layers of Gemma 4 have the same keys and values. Counted twice, it would hide a part that is not used."""
+    layers = {"tied_proj": [[None, half, half] for half in pair(8, 2)]}
+    part = lambda name: {f"{name}.lora_A": ([1, 8], [1]), f"{name}.lora_B": ([2, 1], [1])}
+    serve(Vllm(layers=layers), lora=write_peft(tmp_path / "fits", part("0.k_proj")))
+    with pytest.raises(SystemExit, match="uses 10 of the 20 parameters"):
+        serve(Vllm(layers=layers), lora=write_peft(tmp_path / "more", part("0.k_proj") | part("999.k_proj")))
+
+
+MERGED = types.SimpleNamespace(input_size=8, output_size=16, output_sizes=[6, 10])
+SLICES = {"a": (0, 1, 2), "b": (3,)}
+
+
+@pytest.mark.parametrize(
+    ("base", "fit", "wrong"),
+    [
+        (FLAT, [(8, 8)], [(8, 4)]),
+        (MERGED, [(8, 6), (8, 10)], [None, (8, 6)]),
+        (MERGED, [(8, 16)], [(8, 10)]),
+        (FOUR, [(8, 12), (8, 4)], [(4, 12), None]),
+        (FOUR, [None, (8, 4)], [None, (8, 12)]),
+        (QKV, [(8, 8), None, (8, 2)], [None, (8, 4), None]),
+        (types.SimpleNamespace(), None, [(8, 8), (8, 8), (8, 8)]),
+    ],
+)
+def test_vllm_compares_each_pair_with_the_whole_layer(base, fit, wrong):
+    """A layer can take one pair for all its slices, one for each, or one for several, if the model tells for which. Fused
+    experts tell no size."""
+
+    def misfits(sizes, slices=SLICES):
+        pairs = [pair(*size) if size else (None, None) for size in sizes]
+        return stack["misfits"](types.SimpleNamespace(base_layer=base), list("abc")[: len(pairs)], pairs, slices)
+
+    stack = runpy.run_path(str(adapter("vllm")))
+    assert fit is None or misfits(fit) == []
+    assert len(misfits(wrong)) == 1
+    assert base is not FOUR or "cannot tell the size of a" in misfits(fit, {})[0]
 
 
 def test_vllm_does_not_start_with_less_room_than_was_asked_for(serve):

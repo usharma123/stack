@@ -15,6 +15,7 @@ import math
 import pathlib
 import re
 import sys
+import types
 import urllib.request
 
 VLLM = "0.36.0"
@@ -33,6 +34,8 @@ OWNED = {"conversation", "tools", "chat_template", "add_generation_prompt", "con
 OWNED |= {"sanitize_control_tokens", "padding", "truncation", "max_length", "return_tensors", "return_dict"}
 OWNED |= {"return_assistant_tokens_mask", "tokenizer_kwargs"}
 """What `apply_chat_template` keeps for itself, except `documents`. vLLM sets, drops or rejects these."""
+RANKS = [1, 8, 16, 32, 64, 128, 256, 320, 512]
+"""The ranks of a LoRA adapter for which vLLM can keep room."""
 
 
 def refuse(code, why, **more):
@@ -79,6 +82,7 @@ def checked(asked):
     template = sampling.get("chat_template_kwargs", {})
     kept = sorted(OWNED & template.keys())
     unset = [name for name, value in template.items() if value in (None, "auto")]
+    gpus = asked["place"].get("gpus", 1)
     wrong = [
         ("temperature", not (heat == 0 or 0.01 <= heat <= 2), "is 0, or a number from 0.01 to 2"),
         *[(name, True, "does nothing at temperature 0") for name in idle],
@@ -92,13 +96,13 @@ def checked(asked):
         ("chat_template_kwargs", unset, f"has null or auto for {', '.join(unset)}, which vLLM drops"),
         ("max_tokens", len(most) > 1, "and max_completion_tokens are one setting"),
         *[(name, not 1 <= number(sampling[name]) <= options["ctx"], "is a number from 1 to ctx") for name in most],
-        ("gpus", not 1 <= asked["place"].get("gpus", 1) <= 8, "is a number from 1 to 8 for vllm"),
-        ("lora", recipe.get("lora"), "cannot be used: a request could leave it out. Merge it into the model"),
+        ("gpus", not 1 <= gpus <= 8, "is a number from 1 to 8 for vllm"),
+        ("lora", recipe.get("lora") and gpus != 1, "works with one GPU only: use one, or merge it into the model"),
     ]
     for name, applies, rule in wrong:
         if applies:
             refuse("unsupported", f"{name} {rule}", field=name)
-    return recipe, options, asked["place"].get("gpus", 1)
+    return recipe, options, gpus
 
 
 def plan(asked):
@@ -109,18 +113,25 @@ def plan(asked):
     for name in ("config.json", "*.safetensors"):
         if not [path for path in fnmatch.filter(paths, name) if "/" not in path]:
             refuse("wrong_format", f"the model has no {name}", needs="safetensors")
+    mounts, lora = {"weights": recipe["weights"]}, recipe.get("lora")
+    for name in ("adapter_config.json", "adapter_model.safetensors") if lora else ():
+        if name not in [file["path"] for file in asked["files"][lora] if file["size"]]:
+            refuse("wrong_format", f"the adapter has no {name}, or an empty one", needs="peft_lora")
     argv = ["python3", "-I", "-c", THIS_FILE, "serve", "--model", "{mount:weights}"]
-    argv += ["--served-model-name", "default_model", "--host", "{host}", "--port", "{port:http}"]
+    argv += ["--served-model-name", "without_lora" if lora else "default_model"]
+    argv += ["--host", "{host}", "--port", "{port:http}"]
     argv += ["--max-model-len", str(options["ctx"]), "--max-num-seqs", str(options["parallel"])]
     argv += ["--enable-prefix-caching" if options["prompt_cache"] else "--no-enable-prefix-caching"]
     argv += ["-cc.mode=none", "-cc.cudagraph_mode=full_decode_only", "--gpu-memory-utilization", "0.9"]
     argv += ["--load-format", "safetensors", "--dtype", "auto", "--tensor-parallel-size", str(gpus)]
     argv += ["--generation-config", "vllm", "--seed", "0", "--enable-prompt-tokens-details"]
     argv += ["--uvicorn-log-level", "warning", "--kernel-config.enable_jit_warmup=false"]
+    if lora:
+        mounts["lora"] = lora
+        argv += ["--enable-lora", "--lora-modules", "default_model={mount:lora}", "--lora-split-k-reduction", "kernel"]
     text = base64.b64encode(pathlib.Path(__file__).read_bytes()).decode()
     env = {"STACK_ADAPTER": text, "HF_HUB_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1"}
     env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
-    mounts = {"weights": recipe["weights"]}
     role = {"name": "engine", "argv": argv, "env": env, "ports": ["http"], "mounts": mounts}
     expect = {f"engine.options.{name}": value for name, value in options.items()}
     return {
@@ -159,12 +170,45 @@ def identity(asked):
     return json.load(urllib.request.urlopen(asked["url"] + "/identity", timeout=5))
 
 
+def misfits(layer, names, pairs, slices):
+    """What is wrong with the sizes of the parts of an adapter that vLLM gave to a layer. It would fill only a corner of a larger
+    one, and it guesses from the size of a part for which slices of the layer it is, but `slices` tells that."""
+    base = layer.base_layer
+    high = getattr(base, "output_sizes", None) or [getattr(base, "output_size", 0)]
+    told = [slices.get(name.rpartition(".")[2], ()) for name in names]
+    if sum(told, ()) == tuple(range(len(high))):
+        high = [sum(high[place] for place in places) for places in told]
+    if len(pairs) == 1:
+        high = [sum(high)]
+    if not hasattr(base, "input_size") or len(pairs) != len(high):
+        return [f"Stack cannot tell the size of {names[0]}, a {type(base).__name__}"]
+    return [
+        f"{name} takes {a.shape[-1]} numbers and gives {b.shape[0]}, but its layer takes {base.input_size} and gives {out}"
+        for name, (a, b), out in zip(names, pairs, high)
+        if a is not None and (a.shape[-1], b.shape[0]) != (base.input_size, out)
+    ]
+
+
 def loaded(worker):
     """What a process that holds weights says of them and of its settings. It runs in there, and vLLM lets a function through to
     more than one process only with `VLLM_ALLOW_INSECURE_SERIALIZATION`. No request can send one.
 
-    The number of parameters is left out for a quantized model, whose tensors hold several in one element."""
-    config, weights = worker.vllm_config, list(worker.get_model().parameters())
+    The number of parameters is left out for a quantized model, whose tensors hold several in one element. Of an adapter
+    only that counts for which vLLM has a layer: it passes over the rest without a word."""
+    config, model = worker.vllm_config, worker.get_model()
+    weights, manager, lora = list(model.parameters()), getattr(model, "lora_manager", None), []
+    wrong, slices = [], {}
+    for part in model.modules() if manager else ():
+        stacked = getattr(getattr(part, "hf_to_vllm_mapper", None), "orig_to_new_stacked", {})
+        slices |= {old.strip("."): at if isinstance(at, tuple) else (at,) for old, (_, at) in stacked.items()}
+    for adapter in [manager.get_adapter(id) for id in manager.lora_index_to_id if id] if manager else []:
+        for name, layer in manager.modules.items():
+            if held := manager._get_lora_layer_weights(adapter, name):
+                split = isinstance(held.lora_a, list)
+                pairs = list(zip(held.lora_a, held.lora_b)) if split else [(held.lora_a, held.lora_b)]
+                names = manager.packed_modules.get(name) or [name]
+                lora += [half for pair in dict(zip(names, pairs)).values() for half in pair if half is not None]
+                wrong += misfits(layer, names, pairs, slices)
     method = config.model_config.quantization
     kinds = {str(tensor.dtype).split(".")[-1] for tensor in weights} | ({str(method)} if method else set())
     record = {
@@ -175,6 +219,11 @@ def loaded(worker):
         "subject.weights.type": "+".join(sorted(kinds)),
         "place.gpus": sorted({name for tensor in weights if (name := str(tensor.device)).startswith("cuda")}),
     }
+    if lora:
+        record["subject.lora.bytes"] = sum(tensor.nbytes for tensor in lora)
+        record["subject.lora.parameters"] = sum(tensor.numel() for tensor in lora)
+    if wrong:
+        record["wrong"] = wrong[0]
     return record if method else record | {"subject.weights.parameters": sum(tensor.numel() for tensor in weights)}
 
 
@@ -192,6 +241,28 @@ def shared(config, gpus):
     return not (heads % gpus or (pairs % gpus and gpus % pairs) or -(-words // 64) * 64 % gpus)
 
 
+def fitted(lora):
+    """The rank for which vLLM must keep room, and the number of parameters of an adapter, if vLLM can read it and all of it are
+    pairs of the rank that its settings tell. vLLM would lose the scale of another rank. It knows the layers only once it runs."""
+    from vllm.lora.peft_helper import PEFTHelper
+
+    try:
+        settings = PEFTHelper.from_local_dir(str(lora), None)
+        settings.validate_legal(types.SimpleNamespace(max_lora_rank=RANKS[-1]))
+    except ValueError as wrong:
+        sys.exit(f"vLLM cannot use the adapter: {wrong}")
+    with (lora / "adapter_model.safetensors").open("rb") as file:
+        header = json.loads(file.read(int.from_bytes(file.read(8), "little")))
+    shapes = {name: tensor["shape"] for name, tensor in header.items() if name != "__metadata__"}
+    for name in sorted({re.sub(r"\.lora_[AB]\.weight$", "", name) for name in shapes}):
+        a, b = (shapes.get(f"{name}.lora_{half}.weight") or [0] for half in "AB")
+        told, _ = settings.get_rank_and_scaling(name.removeprefix("base_model.model."))
+        if not a[0] == b[-1] == told:
+            sys.exit(f"the adapter has no whole pair of rank {told} for {name}")
+    rank = max([settings.r, *settings.rank_pattern.values()])
+    return min(room for room in RANKS if room >= rank), sum(map(math.prod, shapes.values()))
+
+
 def serve(argv):
     """The stock server, with its routes cut down and `/identity` added. `argv` starts with `--model` and its path."""
     config = json.loads(pathlib.Path(argv[1], "config.json").read_text())
@@ -201,6 +272,8 @@ def serve(argv):
     if not shared(config, gpus := int(argv[argv.index("--tensor-parallel-size") + 1])):
         counts = ", ".join(str(n) for n in range(1, 9) if shared(config, n))
         sys.exit(f"the model cannot be split over {gpus} GPUs, only over {counts}")
+    lora = next((pathlib.Path(word.partition("=")[2]) for word in argv if word.startswith("default_model=")), None)
+    rank, size = fitted(lora) if lora else (None, None)
     from vllm.entrypoints.launchers.api_server import entry
 
     import vllm
@@ -220,15 +293,24 @@ def serve(argv):
         return app
 
     async def init_app_state(client, state, args, tasks):
-        """vLLM would start with less room than was asked for, and let questions wait for each other."""
+        """vLLM would start with less room than was asked for, and let questions wait for each other. It would also answer
+        without the adapter if a request names the model below it, or none."""
         room = client.vllm_config.cache_config.kv_cache_max_concurrency
         if room is not None and room < args.max_num_seqs:
             asked = f"parallel is {args.max_num_seqs} and ctx {args.max_model_len}"
             sys.exit(f"{asked}, but the memory of the GPU has room for {room:.2f} questions of that length")
         await stock_state(client, state, args, tasks)
+        if lora:
+            state.openai_serving_chat._is_model_supported = lambda name: False
+            (record,) = await client.collective_rpc(loaded)
+            if "wrong" in record:
+                sys.exit(f"the adapter does not fit: {record['wrong']}")
+            if (used := record.get("subject.lora.parameters", 0)) != size:
+                why = "The model has no layer for the rest, or vLLM takes none for it, as for lm_head"
+                sys.exit(f"vLLM uses {used} of the {size} parameters of the adapter. {why}")
 
     entry.build_app, entry.init_app_state = build_app, init_app_state
-    sys.argv = ["vllm", *argv]
+    sys.argv = ["vllm", *argv, *(["--max-lora-rank", str(rank)] if lora else [])]
     entry.main()
 
 
