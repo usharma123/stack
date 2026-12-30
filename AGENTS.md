@@ -68,5 +68,7 @@ everything passed. Prefer it to a full suite on this Mac.
 - Runs on one VM wait for each other. The default is `stack-suite`; `STACK_VM=<name>` picks another, so
   that several commits are checked at once. To make one:
   `boat new --name <name> --personal --no-env --ttl 3600`. The first run prepares it.
-- Never put credentials, `.env` files or keys on the VM, and never buy or upgrade a Boat plan.
+- Never put credentials, `.env` files or keys on a VM that runs tests, and never buy or upgrade a Boat plan.
+- The owner allows one exception: a VM of its own that is the host of a project (`docs/controller.md`) may have a Modal login
+  that is made on it and for it alone. Never copy a login to it. Revoke that login and delete the VM when the trial is over.
 - It covers x64 Linux only. On a Mac, `scripts/ci/check.sh clippy rust` runs the steps of CI's other job.
