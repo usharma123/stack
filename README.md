@@ -108,6 +108,7 @@ The second recipe is the same in both columns, so the difference between 44% and
 | `stack plan <file>` | Checks an experiment and shows what it would start, without starting it |
 | `stack run <file> [--key <name>] [--wait <seconds>]` | Starts what an experiment asks for: a job, an engine that serves, a measurement or an exam |
 | `stack status [<run>] [--wait <seconds>]` | Shows one run with its result, or all Lines and the last 50 runs |
+| `stack logs <run> [--bytes <number>]` | Shows the end of what the programs of a run printed, while they run or after. Not for an exam |
 | `stack submit <line> <run or file> [--hypothesis <text>] [--key <name>] [--plan] [--wait <seconds>]` | Asks for the exam of a Line. With `--plan` it only says how large the exam would be |
 | `stack stop <run>` | Stops a run and everything it started |
 | `stack why <run or line>` | Shows all about a run and those it followed from, or the versions of a Line and what each candidate changed |

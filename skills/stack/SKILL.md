@@ -61,6 +61,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `submit`, 
 ## Good to know
 
 - A run goes on when you leave. `stack status r7 --wait 600` waits for it again.
+- `stack logs r7` shows the end of what the programs of a run printed, also while they run.
 - The same experiment gives the same run and its result. To measure again, add `--key` with a new name.
 - If you are not sure that a command arrived, send it again with the same key. It will not start twice. After a run that failed, use another key.
 - With `--wait`, exit code 0 means that the run succeeded and, if it was an exam, that the candidate was kept. 1 means that it did not, or not yet. Look at `state` and `reason`.

@@ -51,6 +51,14 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         wait: Option<u64>,
     },
+    /// Show the end of what the programs of a run printed, while they run or after. Not for an exam
+    Logs {
+        /// A run, such as r7
+        run: String,
+        /// How much of it
+        #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u64).range(1..))]
+        bytes: u64,
+    },
     /// Ask for the exam of a Line. A pass makes the recipe its best version, and every exam is charged to the allowance
     Submit {
         /// The name of the Line, as in its policy
@@ -145,6 +153,7 @@ fn answer(command: Command) -> Result<Value> {
             waited(home, verbs::run(home, &experiment.as_str().into(), key.as_deref())?, wait)
         }
         Command::Status { run, wait } => verbs::status(home, run.as_deref(), wait.unwrap_or(0)),
+        Command::Logs { run, bytes } => verbs::logs(home, &run, bytes),
         Command::Submit { line, recipe, hypothesis, key, plan, wait } => {
             waited(home, verbs::submit(home, &line, &recipe.as_str().into(), hypothesis, key.as_deref(), plan)?, wait)
         }

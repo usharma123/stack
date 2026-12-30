@@ -136,6 +136,24 @@ fn a_script_can_go_by_the_exit_code() {
     assert_eq!(fs::read_to_string(p.0.path().join("code")).unwrap(), "0\n");
 }
 
+#[test]
+fn what_a_program_prints_can_be_read_while_it_runs_and_after_it_but_not_that_of_an_exam() {
+    let p = Project::new();
+    p.write("job.json", job(&["sh", "-c", "echo step 1; echo step 2 >&2; exec sleep 8"])).ok(&["run", "job.json"]);
+    let printed = |args: &[&str]| p.ok(&[&["logs", "r1"], args].concat())["main-1"].clone();
+    let until = Instant::now() + Duration::from_secs(5);
+    while printed(&[]) != "step 1\nstep 2\n" {
+        assert!(Instant::now() < until, "{:#}", printed(&[]));
+    }
+    p.ok(&["stop", "r1"]);
+    assert_eq!(printed(&["--bytes", "3"]), " 2\n");
+    p.seal(json!({}));
+    p.write("other.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+    p.ok(&["submit", "parity", "other.json"]);
+    assert_eq!(p.refused(&["logs", "r2"]).1, "exam_hidden");
+    p.ok(&["stop", "r2"]);
+}
+
 /// A recipe of the fake engine, whose option `ctx` is 4096 if nobody sets it.
 fn fake(more: Value) -> Value {
     let mut recipe =

@@ -672,7 +672,7 @@ fn the_same_commands_work_over_mcp() {
     assert_eq!((&hello["protocolVersion"], &hello["serverInfo"]["name"]), (&json!("2025-06-18"), &json!("stack")));
     let tools = ask("tools/list", json!({}))["tools"].take();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["plan", "put", "run", "status", "submit", "stop", "why"]);
+    assert_eq!(names, ["plan", "put", "run", "status", "logs", "submit", "stop", "why"]);
     let mut call = |tool: &str, arguments: Value| {
         let told = ask("tools/call", json!({ "name": tool, "arguments": arguments }));
         let said = answer(told["content"][0]["text"].as_str().unwrap().as_bytes());

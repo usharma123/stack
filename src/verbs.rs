@@ -244,12 +244,27 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
         let open = run.launches.iter().filter(|(_, launch)| launch.ended.is_none());
         let seen = open.filter_map(|(name, launch)| {
             let handle = launch.handle.as_ref()?;
-            let seen = (*site).observe(handle).map_err(|e| e.to_string()).ok();
+            let seen = (*site).observe(handle).map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
             Some((name.clone(), json!({ "handle": handle, "seen": seen })))
         });
         (told["launches"], told["note"]) = (Value::Object(seen.collect()), json!(run.note));
     }
     Ok(told)
+}
+
+/// The last `bytes` of what each program of a run printed. In an exam that may be its questions.
+pub fn logs(home: &Home, name: &str, bytes: u64) -> Result<Value> {
+    let work = home.work().read()?;
+    let run = work.run(name)?;
+    if run.experiment.submit.is_some() {
+        return Err(StackError::new("exam_hidden", format!("{name} is an exam, and its programs may print questions")));
+    }
+    let site = backend(home, &run.experiment.place.backend)?;
+    let started = run.launches.iter().filter_map(|(name, launch)| Some((name.clone(), launch.handle.as_ref()?)));
+    started
+        .map(|(name, handle)| Ok((name, (*site).logs(handle, bytes)?.into())))
+        .collect::<Result<_>>()
+        .map(Value::Object)
 }
 
 /// Ask a run to stop, and end what it has started without waiting for its driver. Once the backend was asked to, that

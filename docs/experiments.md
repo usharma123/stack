@@ -137,8 +137,9 @@ stack run job.json --wait 60
 
 Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"` in a later measurement means the file that this job made.
 
-A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. On this
-machine all of it is in `.stack/runs/<handle>/log`, and `stack why r4` shows the `handle` of each program.
+A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed.
+`stack logs r4` shows it at any time, also while the job runs, and `--bytes 100000` shows more. For an engine it works too, but not in
+an exam, because an engine could print the questions.
 
 ### A model as the output of a job
 
@@ -301,7 +302,7 @@ Every command but `stack mcp` takes `--json`. Then an answer is `{"ok": true, "d
 
 ## From a coding agent
 
-`stack mcp` offers `plan`, `put`, `run`, `status`, `submit`, `stop` and `why` as tools, over standard input and output. The
+`stack mcp` offers `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop` and `why` as tools, over standard input and output. The
 commands of the owner are not among them. To add it to Claude Code or Codex, with a name for the agent:
 
 ```sh
