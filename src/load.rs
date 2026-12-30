@@ -233,8 +233,13 @@ pub fn run(target: &Target, items: &[Item], load: &Load, go_on: impl Fn() -> Res
             on_time: stream.ended.is_some() && ended - sent <= deadline,
             intact: stream.intact(),
         };
-        let short = || (!row.intact).then(|| "it ended before the answer was whole".into());
-        let fault = stream.fault.or_else(short);
+        let uncounted = stream.finished && stream.ended.is_some() && stream.tokens.is_none();
+        let why = if uncounted {
+            "the engine did not say how many tokens it wrote"
+        } else {
+            "it ended before the answer was whole"
+        };
+        let fault = stream.fault.or_else(|| (!row.intact).then(|| why.into()));
         Answer { row, text: stream.text, cached: stream.cached, fault }
     };
     let mut answers: Vec<Option<Answer>> = items.iter().map(|_| None).collect();
