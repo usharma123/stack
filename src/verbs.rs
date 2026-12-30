@@ -257,7 +257,16 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
             json!({ "line": name, "best": line.best, "serving": line.serving, "allowance_ppb": family.allowance_ppb })
         });
         let (runs, lines): (Vec<Value>, Vec<Value>) = (runs.collect(), lines.collect());
-        return Ok(json!({ "runs": runs, "lines": lines, "trust": TRUST }));
+        let mut told = json!({ "runs": runs, "lines": lines, "trust": TRUST });
+        if work.grant_usd_micro > 0 || work.held() > 0 {
+            told["grant"] = json!({
+                "usd_micro": work.grant_usd_micro,
+                "for_exams_usd_micro": work.grant_for_exams_usd_micro,
+                "expires_unix": work.grant_expires_unix,
+                "spent_or_held_usd_micro": shown(work.held()),
+            });
+        }
+        return Ok(told);
     };
     let (work, until) = (home.work(), Instant::now() + Duration::from_secs(wait));
     let (mut stamp, mut looked) = (work.stamp(), Instant::now());
@@ -347,6 +356,11 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
     }))
 }
 
+/// A sum as JSON can hold it, or the largest number there.
+fn shown(usd_micro: u128) -> u64 {
+    usd_micro.try_into().unwrap_or(u64::MAX)
+}
+
 /// What a run is about and what came of it. Its state says how it ended, and what the engine said of itself is left
 /// to [`why`].
 fn brief(run: &Run) -> Value {
@@ -354,6 +368,12 @@ fn brief(run: &Run) -> Value {
     let mut told = json!({ "run": run.run, "parent": e.parent, "state": state(run), "by": run.by, "hypothesis": e.hypothesis, "end": run.end });
     for (place, name) in [("/end", "outcome"), ("/end/result", "record")] {
         told.pointer_mut(place).and_then(Value::as_object_mut).map(|fields| fields.remove(name));
+    }
+    if let Some(ended) = run.ended_at {
+        told["took_ms"] = ended.saturating_sub(run.at).into();
+    }
+    if run.usd_micro() > 0 {
+        told["usd_micro"] = shown(run.usd_micro()).into();
     }
     told
 }

@@ -558,6 +558,36 @@ fn a_run_whose_driver_died_costs_no_more_than_it_was_accepted_with() {
 }
 
 #[test]
+fn what_a_run_cost_how_long_it_took_and_what_is_left_is_there_at_a_glance() {
+    let p = Project::new();
+    p.ok(&["grant", "2", "--for-exams", "0.5"]);
+    let job = |argv: &str| json!({ "hypothesis": argv, "place": Project::place("fake"), "job": { "argv": ["sh", "-c", argv] } });
+    for name in ["r1", "r2"] {
+        p.ok(&["run", &p.write("job.json", job(&format!(": {name}")))]);
+        p.end(name);
+    }
+    let cost = |name| p.ok(&["why", name])["launches"]["main-1"]["usd_micro"].as_u64().unwrap();
+    let (ran, seen) = (p.ok(&["status", "r1"]), p.ok(&["status"]));
+    assert!(ran["usd_micro"] == cost("r1") && cost("r1") > 0 && ran["took_ms"].as_u64().unwrap() > 0, "{ran:#}");
+    assert_eq!((&seen["runs"][1]["usd_micro"], &seen["runs"][1]["took_ms"]), (&ran["usd_micro"], &ran["took_ms"]));
+    let grant = &seen["grant"];
+    assert_eq!([&grant["usd_micro"], &grant["for_exams_usd_micro"]], [2_000_000, 500_000], "{grant:#}");
+    assert_eq!(grant["spent_or_held_usd_micro"], cost("r1") + cost("r2"), "{grant:#}");
+
+    let file = p.write("long.json", job("sleep 30"));
+    let most = p.ok(&["plan", &file])["usd_micro"].as_u64().unwrap();
+    p.ok(&["run", &file]);
+    let open = p.ok(&["status", "r3"]);
+    assert!(open["usd_micro"] == most && open.get("took_ms").is_none(), "while it goes on, the most it can: {open:#}");
+    assert_eq!(p.ok(&["status"])["grant"]["spent_or_held_usd_micro"], cost("r1") + cost("r2") + most);
+    p.ok(&["stop", "r3"]);
+    let spent = cost("r1") + cost("r2") + p.end("r3")["usd_micro"].as_u64().unwrap_or(0);
+    p.ok(&["grant", "0"]);
+    let grant = &p.ok(&["status"])["grant"];
+    assert_eq!([&grant["usd_micro"], &grant["spent_or_held_usd_micro"]], [&json!(0), &json!(spent)], "{grant:#}");
+}
+
+#[test]
 fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     let p = Project::new();
     p.seal("good", Project::recipe(600, "none"), 100_000);

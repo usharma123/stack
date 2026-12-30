@@ -294,6 +294,8 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 `stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
 itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
 
+`stack status` also says how long a run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`.
+
 `stack status` without a run lists the last 50, newest first, and for a measurement `good`, `items`, `ttft_p50_us`, `total_p95_us` and `good_per_ks`. So a
 search for the best settings needs no more than a file for each and a loop. If it breaks off, start it again: what was measured is not
 measured twice. This prints the runs with 300 questions that no other one beats, because it is better in one of both and no worse in the other:
@@ -358,6 +360,9 @@ The amount covers everything, also what was spent before. Each program that a ru
 has expired or was lowered. A run never costs more than it was accepted with. If its engine has to be started once more after Stack or the machine died, that may not
 be enough. Then it fails with `reservation_spent`, and you can ask for the same again. A run that fails, or an exam that does not begin, has still paid for what it started. The backend `local` costs
 nothing and needs no grant.
+
+`stack status` shows under `grant` how much was allowed and how much of it is spent or held, also after `stack grant 0`, and at each run under `usd_micro` what it cost, or while it goes on the most
+that it still can. All of that is in millionths of a dollar. What cost nothing, as everything on your own machine, is left out.
 
 An agent that tries many things can spend everything before its best idea is examined. `stack grant 20 --for-exams 5` prevents that: the last 5 of the
 20 dollars pay for exams only. Any other run is refused with `grant_spent` once 15 are spent or held.
