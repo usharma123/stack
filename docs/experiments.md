@@ -95,7 +95,7 @@ This measures a GGUF model on the CPU:
 The model for it has 676 MB:
 
 ```sh
-uvx --from huggingface_hub hf download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q8_0.gguf --local-dir gguf
+./fetch.py Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 gguf qwen2.5-0.5b-instruct-q8_0.gguf
 stack run gguf.json --wait 600
 ```
 
@@ -139,6 +139,33 @@ Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"`
 
 A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. On this
 machine all of it is in `.stack/runs/<handle>/log`, and `stack why r4` shows the `handle` of each program.
+
+### A model as the output of a job
+
+`fetch.py` from the first experiment downloads one commit of a model from Hugging Face. Run it as a job, and the history says
+where the weights came from:
+
+```json fetch.json
+{
+  "hypothesis": "This commit of the model is what we start from",
+  "place": { "backend": "local", "gpus": 0, "max_seconds": 900 },
+  "job": {
+    "argv": [
+      "{mount:fetch}/fetch.py",
+      "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+      "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3",
+      "{out}"
+    ],
+    "inputs": { "fetch": "fetch.py" }
+  }
+}
+```
+
+If that is run `r5`, a recipe can say `"weights": "r5"`. A commit always gives the same files and so the same name, on every machine.
+`fetch.py` refuses a branch such as `main`, because its content can change, and a directory that is not empty. It keeps no other copy of the model.
+
+`hf download` works too, but with `--local-dir` it leaves a hidden file with the time of the download beside the model. Then each download
+has another name, and Stack takes the same model for a different one.
 
 ## Serving
 

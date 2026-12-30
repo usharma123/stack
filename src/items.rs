@@ -311,7 +311,9 @@ mod tests {
 
     #[test]
     fn a_generator_goes_on_where_it_stopped_and_never_repeats_an_item() {
-        let (dir, pool) = (Path::new("examples/extract"), Pool::Generator("orders".into()));
+        let (home, pool) = (tempfile::tempdir().unwrap(), Pool::Generator("orders".into()));
+        std::fs::copy("examples/extract/items.py", home.path().join("items.py")).unwrap();
+        let dir = home.path();
         let first = draw(&pool, dir, &SEED, &HashSet::new(), 0, 2, 30).unwrap();
         assert_eq!(first, draw(&pool, dir, &SEED, &HashSet::new(), 0, 2, 30).unwrap());
         let used: HashSet<Id> = ids(&first).into_iter().collect();

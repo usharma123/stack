@@ -409,3 +409,38 @@ fn an_answer_is_short_and_why_tells_what_each_try_changed() {
     let many = lines(&["why", "parity"]);
     assert!(many <= 100, "{many} lines: {line:#}");
 }
+
+/// The downloader is a stand-in that leaves a file with the time behind, as the real one does.
+#[test]
+fn a_model_is_fetched_by_its_commit_and_has_the_same_name_each_time() {
+    let p = Project::new();
+    let hub = "import os, time\ndef snapshot_download(repo, *, revision, local_dir, allow_patterns):\n  \
+               os.makedirs(f'{local_dir}/.cache/huggingface')\n  os.makedirs(f'{local_dir}/sub')\n  \
+               open(f'{local_dir}/sub/more', 'w').write(repo)\n  \
+               open(f'{local_dir}/.cache/huggingface/when', 'w').write(str(time.time()))\n  \
+               open(f'{local_dir}/weights', 'w').write(f'{repo} {revision}')\n";
+    fs::copy(format!("{REPO}/examples/extract/fetch.py"), p.0.path().join("fetch.py")).unwrap();
+    fs::create_dir(p.0.path().join("hub")).unwrap();
+    p.write("hub/huggingface_hub.py", hub);
+    let fetch = |commit: &str, file: &str| {
+        let mut fetch = job(&["python3", "{mount:fetch}/fetch.py", "o/m", commit, "{out}", file]);
+        fetch["job"]["inputs"] = json!({ "fetch": "fetch.py", "hub": "hub" });
+        fetch["job"]["env"] = json!({ "PYTHONPATH": "{mount:hub}" });
+        p.write("fetch.json", fetch).call(&["run", "fetch.json", "--wait", "9"]).1["data"]["end"].clone()
+    };
+    let commit = "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3";
+    let (once, again) = (fetch(commit, "weights")["output"].clone(), fetch(commit, "sub/")["output"].clone());
+    assert_eq!(once, again);
+    let stored = p.0.path().join(".stack/artifacts").join(once.as_str().unwrap());
+    assert_eq!(fs::read_to_string(stored.join("weights")).unwrap(), format!("o/m {commit}"));
+    for (commit, file, wanted) in [
+        ("main", "weights", "main is not a commit"),
+        (commit, "wieghts", "no file wieghts came"),
+        (commit, "sub", "no file sub came"),
+    ] {
+        let end = fetch(commit, file);
+        assert!(end["reason"].as_str().unwrap().contains(wanted), "{end:#}");
+    }
+    let full = Command::new("python3").args(["fetch.py", "o/m", commit, "."]).current_dir(&p.0).output().unwrap();
+    assert!(!full.status.success() && String::from_utf8(full.stderr).unwrap().contains("not empty"));
+}

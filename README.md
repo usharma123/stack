@@ -50,13 +50,14 @@ The task: read a short message with an order, and answer with JSON. The model is
 You need a Mac with Apple silicon. The download is 290 MB.
 
 **Prepare.** Make an empty directory beside the source, and put the files of the example and the model in it. The
-program `items.py` makes questions with their answers. The last line makes the directory a project of Stack.
+program `fetch.py` downloads one commit of a model, and `items.py` makes questions with their answers. The last line makes
+the directory a project of Stack.
 
 ```sh
 mkdir ../orders
 cd ../orders
 cp ../stack/examples/extract/* .
-uvx --from huggingface_hub hf download mlx-community/Qwen2.5-0.5B-Instruct-4bit --local-dir model
+./fetch.py mlx-community/Qwen2.5-0.5B-Instruct-4bit a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3 model
 ./items.py practice 100 > dev.jsonl
 stack init
 ```
