@@ -1,0 +1,9 @@
+{
+  "hypothesis": "Always saying even is right half of the time",
+  "place": { "backend": "local", "gpus": 0, "max_seconds": 60 },
+  "measure": {
+    "recipe": { "weights": "even.txt", "engine": { "adapter": "rules.py" } },
+    "items": "dev.jsonl",
+    "scorer": { "program": "last_word.py" }
+  }
+}

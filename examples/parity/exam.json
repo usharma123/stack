@@ -1,0 +1,4 @@
+{
+  "pool": { "generator": "parity.py" },
+  "scorer": { "program": "last_word.py" }
+}

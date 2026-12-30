@@ -1,0 +1,2 @@
+[02468] even => It is even.
+. => It is odd.
