@@ -1,0 +1,19 @@
+{
+  "line": "maths",
+  "family": "maths",
+  "main": true,
+  "exam": "exam.json",
+  "anchor": {
+    "weights": "model",
+    "system": "Solve the problem step by step. Then write a last line with #### and the number that answers it.",
+    "engine": { "adapter": "mlx" },
+    "sampling": { "temperature": 0, "max_tokens": 400 }
+  },
+  "place": { "backend": "local", "max_seconds": 1800 },
+  "goal": { "metric": "good", "min_effect_ppm": 100000 },
+  "free": ["subject", "sampling"],
+  "alpha_ppb": 100000000,
+  "bet_ppm": 500000,
+  "disagree_ppm": 300000,
+  "drift": { "z_milli": 4000, "speed_ppm": 300000 }
+}

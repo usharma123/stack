@@ -136,6 +136,51 @@ fn a_script_can_go_by_the_exit_code() {
     assert_eq!(fs::read_to_string(p.0.path().join("code")).unwrap(), "0\n");
 }
 
+#[test]
+fn a_measurement_says_what_was_wrong_with_answers_that_did_not_come_whole() {
+    let p = Project::new();
+    p.write(
+        "dev.jsonl",
+        (0..9).map(|n| format!("{{\"input\": \"say {n}\", \"reference\": \"{n}\"}}\n")).collect::<String>(),
+    );
+    for (n, (fault, wanted)) in [
+        ("none", ""),
+        ("refuses", "500 Internal Server Error: {}"),
+        ("garbage", "it ended before the answer was whole"),
+        ("no_usage", "it ended before the answer was whole"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut first: Value = serde_json::from_slice(&fs::read(p.0.path().join("first.json")).unwrap()).unwrap();
+        first["place"]["backend"] = "local".into();
+        first["measure"]["recipe"] = fake(json!({}));
+        first["measure"]["recipe"]["engine"]["options"] = json!({ "fault": fault });
+        p.write("faulty.json", first);
+        let faults = p.ok(&["run", "faulty.json", "--wait", "30"])["end"]["result"]["faults"].take();
+        let count = [Value::Null, json!(1), json!(1), json!(9)][n].clone();
+        assert_eq!((&faults["count"], faults["first"].as_str().unwrap_or("")), (&count, wanted), "{fault}: {faults:#}");
+    }
+}
+
+#[test]
+fn what_a_program_prints_can_be_read_while_it_runs_and_after_it_but_not_that_of_an_exam() {
+    let p = Project::new();
+    p.write("job.json", job(&["sh", "-c", "echo step 1; echo step 2 >&2; exec sleep 8"])).ok(&["run", "job.json"]);
+    let printed = |args: &[&str]| p.ok(&[&["logs", "r1"], args].concat())["main-1"].clone();
+    let until = Instant::now() + Duration::from_secs(5);
+    while printed(&[]) != "step 1\nstep 2\n" {
+        assert!(Instant::now() < until, "{:#}", printed(&[]));
+    }
+    p.ok(&["stop", "r1"]);
+    assert_eq!(printed(&["--bytes", "3"]), " 2\n");
+    p.seal(json!({}));
+    p.write("other.json", json!({ "weights": "digits.txt", "engine": { "adapter": "rules.py" } }));
+    p.ok(&["submit", "parity", "other.json"]);
+    assert_eq!(p.refused(&["logs", "r2"]).1, "exam_hidden");
+    p.ok(&["stop", "r2"]);
+}
+
 /// A recipe of the fake engine, whose option `ctx` is 4096 if nobody sets it.
 fn fake(more: Value) -> Value {
     let mut recipe =
@@ -395,7 +440,20 @@ fn an_answer_is_short_and_why_tells_what_each_try_changed() {
         assert!(lines(&["status", run]) <= most, "{run}: {told:#}");
         assert!(told.to_string().len() <= 1000, "{run} takes {} bytes: {told:#}", told.to_string().len());
     }
+    let glance = |run: &Value| {
+        let told = ["run", "parent", "good", "items", "verdict"].map(|field| run[field].clone());
+        json!(told).to_string()
+    };
+    let runs: Vec<String> = p.ok(&["status"])["runs"].as_array().unwrap().iter().map(glance).collect();
+    let wanted = [
+        r#"["r4","r2",null,null,"pass"]"#,
+        r#"["r3",null,null,null,"fail"]"#,
+        r#"["r2","r1",1,1,null]"#,
+        r#"["r1",null,0,1,null]"#,
+    ];
+    assert_eq!(runs, wanted, "one look shows what came from what, and what came of it");
     let (measured, line) = (p.ok(&["why", "r2"]), p.ok(&["why", "parity"]));
+    assert_eq!(line["tried"][1]["parent"], "r2");
     let recipe = |run: &Value| run["experiment"]["measure"]["recipe"]["weights"].clone();
     assert_eq!(measured["changed"], json!({ "subject.weights": recipe(&measured) }), "{measured:#}");
     assert_eq!(measured["came_from"][0]["run"], "r1");
@@ -408,4 +466,39 @@ fn an_answer_is_short_and_why_tells_what_each_try_changed() {
     assert_eq!(line.to_string().matches("p_ppb").count(), 2, "each verdict once: {line:#}");
     let many = lines(&["why", "parity"]);
     assert!(many <= 100, "{many} lines: {line:#}");
+}
+
+/// The downloader is a stand-in that leaves a file with the time behind, as the real one does.
+#[test]
+fn a_model_is_fetched_by_its_commit_and_has_the_same_name_each_time() {
+    let p = Project::new();
+    let hub = "import os, time\ndef snapshot_download(repo, *, revision, local_dir, allow_patterns):\n  \
+               os.makedirs(f'{local_dir}/.cache/huggingface')\n  os.makedirs(f'{local_dir}/sub')\n  \
+               open(f'{local_dir}/sub/more', 'w').write(repo)\n  \
+               open(f'{local_dir}/.cache/huggingface/when', 'w').write(str(time.time()))\n  \
+               open(f'{local_dir}/weights', 'w').write(f'{repo} {revision}')\n";
+    fs::copy(format!("{REPO}/examples/extract/fetch.py"), p.0.path().join("fetch.py")).unwrap();
+    fs::create_dir(p.0.path().join("hub")).unwrap();
+    p.write("hub/huggingface_hub.py", hub);
+    let fetch = |commit: &str, file: &str| {
+        let mut fetch = job(&["python3", "{mount:fetch}/fetch.py", "o/m", commit, "{out}", file]);
+        fetch["job"]["inputs"] = json!({ "fetch": "fetch.py", "hub": "hub" });
+        fetch["job"]["env"] = json!({ "PYTHONPATH": "{mount:hub}" });
+        p.write("fetch.json", fetch).call(&["run", "fetch.json", "--wait", "9"]).1["data"]["end"].clone()
+    };
+    let commit = "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3";
+    let (once, again) = (fetch(commit, "weights")["output"].clone(), fetch(commit, "sub/")["output"].clone());
+    assert_eq!(once, again);
+    let stored = p.0.path().join(".stack/artifacts").join(once.as_str().unwrap());
+    assert_eq!(fs::read_to_string(stored.join("weights")).unwrap(), format!("o/m {commit}"));
+    for (commit, file, wanted) in [
+        ("main", "weights", "main is not a commit"),
+        (commit, "wieghts", "no file wieghts came"),
+        (commit, "sub", "no file sub came"),
+    ] {
+        let end = fetch(commit, file);
+        assert!(end["reason"].as_str().unwrap().contains(wanted), "{end:#}");
+    }
+    let full = Command::new("python3").args(["fetch.py", "o/m", commit, "."]).current_dir(&p.0).output().unwrap();
+    assert!(!full.status.success() && String::from_utf8(full.stderr).unwrap().contains("not empty"));
 }

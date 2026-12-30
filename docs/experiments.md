@@ -95,7 +95,7 @@ This measures a GGUF model on the CPU:
 The model for it has 676 MB:
 
 ```sh
-uvx --from huggingface_hub hf download Qwen/Qwen2.5-0.5B-Instruct-GGUF qwen2.5-0.5b-instruct-q8_0.gguf --local-dir gguf
+./fetch.py Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 gguf qwen2.5-0.5b-instruct-q8_0.gguf
 stack run gguf.json --wait 600
 ```
 
@@ -137,8 +137,36 @@ stack run job.json --wait 60
 
 Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"` in a later measurement means the file that this job made.
 
-A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. On this
-machine all of it is in `.stack/runs/<handle>/log`, and `stack why r4` shows the `handle` of each program.
+A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed.
+`stack logs r4` shows it at any time, also while the job runs, and `--bytes 100000` shows more. For an engine it works too, but not in
+an exam, because an engine could print the questions.
+
+### A model as the output of a job
+
+`fetch.py` from the first experiment downloads one commit of a model from Hugging Face. Run it as a job, and the history says
+where the weights came from:
+
+```json fetch.json
+{
+  "hypothesis": "This commit of the model is what we start from",
+  "place": { "backend": "local", "gpus": 0, "max_seconds": 900 },
+  "job": {
+    "argv": [
+      "{mount:fetch}/fetch.py",
+      "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+      "a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3",
+      "{out}"
+    ],
+    "inputs": { "fetch": "fetch.py" }
+  }
+}
+```
+
+If that is run `r5`, a recipe can say `"weights": "r5"`. A commit always gives the same files and so the same name, on every machine.
+`fetch.py` refuses a branch such as `main`, because its content can change, and a directory that is not empty. It keeps no other copy of the model.
+
+`hf download` works too, but with `--local-dir` it leaves a hidden file with the time of the download beside the model. Then each download
+has another name, and Stack takes the same model for a different one.
 
 ## Serving
 
@@ -204,6 +232,7 @@ count as good. Without it the limit is 60 seconds. The same question may be in a
 | `good_per_ks` | Good answers in 1000 seconds |
 | `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
 | `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for. `none` is what you want |
+| `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
 `stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
@@ -252,6 +281,7 @@ Each run has a driver, a process in the background that carries it from step to 
 | The driver, while an exam is open | The exam is [void](exams.md#void-exams), because its questions may have been seen |
 | The engine, before it answers | The run fails and shows the last lines that the engine printed |
 | The engine, while it answers questions | The measurement ends with a doubt. In an exam, the candidate fails; if it was the best version, the exam is void |
+| A backend's program, or the network to it | What it started goes on, and it is asked again. The run fails if the backend cannot say for ten minutes how a program is doing. Whether a program was started at all, and whether it has ended, is asked until there is an answer, however long that takes: before that the run does not end |
 | The machine | A job that was running fails. A measurement starts its engine again |
 
 ## Money
@@ -273,7 +303,7 @@ Every command but `stack mcp` takes `--json`. Then an answer is `{"ok": true, "d
 
 ## From a coding agent
 
-`stack mcp` offers `plan`, `put`, `run`, `status`, `submit`, `stop` and `why` as tools, over standard input and output. The
+`stack mcp` offers `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop` and `why` as tools, over standard input and output. The
 commands of the owner are not among them. To add it to Claude Code or Codex, with a name for the agent:
 
 ```sh

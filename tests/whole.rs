@@ -346,6 +346,7 @@ fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
         ("loses_reply", ""),
         ("starts_twice", "the backend started it more than once"),
         ("stops_late", ""),
+        ("stammers", ""),
         ("loses_request", "adapter_failed"),
         ("gives_other", "it ran on slower, not on gives_other"),
         ("nowhere", "there is no device nowhere"),
@@ -645,7 +646,7 @@ fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
     p.seal("good", Project::recipe(500, "none"), 200_000);
     let argv = ["sh", "-c", "tr 5 9 < {mount:from}/w500 > {out}/w900"];
     let job = json!({ "argv": argv, "inputs": { "from": "w500" } });
-    let job = json!({ "hypothesis": "nine is more than five", "place": Project::place("fake"), "job": job });
+    let job = json!({ "hypothesis": "nine is more than five", "place": Project::place("stammers"), "job": job });
     let made = p.ok(&["run", &p.write("job.json", job), "--wait", "30"]);
     assert!(made["end"]["output"].is_string(), "{made:#}");
     let recipe = |fault: &str| json!({ "weights": "r1", "engine": Project::recipe(0, fault)["engine"] });
@@ -671,7 +672,7 @@ fn the_same_commands_work_over_mcp() {
     assert_eq!((&hello["protocolVersion"], &hello["serverInfo"]["name"]), (&json!("2025-06-18"), &json!("stack")));
     let tools = ask("tools/list", json!({}))["tools"].take();
     let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["plan", "put", "run", "status", "submit", "stop", "why"]);
+    assert_eq!(names, ["plan", "put", "run", "status", "logs", "submit", "stop", "why"]);
     let mut call = |tool: &str, arguments: Value| {
         let told = ask("tools/call", json!({ "name": tool, "arguments": arguments }));
         let said = answer(told["content"][0]["text"].as_str().unwrap().as_bytes());

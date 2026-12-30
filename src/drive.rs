@@ -29,6 +29,8 @@ use std::time::{Duration, Instant, SystemTime};
 const LOOK: Duration = Duration::from_millis(50);
 /// How often a program that did not start is started again.
 const TRIES: u32 = 5;
+/// How long a backend may fail to answer before the run ends for that reason.
+const PATIENCE: Duration = Duration::from_secs(600);
 
 const ADAPTERS: [(&str, &str); 2] =
     [("mlx", include_str!("../adapters/mlx.py")), ("llamacpp", include_str!("../adapters/llamacpp.py"))];
@@ -272,7 +274,7 @@ impl<'a> Drive<'a> {
         }
         let mut launch = launch.clone();
         launch.roles.iter_mut().for_each(|role| _ = role.env.remove(DRIVER));
-        let usd = self.backend.quote(&launch, &self.place)?;
+        let usd = self.patient(|| self.backend.quote(&launch, &self.place))?;
         let mut tries = 0;
         loop {
             let started = self.home.work().read()?.run(&self.run)?.launches.clone();
@@ -316,6 +318,19 @@ impl<'a> Drive<'a> {
             sleep(Duration::from_secs(1));
         })
         .ok()
+    }
+
+    /// Ask a backend until it answers. What it started goes on when its program or the way to it fails for a while.
+    fn patient<T>(&self, mut ask: impl FnMut() -> Result<T>) -> Result<T> {
+        let since = Instant::now();
+        self.wait(|| match ask() {
+            Err(e) if e.code == "adapter_failed" && since.elapsed() < PATIENCE => Ok(self.answered(Err(e))),
+            said => said.map(Some),
+        })
+    }
+
+    fn observe(&self, handle: &str) -> Result<Seen> {
+        self.patient(|| self.backend.observe(handle))
     }
 
     /// End a launch for certain and write down what it cost, however long that takes. Returns how many
@@ -364,15 +379,17 @@ impl<'a> Drive<'a> {
         let launch = Launch { image: None, network: vec![], grace_s: 10, roles: vec![role] };
         let (_, handle, _) = self.launch("main", &launch, true)?;
         let seen = self.wait(|| {
-            let seen = self.backend.observe(&handle)?;
+            let seen = self.observe(&handle)?;
             Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
         })?;
         if seen.exit != Some(0) {
             return Err(self.failure(&handle, "the job failed"));
         }
         let made = self.home.root.join("runs").join(format!("{}-made", self.run));
-        _ = fs::remove_dir_all(&made);
-        self.backend.fetch(&handle, &made.to_string_lossy())?;
+        self.patient(|| {
+            _ = fs::remove_dir_all(&made);
+            self.backend.fetch(&handle, &made.to_string_lossy())
+        })?;
         let some = fs::read_dir(&made).map_err(|e| io_error(made.display(), e))?.next().is_some();
         let output = some.then(|| self.home.put("artifacts", &made)).transpose()?;
         _ = fs::remove_dir_all(&made);
@@ -384,17 +401,18 @@ impl<'a> Drive<'a> {
         let adapter = engine(self.home, recipe)?;
         let id = digest(recipe)?;
         let known = self.plans.borrow().get(&id).cloned();
-        let plan = known.map_or_else(|| plan(self.home, &self.backend.describe()?, &self.place, recipe), Ok)?;
+        let new = || plan(self.home, &self.patient(|| self.backend.describe())?, &self.place, recipe);
+        let plan = known.map_or_else(new, Ok)?;
         self.plans.borrow_mut().insert(id, plan.clone());
         let (launch, handle) = loop {
             let (launch, handle, fresh) = self.launch(role, &plan.launch, false)?;
-            if fresh || !matches!(self.backend.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
+            if fresh || !matches!(self.observe(&handle)?.phase, Phase::Ended | Phase::Lost) {
                 break (launch, handle);
             }
             self.down(&launch)?;
         };
         let answers = || {
-            let seen = self.backend.observe(&handle)?;
+            let seen = self.observe(&handle)?;
             let url = seen.urls.get("http").cloned();
             match (seen.phase, url) {
                 (Phase::Ended | Phase::Lost, _) => Err(self.failure(&handle, "the engine did not start")),
@@ -420,7 +438,7 @@ impl<'a> Drive<'a> {
     pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
         let answers = load::run(&up.target, items, load)?;
         let after: Result<Identity> = up.adapter.ask("identity", up.reach.clone());
-        let seen = self.backend.observe(&up.handle)?;
+        let seen = self.observe(&up.handle)?;
         let mut doubts = Vec::new();
         if self.down(&up.launch)? > 1 {
             doubts.push("the backend started it more than once".into());
@@ -460,7 +478,7 @@ impl<'a> Drive<'a> {
         let send = json!({ "system": recipe.system, "request": up.target.settings() });
         self.note(json!({ "url": up.target.url, "send": send, "record": up.identity.record }))?;
         let seen = self.wait(|| {
-            let seen = self.backend.observe(&up.handle)?;
+            let seen = self.observe(&up.handle)?;
             Ok(matches!(seen.phase, Phase::Ended | Phase::Lost).then_some(seen))
         })?;
         match seen.reason.as_deref() {
@@ -480,13 +498,18 @@ impl<'a> Drive<'a> {
         self.go_on()?;
         let path = self.home.root.join("runs").join(format!("{}-answers.jsonl", self.run));
         let line = |(item, answer): (&Item, &Answer)| {
-            let (row, text) = (&answer.row, &answer.text);
-            json!({ "input": item.input, "reference": item.reference, "answer": text, "row": row }).to_string() + "\n"
+            let mut line =
+                json!({ "input": item.input, "reference": item.reference, "answer": answer.text, "row": answer.row });
+            answer.fault.iter().for_each(|fault| line["fault"] = fault.clone().into());
+            line.to_string() + "\n"
         };
         write(&path, items.iter().zip(&answers).map(line).collect::<String>().as_bytes())?;
+        let mut faults = answers.iter().filter_map(|answer| answer.fault.as_deref());
+        let faults = faults.next().map(|first| json!({ "first": first, "count": 1 + faults.count() }));
         let rows: Vec<Row> = answers.into_iter().map(|answer| answer.row).collect();
         let mut result =
             json!({ "items": rows.len(), "answers": path, "record": observed.record, "doubts": observed.doubts });
+        faults.into_iter().for_each(|faults| result["faults"] = faults);
         for metric in Metric::ALL {
             result[json!(metric).as_str().unwrap()] = metric.of(&rows).into();
         }

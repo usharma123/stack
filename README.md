@@ -50,13 +50,14 @@ The task: read a short message with an order, and answer with JSON. The model is
 You need a Mac with Apple silicon. The download is 290 MB.
 
 **Prepare.** Make an empty directory beside the source, and put the files of the example and the model in it. The
-program `items.py` makes questions with their answers. The last line makes the directory a project of Stack.
+program `fetch.py` downloads one commit of a model, and `items.py` makes questions with their answers. The last line makes
+the directory a project of Stack.
 
 ```sh
 mkdir ../orders
 cd ../orders
 cp ../stack/examples/extract/* .
-uvx --from huggingface_hub hf download mlx-community/Qwen2.5-0.5B-Instruct-4bit --local-dir model
+./fetch.py mlx-community/Qwen2.5-0.5B-Instruct-4bit a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3 model
 ./items.py practice 100 > dev.jsonl
 stack init
 ```
@@ -106,7 +107,8 @@ The second recipe is the same in both columns, so the difference between 44% and
 |---|---|
 | `stack plan <file>` | Checks an experiment and shows what it would start, without starting it |
 | `stack run <file> [--key <name>] [--wait <seconds>]` | Starts what an experiment asks for: a job, an engine that serves, a measurement or an exam |
-| `stack status [<run>] [--wait <seconds>]` | Shows one run with its result, or all Lines and the last 50 runs |
+| `stack status [<run>] [--wait <seconds>]` | Shows one run with its result, or all Lines and the last 50 runs, what each came from and how it did |
+| `stack logs <run> [--bytes <number>]` | Shows the end of what the programs of a run printed, while they run or after. Not for an exam |
 | `stack submit <line> <run or file> [--hypothesis <text>] [--key <name>] [--plan] [--wait <seconds>]` | Asks for the exam of a Line. With `--plan` it only says how large the exam would be |
 | `stack stop <run>` | Stops a run and everything it started |
 | `stack why <run or line>` | Shows all about a run and those it followed from, or the versions of a Line and what each candidate changed |

@@ -8,12 +8,12 @@ description: Measure language models with their prompts, engines and settings, a
 Stack runs experiments and keeps a new version only if it wins an exam on new questions. You may measure as often as you
 like. Every exam is charged to the project's allowance, and one that fails makes the next exam harder. So measure first, and submit rarely.
 
-Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `submit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
+Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `logs`, `submit`, `stop`, `why`. There, only `status` can wait, for at most 50 seconds. After
 `run` or `submit`, call `status` with the run's name and `wait` until its `state` is no longer `open`.
 
 ## The loop
 
-1. **Look.** `stack status` lists the Lines and the last runs. `stack why orders` shows the best `recipe` of a Line, what each candidate `changed` in
+1. **Look.** `stack status` lists the Lines and the last runs, each with its parent and how it did: `good` of `items`, or the verdict. `stack why orders` shows the best `recipe` of a Line, what each candidate `changed` in
    the version it had to beat and its verdict, and the policy: its `goal`, its `floors`, and in `free` what you may change. Do not try again what has failed.
 2. **Write an experiment** with one change and a `hypothesis` that says what you expect. Set `parent` to the run it follows from.
 
@@ -61,6 +61,7 @@ Over MCP there are the same commands: `plan`, `put`, `run`, `status`, `submit`, 
 ## Good to know
 
 - A run goes on when you leave. `stack status r7 --wait 600` waits for it again.
+- `stack logs r7` shows the end of what the programs of a run printed, also while they run.
 - The same experiment gives the same run and its result. To measure again, add `--key` with a new name.
 - If you are not sure that a command arrived, send it again with the same key. It will not start twice. After a run that failed, use another key.
 - With `--wait`, exit code 0 means that the run succeeded and, if it was an exam, that the candidate was kept. 1 means that it did not, or not yet. Look at `state` and `reason`.
