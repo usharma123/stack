@@ -20,12 +20,13 @@ scripts/ci/check.sh clippy rust
 | `format` | Linux | Differences in layout that would hide the real ones in a review |
 | `clippy` | both | A likely bug or a warning, in the code of either system |
 | `rust` | both | Wrong behaviour. Linux tests the static musl build that is released |
+| `python` | Linux | An adapter that breaks its contract, or that computes another digest than Rust for the same record. Runs on Python 3.10, the oldest supported |
 
 - Every step runs even if an earlier one failed. Nothing is retried: a test that fails now and then has a cause.
 - A pass is recorded under the hash of the checked-out files. When the same files come again, after a merge or a
   rebase that changed nothing, the job ends with a link to that run. A run by hand or a re-run always checks.
-- `setup.sh` installs tools pinned by version and SHA-256. Rust is pinned in `rust-toolchain.toml`.
-- `audit.yml` compares the crates with today's list of known vulnerabilities, each Monday and in a pull request
+- `setup.sh` installs tools pinned by version and SHA-256. Rust is pinned in `rust-toolchain.toml`, Python packages in `adapters/uv.lock`.
+- `audit.yml` compares the crates and Python packages with today's list of known vulnerabilities, each Monday and in a pull request
   that changes them. It is not required, because it can turn red without a change to the code.
 
 ## Release

@@ -3,7 +3,7 @@ on:
   schedule:
     - cron: '17 6 * * 1'
   pull_request:
-    paths: [Cargo.lock, deny.toml, .github/workflows/audit.yml]
+    paths: [Cargo.lock, adapters/uv.lock, deny.toml, .github/workflows/audit.yml]
   workflow_dispatch:
 permissions: {}
 concurrency:
