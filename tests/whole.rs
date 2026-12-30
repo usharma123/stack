@@ -480,6 +480,31 @@ fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     p.ok(&["run", &job]);
 }
 
+/// Wait until `there` says so, for ten seconds at most.
+fn until(what: &str, there: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !there() {
+        assert!(began.elapsed() < Duration::from_secs(10), "not within ten seconds: {what}");
+        sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_driver_that_cannot_reach_its_backend_ends_when_the_project_is_deleted() {
+    let p = Project::new();
+    let job = json!({ "hypothesis": "it waits", "place": Project::place("fake"), "job": { "argv": ["sleep", "15"] } });
+    p.ok(&["run", &p.write("job.json", job)]);
+    until("the job runs", || p.ok(&["why", "r1"])["launches"]["main-1"]["handle"].is_string());
+    let lock = fs::read_to_string(p.path(".stack/runs/r1.lock")).unwrap();
+    let driver = process(lock.trim().parse().unwrap()).unwrap();
+    p.script(".stack/backends/fake", "#!/bin/sh\nexit 9\n");
+    assert_eq!(p.call(&["stop", "r1"])["error"]["code"], "adapter_failed");
+    until("the driver tries to end the job", || p.log("r1").contains("find: exit status: 9"));
+    assert!(driver.alive());
+    fs::remove_dir_all(p.path(".stack")).unwrap();
+    until("the driver ends", || !driver.alive());
+}
+
 #[test]
 fn an_engine_goes_on_when_its_driver_is_replaced_even_if_it_has_the_mark_of_that() {
     let p = Project::new();

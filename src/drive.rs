@@ -366,6 +366,7 @@ impl<'a> Drive<'a> {
             if let Some(ended) = self.answered(end()) {
                 break ended;
             }
+            fs::metadata(&self.home.root).map_err(|e| io_error("the project", e))?;
         };
         self.write(Event::LaunchEnded { run: self.run.clone(), launch: launch.into(), reason, usd_micro })?;
         Ok(programs)
