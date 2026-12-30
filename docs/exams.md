@@ -1,0 +1,325 @@
+# Exams
+
+An exam decides whether a new version is better than the best one so far. This page is for the owner, who sets the rules, and for
+anyone who reads a verdict. The examples continue the first experiment in the [README](../README.md).
+
+Why an exam, when you can measure? Someone who tries twenty prompts on the same hundred questions will find one that does well on
+these hundred, by luck. An exam asks new questions, and it asks more of a candidate the more often others have failed.
+
+| Word | Meaning |
+|---|---|
+| Exam | Where the questions come from, and how answers are marked |
+| Policy | The owner's rules for one Line: which exam, what counts as better, what may change |
+| Line | A series of versions of one recipe |
+| Anchor | Version 0 of a Line. The policy names it |
+| Best | The version that candidates compete with |
+| Serving | The version that `stack export` writes. No program runs because of it |
+| Candidate | The recipe that someone submits |
+| Family | Lines that answer the same question. They share one allowance |
+| Allowance | How much a family may still risk to keep something that is no better. Every exam takes some of it |
+
+## The exam
+
+```json examples/extract/exam.json
+{
+  "pool": { "generator": "items.py" },
+  "scorer": "json",
+  "load": { "concurrency": 4 }
+}
+```
+
+`pool` is one of two things:
+
+- `{ "generator": "items.py" }`: a program that makes questions. It does not run out, as long as it can make enough different ones. The
+  [guide to adapters](adapters.md) shows how to write one.
+- `{ "items": "held-out.jsonl" }`: a file with questions, in the [form that measurements use](experiments.md#measuring). Each question is used
+  once and never again, so the file is used up at some point.
+
+`scorer` and `load` are the same as in a measurement.
+
+For example, with a file:
+
+```json held-out.json
+{
+  "pool": { "items": "held-out.jsonl" },
+  "scorer": "exact"
+}
+```
+
+Give agents other questions to practise on, and keep the file of the exam out of their sight. For a generator, the secret is a random number
+that Stack makes when you seal the exam. It decides which questions are drawn. An exam leaves out every question that an earlier exam or a
+measurement in this project has asked. Stack cannot know what someone tried elsewhere.
+
+## The policy
+
+```json examples/extract/policy.json
+{
+  "line": "orders",
+  "family": "orders",
+  "main": true,
+  "exam": "exam.json",
+  "anchor": {
+    "weights": "model",
+    "engine": { "adapter": "mlx" },
+    "sampling": { "temperature": 0, "max_tokens": 200 }
+  },
+  "place": { "backend": "local", "max_seconds": 900 },
+  "goal": { "metric": "good", "min_effect_ppm": 100000 },
+  "free": ["subject", "sampling"],
+  "alpha_ppb": 100000000,
+  "bet_ppm": 500000,
+  "disagree_ppm": 300000,
+  "drift": { "z_milli": 4000, "speed_ppm": 300000 }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `line` | The name of the Line |
+| `family`, `main` | The name of the family, and whether this is its main Line. Only a pass on the main Line earns allowance |
+| `exam` | The file of the exam, or the name of one that is sealed |
+| `anchor` | The recipe to start from |
+| `place` | Where exams run, as in an experiment |
+| `goal` | `metric` is what must get better, and `min_effect_ppm` the gain that you look for, in parts per million |
+| `floors` | Shares of good answers that a candidate must show in any case, such as `[{ "min_ppm": 400000 }]` for 40%. Optional |
+| `free` | What a candidate may change. Everything else must be the same as in the best version |
+| `alpha_ppb`, `bet_ppm` | How much luck you accept, and how much of the allowance one exam risks. See [below](#the-allowance) |
+| `disagree_ppm` | The share of questions on which two versions will probably differ. It only decides the size of the exam |
+| `rounds`, `round_items` | For speed: how many rounds at least, and how many questions in each. For quality leave them out |
+| `drift` | How far the best version may be from its own record. See [below](#when-the-best-version-changes) |
+
+`stack seal policy.json` seals the exam too if the policy names its file. It answers with the size of the next exam as `next_exam`. If there can be no exam at the
+moment, for example because the family is taking one or there are too few questions, it says why as `no_exam_now`. The rules are sealed all the same.
+
+Before an exam is sealed, Stack asks its generator for one question and its scorer for one mark, or reads the whole file with
+questions. For a policy, it also draws the questions of the next exam, to see that there are enough. So most mistakes show now and not when an
+exam is taken. A scorer that fails later, on a real answer, makes that exam [void](#void-exams).
+
+Nobody can edit a sealed policy, but you can seal another one for the same Line. The Line keeps its versions and gets the new rules, with
+the new anchor as version 0. A family keeps its `alpha_ppb` and `bet_ppm` for good, and a Line stays in its family.
+
+### What may change
+
+`free` lists paths. A path covers everything under it.
+
+| Path | What it frees |
+|---|---|
+| `subject` | The weights, the LoRA adapter and the system prompt. Also one by one: `subject.weights`, `subject.lora`, `subject.system` |
+| `sampling` | All fields of `sampling`. Also one, such as `sampling.max_tokens` |
+| `engine.options` | All options of the engine. Also one, such as `engine.options.ctx` |
+| `engine` | The engine itself, its version and its options |
+
+`exam`, `place` and `load` can never be free: both versions must meet the same conditions.
+
+### Quality or speed
+
+With the metric `good`, both versions answer the same questions once. What counts are the questions on which they disagree: the
+candidate must win clearly more of them than it loses. `min_effect_ppm` decides how many questions are asked. With 100000 the exam is large
+enough to find a gain of 10 good answers in 100, at least four times out of five. A smaller gain passes too if the exam shows it.
+
+The other metrics are about speed: `ttft_p50_us`, `ttft_p95_us`, `total_p50_us`, `total_p95_us`, `good_per_ks` and `tokens_per_ks`. The
+[page on experiments](experiments.md#what-the-result-means) explains them. For these, an exam has several rounds. The candidate wins a round if it is
+better by at least `min_effect_ppm`: 100000 is a tenth. Everything else is a lost round.
+
+This policy asks for faster answers, lets only the engine's options change, and wants at least 40% good answers:
+
+```json fast.json
+{
+  "line": "orders-fast",
+  "family": "orders-fast",
+  "main": true,
+  "exam": "exam.json",
+  "anchor": {
+    "weights": "model",
+    "system": "Answer with one JSON object. Example: {\"name\": \"Ben Hall\", \"item\": \"green tents\", \"quantity\": 12, \"city\": \"Oslo\", \"due\": \"2026-05-03\"}",
+    "engine": { "adapter": "mlx", "options": { "parallel": 1 } },
+    "sampling": { "temperature": 0, "max_tokens": 200 }
+  },
+  "place": { "backend": "local", "max_seconds": 900 },
+  "goal": { "metric": "total_p50_us", "min_effect_ppm": 100000 },
+  "floors": [{ "min_ppm": 400000 }],
+  "free": ["engine.options"],
+  "alpha_ppb": 100000000,
+  "bet_ppm": 500000,
+  "disagree_ppm": 300000,
+  "rounds": 5,
+  "round_items": 40,
+  "drift": { "z_milli": 4000, "speed_ppm": 300000 }
+}
+```
+
+Without a floor, a version that is fast and wrong would win. If a floor needs more questions than `rounds` and `round_items` give, the exam has more in each round.
+
+## The allowance
+
+If ten candidates are no better than the best version, one of them may still win its exam by luck. The allowance limits this.
+
+- `alpha_ppb` is how much luck you accept in the long run, in parts per billion. With 100000000, which is 0.1, the average number of versions that
+  a family keeps although they bring nothing is at most 0.1 times one more than the number it keeps. So of nine kept versions, on average at most
+  one brought nothing.
+- `bet_ppm` is how much of the allowance one exam puts at risk. 500000 is half of it.
+
+From these follows the **level** of each exam, `level_ppb`: a candidate that is no better may pass with at most this chance. The first exam of the
+example has a level of 4.1%. A candidate that fails uses up a part of the allowance, so the next exam is stricter and longer. A pass on the main
+Line gives the charge back and adds `alpha_ppb`, so the next exam is easier: in the example 8.0% and 167 questions.
+
+This is what happens in the example if one candidate after the other fails:
+
+| Failed before | Level | Questions |
+|---|---|---|
+| 0 | 4.1% | 212 |
+| 1 | 2.2% | 255 |
+| 2 | 1.2% | 302 |
+| 4 | 0.30% | 395 |
+| 9 | 0.0096% | 631 |
+| 15 | 0.00015% | 910 |
+| 16 | The allowance is spent. Nobody can submit | |
+
+If the allowance is spent, the owner can seal a policy for a new family, with a new Line. That starts a new count, so do it for a new question and not to get
+another try.
+
+## What an exam costs in questions
+
+The first exam with `alpha_ppb` 100000000 and `bet_ppm` 500000:
+
+| Gain to find, `min_effect_ppm` | Differ on, `disagree_ppm` | Questions |
+|---|---|---|
+| 20 in 100 | 50 in 100 | 89 |
+| 10 in 100 | 30 in 100 | 212 |
+| 5 in 100 | 30 in 100 | 831 |
+| 5 in 100 | 10 in 100 | 287 |
+| 3 in 100 | 10 in 100 | 785 |
+| 2 in 100 | 10 in 100 | 1747 |
+| 1 in 100 | 5 in 100 | 3494 |
+
+Half the gain takes about four times as many questions. An exam has at most 20000. `stack seal` refuses a policy that needs more, and
+`stack submit <line> <recipe> --plan` shows the size of the next exam without taking it.
+
+### How to choose the numbers
+
+- **`min_effect_ppm`**: the smallest gain that is worth a new version to you.
+- **`disagree_ppm`**: measure two recipes on the same practice questions, and count in their `answers` files the questions that only one of them
+  got right. If you do not know, 300000 is a start. A wrong number makes exams too long or too weak. It does not let a worse version pass more often.
+- **`alpha_ppb`**: 100000000 is a start. With 50000000 the first exam of the example has 255 questions, with 200000000 it has 177.
+- **`floors`**: what a version must reach to be of any use. The candidate must do better than the floor to show it: of 212 questions at
+  the first level, it must get 180 right (85%) for a floor of 80%.
+- **`rounds`**, for speed: at a level of 4.1%, a candidate must win 5 of 5 rounds, or 7 of 8. If the level asks for more rounds than you wrote,
+  the exam has more.
+- **A file with questions**: it needs enough for all exams to come, not only for the first. When it has too few, the exam does not begin and
+  nothing is charged.
+
+## Taking an exam
+
+In the README, the recipe of `r2` was submitted. Instead of a run you can name a file that holds a recipe. This one has a shorter system prompt:
+
+```json recipe.json
+{
+  "weights": "model",
+  "system": "Answer with one JSON object. Example: {\"name\": \"Ben Hall\", \"item\": \"green tents\", \"quantity\": 12, \"city\": \"Oslo\", \"due\": \"2026-05-03\"}",
+  "engine": { "adapter": "mlx" },
+  "sampling": { "temperature": 0, "max_tokens": 200 }
+}
+```
+
+```sh
+stack submit orders recipe.json --plan
+stack submit orders recipe.json --hypothesis "One example is enough" --wait 600
+```
+
+1. Stack compares the candidate with the best version. If something differs that is not `free`, it is refused with
+   `not_comparable`. If nothing differs, it is refused with `nothing_new`.
+2. Both versions are started once, asked one harmless question, and checked. If one does not start, does not answer or is not what its recipe says, the
+   run fails. Until here the family was not charged, and stopping the run costs no allowance. If the backend takes money, the time of these starts is paid.
+3. The family is charged, and new questions are taken. From now on they count as used, whatever happens.
+4. Both versions answer the questions, one after the other. Chance decides which one goes first.
+5. The verdict is written down. After a pass, the candidate is the best version and the one in use.
+
+One exam of a family runs at a time. While its questions are being asked, another submission is refused with `family_busy`. Try again later. The one who submitted sees the numbers of the verdict, and never a question or an answer.
+
+A failed exam stays failed, and a passed one stays passed: the same submission gives the same run again, even if the owner went back since. With another `--key` or `--hypothesis`, the same recipe takes a new exam, which is
+charged again. Do this only if you have a new reason to believe in it.
+
+## Verdicts
+
+This is the end of the exam that `recipe.json` took on our Mac, against `better.json` of the README, which was the best version until then:
+
+```text
+verdict:
+  best_good: 79
+  candidate_good: 85
+  items: 167
+  level_ppb: 79831932
+  losses: 16
+  outcome: fail
+  p_ppb: 208846096
+  reason: no_gain_shown
+  wins: 22
+```
+
+Of 167 questions, the best version got 79 right and the candidate 85. They disagreed on 38 questions, and the candidate won 22 of them. Without a real
+gain, so many wins have a chance of 21%. A pass needs 8.0% or less, which is the level, so this is a fail. That does not show that the recipe is no better. In an
+earlier exam, with other questions, it had won 33 of 49 and passed. Its gain is about as large as the exam can find, and then luck decides.
+
+| Field | Meaning |
+|---|---|
+| `best_good`, `candidate_good` | The good answers of each, out of `items` |
+| `wins`, `losses` | Questions that only the candidate got right, and that only the best version got right. For speed: rounds |
+| `p_ppb` | How likely such a result is without a real gain, in parts per billion |
+| `level_ppb` | The most that `p_ppb` may be for a pass |
+
+| Outcome and reason | Meaning | What to do |
+|---|---|---|
+| pass, `gain_shown` | The candidate is better. `kept_as` is its number in the Line, unless the rules or the Line changed during the exam | |
+| fail, `no_gain_shown` | The exam did not show a gain. There may be none, or it is too small for an exam of this size | Measure more, and find a larger gain first |
+| fail, `below_floor` | It is not sure enough that the candidate reaches a floor | Improve its answers, or ask the owner whether the floor is right |
+| fail, `unverified` | During the exam, the candidate's engine stopped, changed, or was not what its recipe says | Read `.stack/runs/<run>.log` |
+| fail, `not_comparable` | While it ran, the candidate differed in something that is not free. `differs` names it | Change only what is free |
+| void, `broken_off` | The exam did not come to its end. `fault` says why | [Submit it again](#void-exams) |
+| void, `best_unverified` | The best version's engine stopped, changed, or was not what its recipe says | Find out why, then submit again |
+| void, `best_drifted` | The best version did not do as well, or as badly, as before | See [below](#when-the-best-version-changes) |
+
+### Void exams
+
+A void exam says nothing about the candidate. An exam is void if anything ends it before its verdict: someone stops the run, its driver dies, the scorer fails, or
+the best version fails. The run counts as failed, or as stopped, so the same submission can be made again and takes a new exam. If you gave it a `--key`,
+give it another one now, because a key always stands for the same run. The charge and the questions are gone
+all the same: somebody may have seen them.
+
+If the generator or the scorer failed, `.stack/judge/<run>.log` says why. The one who submitted sees only that it failed.
+
+### When the best version changes
+
+The best version takes part in every exam, and Stack keeps a record of how it did. If it is suddenly much better or worse, something else has
+changed, such as the machine, and the comparison is worth nothing.
+
+- `z_milli` is how far its share of good answers may be from the record, in thousandths of a standard error. A standard error is the usual size of
+  chance. 4000 means four times that.
+- `speed_ppm` is how far its speed may be from the record, if the goal is speed. 300000 is 30%.
+
+If the best version misses its record in two exams in a row, the version it had beaten becomes the best again, and the family loses
+what that pass had earned. The anchor has nothing before it, so its record is made anew.
+
+## Going back, and taking a version out
+
+```sh
+stack why orders
+stack revert orders 0
+stack export orders kept
+```
+
+`stack why orders` shows the recipe of the best version, all versions with their numbers and the run that made each, and under `tried` every exam: what the
+candidate changed in the version it had to beat, and the verdict. `stack revert orders 0` makes version 0 the one in use. Candidates still
+compete with the best version, unless you add `--best`. After the next pass, the new version is in use again. Going back returns no allowance.
+
+`stack export orders kept` writes the version in use to the new directory `kept`: `weights`, `lora` if it has one, `adapter` if the engine is your
+own, `recipe.json`, which names these, and `why.json` with the history. The directory works in any other project: write its `recipe.json`
+into an experiment or a policy beside it.
+
+## What a pass does not say
+
+- Someone on the same machine could have read the questions or changed the records. Every result says `self-judged` for this reason. See the
+  [README](../README.md#what-it-does-not-protect-against).
+- The questions are drawn from your pool. If real use looks different, the exam does not know.
+- Speed holds for this machine and this load. Another place needs a policy of its own.
+
+The exact rules are in the [design](DESIGN.md#the-keep-rule).
