@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""An engine that needs no GPU, and that misbehaves as its option `fault` says.
+
+Its weights are a file with one number: how many of 1000 questions it gets right. It answers a
+question by repeating the text after the last space, so an item's reference is its last word.
+As an adapter it follows docs/DESIGN.md. `engine.py serve` is the engine itself.
+"""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import pathlib
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+FAULTS = {
+    "none": "answers as it should",
+    "never_ready": "starts and never becomes ready",
+    "exits": "ends at once with exit code 3",
+    "other_option": "runs with another ctx than it was asked to",
+    "other_plan": "plans another ctx than it was asked to",
+    "ignores_lora": "plans without the LoRA it was given",
+    "no_build": "does not say what it is",
+    "decimal": "says something that no record can hold",
+    "copies_mark": "hands on the mark of the driver that it was planned by",
+    "mutable": "lets a request change its weights",
+    "swaps": "changes its weights after 20 answers",
+    "dies": "ends itself after 20 answers",
+    "hangs": "stops answering after 20 answers",
+    "cuts": "ends every tenth answer in the middle",
+    "no_usage": "never says how many tokens it wrote",
+    "refuses": "answers every tenth request with an error 500",
+    "garbage": "sends every tenth answer as something that is no event stream",
+    "late": "takes longer for every tenth answer than any deadline allows",
+    "leaves_child": "leaves a program behind in a session of its own",
+}
+OPTIONS = {"ctx": 4096, "fault": "none", "token_us": 200}
+
+
+def refuse(code, why, **more):
+    print(json.dumps({"refuse": {"code": code, "why": why, **more}}))
+    sys.exit()
+
+
+def plan(asked):
+    options = OPTIONS | asked["recipe"]["engine"].get("options", {})
+    for name in options.keys() - OPTIONS.keys():
+        refuse("unknown_option", f"there is no option {name}", field=name)
+    if options["fault"] not in FAULTS:
+        refuse("unsupported", f"fault is one of {', '.join(FAULTS)}", field="fault")
+    if asked["recipe"].get("lora") and options["fault"] != "ignores_lora":
+        refuse("unsupported", "it takes no LoRA", field="lora")
+    if options["fault"] == "other_plan":
+        options["ctx"] //= 2
+    argv = [sys.executable, "-S", "-E", os.path.abspath(__file__), "serve"]
+    argv += ["--weights", "{mount:weights}", "--port", "{port:http}"]
+    argv += [f"--{name}={value}" for name, value in options.items()]
+    role = {"name": "engine", "argv": argv, "ports": ["http"], "mounts": {"weights": asked["recipe"]["weights"]}}
+    if options["fault"] == "copies_mark":
+        role["env"] = {"STACK_DRIVER": os.environ.get("STACK_DRIVER", "")}
+    expect = {f"engine.options.{name}": value for name, value in options.items()}
+    return {"launch": {"grace_s": 1, "roles": [role]}, "request": {"model": "fake"}, "expect": expect}
+
+
+def get(url, path, body=None):
+    """What the engine at `url` answers. Not by `urllib`, which reads the certificates of the machine first."""
+    engine = http.client.HTTPConnection(url.removeprefix("http://"), timeout=5)
+    data = None if body is None else json.dumps(body)
+    engine.request("GET" if body is None else "POST", path, data, {"content-type": "application/json"})
+    answer = engine.getresponse()
+    if answer.status != 200:
+        raise OSError(f"{path} answers {answer.status}")
+    return answer.read()
+
+
+def probe(asked):
+    ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, **asked["request"]}
+    try:
+        lines = get(asked["url"], "/v1/chat/completions", ask).decode().split("\n\n")
+    except OSError:
+        return False
+    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
+    return "ready" == "".join(c["delta"].get("content", "") for event in events for c in event["choices"])
+
+
+def identity(asked):
+    return json.loads(get(asked["url"], "/identity"))
+
+
+class Engine(BaseHTTPRequestHandler):
+    answered = 0
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        o = self.server.options
+        swapped = o.fault == "swaps" and Engine.answered > 20
+        record = {
+            "engine.build": "fake 1",
+            "engine.options.ctx": o.ctx // 2 if o.fault == "other_option" else o.ctx,
+            "engine.options.token_us": o.token_us,
+            "engine.options.fault": o.fault,
+            "subject.weights.file": "another file" if swapped else o.weights,
+        }
+        if o.fault == "no_build":
+            record["engine.build"] = None
+        if o.fault == "decimal":
+            record["engine.version"] = 1.5
+        self.reply(200, json.dumps({"record": record, "mutable": o.fault == "mutable"}).encode())
+
+    def reply(self, status, body):
+        self.send_response(status)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def event(self, value):
+        self.wfile.write(b"data: " + (value if isinstance(value, bytes) else json.dumps(value).encode()) + b"\n\n")
+        self.wfile.flush()
+
+    def do_POST(self):
+        o = self.server.options
+        ask = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        question = ask["messages"][-1]["content"]
+        Engine.answered += question != "say ready"
+        tenth = Engine.answered % 10 == 9
+        after = Engine.answered > 20
+        if o.fault == "never_ready":
+            return self.reply(503, b"{}")
+        if isinstance(ask.get("temperature", 0), str):
+            return self.reply(400, b"{}")
+        if o.fault == "refuses" and tenth:
+            return self.reply(500, b"{}")
+        if o.fault == "garbage" and tenth:
+            return self.reply(200, b"<html>")
+        if o.fault == "dies" and after:
+            os._exit(9)
+        if (o.fault == "hangs" and after) or (o.fault == "late" and tenth):
+            time.sleep(3600)
+        roll = int(hashlib.sha256(question.encode()).hexdigest(), 16) % 1000
+        word = question.split(" ")[-1]
+        answer = word if roll < o.skill or question == "say ready" else "wrong"
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for n, letter in enumerate(answer):
+            time.sleep(o.token_us / 1e6)
+            if o.fault == "cuts" and tenth and n == 1:
+                return
+            self.event({"choices": [{"index": 0, "delta": {"content": letter}, "finish_reason": None}]})
+        self.event({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+        if o.fault != "no_usage":
+            self.event({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": len(answer)}})
+        self.event(b"[DONE]")
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+def serve(argv):
+    parser = argparse.ArgumentParser()
+    for name, kind in [("weights", str), ("port", int), ("ctx", int), ("fault", str), ("token_us", int)]:
+        parser.add_argument(f"--{name}", type=kind, required=True)
+    options = parser.parse_args(argv)
+    weights = pathlib.Path(options.weights)
+    options.skill = int((weights if weights.is_file() else next(weights.iterdir())).read_text())
+    if options.fault == "exits":
+        sys.exit(3)
+    if options.fault == "leaves_child" and os.fork() == 0:
+        os.setsid()
+        time.sleep(3600)
+    server = Server(("127.0.0.1", options.port), Engine)
+    server.options = options
+    server.serve_forever()
+
+
+def main():
+    if sys.argv[1:2] == ["serve"]:
+        serve(sys.argv[2:])
+    asked = json.load(sys.stdin)
+    ops = {"plan": plan, "probe": probe, "identity": identity}
+    if asked["op"] not in ops:
+        refuse("unsupported", f"there is no {asked['op']}")
+    print(json.dumps({"ok": ops[asked["op"]](asked["in"])}))
+
+
+if __name__ == "__main__":
+    main()
