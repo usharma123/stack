@@ -414,6 +414,22 @@ impl<'a> Drive<'a> {
         Ok(End { output, ..ended(None) })
     }
 
+    /// What the engine at `reach` says that it is. The network may fail once, so one that does not say it is asked again,
+    /// for a minute at most and only while its program runs.
+    fn identity(&self, adapter: &Program, handle: &str, reach: &Value) -> Result<Identity> {
+        let since = Instant::now();
+        self.wait(|| match adapter.ask("identity", reach.clone()) {
+            Err(e)
+                if e.code == "adapter_failed"
+                    && since.elapsed() < Duration::from_secs(60)
+                    && self.observe(handle)?.phase == Phase::Running =>
+            {
+                Ok(None)
+            }
+            said => said.map(Some),
+        })
+    }
+
     /// Start the engine of `recipe` and wait until it answers.
     pub fn up(&self, role: &str, recipe: &Recipe) -> Result<Up> {
         let adapter = engine(self.home, recipe)?;
@@ -442,7 +458,7 @@ impl<'a> Drive<'a> {
             }
         };
         let (seen, url, reach) = self.wait(answers)?;
-        let identity: Identity = adapter.ask("identity", reach.clone())?;
+        let identity = self.identity(&adapter, &handle, &reach)?;
         canon(&identity.record)?;
         if !identity.record.get("engine.build").is_some_and(Value::is_string) {
             return Err(StackError::new("adapter_failed", "the engine does not say which engine.build it is"));
@@ -455,7 +471,7 @@ impl<'a> Drive<'a> {
     /// Ask `items` of an engine that is up, end it, and say what it was seen to be.
     pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
         let answers = load::run(&up.target, items, load)?;
-        let after: Result<Identity> = up.adapter.ask("identity", up.reach.clone());
+        let after = self.identity(&up.adapter, &up.handle, &up.reach);
         let seen = self.observe(&up.handle)?;
         let mut doubts = Vec::new();
         if self.down(&up.launch)? > 1 {

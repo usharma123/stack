@@ -421,6 +421,14 @@ fn what_an_engine_does_wrong_never_passes() {
 }
 
 #[test]
+fn an_engine_that_could_not_be_reached_once_is_asked_again_what_it_is() {
+    let p = Project::new();
+    p.seal("good", Project::recipe(500, "none"), 200_000);
+    let run = p.end(&p.submit(Project::recipe(900, "blinks")));
+    assert_eq!(verdict(&run), ("pass", "gain_shown"), "{run:#}\n{}", p.log("r1"));
+}
+
+#[test]
 fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
     let faults = [
         ("loses_reply", ""),
