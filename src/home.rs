@@ -157,7 +157,7 @@ impl Home {
             if !is_name(name) {
                 let path = dir.join(&*name);
                 if !path.exists() {
-                    let built_in = BUILT_IN.join(" and ");
+                    let built_in = BUILT_IN.join(", ");
                     return Err(StackError::new("path_unknown", format!("there is no file or directory {name}")).hint(
                         format!(
                             "a name is a path from {}, a run or an artifact; the built-in engines are {built_in}",

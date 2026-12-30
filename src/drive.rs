@@ -33,8 +33,12 @@ const TRIES: u32 = 5;
 const PATIENCE: Duration = Duration::from_secs(600);
 
 const MODAL: &str = include_str!("../adapters/modal.py");
-const ADAPTERS: [(&str, &str); 2] =
-    [("mlx", include_str!("../adapters/mlx.py")), ("llamacpp", include_str!("../adapters/llamacpp.py"))];
+const ADAPTERS: [(&str, &str); 4] = [
+    ("mlx", include_str!("../adapters/mlx.py")),
+    ("llamacpp", include_str!("../adapters/llamacpp.py")),
+    ("vllm", include_str!("../adapters/vllm.py")),
+    ("sglang", include_str!("../adapters/sglang.py")),
+];
 
 /// One run and what it takes to carry it forward.
 pub struct Drive<'a> {

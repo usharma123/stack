@@ -87,6 +87,8 @@ struct Stream {
     text: String,
     first: Option<Instant>,
     finished: bool,
+    /// Whether it finished because it was as long as it may be.
+    full: bool,
     tokens: Option<u32>,
     /// When it said that this was all.
     ended: Option<Instant>,
@@ -104,6 +106,18 @@ impl Stream {
     /// belong into the stream of one answer.
     fn read(&mut self, body: impl BufRead) {
         self.fault = self.events(body).err();
+    }
+
+    /// An engine may allow fewer tokens than the request, such as those for which its context has room, and says
+    /// that nowhere else.
+    fn check_length(&mut self, settings: &Map<String, Value>) {
+        let limit = ["max_completion_tokens", "max_tokens"].iter().find_map(|name| Some((name, settings.get(*name)?)));
+        if let (true, None, Some(tokens), Some((name, limit))) = (self.full, &self.fault, self.tokens, limit) {
+            let limit_is = limit.as_f64().or_else(|| limit.as_str()?.parse().ok());
+            if limit_is.is_some_and(|limit| f64::from(tokens) < limit) {
+                self.fault = Some(format!("the engine cut it at {tokens} tokens, and {name} is {limit}"));
+            }
+        }
     }
 
     fn events(&mut self, mut body: impl BufRead) -> std::result::Result<(), String> {
@@ -144,7 +158,7 @@ impl Stream {
                 self.text += piece;
             }
             match choice["finish_reason"].as_str() {
-                Some("stop" | "length" | "tool_calls") => self.finished = true,
+                Some(why @ ("stop" | "length" | "tool_calls")) => (self.finished, self.full) = (true, why == "length"),
                 Some(_) => return Err(odd()),
                 None => {}
             }
@@ -168,7 +182,7 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
         .max_idle_connections_per_host(workers)
         .build()
         .into();
-    let url = format!("{}/v1/chat/completions", target.url);
+    let (url, settings) = (format!("{}/v1/chat/completions", target.url), target.settings());
     let began = Instant::now();
     let at = |time: Instant| time.duration_since(began).as_micros() as u64;
     let ask = |(item, body, deadline): &(Id, Vec<u8>, Duration)| {
@@ -179,6 +193,7 @@ pub fn run(target: &Target, items: &[Item], load: &Load) -> Result<Vec<Answer>> 
         match request.send(SendBody::from_reader(&mut sending)) {
             Ok(response) if response.status().is_success() => {
                 stream.read(BufReader::new(response.into_body().into_reader().take(LONGEST)));
+                stream.check_length(&settings);
             }
             Ok(response) => {
                 let (status, mut said) = (response.status(), vec![]);
@@ -389,6 +404,30 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         let answers = run(&target(&url), &items(1, |_| 100), &Load { concurrency: 1 }).unwrap();
         let row = &answers[0].row;
         assert!(!row.on_time && !row.intact && took(row) < 2_000_000, "{row:?}");
+    }
+
+    #[test]
+    fn an_answer_cut_shorter_than_the_request_allows_is_not_whole() {
+        let url = engine(|mut stream| _ = stream.write_all(WHOLE.replace("stop", "length").as_bytes()));
+        let ask = |request: Value| {
+            let mut target = target(&url);
+            target.sampling = request.as_object().unwrap().clone();
+            let Answer { row, fault, .. } =
+                run(&target, &items(1, |_| 10_000), &Load { concurrency: 1 }).unwrap().remove(0);
+            assert_eq!((row.intact, row.tokens_out), (fault.is_none(), 1));
+            fault
+        };
+        for whole in [json!({}), json!({ "max_tokens": 1 }), json!({ "max_completion_tokens": "1.0" })] {
+            assert_eq!(ask(whole), None);
+        }
+        for name in ["max_tokens", "max_completion_tokens"] {
+            assert_eq!(ask(json!({ name: 2 })).unwrap(), format!("the engine cut it at 1 tokens, and {name} is 2"));
+            assert!(ask(json!({ name: "2" })).unwrap().contains("the engine cut it at 1 tokens"));
+        }
+        let url = engine(|mut stream| _ = stream.write_all(WHOLE.as_bytes()));
+        let target = Target { sampling: Map::from_iter([("max_tokens".into(), 2.into())]), ..target(&url) };
+        let answers = run(&target, &items(1, |_| 10_000), &Load { concurrency: 1 }).unwrap();
+        assert!(answers[0].row.intact, "it had said all");
     }
 
     #[test]

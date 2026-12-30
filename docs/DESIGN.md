@@ -151,14 +151,15 @@ not count. Mounts are read-only where the backend can enforce it.
 
 **Engine**: answers requests in the form of `/v1/chat/completions`, as a stream: each event is one line `data: <JSON>`, a line
 ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has one choice, a finish reason of `stop`, `length` or
-`tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. Its time runs to that end. The request
+`tool_calls`, the count of its tokens, that end, and neither an error nor anything after it. One that ends with `length` before it has the
+`max_tokens` or `max_completion_tokens` of the request is not whole: the engine cut it shorter than the recipe says. Its time runs to that end. The request
 is in flight until the engine ends the response, as it is for any client that uses its connections again. In `sampling` the text of a
 decimal is sent as the number it stands for, except in `stop`.
 
 | op | in | ok |
 |---|---|---|
 | `plan` | `{recipe, place, site, files}`, where `files` lists path and size of each file by artifact | `Plan`. The same question gives the same bytes |
-| `probe` | `{url, request}` | whether it has answered a real request. It asks `say ready`, which no exam has as a question |
+| `probe` | `{url, request}` | whether it has given a whole answer to a real request. It asks `say ready`, which no exam has as a question |
 | `identity` | `{url, request}` | `Identity`, read back from the engine and not from the plan |
 
 **Exam programs**: a scorer or a generator is an artifact with one executable file.

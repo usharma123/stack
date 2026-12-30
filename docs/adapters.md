@@ -13,7 +13,7 @@ This page explains them with an example that needs no model and no GPU. The ques
 model but a list of rules, which is also a good way to find out how far you get without one.
 
 The exact contract, with every operation and every field, is in the [design](DESIGN.md#adapters). The built-in engines are
-[`mlx.py`](../adapters/mlx.py) and [`llamacpp.py`](../adapters/llamacpp.py).
+[`mlx.py`](../adapters/mlx.py), [`llamacpp.py`](../adapters/llamacpp.py), [`vllm.py`](../adapters/vllm.py) and [`sglang.py`](../adapters/sglang.py).
 
 ## Try it
 
@@ -129,7 +129,7 @@ file. Stack asks the adapter three things:
 Four things matter most:
 
 - **The server** must answer `/v1/chat/completions` as a stream. An answer is complete only if a `finish_reason` (`stop`, `length` or `tool_calls`), the number of
-  `completion_tokens` and `[DONE]` arrived, and no error. Otherwise it does not count as good.
+  `completion_tokens` and `[DONE]` arrived, and no error. One that ends with `length` must have as many tokens as `max_tokens` allows. Otherwise it does not count as good.
 - **`expect`** in the plan lists what must be true while the server runs, by path, such as `engine.options.ctx`. Every option of the recipe must be in it, and
   the plan must use the LoRA adapter if the recipe has one. Otherwise nothing is started.
 - **`identity`** returns what is true, by the same paths, and always `engine.build`, a text with the name and version of the server. Without it the run fails. Read it back from the server, and

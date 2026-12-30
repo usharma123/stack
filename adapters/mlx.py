@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import signal
 import subprocess
 import sys
@@ -29,6 +30,8 @@ SAMPLING = ["temperature", "top_p", "top_k", "min_p", "xtc_probability", "xtc_th
 SAMPLING += ["stop", "max_tokens", "max_completion_tokens", "repetition_penalty", "repetition_context_size"]
 SAMPLING += ["presence_penalty", "presence_context_size", "frequency_penalty", "frequency_context_size"]
 SAMPLING += ["chat_template_kwargs", "tools"]
+TOKEN = r"0|[1-9][0-9]*"
+"""How the number of a token is written. Engines take `01` and `+1` for 1 too, so one of two settings would be lost."""
 
 
 def refuse(code, why, **more):
@@ -70,11 +73,17 @@ def plan(asked):
             refuse("unsupported", f"{name} is a value like {json.dumps(OPTIONS[name])}", field=name)
     for name in sorted(sampling.keys() - set(SAMPLING)):
         refuse("unsupported", f"mlx-lm would ignore {name}", field=name)
+    bias = sampling.get("logit_bias", {})
+    if type(bias) is not dict or not all(re.fullmatch(TOKEN, name) for name in bias):
+        refuse("unsupported", "logit_bias names tokens by their numbers, such as 15", field="logit_bias")
     if "seed" in sampling and options["parallel"] > 1:
         refuse("unsupported", "mlx-lm answers requests with a seed one at a time: set parallel to 1", field="parallel")
     if asked["place"].get("gpus", 1) == 0:
         refuse("unsupported", "mlx always uses the GPU, and the place has none", field="gpus")
     mounts = {"weights": recipe["weights"]}
+    paths = [file["path"] for file in asked["files"][recipe["weights"]]]
+    if fnmatch.filter(paths, "*.gguf") and fnmatch.filter(paths, "*.safetensors"):
+        refuse("wrong_format", "weights as GGUF and as safetensors can be two models: keep one", needs="safetensors")
     need(asked["files"][recipe["weights"]], ["config.json", "model*.safetensors"], "safetensors", "the model")
     ctx, parallel = str(options["ctx"]), str(options["parallel"])
     argv = ["python3", "-I", "-c", THIS_FILE, "serve", "--model", "{mount:weights}", "--max-tokens", ctx]
@@ -96,17 +105,29 @@ def plan(asked):
     }
 
 
+def whole(stream, most):
+    """What the engine counted, if this is one whole answer of `most` tokens as docs/DESIGN.md has it. Stack counts no other."""
+    finish, usage = None, {}
+    *lines, end = stream.strip().split("\n")
+    for event in (json.loads(line[5:]) for line in lines if line.startswith("data:")):
+        choice, *more = event.get("choices") or [{}]
+        late = finish and (choice.get("finish_reason") or (choice.get("delta") or {}).get("content"))
+        if more or late or choice.get("index") or event.get("error") is not None:
+            return None
+        finish, usage = finish or choice.get("finish_reason"), event.get("usage") or usage
+    done = stream.endswith("\n") and end.strip() == "data: [DONE]" and finish in ("stop", "length", "tool_calls")
+    count = usage.get("completion_tokens")
+    return usage if done and type(count) is int and (most if finish == "length" else 1) <= count <= most else None
+
+
 def probe(asked):
     ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, "max_tokens": 4, **asked["request"]}
     headers = {"content-type": "application/json"}
     request = urllib.request.Request(asked["url"] + "/v1/chat/completions", json.dumps(ask).encode(), headers)
     try:
-        lines = urllib.request.urlopen(request, timeout=5).read().decode().splitlines()
-    except (OSError, http.client.HTTPException):
+        return whole(urllib.request.urlopen(request, timeout=5).read().decode(), ask["max_tokens"]) is not None
+    except (OSError, http.client.HTTPException, ValueError):
         return False
-    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
-    wrote = any((event.get("usage") or {}).get("completion_tokens") for event in events)
-    return wrote and "data: [DONE]" in lines
 
 
 def identity(asked):

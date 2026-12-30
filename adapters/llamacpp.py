@@ -39,6 +39,8 @@ SAMPLING += ["repetition_penalty", "repeat_penalty", "repeat_last_n", "presence_
 SAMPLING += ["dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n", "mirostat", "mirostat_tau"]
 SAMPLING += ["mirostat_eta", "grammar", "json_schema", "response_format", "chat_template_kwargs", "reasoning_format"]
 SAMPLING += ["tools", "tool_choice", "parallel_tool_calls"]
+TOKEN = r"0|[1-9][0-9]*"
+"""How the number of a token is written. Engines take `01` and `+1` for 1 too, so one of two settings would be lost."""
 
 
 def refuse(code, why, **more):
@@ -67,6 +69,8 @@ def checked(asked):
 def model(files):
     """The one GGUF file, or the first of a whole split set."""
     found = sorted(file["path"] for file in files if file["path"].endswith(".gguf"))
+    if found and any(file["path"].endswith(".safetensors") for file in files):
+        refuse("wrong_format", "weights as GGUF and as safetensors can be two models: keep one", needs="gguf")
     split = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", found[0]) if found else None
     parts = [f"{split[1]}-{n:05}-of-{split[2]}.gguf" for n in range(1, int(split[2]) + 1)] if split else found[:1]
     if not found or found != parts:
@@ -80,7 +84,7 @@ def plan(asked):
     options = OPTIONS | recipe["engine"].get("options", {})
     ctx, parallel, layers = options["ctx"], options["parallel"], options["gpu_layers"]
     count = {name: type(value) is int and value > 0 for name, value in options.items()}
-    seed = sampling.get("seed", 0)
+    seed, bias = sampling.get("seed", 0), sampling.get("logit_bias", {})
     wrong = [
         ("ctx", not count["ctx"] or ctx % 256, "is a multiple of 256, to which llama.cpp would round it"),
         ("parallel", not count["parallel"], "is a number above 0"),
@@ -90,6 +94,11 @@ def plan(asked):
         ("kv_type", options["kv_type"] not in KV_TYPES, f"is one of {', '.join(KV_TYPES)}"),
         ("kv_type", options["kv_type"] != "f16" and not options["flash_attention"], "needs flash_attention"),
         ("seed", type(seed) is not int or not 0 <= seed < 2**32 - 1, "is a number from 0 to 4294967294"),
+        (
+            "logit_bias",
+            type(bias) is not dict or not all(re.fullmatch(TOKEN, name) for name in bias),
+            "names tokens by their numbers, such as 15",
+        ),
         ("gpu_layers", layers != 0 and asked["place"].get("gpus", 1) == 0, "is 0 where the place has no GPU"),
     ]
     for name in sorted(options.keys() - OPTIONS.keys()):
@@ -131,20 +140,32 @@ def get(url, body=None):
     return urllib.request.urlopen(request, timeout=5).read(1 << 20).decode(errors="replace")
 
 
+def whole(stream, most):
+    """What the engine counted, if this is one whole answer of `most` tokens as docs/DESIGN.md has it. Stack counts no other."""
+    finish, usage = None, {}
+    *lines, end = stream.strip().split("\n")
+    for event in (json.loads(line[5:]) for line in lines if line.startswith("data:")):
+        choice, *more = event.get("choices") or [{}]
+        late = finish and (choice.get("finish_reason") or (choice.get("delta") or {}).get("content"))
+        if more or late or choice.get("index") or event.get("error") is not None:
+            return None
+        finish, usage = finish or choice.get("finish_reason"), event.get("usage") or usage
+    done = stream.endswith("\n") and end.strip() == "data: [DONE]" and finish in ("stop", "length", "tool_calls")
+    count = usage.get("completion_tokens")
+    return usage if done and type(count) is int and (most if finish == "length" else 1) <= count <= most else None
+
+
 def say_ready(asked):
-    """What the engine counted while it answered a short question, or None if it did not end its answer."""
+    """What the engine counted while it answered a short question, or None if the answer did not come whole."""
     ask = {"messages": [{"role": "user", "content": "say ready"}], "stream": True, "max_tokens": 4, **asked["request"]}
-    lines = get(asked["url"] + "/v1/chat/completions", ask).splitlines()
-    events = [json.loads(line[6:]) for line in lines if line.startswith("data: {")]
-    return events[-1].get("usage") if "data: [DONE]" in lines else None
+    return whole(get(asked["url"] + "/v1/chat/completions", ask), ask["max_tokens"])
 
 
 def probe(asked):
     try:
-        usage = say_ready(asked)
-    except (OSError, http.client.HTTPException):
+        return say_ready(asked) is not None
+    except (OSError, http.client.HTTPException, ValueError):
         return False
-    return bool(usage and usage["completion_tokens"])
 
 
 def identity(asked):
