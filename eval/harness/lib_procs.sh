@@ -1,2 +1,0 @@
-svc_procs() { ps -eo pid,ppid,etimes,comm,args --no-headers | awk '$4 ~ /^(postgres|redis-server|process-compose|devenv|devbox|flox-watchdog)$/'; }
-svc_count() { ps -eo comm --no-headers | grep -cE '^(postgres|redis-server)$'; }

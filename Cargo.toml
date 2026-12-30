@@ -5,7 +5,6 @@ edition = "2021"
 rust-version = "1.88"
 description = "Reusable development stacks for people and agents"
 publish = false
-exclude = ["spikes/"]
 
 [lib]
 path = "src/lib.rs"
