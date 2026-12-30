@@ -9,6 +9,7 @@ pub mod items;
 pub mod judge;
 pub mod ledger;
 pub mod load;
+pub mod local;
 pub mod process;
 pub mod procinfo;
 pub mod spec;
