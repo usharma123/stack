@@ -4,7 +4,7 @@
 
 Stack runs experiments with language models and keeps a new version only when it is shown to be better.
 
-A coding agent, or a person, uses it to run programs, to serve a model and to measure how well it answers questions.
+A coding agent, or a person, uses it to run programs, to train and serve a model and to measure how well it answers questions.
 The owner of the project decides what "better" means and seals an exam. A new version replaces the best one only if it
 wins that exam, on questions that no exam and no measurement in the project has asked before.
 
@@ -29,8 +29,9 @@ Stack works on one machine, a Mac or a Linux computer, and on [machines rented f
 You can also [write an engine or a backend yourself](https://github.com/usharma123/stack/blob/main/docs/adapters.md). A
 backend is a place where programs run.
 
-Support for training is planned and is not there. `mlx` and `llamacpp` were tried with real models on a Mac, `vllm` and `sglang` with a
-model of 1 GB on a rented `L4`. On Linux, Stack is tested with a small engine that has no model.
+To [train a model](https://github.com/usharma123/stack/blob/main/docs/training.md) there is an example with TRL and LoRA. It goes on from its last checkpoint if it is killed.
+
+`mlx` and `llamacpp` were tried with real models on a Mac, `vllm` and `sglang` with a model of 1 GB on a rented `L4`, and the training on both. On Linux, Stack is tested with a small engine that has no model.
 
 ## Build it from source
 
@@ -151,6 +152,7 @@ codex mcp add stack -- stack mcp
 
 - [Experiments](https://github.com/usharma123/stack/blob/main/docs/experiments.md): the experiment file, results, and what happens when something stops or dies
 - [Exams](https://github.com/usharma123/stack/blob/main/docs/exams.md): how to choose the rules, and what a verdict means
+- [Training](https://github.com/usharma123/stack/blob/main/docs/training.md): teach a model your task, on a Mac or a rented GPU
 - [Adapters](https://github.com/usharma123/stack/blob/main/docs/adapters.md): your own engine, backend, scorer or question maker
 - [A project that agents cannot open](https://github.com/usharma123/stack/blob/main/docs/controller.md): on another machine, over SSH
 - [Design](https://github.com/usharma123/stack/blob/main/docs/DESIGN.md): the exact contracts, for those who change Stack

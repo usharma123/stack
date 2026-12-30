@@ -2,14 +2,16 @@
 
 use serde_json::Value;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
-const PAGES: [&str; 8] = [
+const PAGES: [&str; 9] = [
     "README.md",
     "docs/experiments.md",
     "docs/exams.md",
+    "docs/training.md",
     "docs/adapters.md",
     "docs/controller.md",
     "docs/DESIGN.md",
@@ -51,8 +53,10 @@ fn commands(page: &str) -> Vec<String> {
         .collect()
 }
 
+/// Finds programs in `dir` first.
 fn stack(dir: &Path, args: &[&str]) -> Output {
     let mut stack = Command::new(env!("CARGO_BIN_EXE_stack"));
+    stack.env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()));
     stack.args(args).current_dir(dir).env_remove("STACK_HOME").env_remove("STACK_AGENT").output().unwrap()
 }
 
@@ -99,14 +103,20 @@ fn every_command_shown_exists_with_the_options_shown() {
     }
 }
 
-/// A project with the files of an example. The models have the files that an engine looks for, and nothing in them.
+/// A project with the files of an example. The models have the files that an engine looks for, and nothing in them. Its `uv`
+/// has no network and only hands on the program that Stack gives it, so whatever is planned for Modal needs no login.
 fn project(example: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let files = format!("{REPO}/examples/{example}/.");
-    assert!(Command::new("cp").args(["-R", &files]).arg(dir.path()).status().unwrap().success());
+    for files in ["extract", "train", example] {
+        let files = format!("{REPO}/examples/{files}/.");
+        assert!(Command::new("cp").args(["-R", &files]).arg(dir.path()).status().unwrap().success());
+    }
     for (file, text) in [
         ("model/config.json", "{}"),
         ("model/model.safetensors", ""),
+        ("base/config.json", "{ }"),
+        ("base/model.safetensors", ""),
+        ("train.jsonl", r#"{"input": "1 + 1", "reference": "2"}"#),
         ("gguf/model.gguf", ""),
         ("held-out.jsonl", r#"{"input": "2 + 3", "reference": "5"}"#),
         ("dev.jsonl", r#"{"input": "4 + 4", "reference": "8"}"#),
@@ -116,21 +126,25 @@ fn project(example: &str) -> tempfile::TempDir {
         fs::create_dir_all(dir.path().join(file).parent().unwrap()).unwrap();
         fs::write(dir.path().join(file), text).unwrap();
     }
+    let uv = "#!/bin/sh\n[ \"$1 $2 $3\" = \"run --quiet --script\" ] && exec python3 -I \"$4\"\n";
+    fs::write(dir.path().join("uv"), uv).unwrap();
+    fs::set_permissions(dir.path().join("uv"), PermissionsExt::from_mode(0o755)).unwrap();
     ok(dir.path(), &["init"]);
     fs::create_dir(dir.path().join(".stack/backends")).unwrap();
     if example == "parity" {
         fs::copy(dir.path().join("plain.py"), dir.path().join(".stack/backends/plain")).unwrap();
     }
     ok(dir.path(), &["seal", "policy.json"]);
-    let job =
-        r#"{"hypothesis": "h", "place": {"backend": "local", "gpus": 0, "max_seconds": 9}, "job": {"argv": ["true"]}}"#;
+    let job = r#"{"hypothesis": "h", "place": {"backend": "local", "gpus": 0, "max_seconds": 9},
+        "job": {"argv": ["sh", "-c", "cp {mount:base}/* {out}"], "inputs": {"base": "base"}}}"#;
     fs::write(dir.path().join("first-run.json"), job).unwrap();
     ok(dir.path(), &["run", "first-run.json", "--wait", "9"]);
     dir
 }
 
-/// Give `text` to the command that reads files of its kind.
+/// Give `text` to the command that reads files of its kind. The project has one run, and that has made a model.
 fn accept(dir: &Path, text: &str) {
+    let text = &text.replace("\"r4\"", "\"r1\"");
     let value: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
     fs::write(dir.join("shown.json"), text).unwrap();
     let has = |field: &str| value.get(field).is_some();
@@ -156,7 +170,7 @@ fn every_json_example_is_accepted() {
             }
         }
     }
-    for example in ["extract", "parity", "gsm8k"] {
+    for example in ["extract", "train", "parity", "gsm8k"] {
         let dir = project(example);
         for file in fs::read_dir(format!("{REPO}/examples/{example}")).unwrap() {
             let path = file.unwrap().path();
@@ -210,18 +224,10 @@ fn the_example_moves_to_modal_by_its_place_alone() {
     guide(|script| script.replace("stack init\n", &moved));
 }
 
-/// With a `uv` that has no network and only hands on the program that Stack gives it.
 #[test]
 fn what_an_experiment_can_cost_on_modal_is_known_without_a_login() {
     let dir = project("parity");
-    let uv = dir.path().join("uv");
-    fs::write(&uv, "#!/bin/sh\n[ \"$1 $2 $3\" = \"run --quiet --script\" ] && exec python3 -I \"$4\"\n").unwrap();
-    fs::set_permissions(&uv, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
     let shown = fs::read_to_string(dir.path().join("better.json")).unwrap().replace("\"plain\"", "\"modal\"");
     fs::write(dir.path().join("moved.json"), shown).unwrap();
-    let mut stack = Command::new(env!("CARGO_BIN_EXE_stack"));
-    stack.args(["plan", "moved.json", "--json"]).current_dir(&dir).env("PATH", path).env_remove("STACK_HOME");
-    let told: Value = serde_json::from_slice(&stack.output().unwrap().stdout).unwrap();
-    assert_eq!(told["data"]["usd_micro"], 12_768, "{told:#}");
+    assert_eq!(ok(dir.path(), &["plan", "moved.json"])["usd_micro"], 12_768);
 }
