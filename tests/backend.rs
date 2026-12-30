@@ -172,6 +172,25 @@ conformance! {
     a_program_outlives_who_launched_it_and_ends_at_its_time_limit
     what_left_the_session_is_ended_by_stop_or_reported
     a_key_that_was_not_found_can_never_start_anything
+    what_a_launch_left_can_be_the_input_of_the_next
+}
+
+/// Modal has it already, so there the next launch does not look for it on this machine.
+fn what_a_launch_left_can_be_the_input_of_the_next(site: Site) {
+    let made = &site.submit(&site.here(sh(&site.key("k"), "mkdir {out}/a; echo made > {out}/a/b"))).unwrap();
+    site.until(made, Phase::Ended);
+    let got = site.dir.path().join("got");
+    site.fetch(made, got.to_str().unwrap()).unwrap();
+    let files = tree(&got).unwrap();
+    let id = tree_digest(&files);
+    (0..2).for_each(|_| site.keep(made, &id, &files).unwrap());
+    let mut next = site.here(sh(&site.key("next"), "cat {mount:in}/a/b"));
+    next.launch.roles[0].mounts.insert("in".into(), id.clone());
+    let path = if site.name == "modal" { site.dir.path().join("nothing") } else { got };
+    next.paths.insert(id, path.display().to_string());
+    let next = &site.submit(&next).unwrap();
+    assert_eq!(ending(&site.until(next, Phase::Ended)), (Phase::Ended, Some(0), "exit 0"));
+    assert_eq!((site.logs(next, 100).unwrap(), site.output(made, "a/b")), ("made\n".into(), "made\n".into()));
 }
 
 fn a_key_names_one_program_and_another_order_under_it_is_a_conflict(site: Site) {

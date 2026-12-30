@@ -14,7 +14,8 @@ As an adapter it follows docs/DESIGN.md. All it knows is at Modal, so any machin
 | Dict `stack-launches` | under the key of a launch what was ordered, or `{}` if it was given up |
 | | under `<key>/box` the `id` of its sandbox, or `why` it gets none; under `<key>/ran` how it was first seen to run |
 | Volume `stack-in-<artifact>` | the files of one artifact. It has this name only once it is whole, and nobody writes to it then |
-| Volume `stack-out` | in `<key>/` the `log` of a launch, what it wrote to `out/`, and in `limit` what ended it if its time was over |
+| Volume `stack-out` | in `<key>/` the `log` of a launch, and in `limit` what ended it if its time was over |
+| Volume `stack-made-<key>` | what a launch wrote to `{out}`, if it names that. `keep` renames it to `stack-in-<artifact>` |
 
 Only who wrote a launch down makes a sandbox for it. That one starts nothing until it is told to go, and it is told once it is written down too.
 """
@@ -40,8 +41,8 @@ CORE, GIB = 3942, 667
 WAIT_S, MOST_SECONDS, MOST_GRACE_S = 60, 86_000, 25
 IMAGE = "python@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31"
 """python:3.12 of 2026-12-29. The build of llama.cpp needs a library that the slim one does not have."""
-RUN, PORT = "/stack/run", 8000
-HOLD = f"""mkdir -p {RUN}/out && exec > {RUN}/log 2>&1 || exit 1
+RUN, OUT, PORT = "/stack/run", "/stack/out", 8000
+HOLD = f"""exec > {RUN}/log 2>&1 || exit 1
 [ "$(timeout {WAIT_S} head -n 1)" = go ] || {{ echo "nobody told it to go"; exit 1; }}
 exec timeout -v -k "$0" "$1" sh -c 'shift && exec "$@" 2>&1' sh "$@" < /dev/null 2> {RUN}/limit"""
 """Only `timeout` itself writes to `limit`, and only when it ends the program. What the program prints goes to the log."""
@@ -142,9 +143,13 @@ def touched(root):
     return sorted((str(path), path.stat().st_ctime_ns) for path in [root, *root.rglob("*")])
 
 
+def input_name(artifact):
+    return f"stack-in-{artifact[:55]}"
+
+
 def stored(artifact, path):
     """The volume of an artifact. Each upload has a volume of its own, which gets the name if it is right and the first."""
-    name, own, root = f"stack-in-{artifact[:55]}", f"stack-upload-{secrets.token_hex(8)}", pathlib.Path(path)
+    name, own, root = input_name(artifact), f"stack-upload-{secrets.token_hex(8)}", pathlib.Path(path)
     with contextlib.suppress(modal.exception.NotFoundError):
         return modal.Volume.from_name(name).hydrate().with_mount_options(read_only=True)
     volume, before = modal.Volume.from_name(own, create_if_missing=True, version=1).hydrate(), touched(root)
@@ -165,7 +170,14 @@ def stored(artifact, path):
     return volume.with_mount_options(read_only=True)
 
 
-def prepared(order):
+def made_by(key, launch):
+    """The volume for what a launch writes to `{out}`, if it names that. It has one of its own because Modal mounts no volume
+    twice in a sandbox, and what one launch wrote can be an input of another."""
+    if "{out}" in json.dumps(launch["roles"]):
+        return modal.Volume.from_name(f"stack-made-{key}", create_if_missing=True, version=2).hydrate()
+
+
+def prepared(order, made):
     """What makes the sandbox, with its image and files already at Modal, so that it takes one short call.
     Modal's client would also wait until there is a machine for it."""
     from modal.sandbox._impl_v1 import SandboxImplV1
@@ -179,9 +191,10 @@ def prepared(order):
     mounts, ports = role.get("mounts", {}), role.get("ports", [])
     volumes = {f"/stack/in/{id}": stored(id, order["paths"][id]) for id in set(mounts.values())}
     volumes[RUN] = written().with_mount_options(sub_path=f"/{order['key']}")
+    volumes |= {OUT: made.with_mount_options()} if made else {}
     values = {f"{{mount:{name}}}": f"/stack/in/{id}" for name, id in mounts.items()}
     values |= {f"{{port:{name}}}": str(PORT + n) for n, name in enumerate(ports)}
-    values |= {"{out}": f"{RUN}/out", "{host}": "0.0.0.0"}
+    values |= {"{out}": OUT, "{host}": "0.0.0.0"}
 
     def fill(text):
         for name, value in values.items():
@@ -221,7 +234,9 @@ def submit(order):
     digest = hashlib.sha256(json.dumps([launch, place], sort_keys=True).encode()).hexdigest()
     if launches().get(key) is None:
         entry = {"order": digest, "most": quote(launch, place), "place": place}
-        create, entry["ports"] = prepared(order), launch["roles"][0].get("ports", [])
+        made = made_by(key, launch)
+        create, entry["ports"] = prepared(order, made), launch["roles"][0].get("ports", [])
+        entry["made"] = made and made.object_id
         entry["at"] = time.time()
         if launches().put(key, entry, skip_if_exists=True):
             try:
@@ -327,12 +342,12 @@ def stop(key):
             sys.exit(f"Modal says that {key} is {state}")
 
 
-def commit(sandbox):
-    """Bring what a running program has written to the volume. Modal does it by itself when a sandbox ends, and one that
+def commit(sandbox, mounted):
+    """Bring what a running program has written to a volume. Modal does it by itself when a sandbox ends, and one that
     is about to end takes no more commands."""
     while (status := sandbox.status()).is_running:
         with contextlib.suppress(modal.exception.NotFoundError, modal.exception.ConflictError):
-            if sandbox.exec("sync", RUN).wait():
+            if sandbox.exec("sync", mounted).wait():
                 sys.exit("what it wrote could not be saved")
             return sandbox.status()
         time.sleep(0.5)
@@ -341,7 +356,7 @@ def commit(sandbox):
 
 def logs(key, count):
     sandbox = known(key)[1]
-    status = sandbox and commit(sandbox)
+    status = sandbox and commit(sandbox, RUN)
     try:
         return b"".join(written().read_file(f"/{key}/log"))[-count:].decode(errors="replace")
     except FileNotFoundError:
@@ -351,26 +366,35 @@ def logs(key, count):
 
 
 def fetch(key, into):
-    sandbox, out = known(key)[1], pathlib.PurePosixPath(key, "out")
+    """A program that has an exit code has a log. If that is not there, what it wrote may not be there yet either."""
+    launch, sandbox, _ = known(key)
     into.mkdir()
-    if not sandbox:
+    if not sandbox or not launch["made"]:
         return
-    status = commit(sandbox)
-    try:
-        entries = written().listdir(f"/{out}", recursive=True)
-    except modal.exception.NotFoundError:
-        if status.exit_code is None:
-            return
-        raise
-    for entry in sorted(entries, key=lambda entry: entry.path):
-        path = into / pathlib.PurePosixPath(entry.path).relative_to(out)
+    if commit(sandbox, OUT).exit_code is not None:
+        written().listdir(f"/{key}/log")
+    made = modal.Volume.from_id(launch["made"])
+    for entry in sorted(made.listdir("/", recursive=True), key=lambda entry: entry.path):
+        path = into / entry.path
         if entry.type.name == "DIRECTORY":
             path.mkdir()
         elif entry.type.name == "FILE":
             with path.open("xb") as file:
-                written().read_file_into_fileobj(entry.path, file)
+                made.read_file_into_fileobj(entry.path, file)
         else:
             sys.exit(f"{entry.path} is a link, and Modal gives out only files")
+
+
+def keep(key, artifact, files):
+    """Let what a launch left be the input `artifact`, if it still has these files. Its sandbox was the only one that could
+    write there. If the name is taken, or was given in an earlier try, there is nothing to do."""
+    launch, sandbox, _ = known(key)
+    ended, made = sandbox.status().state_name == "terminated", modal.Volume.from_id(launch["made"])
+    there = {entry.path: entry.size for entry in made.listdir("/", recursive=True) if entry.type.name != "DIRECTORY"}
+    if not ended or there != {file["path"]: file["size"] for file in files}:
+        sys.exit(f"{key} has not ended, or did not leave the files of {artifact}")
+    with contextlib.suppress(modal.exception.NotFoundError, modal.exception.AlreadyExistsError):
+        modal.Volume.rename(f"stack-made-{key}", input_name(artifact))
 
 
 def main():
@@ -387,6 +411,7 @@ def main():
         "stop": lambda: stop(asked["handle"]),
         "logs": lambda: logs(asked["handle"], asked["bytes"]),
         "fetch": lambda: fetch(asked["handle"], pathlib.Path(asked["into"])),
+        "keep": lambda: keep(asked["handle"], asked["artifact"], asked["files"]),
     }
     if op not in ops:
         refuse("unsupported", "op", f"there is no {op}")

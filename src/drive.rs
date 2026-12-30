@@ -485,6 +485,10 @@ impl<'a> Drive<'a> {
             if seen.exit.is_some() {
                 let some = fs::read_dir(made).map_err(|e| io_error(made.display(), e))?.next().is_some();
                 let output = some.then(|| self.home.put("artifacts", made)).transpose()?;
+                if let Some(id) = &output {
+                    let kept = self.backend.keep(&handle, id, &self.home.files("artifacts", id)?);
+                    kept.unwrap_or_else(|e| eprintln!("{}: the next launch may bring {id} again: {e}", self.run));
+                }
                 return Ok(End { output, ..ended(None) });
             }
             let begun = self.begun(&launch.roles[0]).and_then(|begun| tree(&begun).ok());

@@ -211,6 +211,7 @@ def main():
         "stop": lambda: stop(home),
         "logs": lambda: (home / "log").read_bytes()[-asked["bytes"] :].decode(errors="replace"),
         "fetch": lambda: shutil.copytree(home / "out", asked["into"]) and None,
+        "keep": lambda: (home / "kept").write_text(asked["artifact"]) and None,
     }
     if op not in ops:
         refuse("unsupported", f"there is no {op}")

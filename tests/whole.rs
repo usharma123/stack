@@ -1205,7 +1205,9 @@ fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
     let job = json!({ "argv": argv, "inputs": { "from": "w500" } });
     let job = json!({ "hypothesis": "nine is more than five", "place": Project::place("stammers"), "job": job });
     let made = p.ok(&["run", &p.write("job.json", job), "--wait", "30"]);
-    assert!(made["end"]["output"].is_string(), "{made:#}");
+    let launch = p.ok(&["why", "r1"])["launches"]["main-1"]["handle"].as_str().unwrap().to_string();
+    let kept = fs::read_to_string(p.path("started").join(launch).join("kept")).unwrap();
+    assert_eq!(made["end"]["output"], kept, "the backend is told what it has: {made:#}");
     let recipe = |fault: &str| json!({ "weights": "r1", "engine": Project::recipe(0, fault)["engine"] });
     let asked = [p.submit(recipe("none")), p.submit(Project::recipe(600, "none"))];
     let ended = asked.map(|run| p.end(&run));
