@@ -134,6 +134,7 @@ Four things matter most:
   the plan must use the LoRA adapter if the recipe has one. Otherwise nothing is started.
 - **`identity`** returns what is true, by the same paths, and always `engine.build`, a text with the name and version of the server. Without it the run fails. Read it back from the server, and
   do not repeat the plan. If the two differ, a measurement shows a doubt and an exam does not accept the version.
+  If it fails, for example because the network did, Stack asks again for up to a minute, as long as the backend says that the server's program runs.
 - **`mutable`** in `identity` says whether a request could change the weights or the settings. If so, an exam does not accept the version.
 
 A recipe uses it with `"engine": { "adapter": "rules.py" }`:

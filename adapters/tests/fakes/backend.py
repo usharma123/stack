@@ -164,7 +164,8 @@ def stop(home):
     tries.write_text((read(tries) or "") + ".")
     if device == "stops_late" and len(tries.read_text()) < 3:
         sys.exit("the provider did not answer")
-    while busy(home) and alive(read(home / "pid"), signal.SIGKILL):
+    until = time.time() + 2
+    while busy(home) and (alive(read(home / "pid"), signal.SIGKILL) or time.time() < until):
         time.sleep(0.02)
     if busy(home):
         sys.exit("something it started still runs")

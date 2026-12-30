@@ -95,7 +95,7 @@ fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<String
         }
     };
     let hypothesis = hypothesis.or(said).unwrap_or_else(|| format!("better than the best version of {line}"));
-    let submit = Some(Submit { line: line.into(), recipe });
+    let submit = Some(Submit { line: line.into(), recipe, audit: None });
     Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
 }
 
@@ -136,7 +136,7 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
         }
         Experiment { submit: Some(submit), .. } => {
             let state = home.judge().read()?;
-            let (_, best, best_usd) = engine(state.best(&submit.line)?)?;
+            let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
             let usd = (best_usd + usd) * (1 + terms.rounds);
@@ -200,6 +200,26 @@ pub fn submit(
     } else {
         start(home, experiment, key)
     }
+}
+
+/// Measure the best version of `line` against its anchor. Without a key, one that has had its audit is refused. With the
+/// key of an audit of this Line it is that one, whatever the best version is now.
+pub fn audit(home: &Home, line: &str, key: Option<&str>) -> Result<Value> {
+    let runs = home.work().read()?.runs;
+    let same = |run: &Run| run.experiment.submit.as_ref().is_some_and(|s| s.line == line && s.audit.is_some());
+    if let Some(run) = runs.into_iter().find(|run| Some(&*run.key) == key && same(run)) {
+        return start(home, *run.experiment, key);
+    }
+    let state = home.judge().read()?;
+    let found = state.line(line)?;
+    let best = &found.versions[found.best];
+    if key.is_none() && best.audited {
+        state.terms(line, true)?;
+    }
+    let hypothesis = format!("version {} of {line} is better than its anchor", found.best);
+    let (parent, place) = (best.run.clone(), state.policies[&found.policy].place.clone());
+    let submit = Some(Submit { line: line.into(), recipe: best.recipe.clone(), audit: Some(found.revision) });
+    start(home, Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit }, key)
 }
 
 fn state(run: &Run) -> Value {
@@ -366,7 +386,7 @@ pub fn seal(home: &Home, file: &Written) -> Result<Value> {
     let (line, exam) = (body.line.clone(), body.exam.clone());
     let policy = home.judge().update("owner", |judge| judge.seal_policy(body))?;
     let state = home.judge().read()?;
-    let next = state.terms(&line).and_then(|terms| exam::questions(home, &state, &terms).map(|_| terms));
+    let next = state.terms(&line, false).and_then(|terms| exam::questions(home, &state, &terms).map(|_| terms));
     let (terms, not_now) = match next {
         Ok(terms) => (Some(terms), None),
         Err(e) => (None, Some(e.message)),
@@ -380,17 +400,25 @@ fn seal_exam(home: &Home, text: &str, dir: &Path) -> Result<Id> {
     exam::seal(home, body)
 }
 
-pub fn grant(home: &Home, usd: &str, days: u64) -> Result<Value> {
+fn micro(usd: &str) -> Result<u64> {
     let wrong = || StackError::new("usage", format!("{usd} is no amount in dollars, such as 12.50"));
     let (whole, part) = usd.split_once('.').unwrap_or((usd, ""));
     let digits = |text: &str| text.is_empty() || text.bytes().all(|b| b.is_ascii_digit());
     if whole.is_empty() || part.len() > 6 || !digits(whole) || !digits(part) {
         return Err(wrong());
     }
-    let usd_micro: u64 = format!("{whole}{part:0<6}").parse().map_err(|_| wrong())?;
+    format!("{whole}{part:0<6}").parse().map_err(|_| wrong())
+}
+
+pub fn grant(home: &Home, usd: &str, for_exams: &str, days: u64) -> Result<Value> {
+    let (usd_micro, for_exams_usd_micro) = (micro(usd)?, micro(for_exams)?);
+    if for_exams_usd_micro > usd_micro {
+        return Err(StackError::new("usage", format!("{for_exams} dollars for exams are more than {usd} in all")));
+    }
     let expires_unix = now_ms() / 1000 + days * 86_400;
-    home.work().update("owner", |_: &Work| Ok((vec![crate::work::Event::GrantSet { usd_micro, expires_unix }], ())))?;
-    Ok(json!({ "usd_micro": usd_micro, "expires_unix": expires_unix }))
+    let event = crate::work::Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix };
+    home.work().update("owner", |_: &Work| Ok((vec![event], ())))?;
+    Ok(json!({ "usd_micro": usd_micro, "for_exams_usd_micro": for_exams_usd_micro, "expires_unix": expires_unix }))
 }
 
 pub fn revert(home: &Home, line: &str, version: usize, best: bool) -> Result<Value> {

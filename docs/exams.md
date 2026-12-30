@@ -87,6 +87,7 @@ measurement in this project has asked. Stack cannot know what someone tried else
 | `disagree_ppm` | The share of questions on which two versions will probably differ. It only decides the size of the exam |
 | `rounds`, `round_items` | For speed: how many rounds at least, and how many questions in each. For quality leave them out |
 | `drift` | How far the best version may be from its own record. See [below](#when-the-best-version-changes) |
+| `audit_every` | After how many kept versions the best one must pass an [audit](#audits) before anyone can submit again. Optional |
 
 `stack seal policy.json` seals the exam too if the policy names its file. It answers with the size of the next exam as `next_exam`. If there can be no exam at the
 moment, for example because the family is taking one or there are too few questions, it says why as `no_exam_now`. The rules are sealed all the same.
@@ -107,7 +108,7 @@ the new anchor as version 0. A family keeps its `alpha_ppb` and `bet_ppm` for go
 | `subject` | The weights, the LoRA adapter and the system prompt. Also one by one: `subject.weights`, `subject.lora`, `subject.system` |
 | `sampling` | All fields of `sampling`. Also one, such as `sampling.max_tokens` |
 | `engine.options` | All options of the engine. Also one, such as `engine.options.ctx` |
-| `engine` | The engine itself, its version and its options |
+| `engine` | The engine itself, its version and its options, and what it reports about the weights that it has loaded, such as their type. The weights must stay the same files |
 
 `exam`, `place` and `load` can never be free: both versions must meet the same conditions.
 
@@ -298,6 +299,58 @@ changed, such as the machine, and the comparison is worth nothing.
 
 If the best version misses its record in two exams in a row, the version it had beaten becomes the best again, and the family loses
 what that pass had earned. The anchor has nothing before it, so its record is made anew.
+
+## Audits
+
+Every pass can be luck, with a small chance. And each step may cost a little of what is not the goal: a Line that gets better answers may get slower. After many
+passes, nobody knows how much better the best version is than version 0, the anchor. An audit measures it:
+
+```sh
+stack audit orders --wait 600
+```
+
+It is an exam with new questions, but the anchor has the place of the best version, and the best version that of the candidate. This is the end of an audit
+of the example in the [guide to adapters](adapters.md):
+
+```text
+audit:
+  anchor:
+    good: 21
+  best:
+    good: 39
+  counted: true
+  version: 1
+kept_as: 1
+verdict:
+  items: 39
+  losses: 0
+  outcome: pass
+  reason: gain_shown
+  wins: 18
+```
+
+`audit` holds what both have reached: the good answers and, if the goal is speed, the metric of the goal in the middle round. `version` is the number of the audited version.
+`counted` is false if the audit is void, or if the Line moved or got new rules meanwhile. Then it changes nothing, `kept_as` is empty, and you can ask for another. `wins` and `losses` count as in any exam. The verdict needs no
+chance and no level, because each version between the two has passed an exam of its own:
+
+| Outcome and reason | Meaning |
+|---|---|
+| pass, `gain_shown` | The best version is better than the anchor. `kept_as` is its number |
+| fail, `no_gain_shown` | It is not better: it lost as many answers as it won, or more. For speed: it is not faster in the middle round |
+| fail, `below_floor` | Its share of good answers is below a floor |
+| void, `not_comparable` | The goal is speed, and the two ran on different devices or under different load |
+| void, `unverified` | Its engine stopped, changed, or was not what its recipe says. That may be the fault of the machine, so it does not lose its place |
+| void | As in any exam. `best_unverified` and `best_drifted` are about the anchor here |
+
+- **After a fail**, the version that the best one had beaten becomes the best again, and the family loses what that pass had earned.
+- **A void audit** changes nothing, and you can ask for it again. Only if the anchor missed its own record, that record is dropped, and the next audit makes a new one.
+- **Every version has one audit.** Another one is refused with `audited`, unless the first did not count. Otherwise someone could repeat it until chance speaks against a good version.
+- An audit takes nothing from the allowance and earns nothing. It takes new questions, as many as the first exam of the family, and time. If the backend takes money, it can use what the owner
+  has kept for exams.
+
+With `"audit_every": 5` in the policy, `stack submit` is refused with `audit_due` once five versions were kept since an audit last passed. Whoever wanted to submit runs `stack audit orders` first. If it fails,
+the version before is the best one, and it is audited next, until one passes or only the anchor is left. A best version that has already passed its audit needs no other. Without `audit_every`, nobody has to run
+an audit and nothing is refused, but `stack audit` works all the same. To add it to a Line that you have, seal its policy again with this field.
 
 ## Going back, and taking a version out
 

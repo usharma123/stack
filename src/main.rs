@@ -78,6 +78,17 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         wait: Option<u64>,
     },
+    /// Measure the best version of a Line against its first one. If it is no better, the version before it is the best again
+    Audit {
+        /// The name of the Line, as in its policy
+        line: String,
+        /// A name for this request: asking again with it is the same run
+        #[arg(long, value_name = "NAME")]
+        key: Option<String>,
+        /// Wait for the verdict, but no longer than this. The audit goes on after that
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u64>,
+    },
     /// Stop a run and everything it started
     Stop {
         /// A run, such as r7
@@ -99,6 +110,9 @@ enum Command {
     Grant {
         /// Dollars in all, such as 12.50, with what was already spent
         usd: String,
+        /// How many of them, the last ones, pay for exams only
+        #[arg(long, default_value = "0", value_name = "USD")]
+        for_exams: String,
         /// Days until it expires
         #[arg(long, default_value_t = 7)]
         days: u64,
@@ -157,10 +171,11 @@ fn answer(command: Command) -> Result<Value> {
         Command::Submit { line, recipe, hypothesis, key, plan, wait } => {
             waited(home, verbs::submit(home, &line, &recipe.as_str().into(), hypothesis, key.as_deref(), plan)?, wait)
         }
+        Command::Audit { line, key, wait } => waited(home, verbs::audit(home, &line, key.as_deref())?, wait),
         Command::Stop { run } => verbs::stop(home, &run),
         Command::Why { name } => verbs::why(home, &name),
         Command::Seal { file } => verbs::seal(home, &file.as_str().into()),
-        Command::Grant { usd, days } => verbs::grant(home, &usd, days),
+        Command::Grant { usd, for_exams, days } => verbs::grant(home, &usd, &for_exams, days),
         Command::Revert { line, version, best } => verbs::revert(home, &line, version, best),
         Command::Export { line, directory } => verbs::export(home, &line, &directory),
         Command::Work { run } => drive::work(home, &run).map(|()| Value::Null),
@@ -219,6 +234,7 @@ fn main() -> ExitCode {
         Command::Run { wait: Some(_), .. }
             | Command::Status { run: Some(_), wait: Some(_) }
             | Command::Submit { wait: Some(_), plan: false, .. }
+            | Command::Audit { wait: Some(_), .. }
     );
     let result = match cli.command {
         Command::Hold { dir } => local::hold(&dir),

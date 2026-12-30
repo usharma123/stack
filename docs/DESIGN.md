@@ -42,7 +42,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
-| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. Until a launch has ended it counts at the highest price it was ever armed at |
+| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
 `stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short
@@ -71,6 +71,20 @@ except what hides its environment. Each has an end of its own at its time limit.
 - A best version that misses its own record in two exams in a row gives way to the version it beat, and its family loses
   what it earned, once: if the owner makes it the best again and it gives way again, that costs nothing more. The anchor cannot give way; its record is dropped and measured anew.
 
+### Audits
+
+Each keep can be wrong with a small chance, and each can cost a little of what is not the goal. An audit measures what all keeps of a Line are worth together: it is an exam
+of its best version, in the place of the candidate, against the anchor, in the place of the best version.
+
+- It accepts nothing, so its level is 0, and by that it is known in the history and in its evidence. The family is charged nothing and earns nothing. Its size is that of the
+  family's first exam. In all else it is opened, shown, paid, recorded and void like any other.
+- A fail makes the best version give way as if it had missed its own record twice. A pass changes no version.
+- The judge records the number of the audited version, and whether the verdict counted: it does not if it is void, or if the Line moved or got new rules meanwhile.
+  `stack audit` with the key of an audit of the Line finds that one, whatever the best version is now.
+- A version has one audit. Only after a void one, or one during which the Line moved or got new rules, there can be another.
+- With `audit_every` in the policy, no candidate has its exam once that many versions were kept since an audit last passed, unless the best version has had its audit. The anchor needs none.
+- An anchor that misses its own record makes the audit void. That record is dropped at once, because no exam would replace it.
+
 ## The keep rule
 
 `verdict(evidence)` in `src/verdict.rs` is a pure function in integers. The first line that applies decides.
@@ -80,8 +94,8 @@ except what hides its environment. Each has an end of its own at its time limit.
 | The exam broke off | void, `broken_off`, with what happened in `fault` |
 | The best version was not verified | void, `best_unverified` |
 | The best version misses its own record | void, `best_drifted` |
-| The candidate was not verified | fail, `unverified` |
-| The two differ in something the policy does not free | fail, `not_comparable` |
+| The candidate was not verified | fail, `unverified`. In an audit void, because there it is the best version |
+| The two differ in something the policy does not free | fail, `not_comparable`. In an audit void, and only if the goal is speed and they differ in `place` or `load` |
 | A floor is not shown | fail, `below_floor` |
 | The gain is not shown | fail, `no_gain_shown` |
 | Otherwise | pass, `gain_shown` |
@@ -91,6 +105,8 @@ except what hides its environment. Each has an end of its own at its time limit.
   coin toss. **Speed**: the same over rounds; a round is won if the candidate is better by the policy's effect. A request that
   never got its whole answer took forever, and the time spent on it counts.
 - **Floor**: the chance that a version at exactly the floor gets at least this many good answers.
+- **Audit**, which is an exam at level 0: a floor is not shown if the share of good answers is below it, and the gain is not shown if the goal's metric is not better than the
+  anchor's, for speed in the middle round. No chance is asked for: every version between the two has passed an exam. The recipes may differ in what the policy does not free, because the rules may have changed since the anchor.
 - Each chance must be at most the exam's **level**. With allowance `w` and bet `b` the level is `b·w/(1+w)`, and the
   charge is `level/(1−level)`. A family starts with `α(1−α)`. A pass that moves its main Line gives back the charge and `α`;
   any other pass gives back nothing. So of the versions that bring nothing, a family keeps on average at most `α` times
@@ -110,7 +126,7 @@ Every version has a record of what was observed while it ran, by path: `subject.
 `engine.*` (adapter, build, options), `sampling.*`, `exam.*`, `place.*` (backend, device, system) and `load.*`. Two versions
 compare on speed if all of it is equal, and on quality if all but `place` and `load` is. The policy's `free` paths are left out;
 `exam`, `place` and `load` can never be free. What an engine reports about its weights is under `subject.weights.`, because it
-changes when they do.
+changes when they do. It is free too if the whole `engine` is, because another engine may load the same files in another way.
 
 A version is **verified** if what the engine reports includes all that its plan expects, is the same before and after, cannot be
 changed by a request, the backend started one program for it and shows that this did not start again, and its files have the

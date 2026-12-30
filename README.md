@@ -112,6 +112,7 @@ The second recipe is the same in both columns, so the difference between 44% and
 | `stack status [<run>] [--wait <seconds>]` | Shows one run with its result, or all Lines and the last 50 runs, what each came from and how it did |
 | `stack logs <run> [--bytes <number>]` | Shows the end of what the programs of a run printed, while they run or after. Not for an exam |
 | `stack submit <line> <run or file> [--hypothesis <text>] [--key <name>] [--plan] [--wait <seconds>]` | Asks for the exam of a Line. With `--plan` it only says how large the exam would be |
+| `stack audit <line> [--key <name>] [--wait <seconds>]` | Measures the best version of a Line against its first one. If it is no better, the version before it is the best again |
 | `stack stop <run>` | Stops a run and everything it started |
 | `stack why <run or line>` | Shows all about a run and those it followed from, or the versions of a Line and what each candidate changed |
 | `stack put <path>` | Stores a file or directory and prints its name |
@@ -120,7 +121,7 @@ The second recipe is the same in both columns, so the difference between 44% and
 | `stack seal <file>` | Owner: seals an exam or a policy. Nobody can edit what is sealed |
 | `stack revert <line> <version> [--best]` | Owner: goes back to an earlier version |
 | `stack export <line> <directory>` | Owner: writes the version in use to a new directory |
-| `stack grant <dollars> [--days <days>]` | Owner: allows runs that cost money. Runs on your own machine cost nothing |
+| `stack grant <dollars> [--for-exams <dollars>] [--days <days>]` | Owner: allows runs that cost money. Runs on your own machine cost nothing |
 
 Every command but `stack mcp` takes `--json` and then answers with one JSON object.
 
@@ -142,7 +143,7 @@ codex mcp add stack -- stack mcp
   prevent this. Therefore every result of an exam says `self-judged`.
 - **Harmful programs.** What you start runs with your rights. Stack does not lock it in.
 - **Bad luck.** A version that is no better can win an exam by chance. The policy limits how often that happens on average. It
-  cannot exclude it.
+  cannot exclude it. An [audit](https://github.com/usharma123/stack/blob/main/docs/exams.md#audits) measures what all kept versions together are worth.
 - **Questions that the exam does not ask.** A pass says something about questions like those in the exam, and nothing about others.
 
 ## More

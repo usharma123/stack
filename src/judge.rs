@@ -3,7 +3,7 @@
 use crate::error::{Result, StackError};
 use crate::hash::digest;
 use crate::ledger::State;
-use crate::spec::{Exam, Id, Policy, Recipe};
+use crate::spec::{Exam, Id, Policy, Recipe, Submit};
 use crate::verdict::{
     debit, first_allowance, level, size, verdict, Accepted, Arm, Evidence, Outcome, Verdict, LEAST_LEVEL_PPB,
     MOST_ITEMS,
@@ -58,7 +58,7 @@ pub enum Event {
 pub enum Why {
     /// The candidate of this run passed and is the Line's newest version.
     Kept(String),
-    /// The best version missed its own record twice in a row.
+    /// The best version missed its own record twice in a row, or failed its audit.
     Struck,
     Reverted,
 }
@@ -74,6 +74,8 @@ pub struct Version {
     pub beat: usize,
     /// Whether its family has the allowance that keeping it earned. It loses that when the version is struck.
     pub earned: bool,
+    /// Whether an audit of it came to a verdict. The anchor needs none.
+    pub audited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Accepted>,
 }
@@ -88,6 +90,8 @@ pub struct Line {
     pub serving: usize,
     /// Whether the last verdict found that the best version misses its record.
     pub drifted: bool,
+    /// How many versions there were when an audit last passed.
+    pub audited: usize,
 }
 
 /// What Lines that answer the same question share.
@@ -109,6 +113,7 @@ pub struct Sitting {
     pub policy: Id,
     /// Which exam of its family this is, counted from 1.
     pub attempt: u64,
+    /// 0 for an audit, whose candidate is the best version and whose best version is the anchor.
     pub level_ppb: u64,
     pub candidate: Recipe,
     /// Whether its Line was the family's main one when the exam began.
@@ -116,6 +121,10 @@ pub struct Sitting {
     /// The Line as it stood when the exam began.
     pub revision: u64,
     pub best: Recipe,
+    /// The number of the best version when the exam began, which is the one that an audit is about.
+    pub version: usize,
+    /// Whether the verdict says something of the Line: it is not void, and the Line had not moved or got new rules since.
+    pub counted: bool,
     #[serde(skip)]
     best_accepted: Option<Accepted>,
     #[serde(skip)]
@@ -124,8 +133,9 @@ pub struct Sitting {
     pub verdict: Option<Verdict>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Id>,
+    /// What the best version and the candidate scored.
     #[serde(skip)]
-    accepted: Option<Accepted>,
+    pub scored: Option<[Accepted; 2]>,
 }
 
 /// What the next exam of a Line would be. It holds until something else happens in the family.
@@ -179,7 +189,8 @@ impl State for Judge {
                 } else if family.main.as_ref() == Some(&body.line) {
                     family.main = None;
                 }
-                let anchor = Version { recipe: body.anchor.clone(), run: None, beat: 0, earned: false, accepted: None };
+                let recipe = body.anchor.clone();
+                let anchor = Version { recipe, run: None, beat: 0, earned: false, audited: true, accepted: None };
                 match self.lines.get_mut(&body.line) {
                     Some(line) => {
                         line.policy = policy.clone();
@@ -194,6 +205,7 @@ impl State for Judge {
                             best: 0,
                             serving: 0,
                             drifted: false,
+                            audited: 1,
                         };
                         self.lines.insert(body.line.clone(), line);
                     }
@@ -209,6 +221,7 @@ impl State for Judge {
                 family.open = Some(run.clone());
                 self.exams.get_mut(&body.exam)?.next = next;
                 self.used.extend(draw.iter().flatten().cloned());
+                let rival = line.versions.get(if level_ppb == 0 { 0 } else { line.best })?;
                 let sitting = Sitting {
                     policy,
                     attempt: family.attempts,
@@ -216,12 +229,14 @@ impl State for Judge {
                     candidate: *candidate,
                     main: family.main.as_ref() == Some(&body.line),
                     revision,
-                    best: line.versions.get(line.best)?.recipe.clone(),
-                    best_accepted: line.versions.get(line.best)?.accepted.clone(),
+                    best: rival.recipe.clone(),
+                    version: line.best,
+                    counted: false,
+                    best_accepted: rival.accepted.clone(),
                     draw,
                     verdict: None,
                     evidence: None,
-                    accepted: None,
+                    scored: None,
                 };
                 self.sittings.insert(run, sitting);
             }
@@ -232,27 +247,38 @@ impl State for Judge {
                 let line = self.lines.get_mut(&policy.line)?;
                 family.open = None;
                 if line.revision == sitting.revision {
-                    line.drifted = verdict.reason == "best_drifted";
-                    let version = line.versions.get_mut(line.best)?;
+                    let (audit, void) = (sitting.level_ppb == 0, verdict.outcome == Outcome::Void);
+                    sitting.counted = !void;
+                    let drifted = verdict.reason == "best_drifted";
+                    line.drifted = if audit { line.drifted } else { drifted };
+                    line.versions.get_mut(line.best)?.audited |= audit && !void;
+                    if audit && verdict.outcome == Outcome::Pass {
+                        line.audited = line.versions.len();
+                    }
+                    let version = line.versions.get_mut(if audit { 0 } else { line.best })?;
                     let same = version.accepted.as_ref().is_some_and(|accepted| accepted.key == best.key);
-                    if verdict.outcome != Outcome::Void && !same {
-                        version.accepted = Some(best);
+                    if !void && !same {
+                        version.accepted = Some(best.clone());
+                    } else if audit && drifted {
+                        version.accepted = None;
                     }
                 }
-                (sitting.verdict, sitting.evidence, sitting.accepted) =
-                    (Some(verdict), Some(evidence), Some(candidate));
+                (sitting.verdict, sitting.evidence, sitting.scored) =
+                    (Some(verdict), Some(evidence), Some([best, candidate]));
             }
             Event::LineMoved { line, revision, best, serving, why } => {
                 let line = self.lines.get_mut(&line)?;
                 match why {
                     Why::Kept(run) => {
                         let kept = self.sittings.get(&run)?;
-                        let (recipe, accepted, earned) = (kept.candidate.clone(), kept.accepted.clone(), kept.main);
+                        let (recipe, earned) = (kept.candidate.clone(), kept.main);
+                        let accepted = kept.scored.as_ref().map(|[_, candidate]| candidate.clone());
                         if earned {
                             let family = self.families.get_mut(&self.policies.get(&line.policy)?.family)?;
                             family.allowance_ppb += debit(kept.level_ppb) + family.alpha_ppb;
                         }
-                        line.versions.push(Version { recipe, run: Some(run), beat: line.best, earned, accepted });
+                        let (run, beat) = (Some(run), line.best);
+                        line.versions.push(Version { recipe, run, beat, earned, audited: false, accepted });
                     }
                     Why::Struck => {
                         let policy = self.policies.get(&line.policy)?;
@@ -320,21 +346,36 @@ impl Judge {
         Ok((if known { vec![] } else { vec![event] }, id))
     }
 
-    /// The recipe that a candidate for `line` competes with.
-    pub fn best(&self, line: &str) -> Result<&Recipe> {
-        self.line(line).map(|line| &line.versions[line.best].recipe)
+    /// The recipe that the one of `submit` competes with. An audit is of the best version and no other.
+    pub fn rival(&self, submit: &Submit) -> Result<&Recipe> {
+        let (line, audit) = (self.line(&submit.line)?, submit.audit.is_some());
+        if audit && line.versions[line.best].recipe != submit.recipe {
+            return Err(StackError::new("terms_changed", format!("{} has another best version now", submit.line)));
+        }
+        Ok(&line.versions[if audit { 0 } else { line.best }].recipe)
     }
 
-    /// The next exam of `line`, or why there cannot be one now.
-    pub fn terms(&self, line: &str) -> Result<Terms> {
-        let line = self.line(line)?;
+    /// The next exam of the Line `name`, or its audit, or why there cannot be one now. An audit has the size of the
+    /// family's first exam, however many have failed since.
+    pub fn terms(&self, name: &str, audit: bool) -> Result<Terms> {
+        let line = self.line(name)?;
         let policy = &self.policies[&line.policy];
         let family = &self.families[&policy.family];
+        let (audited, kept) = (line.versions[line.best].audited, line.versions.len() - line.audited);
+        if audit && audited {
+            let why = format!("version {} of {name} is the anchor or has had its audit", line.best);
+            return Err(StackError::new("audited", why).hint(format!("stack why {name} shows what it found")));
+        }
         if let Some(run) = &family.open {
             let busy = format!("the family {} is taking the exam of {run}", policy.family);
             return Err(StackError { retryable: true, ..StackError::new("family_busy", busy) });
         }
-        let level_ppb = level(family.allowance_ppb, family.bet_ppm);
+        if !audit && !audited && policy.audit_every.is_some_and(|every| kept >= every as usize) {
+            let why = format!("{name} has kept {kept} versions since an audit passed");
+            return Err(StackError::new("audit_due", why).hint(format!("run stack audit {name}, then submit again")));
+        }
+        let allowance = if audit { first_allowance(family.alpha_ppb) } else { family.allowance_ppb };
+        let level_ppb = level(allowance, family.bet_ppm);
         let (rounds, round_items) = size(policy, level_ppb.max(LEAST_LEVEL_PPB));
         if level_ppb < LEAST_LEVEL_PPB || rounds * round_items > MOST_ITEMS {
             return Err(StackError::new(
@@ -343,7 +384,7 @@ impl Judge {
             )
             .hint("the owner may seal a policy for a new family, which is a new question"));
         }
-        let (policy, revision) = (line.policy.clone(), line.revision);
+        let (policy, revision, level_ppb) = (line.policy.clone(), line.revision, if audit { 0 } else { level_ppb });
         Ok(Terms { policy, revision, attempt: family.attempts + 1, level_ppb, rounds, round_items })
     }
 
@@ -352,7 +393,7 @@ impl Judge {
         if self.sittings.contains_key(run) {
             return Err(StackError::new("exam_open", format!("{run} has had its exam")));
         }
-        if self.terms(&self.policies[&terms.policy].line)? != *terms {
+        if self.terms(&self.policies[&terms.policy].line, terms.level_ppb == 0)? != *terms {
             let changed =
                 StackError::new("terms_changed", "the family or its Line has moved on since this exam was planned");
             return Err(StackError { retryable: true, ..changed });
@@ -426,9 +467,12 @@ impl Judge {
             events.push(Event::LineMoved { line, revision, best, serving, why });
         };
         if line.revision == sitting.revision {
-            if verdict.outcome == Outcome::Pass {
+            let audit = sitting.level_ppb == 0;
+            let lost =
+                if audit { verdict.outcome == Outcome::Fail } else { line.drifted && verdict.reason == "best_drifted" };
+            if verdict.outcome == Outcome::Pass && !audit {
                 to(line.versions.len(), line.versions.len(), Why::Kept(run.into()));
-            } else if verdict.reason == "best_drifted" && line.drifted {
+            } else if lost {
                 let beaten = line.versions[line.best].beat;
                 to(beaten, if line.serving == line.best { beaten } else { line.serving }, Why::Struck);
             }
@@ -489,10 +533,23 @@ mod tests {
     }
 
     fn open(judge: &mut Judge, run: &str, line: &str) -> Result<()> {
-        let terms = judge.terms(line)?;
+        open_for(judge, run, line, recipe(run), false)
+    }
+
+    fn open_for(judge: &mut Judge, run: &str, line: &str, candidate: Recipe, audit: bool) -> Result<()> {
+        let terms = judge.terms(line, audit)?;
         let item = |round, i| digest(&json!([judge.used.len(), round, i])).unwrap();
         let draw = (0..terms.rounds).map(|r| (0..terms.round_items).map(|i| item(r, i)).collect()).collect();
-        let decision = judge.open(run, &terms, recipe(run), draw, 0);
+        let decision = judge.open(run, &terms, candidate, draw, 0);
+        take(judge, decision)
+    }
+
+    /// The audit of the Line `main`, with the anchor at `anchor` percent and the best version at `best`.
+    fn audit(judge: &mut Judge, run: &str, anchor: usize, best: usize) -> Result<Verdict> {
+        let line = &judge.lines["main"];
+        let recipe = line.versions[line.best].recipe.clone();
+        open_for(judge, run, "main", recipe, true)?;
+        let decision = judge.record(run, &evidence(judge, run, anchor, best));
         take(judge, decision)
     }
 
@@ -537,7 +594,7 @@ mod tests {
         let record = judge.lines["main"].versions[1].accepted.clone().unwrap();
         assert_eq!(record.items, judge.used.len() as u64);
         assert!(record.good * 100 >= record.items * 80, "the record is the candidate's own");
-        let (before, charge) = (allowance(judge), debit(judge.terms("fork").unwrap().level_ppb));
+        let (before, charge) = (allowance(judge), debit(judge.terms("fork", false).unwrap().level_ppb));
         assert_eq!(sit(judge, "r2", "fork", 60, 80).outcome, Outcome::Pass);
         assert_eq!((allowance(judge), judge.lines["fork"].best), (before - charge, 1));
         assert_eq!(sit(judge, "r3", "main", 80, 80).reason, "no_gain_shown");
@@ -549,14 +606,14 @@ mod tests {
         let judge = &mut Judge::default();
         policy(judge, "main", true, json!({})).unwrap();
         policy(judge, "fork", false, json!({})).unwrap();
-        let early = judge.terms("fork").unwrap();
+        let early = judge.terms("fork", false).unwrap();
         open(judge, "r1", "main").unwrap();
-        assert_eq!(judge.terms("fork").unwrap_err().code, "family_busy");
+        assert_eq!(judge.terms("fork", false).unwrap_err().code, "family_busy");
         let shown = judge.sittings["r1"].draw.clone();
         let decision = judge.record("r1", &evidence(judge, "r1", 60, 60));
         take(judge, decision).unwrap();
         assert_eq!(judge.open("r2", &early, recipe("r2"), shown.clone(), 0).unwrap_err().code, "terms_changed");
-        let terms = judge.terms("fork").unwrap();
+        let terms = judge.terms("fork", false).unwrap();
         let mut draw = vec![(0..terms.round_items).map(|i| format!("new-{i}")).collect::<Vec<_>>()];
         assert!(judge.open("r2", &terms, recipe("r2"), draw.clone(), 0).is_ok());
         draw[0][0].clone_from(&shown[0][0]);
@@ -693,11 +750,113 @@ mod tests {
         let decision = judge.revert("main", 1, true);
         take(judge, decision).unwrap();
         for run in ["r4", "r5"] {
-            let after = allowance(judge) - debit(judge.terms("main").unwrap().level_ppb);
+            let after = allowance(judge) - debit(judge.terms("main", false).unwrap().level_ppb);
             assert_eq!(sit(judge, run, "main", 40, 90).reason, "best_drifted");
             assert_eq!(allowance(judge), after, "{run} costs its charge and no more");
         }
         assert_eq!(judge.lines["main"].best, 0);
+    }
+
+    #[test]
+    fn a_best_version_no_better_than_the_anchor_gives_way_until_one_is_or_the_anchor_is_left() {
+        let code = |judge: &Judge| judge.terms("main", false).err().map(|e| e.code);
+        for (second, best_at_the_end, earned_at_the_end) in [(80, 1, 1), (60, 0, 0)] {
+            let judge = &mut Judge::default();
+            policy(judge, "main", true, json!({ "audit_every": 2 })).unwrap();
+            assert_eq!(audit(judge, "r0", 60, 60).unwrap_err().code, "audited", "the anchor against itself");
+            sit(judge, "r1", "main", 60, 80);
+            assert_eq!(code(judge), None, "one keep is fewer than two");
+            sit(judge, "r2", "main", 80, 99);
+            assert_eq!(code(judge), Some("audit_due"));
+            let earned = allowance(judge);
+            assert_eq!(audit(judge, "r3", 60, 60).unwrap().reason, "no_gain_shown");
+            let line = &judge.lines["main"];
+            assert_eq!((line.best, line.serving, allowance(judge)), (1, 1, earned - 50_000_000));
+            assert_eq!(code(judge), Some("audit_due"), "no audit has passed yet");
+            audit(judge, "r4", 60, second).unwrap();
+            assert_eq!((judge.lines["main"].best, code(judge)), (best_at_the_end, None));
+            assert_eq!(allowance(judge), earned - (2 - earned_at_the_end) * 50_000_000);
+            assert_eq!(audit(judge, "r5", 60, 80).unwrap_err().code, "audited");
+        }
+    }
+
+    #[test]
+    fn a_version_that_passed_its_audit_needs_no_other_when_a_later_one_gives_way_to_it() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({ "audit_every": 1 })).unwrap();
+        sit(judge, "r1", "main", 60, 80);
+        assert_eq!(audit(judge, "r2", 60, 80).unwrap().outcome, Outcome::Pass);
+        sit(judge, "r3", "main", 80, 99);
+        assert_eq!(audit(judge, "r4", 60, 50).unwrap().outcome, Outcome::Fail);
+        assert_eq!((judge.lines["main"].best, judge.terms("main", false).is_ok()), (1, true));
+    }
+
+    #[test]
+    fn a_void_audit_or_one_of_a_line_that_moved_can_be_repeated() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({ "audit_every": 1 })).unwrap();
+        sit(judge, "r1", "main", 60, 80);
+        let before = (allowance(judge), judge.lines["main"].revision);
+        let best = judge.lines["main"].versions[1].recipe.clone();
+        open_for(judge, "r2", "main", best.clone(), true).unwrap();
+        let lost = Evidence { fault: Some("interrupted".into()), ..judge.blank("r2").unwrap() };
+        let decision = judge.record("r2", &lost);
+        assert_eq!(take(judge, decision).unwrap().outcome, Outcome::Void);
+        assert_eq!(audit(judge, "r3", 20, 80).unwrap().reason, "best_drifted", "the anchor misses its record");
+        assert_eq!((allowance(judge), judge.lines["main"].revision, judge.lines["main"].best), (before.0, before.1, 1));
+        open_for(judge, "r3b", "main", best.clone(), true).unwrap();
+        let mut broken = evidence(judge, "r3b", 60, 50);
+        broken.candidate.verified = false;
+        let decision = judge.record("r3b", &broken);
+        assert_eq!(
+            take(judge, decision).unwrap().outcome,
+            Outcome::Void,
+            "its machine may have failed, not the version"
+        );
+        assert_eq!((allowance(judge), judge.lines["main"].revision, judge.lines["main"].best), (before.0, before.1, 1));
+        open_for(judge, "r4", "main", best, true).unwrap();
+        let taken = evidence(judge, "r4", 60, 50);
+        let decision = judge.revert("main", 1, true);
+        take(judge, decision).unwrap();
+        let decision = judge.record("r4", &taken);
+        assert_eq!(take(judge, decision).unwrap().outcome, Outcome::Fail);
+        assert_eq!((judge.lines["main"].best, judge.terms("main", false).unwrap_err().code), (1, "audit_due"));
+        assert_eq!(["r2", "r3", "r4"].map(|run| judge.sittings[run].counted), [false; 3]);
+        assert_eq!(audit(judge, "r5", 20, 80).unwrap().outcome, Outcome::Pass, "the anchor is measured anew");
+    }
+
+    #[test]
+    fn an_audit_is_about_the_best_version_even_if_a_later_one_has_the_same_recipe() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({})).unwrap();
+        for (run, best) in [("r1", 0), ("r2", 1)] {
+            open_for(judge, run, "main", recipe("same"), false).unwrap();
+            let decision = judge.record(run, &evidence(judge, run, 60, 80));
+            assert_eq!(take(judge, decision).unwrap().outcome, Outcome::Pass);
+            let decision = judge.revert("main", best, true);
+            take(judge, decision).unwrap();
+        }
+        assert_eq!(audit(judge, "r3", 60, 80).unwrap().outcome, Outcome::Pass);
+        assert_eq!((judge.sittings["r3"].version, judge.sittings["r3"].counted), (1, true));
+        assert_eq!([1, 2].map(|n| judge.lines["main"].versions[n].audited), [true, false]);
+    }
+
+    #[test]
+    fn a_line_without_audits_goes_on_and_one_can_be_taken_when_the_allowance_is_spent() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({ "bet_ppm": 1_000_000 })).unwrap();
+        for run in ["r1", "r2", "r3"] {
+            sit(judge, run, "main", 60, 80);
+            judge.lines.get_mut("main").unwrap().versions.last_mut().unwrap().accepted = None;
+        }
+        while judge.terms("main", false).is_ok() {
+            let run = judge.used.len().to_string();
+            sit(judge, &run, "main", 60, 60);
+        }
+        assert_eq!(judge.terms("main", false).unwrap_err().code, "allowance_spent");
+        let spent = allowance(judge);
+        assert_eq!(audit(judge, "last", 60, 80).unwrap().outcome, Outcome::Pass);
+        assert_eq!(allowance(judge), spent);
     }
 
     #[test]
@@ -715,10 +874,10 @@ mod tests {
         policy(judge, "main", true, json!({ "rounds": 2 })).unwrap();
         assert_eq!(judge.lines["main"].revision, 2);
         policy(judge, "bold", true, json!({ "family": "g", "bet_ppm": 1_000_000 })).unwrap();
-        while judge.terms("bold").is_ok() {
+        while judge.terms("bold", false).is_ok() {
             let run = judge.used.len().to_string();
             sit(judge, &run, "bold", 60, 60);
         }
-        assert_eq!(judge.terms("bold").unwrap_err().code, "allowance_spent");
+        assert_eq!(judge.terms("bold", false).unwrap_err().code, "allowance_spent");
     }
 }

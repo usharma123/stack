@@ -35,6 +35,7 @@ FAULTS = {
     "refuses": "answers every tenth request with an error 500",
     "garbage": "sends every tenth answer as something that is no event stream",
     "late": "takes longer for every tenth answer than any deadline allows",
+    "blinks": "fails every other time that it is asked what it is",
     "leaves_child": "leaves a program behind in a session of its own",
 }
 OPTIONS = {"ctx": 4096, "fault": "none", "token_us": 200}
@@ -91,13 +92,16 @@ def identity(asked):
 
 
 class Engine(BaseHTTPRequestHandler):
-    answered = 0
+    answered = identified = 0
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         o = self.server.options
+        Engine.identified += 1
+        if o.fault == "blinks" and Engine.identified % 2:
+            return self.reply(503, b"{}")
         swapped = o.fault == "swaps" and Engine.answered > 20
         record = {
             "engine.build": "fake 1",
