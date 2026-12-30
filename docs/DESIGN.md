@@ -84,7 +84,9 @@ except what hides its environment. Each has an end of its own at its time limit.
    It also waits, while the items are drawn or the other version is asked. So if it reaches `max_seconds` before it is done, the exam is void, whichever version it is.
    The run is accepted with the price of all these starts, and of one more of the dearer version: two for each round and one if both run `together`, or else two.
    If more are lost than that pays for, the next start is refused with `reservation_spent`. Before the exam was opened the run then fails, and after it the exam is void.
-5. **The verdict is recorded** with the evidence it follows from. A pass moves the Line in the same transaction.
+5. **The verdict is recorded** with the evidence it follows from. A pass moves the Line in the same transaction. If the engine of a version tells its calls, or its record has
+   `engine.outside`, the result of the run also has what the version has `used` in the whole exam: `tokens`, and `calls` or `outside` where the engine tells them. The first two are sums, never of a single item or round. They are
+   recorded with the verdict and told beside it, and add no rule to it. An exam that broke off has none.
 
 - Only one exam of a family is open at a time. An item is used once, across all Lines, policies and exams, and not at all if a measurement
   of the project has asked it.
@@ -151,6 +153,8 @@ Every version has a record of what was observed while it ran, by path: `subject.
 compare on speed if all of it is equal, and on quality if all but `place` and `load` is. The policy's `free` paths are left out;
 `exam`, `place` and `load` can never be free. What an engine reports about its weights is under `subject.weights.`, because it
 changes when they do. It is free too if the whole `engine` is, because another engine may load the same files in another way.
+An adapter whose engine asks a model somewhere else names that in `identity` as `engine.outside`. That is the word of the adapter, and nothing checks it. The adapter is the owner's as long as the policy does not free
+`engine` or `engine.adapter`. If it does, `outside` proves nothing, and neither does its absence. It is part of what must be equal, like everything under `engine`.
 
 A version is **verified** if what the engine reports includes all that its plan expects, is the same before and after, cannot be
 changed by a request, the backend started one program for it and shows that this did not start again, and its files have the
@@ -202,7 +206,8 @@ ends in LF or CRLF, and `data: [DONE]` is the last. An answer is whole if it has
 is in flight until the engine ends the response, as it is for any client that uses its connections again. If the items of a measurement have an
 `at_ms`, each is due at that time and not when another has ended; it waits only if `load.concurrency` are in flight, and its times and its deadline count from when it
 was due. In `sampling` the text of a
-decimal is sent as the number it stands for, except in `stop`.
+decimal is sent as the number it stands for, except in `stop`. An engine that asks a model several times for one answer says how often in `usage.calls`, beside `usage.completion_tokens`, which are then those of all
+calls, as in the metric `tokens_per_ks`. The row of the answer has it as `calls`, and has no such field if the engine does not tell. Both count also if an error comes after them.
 
 | op | in | ok |
 |---|---|---|

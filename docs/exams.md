@@ -272,6 +272,11 @@ earlier exam, with other questions, it had won 33 of 49 and passed. Its gain is 
 | `p_ppb` | How likely such a result is without a real gain, in parts per billion |
 | `level_ppb` | The most that `p_ppb` may be for a pass |
 
+If an engine asks a model itself, as [one for agents](#an-agent-as-the-candidate) does, the result has `used` beside `verdict`: the `calls` that each version made in the whole exam, and the `tokens` of all its answers. This
+is told and adds no rule of its own. An answer that did not come may be missing from them. `outside` is there if the engine says that it asks a model somewhere else, such as one behind an API, which can change without anybody here seeing it.
+That is the word of the adapter. It is as good as the owner's own as long as the policy does not free `engine` or `engine.adapter`, and proves nothing if it does.
+Two versions that name another model there differ in their engine.
+
 | Outcome and reason | Meaning | What to do |
 |---|---|---|
 | pass, `gain_shown` | The candidate is better. `kept_as` is its number in the Line, unless the rules or the Line changed during the exam | |
@@ -437,7 +442,8 @@ print(json.dumps({"answer": json.loads(input())["text"]}))
 - **Half an answer is none.** An answer of the model without its `finish_reason` or its number of tokens ends the question without an answer, and so does an error, or an answer that was cut before
   `max_tokens` because the context was full. One without text that ended by itself is an empty answer, which the agent gets.
 - **The relay counts.** An agent may ask the model as often as the option `calls` says, four times if it is left out. One more, and the question has no answer. The `tokens` of an answer are
-  those of all its calls. The settings in `sampling` go into every call.
+  those of all its calls. The settings in `sampling` go into every call. The result of the exam shows the calls and tokens of both versions under `used`.
+  So the metric `tokens_per_ks` counts the output of all calls for a good answer: an agent that asks more often can win by it with the same answers. Do not choose it as the goal for agents.
 - **The relay is no wall.** On your own machine, an agent is a program like any other: it can reach the network and read your files. Submit only agents that you would run yourself.
 
 On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 173 against 153 of 212, with 20 wins and no

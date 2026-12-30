@@ -246,7 +246,9 @@ fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls
         ask("{n}")
     );
     write("items.py", &items);
-    write("relay/engine.py", &rules());
+    let build = r#"{"engine.build": BUILD, "#;
+    let outside = format!(r#"{build}"engine.outside": "models.example", "#);
+    write("relay/engine.py", &rules().replace(build, &outside));
     fs::remove_file(dir.path().join("relay/model/model.gguf")).unwrap();
     write("relay/model/rules.txt", &format!("Who wrote => Ana Lima\n. => {wrong}\n"));
     write("dev.jsonl", &serde_json::json!({ "input": ask("x"), "reference": reference }).to_string());
@@ -270,18 +272,37 @@ fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls
         edit("better.json", &|better| better["measure"]["recipe"]["engine"]["options"]["calls"] = calls.into());
         ok(dir.path(), &["run", "better.json", "--wait", "30"])
     };
-    let cut = measured(1)["end"]["result"].clone();
-    assert!(cut["faults"]["first"].as_str().unwrap().contains("more than 1 times"), "{cut:#}");
+    let row = |run: &Value| {
+        let answers = fs::read_to_string(run["end"]["result"]["answers"].as_str().unwrap()).unwrap();
+        serde_json::from_str::<Value>(&answers).unwrap()["row"].take()
+    };
+    let cut = measured(1);
+    let first = cut["end"]["result"]["faults"]["first"].as_str().unwrap();
+    assert!(first.contains("more than 1 times"), "{cut:#}");
+    let (once, tokens) = (wrong.split(' ').count(), wrong.split(' ').count() + "Ana Lima".split(' ').count());
+    assert_eq!((&row(&cut)["calls"], &row(&cut)["tokens_out"]), (&1.into(), &once.into()), "it is told all the same");
     let better = measured(4);
-    let answers = fs::read_to_string(better["end"]["result"]["answers"].as_str().unwrap()).unwrap();
-    let tokens = right.split(' ').count() + "mugs".split(' ').count();
-    let answer: Value = serde_json::from_str(&answers).unwrap();
-    assert_eq!((&answer["row"]["correct"], &answer["row"]["tokens_out"]), (&true.into(), &tokens.into()), "{answer:#}");
+    assert_eq!((&row(&better)["correct"], &row(&better)["tokens_out"]), (&true.into(), &tokens.into()), "{better:#}");
     let run = better["run"].as_str().unwrap();
     let taken = ok(dir.path(), &["submit", "orders-agent", run, "--wait", "30"])["end"]["result"].clone();
     let verdict = &taken["verdict"];
     assert_eq!((&verdict["outcome"], &verdict["best_good"]), (&"pass".into(), &0.into()), "{taken:#}");
     assert_eq!(verdict["wins"], verdict["items"], "{taken:#}");
+    let items = verdict["items"].as_u64().unwrap() as usize;
+    let used = |calls, tokens| serde_json::json!({ "calls": calls * items, "tokens": tokens * items, "outside": "models.example" });
+    assert_eq!(taken["used"], serde_json::json!({ "best": used(1, once), "candidate": used(2, tokens) }), "{taken:#}");
+    let (work, exam) =
+        (dir.path().join(".stack/work.jsonl"), fs::read_to_string(dir.path().join(".stack/work.jsonl")).unwrap());
+    let (before, last) = exam.trim_end().rsplit_once('\n').unwrap();
+    assert!(last.contains("run_ended"), "{last}");
+    fs::write(work, format!("{before}\n")).unwrap();
+    fs::remove_dir_all(dir.path().join(".stack/judge/evidence")).unwrap();
+    fs::create_dir(dir.path().join(".stack/judge/evidence")).unwrap();
+    let again = ok(dir.path(), &["submit", "orders-agent", run, "--wait", "30"])["end"]["result"].clone();
+    assert_eq!(again, taken, "a driver that died after the verdict is followed by one that needs no evidence");
+    let audit = ok(dir.path(), &["audit", "orders-agent", "--wait", "30"])["end"]["result"].clone();
+    let calls = ["anchor", "best"].map(|side| audit["used"][side]["calls"].as_u64().unwrap());
+    assert_eq!(calls[0] * 2, calls[1], "{audit:#}");
 }
 
 /// The project of one agent, whose model is the engine with rules after some changes and knows no rule.
@@ -371,7 +392,8 @@ fn an_answer_of_the_model_that_is_not_whole_is_none_and_its_tokens_count() {
     let answers = fs::read_to_string(run["end"]["result"]["answers"].as_str().unwrap()).unwrap();
     for (answer, (name, _, tokens, whole)) in answers.lines().zip(&wanted) {
         let row = serde_json::from_str::<Value>(answer).unwrap()["row"].take();
-        assert_eq!((&row["tokens_out"], &row["intact"]), (&(*tokens).into(), &(*whole).into()), "{name}: {answer}");
+        let came = (&row["calls"], &row["tokens_out"], &row["intact"]);
+        assert_eq!(came, (&1.into(), &(*tokens).into(), &(*whole).into()), "{name}: {answer}");
     }
     assert_eq!(answers.lines().count(), wanted.len());
 }

@@ -322,6 +322,8 @@ fn a_better_version_is_kept_and_no_better_one_is_not() {
     let evidence = fs::read_dir(p.path(".stack/judge/evidence")).unwrap().next().unwrap().unwrap().path();
     let evidence = answer(&fs::read(evidence).unwrap());
     assert_eq!(evidence["candidate"]["record"]["exam.id"], sealed["exam"], "another exam is no drift");
+    assert!(evidence["candidate"]["rounds"][0][0].get("calls").is_none(), "this engine says nothing of calls");
+    assert!(better["end"]["result"].get("used").is_none(), "{better:#}");
     let same = p.end(&p.submit(Project::paced(900, 100)));
     assert_eq!(verdict(&same), ("fail", "no_gain_shown"), "{same:#}");
     let why = p.ok(&["why", "words"]);
