@@ -17,6 +17,7 @@
 As a job of Stack it survives being killed. Every `--save-every` steps it writes a checkpoint, `ckpt/<step>` in `--out`, and
 if `STACK_RESUME` names one, it goes on from there as if nothing had happened. The versions above are those of the image
 `huggingface/trl:1.21.0`. Where TRL is not installed, the script starts itself again with `uv`, which installs them.
+On a machine with several GPUs it starts itself once for each with `torchrun`, and they share the items of each step.
 """
 
 import argparse
@@ -43,15 +44,32 @@ def arguments(argv):
     parser.add_argument("--items", type=pathlib.Path, required=True, help="one item with input and reference per line")
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--steps", type=count, default=60)
-    parser.add_argument("--batch", type=count, default=8, help="items per step")
+    parser.add_argument("--batch", type=count, default=8, help="items per step, on all GPUs together")
     parser.add_argument("--learning-rate", type=float, default=2e-4, help="at first; it falls to 0 until the end")
     parser.add_argument("--rank", type=count, default=16, help="size of the LoRA adapter")
     parser.add_argument("--save-every", type=count, default=20, help="steps between two checkpoints")
     parser.add_argument("--log-every", type=count, default=10, help="steps between two printed lines")
     parser.add_argument("--seed", type=int, default=0, help="of the adapter's first weights and the order of the items")
     parser.add_argument("--merge", action="store_true", help="write the whole model and not the adapter alone")
-    parser.add_argument("--cpu", action="store_true", help="leave the GPU alone")
+    parser.add_argument(
+        "--cpu", type=count, nargs="?", const=1, help="leave the GPU alone; use so many processes, or 1"
+    )
     return parser.parse_args(argv)
+
+
+def gpus():
+    """How many processes train on this machine: one for each NVIDIA GPU, or one."""
+    import torch
+
+    return torch.cuda.device_count() or 1
+
+
+def launch(ranks, argv):
+    """Become `torchrun`, with this script as `ranks` processes. If one of them ends badly, it ends the others and says which it was.
+    By its address it finds itself on machines without a network or with an odd name."""
+    here = ["--standalone", "--local-addr=127.0.0.1", f"--nproc-per-node={ranks}", "--no-python"]
+    python = [sys.executable, "-I"]
+    os.execv(sys.executable, [*python, "-m", "torch.distributed.run", *here, *python, __file__, *argv])
 
 
 def lessons(lines):
@@ -81,7 +99,9 @@ def teachable(taught, tokenizer, last):
         if both[: len(asked)] != asked:
             sys.exit(f"item {line}: before its answer the question has other tokens than an engine asks it with")
         if last.isdisjoint(both[len(asked) :]):
-            sys.exit(f"item {line}: the chat template of the model does not end an answer with one of the tokens {last}")
+            sys.exit(
+                f"item {line}: the chat template of the model does not end an answer with one of the tokens {last}"
+            )
         yield lesson
 
 
@@ -97,8 +117,9 @@ def seal(written, checkpoint):
         shutil.rmtree(old)
 
 
-def train(asked):
+def train(asked, ranks):
     """The model with its trained adapter. A CPU gets 32-bit numbers, because it is very slow with 16."""
+    from accelerate import PartialState
     from datasets import Dataset
     from peft import LoraConfig
     from transformers import AutoTokenizer, PrinterCallback, TrainerCallback
@@ -110,8 +131,11 @@ def train(asked):
             control.should_save &= state.global_step < state.max_steps
 
         def on_save(self, args, state, control, **_):
+            """Each rank has saved its random numbers by now. The first seals it once all are here."""
             made = pathlib.Path(args.output_dir)
-            seal(made / f"checkpoint-{state.global_step}", made / str(state.global_step))
+            PartialState().wait_for_everyone()
+            if state.is_world_process_zero:
+                seal(made / f"checkpoint-{state.global_step}", made / str(state.global_step))
 
         def on_log(self, args, state, control, logs, **_):
             if "loss" in logs:
@@ -127,12 +151,12 @@ def train(asked):
             bf16=not asked.cpu,
             max_length=None,
             max_steps=asked.steps,
-            per_device_train_batch_size=asked.batch,
+            per_device_train_batch_size=asked.batch // ranks,
             learning_rate=asked.learning_rate,
             save_steps=asked.save_every,
             logging_steps=asked.log_every,
             seed=asked.seed,
-            use_cpu=asked.cpu,
+            use_cpu=bool(asked.cpu),
             activation_checkpointing=False,
             disable_tqdm=True,
             report_to="none",
@@ -172,8 +196,17 @@ def main(argv):
     if not importlib.util.find_spec("trl"):
         os.execvp("uv", ["uv", "run", "--script", __file__, *argv])
     asked = arguments(argv)
+    ranks, rank = asked.cpu or gpus(), int(os.environ.get("RANK", "0"))
+    if asked.batch % ranks:
+        sys.exit(f"--batch {asked.batch} cannot be shared evenly by {ranks} processes, one for each GPU")
+    if ranks > 1 and "RANK" not in os.environ:
+        launch(ranks, argv)
+    if rank:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     print(*(f"{name} {importlib.metadata.version(name)}" for name in ("trl", "transformers", "peft", "torch")))
-    write(train(asked), asked)
+    model = train(asked, ranks)
+    if not rank:
+        write(model, asked)
 
 
 if __name__ == "__main__":

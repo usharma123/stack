@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The engine `vllm`: the server of vLLM, on one NVIDIA GPU of a Linux machine.
+"""The engine `vllm`: the server of vLLM, on the NVIDIA GPUs of one Linux machine.
 
 As an adapter it follows docs/DESIGN.md. Its launch names the image that vLLM publishes and carries the text of
 this file. In the image `serve` starts the stock server with two routes only: the one that answers questions, and
-`/identity`, which says what the process that holds the weights really runs.
+`/identity`, which says what the processes that hold the weights really run. There is one for each GPU, and vLLM
+ends all of them if it ends or one of them does.
 """
 
 import base64
@@ -91,17 +92,17 @@ def checked(asked):
         ("chat_template_kwargs", unset, f"has null or auto for {', '.join(unset)}, which vLLM drops"),
         ("max_tokens", len(most) > 1, "and max_completion_tokens are one setting"),
         *[(name, not 1 <= number(sampling[name]) <= options["ctx"], "is a number from 1 to ctx") for name in most],
-        ("gpus", asked["place"].get("gpus", 1) != 1, "is 1 for vllm"),
+        ("gpus", not 1 <= asked["place"].get("gpus", 1) <= 8, "is a number from 1 to 8 for vllm"),
         ("lora", recipe.get("lora"), "cannot be used: a request could leave it out. Merge it into the model"),
     ]
     for name, applies, rule in wrong:
         if applies:
             refuse("unsupported", f"{name} {rule}", field=name)
-    return recipe, options
+    return recipe, options, asked["place"].get("gpus", 1)
 
 
 def plan(asked):
-    recipe, options = checked(asked)
+    recipe, options, gpus = checked(asked)
     paths = [file["path"] for file in asked["files"][recipe["weights"]]]
     if fnmatch.filter(paths, "*.gguf") and fnmatch.filter(paths, "*.safetensors"):
         refuse("wrong_format", "weights as GGUF and as safetensors can be two models: keep one", needs="safetensors")
@@ -113,18 +114,19 @@ def plan(asked):
     argv += ["--max-model-len", str(options["ctx"]), "--max-num-seqs", str(options["parallel"])]
     argv += ["--enable-prefix-caching" if options["prompt_cache"] else "--no-enable-prefix-caching"]
     argv += ["-cc.mode=none", "-cc.cudagraph_mode=full_decode_only", "--gpu-memory-utilization", "0.9"]
-    argv += ["--load-format", "safetensors", "--dtype", "auto"]
+    argv += ["--load-format", "safetensors", "--dtype", "auto", "--tensor-parallel-size", str(gpus)]
     argv += ["--generation-config", "vllm", "--seed", "0", "--enable-prompt-tokens-details"]
     argv += ["--uvicorn-log-level", "warning"]
     text = base64.b64encode(pathlib.Path(__file__).read_bytes()).decode()
     env = {"STACK_ADAPTER": text, "HF_HUB_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1"}
+    env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     mounts = {"weights": recipe["weights"]}
     role = {"name": "engine", "argv": argv, "env": env, "ports": ["http"], "mounts": mounts}
     expect = {f"engine.options.{name}": value for name, value in options.items()}
     return {
         "launch": {"image": IMAGE, "grace_s": 10, "roles": [role]},
         "request": {"model": "default_model", "stream_options": {"include_usage": True}, "temperature": 0},
-        "expect": expect | {"engine.build": f"vllm {VLLM}"},
+        "expect": expect | {"engine.build": f"vllm {VLLM}", "place.gpus": gpus},
     }
 
 
@@ -158,7 +160,8 @@ def identity(asked):
 
 
 def loaded(worker):
-    """What the process that holds the weights says of them and of its settings. It runs in there.
+    """What a process that holds weights says of them and of its settings. It runs in there, and vLLM lets a function through to
+    more than one process only with `VLLM_ALLOW_INSECURE_SERIALIZATION`. No request can send one.
 
     The number of parameters is left out for a quantized model, whose tensors hold several in one element."""
     config, weights = worker.vllm_config, list(worker.get_model().parameters())
@@ -170,8 +173,23 @@ def loaded(worker):
         "engine.options.prompt_cache": config.cache_config.enable_prefix_caching,
         "subject.weights.bytes": sum(tensor.nbytes for tensor in weights),
         "subject.weights.type": "+".join(sorted(kinds)),
+        "place.gpus": sorted({name for tensor in weights if (name := str(tensor.device)).startswith("cuda")}),
     }
     return record if method else record | {"subject.weights.parameters": sum(tensor.numel() for tensor in weights)}
+
+
+def together(records):
+    """What the processes said, as one record. A weight that several GPUs hold whole counts for each of them."""
+    sums = {path: sum(r[path] for r in records) for path in records[0] if path.endswith((".bytes", ".parameters"))}
+    return records[0] | sums | {"place.gpus": len({device for r in records for device in r["place.gpus"]})}
+
+
+def shared(config, gpus):
+    """Whether so many GPUs can share a model: its heads, and its vocabulary, which vLLM fills up to a multiple of 64.
+    vLLM would tell it too, but some of it long before the last lines that it prints."""
+    heads, words = config.get("num_attention_heads") or 0, config.get("vocab_size") or 0
+    pairs = config.get("num_key_value_heads") or heads
+    return not (heads % gpus or (pairs % gpus and gpus % pairs) or -(-words // 64) * 64 % gpus)
 
 
 def serve(argv):
@@ -179,7 +197,10 @@ def serve(argv):
     config = json.loads(pathlib.Path(argv[1], "config.json").read_text())
     if {"group_size", "bits"} <= set(config.get("quantization") or ()):
         sys.exit("the weights are quantized for MLX, which vLLM cannot load: use the model they were made from")
-    import cloudpickle
+    config |= config.get("text_config") or {}
+    if not shared(config, gpus := int(argv[argv.index("--tensor-parallel-size") + 1])):
+        counts = ", ".join(str(n) for n in range(1, 9) if shared(config, n))
+        sys.exit(f"the model cannot be split over {gpus} GPUs, only over {counts}")
     from vllm.entrypoints.launchers.api_server import entry
 
     import vllm
@@ -193,7 +214,7 @@ def serve(argv):
 
         @app.get("/identity")
         async def identity():
-            (record,) = await app.state.engine_client.collective_rpc(cloudpickle.dumps(loaded))
+            record = together(await app.state.engine_client.collective_rpc(loaded))
             return {"record": {"engine.build": f"vllm {vllm.__version__}", **record}, "mutable": False}
 
         return app

@@ -524,6 +524,19 @@ impl<'a> Drive<'a> {
         Ok(Up { launch, handle, target, reach, seen, adapter, plan, identity })
     }
 
+    /// In what an engine is not what was asked for.
+    fn unlike(&self, up: &Up, seen: &Seen) -> Vec<String> {
+        let said = |path: &str| up.identity.record.get(path).unwrap_or(&Value::Null);
+        let other = up.plan.expect.iter().filter(|(path, wanted)| said(path) != *wanted);
+        let mut unlike: Vec<String> =
+            other.map(|(path, wanted)| format!("{path} is {}, not {wanted}", said(path))).collect();
+        if let Some(device) = self.place.device.as_ref().filter(|device| seen.device.as_ref() != Some(device)) {
+            unlike
+                .push(format!("it ran on {}, not on {device}", seen.device.as_deref().unwrap_or("an unknown device")));
+        }
+        unlike
+    }
+
     /// Ask `items` of an engine that is up, end it, and say what it was seen to be.
     pub fn ask(&self, up: Up, recipe: &Recipe, items: &[Item], load: &Load) -> Result<(Vec<Answer>, Observed)> {
         let answers = load::run(&up.target, items, load, || self.go_on())?;
@@ -534,16 +547,7 @@ impl<'a> Drive<'a> {
             doubts.push("the backend started it more than once".into());
         }
         self.go_on()?;
-        for (path, wanted) in &up.plan.expect {
-            let got = up.identity.record.get(path).unwrap_or(&Value::Null);
-            if got != wanted {
-                doubts.push(format!("{path} is {got}, not {wanted}"));
-            }
-        }
-        if let Some(device) = self.place.device.as_ref().filter(|device| seen.device.as_ref() != Some(device)) {
-            doubts
-                .push(format!("it ran on {}, not on {device}", seen.device.as_deref().unwrap_or("an unknown device")));
-        }
+        doubts.extend(self.unlike(&up, &seen));
         if up.identity.mutable {
             doubts.push("a request can change what the engine runs".into());
         }
@@ -565,6 +569,13 @@ impl<'a> Drive<'a> {
 
     fn serve(&self, recipe: &Recipe) -> Result<End> {
         let up = self.up("main", recipe)?;
+        let unlike = self.unlike(&up, &up.seen);
+        if !unlike.is_empty() {
+            return Err(StackError::new(
+                "unverified",
+                format!("the engine is not what was asked for: {}", unlike.join(", ")),
+            ));
+        }
         let send = json!({ "system": recipe.system, "request": up.target.settings() });
         self.note(json!({ "url": up.target.url, "send": send, "record": up.identity.record }))?;
         let seen = self.wait(|| {

@@ -315,7 +315,7 @@ fn a_launch_whose_holder_was_killed_is_lost_and_nothing_of_it_runs() {
         if stops {
             site.stop(key).unwrap();
         }
-        assert_eq!(site.observe(key).unwrap().phase, Phase::Lost);
+        site.until(key, Phase::Lost);
         assert!(!child.alive());
         assert_eq!(site.submit(&asked).unwrap(), *key);
         assert_eq!(site.observe(key).unwrap().phase, Phase::Lost, "it is never started again");

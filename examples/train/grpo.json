@@ -1,0 +1,19 @@
+{
+  "hypothesis": "After 40 steps of rewards for its own answers the model writes the right JSON more often",
+  "place": { "backend": "local", "max_seconds": 1800 },
+  "job": {
+    "argv": [
+      "python3", "{mount:script}/grpo.py",
+      "--model", "{mount:model}",
+      "--items", "{mount:items}/train.jsonl",
+      "--out", "{out}",
+      "--steps", "40",
+      "--save-every", "20",
+      "--max-lag", "1",
+      "--merge"
+    ],
+    "inputs": { "script": "grpo.py", "sft": "sft.py", "model": "base", "items": "train.jsonl" },
+    "env": { "PYTHONPATH": "{mount:sft}" },
+    "starts": 3
+  }
+}

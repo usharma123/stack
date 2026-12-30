@@ -53,7 +53,7 @@ jobs:
           retention-days: 30
   passed:
     name: CI passed
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 5

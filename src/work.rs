@@ -99,6 +99,8 @@ pub struct Run {
     pub body: Id,
     pub by: String,
     pub at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
     pub experiment: Box<Experiment>,
     pub reserved_usd_micro: u64,
     pub launches: BTreeMap<String, Launched>,
@@ -116,7 +118,7 @@ fn cost<'a>(launches: impl IntoIterator<Item = &'a Launched>) -> u128 {
 
 impl Run {
     /// What it cost, or the most it still can.
-    fn usd_micro(&self) -> u128 {
+    pub fn usd_micro(&self) -> u128 {
         let used = cost(self.launches.values());
         if self.end.is_some() {
             used
@@ -145,6 +147,7 @@ impl State for Work {
                 body,
                 by: by.into(),
                 at,
+                ended_at: None,
                 experiment,
                 reserved_usd_micro: usd_micro,
                 launches: BTreeMap::new(),
@@ -164,7 +167,10 @@ impl State for Work {
             }
             Event::Noted { run, note } => self.open(&run)?.note = Some(note),
             Event::StopRequested { run } => self.open(&run)?.stop = true,
-            Event::RunEnded { run, end } => self.open(&run)?.end = Some(end),
+            Event::RunEnded { run, end } => {
+                let run = self.open(&run)?;
+                (run.end, run.ended_at) = (Some(end), Some(at));
+            }
             Event::GrantSet { usd_micro, for_exams_usd_micro, expires_unix } => {
                 (self.grant_usd_micro, self.grant_for_exams_usd_micro) = (usd_micro, for_exams_usd_micro);
                 self.grant_expires_unix = expires_unix;
@@ -193,11 +199,15 @@ impl Work {
             .ok_or_else(|| StackError::new("run_unknown", format!("there is no run {run}")))
     }
 
+    /// What all runs cost, or the most that open ones still can.
+    pub fn held(&self) -> u128 {
+        self.runs.iter().map(Run::usd_micro).sum()
+    }
+
     /// Whether the grant covers what was spent, what open runs may cost, and `more` for this experiment. The largest
     /// number stands for a sum that was too large to be written down.
     fn afford(&self, experiment: &Experiment, more: u128, costs: bool, now_unix: u64) -> Result<()> {
-        let held: u128 = self.runs.iter().map(Run::usd_micro).sum();
-        let (grant, until) = (self.grant_usd_micro, self.grant_expires_unix);
+        let (held, grant, until) = (self.held(), self.grant_usd_micro, self.grant_expires_unix);
         let kept = if experiment.submit.is_some() { 0 } else { self.grant_for_exams_usd_micro.into() };
         if !costs || (more < u64::MAX.into() && held + more + kept <= grant.into() && now_unix < until) {
             return Ok(());

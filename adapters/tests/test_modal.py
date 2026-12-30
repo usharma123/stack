@@ -15,7 +15,6 @@ from fakes import cloud
 
 PROGRAM = pathlib.Path(__file__).parents[1] / "modal.py"
 PLACE = {"backend": "modal", "gpus": 0, "max_seconds": 100}
-SPENT_IN_A_SECOND = 2 * 39.42 + 4 * 6.67
 
 
 class Died(BaseException):
@@ -24,6 +23,11 @@ class Died(BaseException):
 
 def die():
     raise Died
+
+
+def spent(seconds):
+    """What two cores and 4 GiB cost in that time."""
+    return -(-seconds * (2 * 3942 + 4 * 667) // 100)
 
 
 def order(key="k", place=None, launch=None, **role):
@@ -97,7 +101,7 @@ def test_a_submitter_that_died_before_it_said_what_it_made_may_have_cost_the_wai
     assert (modal.ask("logs", handle="k", bytes=9), len(modal.sandboxes)) == ("", last_word == "put")
     modal.now += 60
     seen = modal.ask("observe", handle="k")
-    assert (seen["phase"], seen["usd_micro"]) == ("lost", -int(-60 * SPENT_IN_A_SECOND // 1))
+    assert (seen["phase"], seen["usd_micro"]) == ("lost", spent(60))
     assert modal.ask("submit", **order()) == "k"
     assert told(modal) == [[]] * len(modal.sandboxes)
     if modal.sandboxes:
@@ -238,7 +242,7 @@ def test_waiting_costs_nothing_and_a_running_program_costs_its_time(modal):
     sandbox.become("running")
     modal.now += 10
     seen = {"phase": "running", "device": "cpu", "generation": "sb-0", "urls": {"http": "https://sb-0-8000.example"}}
-    assert modal.ask("observe", handle="k") == seen | {"usd_micro": -int(-10 * SPENT_IN_A_SECOND // 1)}
+    assert modal.ask("observe", handle="k") == seen | {"usd_micro": spent(10)}
     modal.now += 10_000
     quote = modal.ask("quote", launch=order()["launch"], place=PLACE)
     assert modal.ask("observe", handle="k") == seen | {"usd_micro": quote}
@@ -264,7 +268,7 @@ def test_an_end_says_why(modal, seconds, ended, seen):
     modal.now += seconds
     sandbox.become("terminated", *ended[:3])
     last = modal.ask("observe", handle="k")
-    assert last.pop("usd_micro") == -int(-seconds * SPENT_IN_A_SECOND // 1)
+    assert last.pop("usd_micro") == spent(seconds)
     assert last == seen | {"phase": "ended", "device": "cpu", "generation": "sb-0"}
 
 
@@ -382,19 +386,27 @@ def test_what_modal_cannot_do_as_asked_is_refused_before_anything_is_made(modal,
 
 
 def test_the_quote_is_the_price_of_the_longest_time_a_sandbox_can_last(modal):
-    for place, second in [
-        ({}, SPENT_IN_A_SECOND),
-        ({"device": "cpu"}, SPENT_IN_A_SECOND),
-        ({"image": "trainer@sha256:0"}, SPENT_IN_A_SECOND),
-        ({"gpus": 2, "device": "H100"}, 2 * 1192 + 2 * 39.42 + 16 * 6.67),
+    for place, (cores, gib), of_gpus in [
+        ({}, (2, 4), 0),
+        ({"device": "cpu"}, (2, 4), 0),
+        ({"image": "trainer@sha256:0"}, (2, 4), 0),
+        ({"gpus": 1}, (2, 16), 206),
+        ({"gpus": 2, "device": "H100"}, (4, 20), 2 * 1192),
+        ({"gpus": 8, "device": "H100"}, (10, 44), 8 * 1192),
     ]:
         asked = order(place=place)
         modal.ask("submit", **asked)
         sandbox = modal.sandboxes.pop().asked
         modal.dicts.clear()
         assert sandbox["timeout"] == 60 + 100 + 5
-        assert (sandbox["cpu"], sandbox["memory"]) == ((2, 2), (16384, 16384) if "gpus" in place else (4096, 4096))
-        assert modal.ask("quote", launch=asked["launch"], place=asked["place"]) == -int(-165 * second // 1)
+        assert (sandbox["cpu"], sandbox["memory"]) == ((cores, cores), (gib * 1024, gib * 1024))
+        cents = 165 * (100 * of_gpus + cores * 3942 + gib * 667)
+        assert modal.ask("quote", launch=asked["launch"], place=asked["place"]) == -(-cents // 100)
+
+
+def test_a_price_without_a_fraction_is_not_rounded_up(modal):
+    place = PLACE | {"device": "T4", "gpus": 2, "max_seconds": 35}
+    assert modal.ask("quote", launch=order()["launch"], place=place) == 100 * (2 * 150 + 20 * 6) + 15_768 + 1_340
 
 
 @pytest.fixture
@@ -566,7 +578,7 @@ def test_a_program_that_nobody_saw_may_have_run_since_its_submit(modal, ended):
     modal.now += 50
     modal.sandboxes[0].become("terminated", *ended)
     seen = modal.ask("observe", handle="k")
-    assert (seen["phase"], seen["device"], seen["usd_micro"]) == ("ended", None, -int(-50 * SPENT_IN_A_SECOND // 1))
+    assert (seen["phase"], seen["device"], seen["usd_micro"]) == ("ended", None, spent(50))
 
 
 def test_a_program_without_grace_is_killed_at_its_limit(modal):

@@ -115,6 +115,13 @@ def test_nothing_is_done_zero_times(option):
         sft.arguments(["--model", "m", "--items", "i", "--out", "o", option, "0"])
 
 
+def test_a_batch_that_cannot_be_shared_evenly_is_refused_before_anything_starts(monkeypatch):
+    monkeypatch.setattr(sft.importlib.util, "find_spec", lambda _: True)
+    monkeypatch.setattr(sft, "launch", lambda *_: pytest.fail("it started"))
+    with pytest.raises(SystemExit, match="--batch 3 cannot be shared evenly by 2 processes"):
+        sft.main(["--model", "m", "--items", "i", "--out", "o", "--cpu", "2", "--batch", "3"])
+
+
 def practice(tmp_path):
     items = tmp_path / "items.jsonl"
     items.write_text(subprocess.run([ITEMS, "train", "12"], capture_output=True, text=True, check=True).stdout)
@@ -131,13 +138,28 @@ class Training:
         command = [sys.executable, "-I", SCRIPT, "--model", pathlib.Path(MODELS) / "qwen2.5-0.5b"]
         command += ["--items", practice(tmp_path)]
         command += ["--out", self.out, "--steps", "8", "--batch", "2", "--save-every", "2", "--log-every", "1", *more]
-        env = os.environ | ({"STACK_RESUME": str(resume)} if resume else {})
+        env = os.environ | {"OMP_NUM_THREADS": "4"} | ({"STACK_RESUME": str(resume)} if resume else {})
         with self.log.open("w") as log:
             self.program = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
 
     def steps(self):
         """What it printed of each step."""
         return [line for line in self.log.read_text().splitlines() if line.startswith("step ")]
+
+    def until(self, step):
+        end = time.time() + 120
+        while len(self.steps()) < step:
+            assert self.program.poll() is None and time.time() < end, self.log.read_text()[-3000:]
+            time.sleep(0.02)
+
+    def processes(self):
+        """The processes of this training that still run, and what `ps` says of each, its variables too."""
+        listed = subprocess.run(["ps", "-Aww", "-E", "-o", "pid=,command="], capture_output=True, text=True, check=True)
+        lines = [line.split(None, 1) for line in listed.stdout.splitlines()]
+        return {int(pid): said for pid, said in lines if f"--out {self.out} " in said}
+
+    def losses(self):
+        return [float(line.split()[-1]) for line in self.steps()]
 
     def result(self):
         assert self.program.wait(300) == 0, self.log.read_text()[-3000:]
@@ -152,10 +174,7 @@ def test_a_killed_training_goes_on_to_the_same_bytes(tmp_path):
     assert len(unbroken.steps()) == 8
 
     broken = Training(tmp_path, "broken", "--cpu")
-    end = time.time() + 120
-    while len(broken.steps()) < 5:
-        assert broken.program.poll() is None and time.time() < end, broken.log.read_text()[-3000:]
-        time.sleep(0.02)
+    broken.until(5)
     os.killpg(broken.program.pid, signal.SIGKILL)
     broken.program.wait()
     kept = tmp_path / "kept"
@@ -167,6 +186,42 @@ def test_a_killed_training_goes_on_to_the_same_bytes(tmp_path):
     again = Training(tmp_path, "broken", "--cpu", resume=kept)
     assert again.result() == result
     assert again.steps() == unbroken.steps()[4:]
+
+
+@real
+def test_if_one_of_two_ranks_is_killed_all_end_and_the_next_start_goes_on_to_the_same_bytes(tmp_path):
+    unbroken = Training(tmp_path, "unbroken", "--cpu", "2")
+    result = unbroken.result()
+    assert sorted(result) == ["adapter_config.json", "adapter_model.safetensors"]
+    assert len(unbroken.steps()) == 8, "one rank speaks for all"
+
+    broken = Training(tmp_path, "broken", "--cpu", "2")
+    broken.until(5)
+    (second,) = [pid for pid, said in broken.processes().items() if " RANK=1 " in said]
+    os.kill(second, signal.SIGKILL)
+    assert broken.program.wait(20) != 0
+    assert broken.processes() == {}
+    shown = broken.log.read_text()[-2000:]
+    assert re.search(r"Root Cause .*rank +: 1 .*Signal 9 \(SIGKILL\)", shown, re.DOTALL), "Stack shows this much of it"
+    kept = tmp_path / "kept"
+    shutil.copytree(broken.out / "ckpt/4", kept)
+    assert whole(kept) and {"rng_state_0.pth", "rng_state_1.pth"} <= {path.name for path in kept.iterdir()}
+
+    again = Training(tmp_path, "broken", "--cpu", "2", resume=kept)
+    assert again.result() == result
+    assert again.steps() == unbroken.steps()[4:]
+
+
+@real
+def test_two_ranks_learn_what_one_does(tmp_path):
+    """The number of ranks changes the losses by less than another seed does."""
+    one, two, other = (
+        Training(tmp_path, name, "--cpu", *more) for name, *more in [("one",), ("two", "2"), ("other", "--seed", "1")]
+    )
+    assert all(training.result() for training in (one, two, other))
+    apart = [max(abs(a - b) for a, b in zip(one.losses(), x.losses(), strict=True)) for x in (two, other)]
+    print("largest difference of a loss: ranks {}, seeds {}".format(*apart))
+    assert apart[0] < apart[1]
 
 
 @real

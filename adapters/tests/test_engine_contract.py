@@ -23,6 +23,8 @@ import pytest
 ADAPTERS = pathlib.Path(__file__).parents[1]
 FILES = {"mlx": ["config.json", "model.safetensors"], "llamacpp": ["README.md", "model-q8_0.gguf"]}
 FILES["vllm"] = FILES["sglang"] = FILES["mlx"]
+SPLIT = {"vllm": "--tensor-parallel-size", "sglang": "--tp-size"}
+"""The engines that split a model over the GPUs of one machine, and the setting that says over how many."""
 LORA = ["adapter_config.json", "adapters.safetensors"]
 BAD_TOKENS = ["01", "+1", " 1", "1 ", "-1", "1_0", "\uff11", "yes", ""]
 
@@ -81,7 +83,17 @@ def test_every_option_has_a_default_and_is_expected_back(name):
     assert options["prompt_cache"] is False
     expect = json.loads(ask(adapter(name), "plan", question(name, options={"ctx": 512})))["ok"]["expect"]
     assert expect.pop("engine.build")
+    assert expect.pop("place.gpus", None) == (1 if name in SPLIT else None)
     assert expect == {f"engine.options.{o}": value for o, value in options.items()} | {"engine.options.ctx": 512}
+
+
+@pytest.mark.parametrize("gpus", [1, 2, 8])
+@pytest.mark.parametrize("name", SPLIT)
+def test_a_model_is_split_over_as_many_gpus_as_the_place_has_and_that_is_expected_back(name, gpus):
+    plan = json.loads(ask(adapter(name), "plan", question(name, gpus=gpus)))["ok"]
+    argv = plan["launch"]["roles"][0]["argv"]
+    assert argv[argv.index(SPLIT[name]) + 1] == str(gpus)
+    assert plan["expect"]["place.gpus"] == gpus
 
 
 @pytest.mark.parametrize(
@@ -141,7 +153,7 @@ def test_every_option_has_a_default_and_is_expected_back(name):
         ("vllm", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("vllm", {"files": ["config.json", "old/model.safetensors"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("vllm", {"lora": LORA}, {"code": "unsupported", "field": "lora"}),
-        *[("vllm", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 2)],
+        *[("vllm", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 9)],
         *[
             ("vllm", {"sampling": {"temperature": t}}, {"field": "temperature"})
             for t in ("0.005", 3, None, "hot", True)
@@ -155,7 +167,7 @@ def test_every_option_has_a_default_and_is_expected_back(name):
         ("sglang", {"files": FILES["llamacpp"]}, {"code": "wrong_format", "needs": "safetensors"}),
         ("sglang", {"files": [*FILES["sglang"], "hf_quant_config.json"]}, {"code": "wrong_format"}),
         ("sglang", {"lora": LORA}, {"code": "unsupported", "field": "lora"}),
-        *[("sglang", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 2)],
+        *[("sglang", {"gpus": n}, {"code": "unsupported", "field": "gpus"}) for n in (0, 9)],
         *[("sglang", {"sampling": {"top_k": n}}, {"field": "top_k"}) for n in (0, -2, 2**30 + 1, "40.5", True)],
         *[("sglang", {"sampling": {"temperature": n}}, {"field": "temperature"}) for n in ("0.0000001", "hot", None)],
         *[
@@ -245,11 +257,11 @@ def test_vllm_takes_the_settings_that_it_would_follow():
 
 
 class Vllm:
-    """As much of vLLM as `serve` uses, with the weights and settings of a worker. It serves no port, but keeps its app."""
+    """As much of vLLM as `serve` uses, with the weights and settings of its workers, which are on `devices`. It serves
+    no port, but keeps its app."""
 
-    def __init__(self, room=8.0, quantization=None):
-        tensors = [("torch.bfloat16", 200, 100), ("torch.float32", 40, 10)]
-        self.weights = [types.SimpleNamespace(dtype=d, nbytes=b, numel=lambda n=n: n) for d, b, n in tensors]
+    def __init__(self, room=8.0, quantization=None, devices=("cuda:0",)):
+        self.devices = devices
         self.vllm_config = types.SimpleNamespace(
             model_config=types.SimpleNamespace(max_model_len=2048, quantization=quantization),
             scheduler_config=types.SimpleNamespace(max_num_seqs=3),
@@ -260,14 +272,20 @@ class Vllm:
         self.routes = [types.SimpleNamespace(path=path) for path in paths]
         self.entry = types.SimpleNamespace(build_app=lambda *_: self, init_app_state=self.keep, main=self.main)
 
-    def get_model(self):
-        return types.SimpleNamespace(parameters=lambda: iter(self.weights))
+    def worker(self, device):
+        tensors = [("torch.bfloat16", 200, 100), ("torch.float32", 40, 10)]
+        held = [types.SimpleNamespace(dtype=d, nbytes=b, numel=lambda n=n: n, device=device) for d, b, n in tensors]
+        model = types.SimpleNamespace(parameters=lambda: iter(held))
+        return types.SimpleNamespace(vllm_config=self.vllm_config, get_model=lambda: model)
 
     def get(self, path):
         return lambda answer: self.routes.append(types.SimpleNamespace(path=path, answer=answer))
 
     async def collective_rpc(self, method):
-        return [method(self)]
+        """One worker would also take a pickled function. Several take one only as it is, and only with this setting."""
+        (role,) = json.loads(ask(adapter("vllm"), "plan", question("vllm")))["ok"]["launch"]["roles"]
+        assert isinstance(method, types.FunctionType) and role["env"]["VLLM_ALLOW_INSECURE_SERIALIZATION"] == "1"
+        return [method(self.worker(device)) for device in self.devices]
 
     async def keep(self, client, state, *_):
         state.engine_client = client
@@ -282,15 +300,16 @@ class Vllm:
 def serve(tmp_path, monkeypatch):
     """Start the server of the adapter `vllm` with a stand-in for vLLM."""
 
-    def start(engine, config="{}"):
+    def start(engine, config="{}", gpus=1):
         (tmp_path / "config.json").write_text(config)
         api_server = types.SimpleNamespace(entry=engine.entry)
         names = {"vllm": engine, "vllm.entrypoints.launchers.api_server": api_server}
-        names["cloudpickle"] = types.SimpleNamespace(dumps=lambda method: method)
         for name, module in names.items():
             monkeypatch.setitem(sys.modules, name, module)
         monkeypatch.setattr(sys, "argv", ["any"])
-        runpy.run_path(str(adapter("vllm")))["serve"](["--model", str(tmp_path), "--max-num-seqs", "4"])
+        runpy.run_path(str(adapter("vllm")))["serve"](
+            ["--model", str(tmp_path), "--max-num-seqs", "4", "--tensor-parallel-size", str(gpus)]
+        )
 
     return start
 
@@ -312,7 +331,20 @@ def test_vllm_says_what_the_process_with_the_weights_runs_and_serves_nothing_tha
     options = {"ctx": 2048, "parallel": 3, "prompt_cache": True}
     record = {"engine.build": "vllm 1.2.3"} | {f"engine.options.{name}": value for name, value in options.items()}
     record |= {f"subject.weights.{name}": value for name, value in (weights | {"bytes": 240}).items()}
+    record |= {"place.gpus": 1}
     assert asyncio.run(identity.answer()) == {"record": record, "mutable": False}
+
+
+@pytest.mark.parametrize(
+    ("devices", "gpus"), [(["cuda:0", "cuda:1"], 2), (["cuda:0", "cuda:0"], 1), (["cuda:0", "cpu"], 1)]
+)
+def test_vllm_counts_the_gpus_that_hold_weights_and_all_that_they_hold(serve, devices, gpus):
+    engine = Vllm(devices=devices)
+    serve(engine)
+    record = asyncio.run(engine.routes[1].answer())["record"]
+    assert record["place.gpus"] == gpus
+    assert (record["subject.weights.bytes"], record["subject.weights.parameters"]) == (480, 220)
+    assert (record["subject.weights.type"], record["engine.options.parallel"]) == ("bfloat16+float32", 3)
 
 
 def test_vllm_does_not_start_with_less_room_than_was_asked_for(serve):
@@ -325,6 +357,19 @@ def test_vllm_does_not_start_with_less_room_than_was_asked_for(serve):
 def test_vllm_says_that_it_cannot_load_a_model_quantized_for_mlx(serve):
     with pytest.raises(SystemExit, match="quantized for MLX"):
         serve(Vllm(), config='{"quantization": {"group_size": 64, "bits": 4}}')
+
+
+HEADS = {"num_attention_heads": 12, "num_key_value_heads": 2, "vocab_size": 151936}
+
+
+@pytest.mark.parametrize(("gpus", "wrong"), [(2, False), (4, False), (3, True), (5, True), (6, True), (8, True)])
+def test_vllm_is_not_started_on_a_number_of_gpus_that_cannot_share_the_model(serve, gpus, wrong):
+    """Three cannot share 2 heads, five not 12, and six not the vocabulary."""
+    config = json.dumps({"text_config": HEADS})
+    if not wrong:
+        return serve(Vllm(), config, gpus)
+    with pytest.raises(SystemExit, match=f"cannot be split over {gpus} GPUs, only over 1, 2, 4$"):
+        serve(Vllm(), config, gpus)
 
 
 SAID = """: keepalive
@@ -400,9 +445,11 @@ def become(tmp_path):
     (packages / "sglang/launch_server.py").write_text(told)
     (role,) = json.loads(ask(adapter("sglang"), "plan", question("sglang")))["ok"]["launch"]["roles"]
     command = [word.replace("{mount:weights}", str(tmp_path)) for word in role["argv"]]
+    size = command.index("--tp-size") + 1
     command[0] = str(tmp_path / "venv/bin/python")
 
-    def start(config):
+    def start(config, gpus=1):
+        command[size] = str(gpus)
         (tmp_path / "config.json").write_text(json.dumps(config))
         env = role["env"] | {"PYTHONPATH": str(ADAPTERS)}
         return subprocess.run(command, env=env, capture_output=True, text=True, check=False, timeout=30)
@@ -431,11 +478,18 @@ def test_weights_that_sglang_would_change_or_not_tell_of_do_not_start(become, co
     assert ended.returncode == 1 and why in ended.stderr.splitlines()[-1]
 
 
+@pytest.mark.parametrize(("gpus", "wrong"), [(4, False), (6, False), (3, True), (5, True)])
+def test_sglang_is_not_started_on_a_number_of_gpus_that_cannot_share_the_heads(become, gpus, wrong):
+    ended = become({"dtype": "bfloat16"} | HEADS, gpus)
+    assert ended.returncode == wrong
+    assert not wrong or ended.stderr == f"the model cannot be split over {gpus} GPUs, only over 1, 2, 4, 6\n"
+
+
 @pytest.fixture
 def server_info():
     """What a stand-in for SGLang tells at `/server_info`, in the parts that are looked at, and its address."""
     state = {"effective_max_running_requests_per_dp": 4, "disable_radix_cache": True}
-    state |= {"dtype": "bfloat16", "quantization": None}
+    state |= {"dtype": "bfloat16", "quantization": None, "tp_size": 1}
     info = {"version": "1.0.1", "max_req_len": 4096, "max_total_num_tokens": 400_000}
     info |= {"admin_api_key": "<redacted>", "internal_states": [state]}
 
@@ -464,8 +518,8 @@ def test_sglang_is_known_by_what_it_came_to_and_not_by_what_it_was_asked(server_
 
     assert seen() == ({"subject.weights.type": "bfloat16"}, {"record": seen()[1]["record"], "mutable": False})
     info |= {"max_total_num_tokens": 9000, "admin_api_key": None}
-    info["internal_states"][0] |= {"disable_radix_cache": False, "quantization": "fp8"}
+    info["internal_states"][0] |= {"disable_radix_cache": False, "quantization": "fp8", "tp_size": 2}
     differs, identity = seen()
     options = {"engine.options.parallel": 2, "engine.options.prompt_cache": True}
-    assert differs == options | {"subject.weights.type": "fp8"}
+    assert differs == options | {"place.gpus": 2} | {"subject.weights.type": "fp8"}
     assert identity["mutable"] is True, "without a key everyone can empty the cache"
