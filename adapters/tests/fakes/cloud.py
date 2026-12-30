@@ -55,7 +55,7 @@ class Sandbox:
     def __init__(self, cloud, argv, asked):
         self.cloud, self.argv, self.asked = cloud, argv, asked
         self.object_id = f"sb-{len(cloud.sandboxes)}"
-        self.told, self.cards, self.look, self.synced, self.forgotten = [], "", 0, 0, False
+        self.told, self.cards, self.look, self.synced, self.unsaved, self.forgotten = [], "", 0, 0, [], False
         self.stdin = Stream(self)
         self.become("created")
         cloud.sandboxes.append(self)
@@ -90,8 +90,10 @@ class Sandbox:
 
     def exec(self, program, *_):
         self.answer("exec")
-        self.synced += program == "sync"
-        return types.SimpleNamespace(stdout=Stream(text=self.cards), wait=lambda: 0 if program == "sync" else self.look)
+        code = self.look
+        if program == "sync":
+            self.synced, code = self.synced + 1, self.unsaved.pop() if self.unsaved else 0
+        return types.SimpleNamespace(stdout=Stream(text=self.cards), wait=lambda: code)
 
     def tunnels(self):
         self.answer("tunnels")

@@ -549,6 +549,15 @@ def test_what_a_running_program_wrote_is_saved_before_it_is_read(modal, tmp_path
     assert "link is a link" in modal.ask("fetch", handle="k", into=str(tmp_path / "links"))
 
 
+def test_a_program_that_is_about_to_end_may_fail_to_save_for_a_moment(modal):
+    sandbox = running(modal)
+    modal.volumes["stack-out"].files["/k/log"] = b"log"
+    sandbox.unsaved = [1] * 9
+    assert modal.ask("logs", handle="k", bytes=9) == "log"
+    sandbox.unsaved = [1] * 99
+    assert "could not be saved" in modal.ask("logs", handle="k", bytes=9)
+
+
 def test_what_a_program_wrote_that_is_about_to_end_is_read_once_it_has(modal):
     sandbox = running(modal)
 

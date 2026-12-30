@@ -344,12 +344,15 @@ def stop(key):
 
 def commit(sandbox, mounted):
     """Bring what a running program has written to a volume. Modal does it by itself when a sandbox ends, and one that
-    is about to end takes no more commands."""
+    is about to end takes no more commands, or fails them."""
+    failed = 0
     while (status := sandbox.status()).is_running:
         with contextlib.suppress(modal.exception.NotFoundError, modal.exception.ConflictError):
-            if sandbox.exec("sync", mounted).wait():
+            if not sandbox.exec("sync", mounted).wait():
+                return sandbox.status()
+            failed += 1
+            if failed == 10:
                 sys.exit("what it wrote could not be saved")
-            return sandbox.status()
         time.sleep(0.5)
     return status
 
