@@ -63,7 +63,7 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 
 | Option | `mlx`, `vllm`, `sglang` | `llamacpp` | Meaning |
 |---|---|---|---|
-| `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256. An answer that ends here, before it has `max_tokens`, did not come whole |
+| `ctx` | 4096 | 4096 | The most tokens of one question with its answer. For `llamacpp` a multiple of 256. An answer that ends here, before it has `max_tokens` or without such a limit, did not come whole |
 | `parallel` | 4 | 4 | How many requests it answers at the same time |
 | `prompt_cache` | false | false | Whether it reuses work from earlier questions that begin alike |
 | `gpu_layers` | | `"all"` | How many layers of the model are on the GPU |
