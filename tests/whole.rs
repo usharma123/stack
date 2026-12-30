@@ -525,6 +525,92 @@ fn what_a_backend_does_wrong_is_seen_and_nothing_is_left_running() {
 }
 
 #[test]
+fn stored_files_that_changed_are_a_doubt_and_whoever_stores_them_again_mends_them() {
+    let p = Project::new();
+    let id = p.ok(&["put", "w500"])["artifact"].as_str().unwrap().to_string();
+    let stored = p.path(".stack/artifacts").join(&id).join("w500");
+    let measure = |name: &str, key: &str| {
+        let recipe = json!({ "weights": name, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": "exact" });
+        let experiment = json!({ "hypothesis": "h", "place": Project::place("fake"), "measure": measure });
+        p.end(p.ok(&["run", &p.write("m.json", experiment), "--key", key])["run"].as_str().unwrap())
+    };
+    let good = |run: &Value| run["end"]["result"]["good"].as_u64().unwrap();
+    let before = measure(&id, "before");
+    fs::remove_file(&stored).unwrap();
+    fs::write(&stored, "1000").unwrap();
+    let swapped = measure(&id, "swapped");
+    assert!(good(&swapped) == 40 && good(&before) < 35, "{swapped:#}");
+    let doubts = |run: &Value| run["end"]["result"]["doubts"].to_string();
+    assert_eq!(doubts(&before), "[]");
+    assert!(doubts(&swapped).contains(&format!("the files of {id} are not what they were")), "{swapped:#}");
+    let made = p.reads("fake", &json!(id), "cp w500 {out}/w");
+    assert_eq!(made["state"], "succeeded", "its work is not lost: {made:#}");
+    assert!(doubts(&made).contains(&id) && made["end"]["output"].is_string(), "{made:#}");
+    assert_eq!(p.ok(&["put", "w500"])["artifact"], *id);
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "500");
+    let mended = measure("w500", "mended");
+    assert_eq!((good(&mended), doubts(&mended)), (good(&before), "[]".into()));
+    assert_eq!(p.reads("fake", &json!(id), "cat w500 > {out}/w")["end"]["result"], Value::Null);
+}
+
+/// The stored copy knows more words than its name says. While the run is open the right files are put again: they were not
+/// what it used, also if a new driver looks at the end. Files that were right all the time are put again without harm.
+#[test]
+fn files_that_were_mended_during_a_run_are_a_doubt_whatever_the_run_is() {
+    let cases =
+        [("measure", true), ("measure", false), ("submit", true), ("submit", false), ("job", true), ("job", false)];
+    each(&cases, |p, &(kind, changed)| {
+        p.seal_with(json!({ "program": "questions" }), "good", Project::recipe(500, "none"), 200_000);
+        let id = p.ok(&["put", "w900"])["artifact"].as_str().unwrap().to_string();
+        let stored = p.path(".stack/artifacts").join(&id).join("w900");
+        if changed {
+            fs::remove_file(&stored).unwrap();
+            fs::write(&stored, "1000").unwrap();
+        }
+        let recipe = json!({ "weights": id, "engine": Project::recipe(0, "none")["engine"] });
+        let measure = json!({ "recipe": recipe, "items": "dev.jsonl", "scorer": { "program": "questions" } });
+        let wait = format!("touch {0}/begun; until [ -e {0}/go ]; do sleep 0.01; done", p.path("").display());
+        let argv = ["sh", "-c", &format!("cp {{mount:w}}/w900 {{out}}/w; {wait}")];
+        let experiment = match kind {
+            "job" => json!({ "job": { "argv": argv, "inputs": { "w": id } } }),
+            _ => json!({ "measure": measure }),
+        };
+        let mut asked = json!({ "hypothesis": "h", "place": Project::place("fake") });
+        asked.as_object_mut().unwrap().extend(experiment.as_object().unwrap().clone());
+        let (recipe, asked) = (p.write("recipe.json", recipe), p.write("asked.json", asked));
+        let ask = if kind == "submit" { vec!["submit", "words", &recipe] } else { vec!["run", &asked] };
+        if kind == "job" {
+            p.ok(&ask);
+            let until = Instant::now() + Duration::from_secs(30);
+            while !p.path("begun").exists() {
+                assert!(Instant::now() < until, "the job never began");
+                sleep(Duration::from_millis(5));
+            }
+            let drivers = fs::read_to_string(p.path(".stack/runs/r1.lock")).unwrap();
+            assert!(Command::new("kill").args(["-9", drivers.lines().last().unwrap()]).status().unwrap().success());
+        } else {
+            fs::write(p.path("hold-score"), "1").unwrap();
+            p.ok(&ask);
+            p.hanging();
+        }
+        assert_eq!(p.ok(&["put", "w900"])["artifact"], *id);
+        assert_eq!(fs::read_to_string(&stored).unwrap(), "900");
+        _ = fs::remove_file(p.path("hold-score"));
+        fs::write(p.path("go"), "").unwrap();
+        let run = p.end("r1");
+        if kind == "submit" {
+            let wanted = if changed { ("fail", "unverified") } else { ("pass", "gain_shown") };
+            assert_eq!(verdict(&run), wanted, "{run:#}\n{}", p.log("r1"));
+        } else {
+            assert_eq!(run["state"], "succeeded", "{kind}: {run:#}");
+            let doubt = format!("the files of {id} were replaced during the run");
+            assert_eq!(run["end"]["result"]["doubts"].to_string().contains(&doubt), changed, "{kind}: {run:#}");
+        }
+    });
+}
+
+#[test]
 fn a_recipe_that_does_not_run_as_written_is_refused_before_its_exam_opens() {
     let with = |fault: &str, field: &str, value: Value| {
         let mut recipe = Project::recipe(900, fault);
@@ -1650,6 +1736,8 @@ fn files_at_the_hub_come_here_when_something_here_needs_them_and_only_once() {
         p.asked();
         assert_eq!(p.reads("local", &model, "ls")["state"], "succeeded");
         assert_eq!(p.asked(), [""; 0]);
+        fs::write(p.path(".stack/artifacts").join(model.as_str().unwrap()).join("more.txt"), "").unwrap();
+        assert_eq!(p.call(&["put", &at(repo)])["error"]["code"], "artifact_changed");
     }
 }
 

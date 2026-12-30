@@ -4,7 +4,7 @@
 use crate::adapter::{Backend, Identity, Launch, Order, Phase, Plan, Program, Role, Seen, Site, RESUME};
 use crate::error::{io_error, Result, StackError};
 use crate::exam;
-use crate::hash::{canon, digest, sha256, tree, Entry};
+use crate::hash::{canon, digest, is_name, sha256, tree, Entry};
 use crate::home::{make_dir, write, Home};
 use crate::hub;
 use crate::items::{mark, program, read_items};
@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, sleep};
@@ -225,6 +226,15 @@ fn listens(url: &str) -> bool {
     address.map_or(true, |address| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
 }
 
+/// Tells a stored directory from one that takes its place later, which can get the same inode. Not every system says when a
+/// directory was made. There it is the last change, such as when it got its name.
+fn copy(path: &Path) -> String {
+    let since = |meta: &fs::Metadata| {
+        meta.created().map_or(format!("{} {}", meta.ctime(), meta.ctime_nsec()), |at| format!("{at:?}"))
+    };
+    fs::metadata(path).map_or_else(|e| e.to_string(), |meta| format!("{} {}", meta.ino(), since(&meta)))
+}
+
 /// The last whole checkpoint in `dir` that is newer than `step`. Each is a directory named by its step. In it `DONE` was written
 /// last, and has the other files as `sha256sum` prints them.
 fn checkpoint(dir: &Path, step: Option<u64>) -> Option<(u64, PathBuf)> {
@@ -278,8 +288,9 @@ impl<'a> Drive<'a> {
         Ok(Self { home, run, place, origins, backend, searched: Cell::new(None), plans: RefCell::default() })
     }
 
+    /// What the run came to. Only an exam looks itself whether the copies that it used stayed what they were.
     fn intent(&self, experiment: &Experiment) -> Result<End> {
-        match experiment {
+        let mut end = match experiment {
             Experiment { job: Some(job), .. } => {
                 let made = self.home.root.join("runs").join(format!("{}-made", self.run));
                 let told = self.job(job, &made);
@@ -288,9 +299,15 @@ impl<'a> Drive<'a> {
             }
             Experiment { serve: Some(recipe), .. } => self.serve(recipe),
             Experiment { measure: Some(measure), .. } => self.measure(measure),
-            Experiment { submit: Some(submit), .. } => self.sit(submit).map(|()| ended(None)),
+            Experiment { submit: Some(submit), .. } => return self.sit(submit).map(|()| ended(None)),
             _ => experiment.check().map(|()| ended(None)),
+        }?;
+        let used = fs::read_dir(self.copies()).into_iter().flatten().flatten();
+        for changed in used.filter_map(|used| self.changed(used.file_name().to_str()?)) {
+            let doubts = &mut end.result.get_or_insert_default()["doubts"];
+            *doubts = doubts.as_array().into_iter().flatten().cloned().chain([changed.to_string().into()]).collect();
         }
+        Ok(end)
     }
 
     fn write(&self, event: Event) -> Result<()> {
@@ -386,18 +403,38 @@ impl<'a> Drive<'a> {
 
     /// Whether the files of the artifact `id` are not here, as they need not be: they came from the Hub, and the backend gets
     /// them from there.
-    pub fn away(&self, id: &Id) -> Result<bool> {
+    fn away(&self, id: &Id) -> Result<bool> {
         let away = self.home.here("artifacts", id).is_none() && self.home.origin("artifacts", id).is_some();
         Ok(away && self.site()?.hub)
     }
 
-    /// Where the files of the artifact `id` are here. Those that are only at the Hub are brought from where the run was
-    /// accepted with them.
+    /// Has a file for each artifact whose copy here the run has used, which tells the first one from any other.
+    fn copies(&self) -> PathBuf {
+        self.home.root.join("runs").join(format!("{}-copies", self.run))
+    }
+
+    /// Where the files of the artifact `id` are here, for the run to use. Those that are only at the Hub are brought from where
+    /// the run was accepted with them.
     fn path(&self, id: &Id) -> Result<PathBuf> {
-        match self.origins.get(id).filter(|_| self.home.here("artifacts", id).is_none()) {
+        let path = match self.origins.get(id).filter(|_| self.home.here("artifacts", id).is_none()) {
             Some(origin) => hub::bring(self.home, "artifacts", id, origin),
             None => self.home.path("artifacts", id),
+        }?;
+        let first = self.copies().join(id);
+        if !first.exists() {
+            make_dir(&self.copies())?;
+            fs::write(&first, copy(&path)).map_err(|e| io_error(first.display(), e))?;
         }
+        Ok(path)
+    }
+
+    /// Why what the run used as the artifact `id` may have been something else, if it used a copy here: that changed, or another
+    /// has taken its place, which says nothing about the first.
+    pub fn changed(&self, id: &str) -> Option<StackError> {
+        let first = fs::read_to_string(self.copies().join(id)).ok()?;
+        let now = self.home.verify("artifacts", id).map(|_| copy(&self.home.root.join("artifacts").join(id)));
+        let other = || StackError::new("artifact_changed", format!("the files of {id} were replaced during the run"));
+        now.map_or_else(Some, |now| (now != first).then(other))
     }
 
     /// See that the backend can mount the artifact `id`. One from the Hub it gets by a launch of its own, if it has it not
@@ -421,7 +458,7 @@ impl<'a> Drive<'a> {
         };
         self.stop_all(Some(&role))?;
         self.go_on()?;
-        kept.or_else(|e| self.home.here("artifacts", id).map(drop).ok_or(e))
+        kept.or_else(|e| self.home.here("artifacts", id).map_or(Err(e), |_| self.path(id).map(drop)))
     }
 
     /// What is seen of a launch once it has ended.
@@ -596,6 +633,7 @@ impl<'a> Drive<'a> {
         for (name, launch) in &self.home.work().read()?.run(&self.run)?.launches {
             self.idled(name, launch.ended.as_deref())?;
         }
+        is_name(&recipe.engine.adapter).then(|| self.path(&recipe.engine.adapter)).transpose()?;
         let id = digest(recipe)?;
         let known = self.plans.borrow().get(&id).cloned();
         let new = || plan(self.home, &self.site()?, &self.place, recipe);

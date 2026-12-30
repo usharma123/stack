@@ -285,6 +285,9 @@ fn a_file_is_sent_once_and_only_if_the_host_does_not_have_it() {
     assert_eq!(fs::read(stored.join("link")).unwrap(), b"abc", "a link is followed here and nothing of it is sent");
     let modes = ["sub/run", "link"].map(|file| fs::metadata(stored.join(file)).unwrap().permissions().mode() & 0o777);
     assert_eq!(modes, [0o555, 0o444]);
+    fs::remove_file(stored.join("link")).unwrap();
+    fs::write(stored.join("link"), "abd").unwrap();
+    assert_eq!((wall.ok(&["put", "model"]), fs::read(stored.join("link")).unwrap()), (told, b"abc".to_vec()), "mended");
     let names = json!([entry("x", "abc")]);
     let first = wall.put(&names, "abc");
     let again = wall.put(&names, "");

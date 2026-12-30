@@ -44,6 +44,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
+| Files stay what they are | After a measurement or a job the files here that it named are hashed again. One that is not what its name says is a doubt in the result, and so is one that was replaced since the run first used it: `runs/<run>-copies` keeps the inode and the birth of each copy for that, also for the next driver. An exam does the same. The times of a file would be quicker to look at, but do not suffice: on APFS a write to mapped memory showed in none of them until it was synced |
 | Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. It never costs more than it was accepted with: a launch that does not fit into what is left of that is refused, also if the grant would cover it. The grant is looked at again when a launch is armed, and before it is sent if it may not exist yet, because it may have been lowered or have expired. The last part of a grant can be kept for exams; for every other run the grant is smaller by that part. Until a launch has ended it counts at the highest price it was ever armed at. What it cost is what the backend says once it is `ended` or `lost`, and nothing it said before |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
@@ -57,7 +58,7 @@ except what hides its environment. Each has an end of its own at its time limit.
 
 | | |
 |---|---|
-| `stack put` | It asks for the commit, which must be one and not a name for another, and for the list of its files. The Hub has the SHA-256 of large ones. Small ones are read and hashed, and not stored. The record and the origin are written, and the files are not here. A later origin of the same artifact takes the place of the one before |
+| `stack put` | It asks for the commit, which must be one and not a name for another, and for the list of its files. The Hub has the SHA-256 of large ones. Small ones are read and hashed, and not stored. The record and the origin are written, and the files are not here. A later origin of the same artifact takes the place of the one before. If its files are here and changed, `put` is refused |
 | A run is accepted | It remembers the origins that its artifacts have at that moment. Only these it gets from the Hub at its price, whatever is put later. If the best version of a Line has changed since, the files of the new one are taken as the backend has them, or go there from here. `stack why` tells the origins. For a Line it tells those of the run that made the best version, and for version 0 those of the store |
 | Something here needs the files | They are brought to a new directory, and that becomes the artifact only if it has its name. A download that breaks off goes on from there |
 | A new launch needs them, at a backend with a `hub` | If the run was accepted with an origin and the backend does not `hold` the artifact, a launch of its own brings it: the same program, on a machine without a GPU, with a `network` of `huggingface.co`, `*.huggingface.co` and `*.hf.co`. It reads the list again, compares the SHA-256 of all files with the name, and ends with 0 only if they are right. Then `keep` gives its output the name. It is done before the launch that needs it, which gets no network by this. What a job of the run made, such as a checkpoint, goes there from here, also if the Hub has the same files |
@@ -290,7 +291,7 @@ A request is one line, at most 4 MiB, and each answer is the line that `--json` 
 | op | in | data |
 |---|---|---|
 | `plan`, `run`, `submit`, `audit`, `status`, `logs`, `stop`, `why` | as over MCP, but an experiment or recipe is never a path. `logs` takes `bytes` | as over MCP |
-| `put` | `{files}`: `path`, `sha256`, `size` and `exec` of each, in byte order of the path | that of `stack put` if the host has the artifact. Or else `{send}`: then the bytes of all files follow in this order, and the end of the input, and then comes the answer |
+| `put` | `{files}`: `path`, `sha256`, `size` and `exec` of each, in byte order of the path | that of `stack put` if the host has the artifact and its files are what its name says. Or else `{send}`: then the bytes of all files follow in this order, and the end of the input, and then comes the answer |
 | `read` | `{name}`: a measurement or an artifact | `{files}`, and after the line their bytes in this order |
 
 | Promise | How it is kept |

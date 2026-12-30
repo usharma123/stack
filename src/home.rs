@@ -82,17 +82,21 @@ fn unknown(id: &str) -> StackError {
     StackError::new("artifact_unknown", format!("there is no artifact {id}")).hint("store it with stack put")
 }
 
-/// Give the directory `part` of a store the name of its `files`, unless there is one already.
+/// Give the directory `part` of a store the name of its `files`, unless there is one already that is what this name says.
+/// Its bytes are read for that. No time of a file shows each change: that of a write to mapped memory comes later or never.
 pub fn keep(part: &Path, files: &[Entry]) -> Result<Id> {
     let (io, id) = (|e: io::Error| io_error(part.display(), e), tree_digest(files));
-    let place = part.with_file_name(&id);
-    if !place.exists() {
+    let (place, old) = (part.with_file_name(&id), part.with_extension("old"));
+    let there = place.exists();
+    if !there || tree(&place).map_or(true, |files| tree_digest(&files) != id) {
         write(&place.with_extension("json"), &canon(&json!({ "v": 1, "files": files }))?)?;
         files.iter().try_for_each(|file| {
             let mode = if file.exec { 0o555 } else { 0o444 };
             fs::set_permissions(part.join(&file.path), fs::Permissions::from_mode(mode)).map_err(io)
         })?;
+        _ = there.then(|| fs::rename(&place, &old));
         fs::rename(part, &place).or_else(|e| if place.exists() { Ok(()) } else { Err(io(e)) })?;
+        _ = fs::remove_dir_all(&old);
     }
     Ok(id)
 }
@@ -232,6 +236,11 @@ impl Home {
         let record: Record = serde_json::from_slice(&text)
             .map_err(|e| StackError::new("artifact_changed", format!("{}: {e}", path.display())))?;
         Ok(record.files)
+    }
+
+    /// An error if the artifact is not known, or its files are here and are not what its name says.
+    pub fn check(&self, store: &str, id: &str) -> Result<()> {
+        self.here(store, id).map_or_else(|| self.files(store, id), |_| self.verify(store, id)).map(drop)
     }
 
     /// The files of an artifact as they are now. An error if they are not what its name says.

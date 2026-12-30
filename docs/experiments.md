@@ -173,7 +173,8 @@ stack run job.json --wait 60
 
 Every answer says which run it is about, such as `run: r4`. Then `"items": "r4"` in a later measurement means the file that this job made.
 
-A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed.
+A job succeeds if its program ends with exit code 0. If not, the run's `reason` shows the end of what the program printed. If its `result` has
+[`doubts`](#stored-files-that-changed), look at them before you use what it made.
 `stack logs r4` shows it at any time, also while the job runs, and `--bytes 100000` shows more. For an engine it works too, but not in
 an exam, because an engine could print the questions.
 
@@ -338,7 +339,7 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `total_p50_us`, `total_p95_us` | The same for the whole answer |
 | `good_per_ks` | Good answers in 1000 seconds |
 | `tokens_per_ks` | Tokens of good answers in 1000 seconds. A token is a piece of a word |
-| `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for. `none` is what you want |
+| `doubts` | Reasons not to trust the result, such as an engine that runs with another option than you asked for, or [stored files that changed](#stored-files-that-changed). `none` is what you want |
 | `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
@@ -378,6 +379,18 @@ stack run start.json --key again --wait 600
 
 The key makes a request safe to repeat. An agent that does not know whether its command arrived sends it again with the same key,
 and gets the same run, also if that run failed. `status`, `why`, `logs` and `stop` take the key in the place of the run's name, unless a run has that very name. The same key with another experiment is an error. A key cannot contain `#`.
+
+### Stored files that changed
+
+Stack keeps a copy of all files of an experiment in `.stack/artifacts`, under a name that follows from their bytes. Nobody should write there, but a program can. So after a
+measurement or a job, Stack reads the files that it named once more, which takes about a second for 3 GB. If they are not what their name says, the result has a doubt: `the files of … are not what they were`.
+A job still succeeds then, because its work may be worth hours. But what it made may come from other files than the experiment says, or the job itself has written to its inputs. Python does that when a program
+imports a module that lies beside it: start it with `python3 -B`.
+
+It is a doubt too if the copy was replaced while the run was open, also by the right files: `the files of … were replaced during the run`. An exam does not keep a version with such a doubt.
+
+To mend the copy, store the same files again: `stack put` does it, and so does every experiment that names them by their path. Files that came from the Hub are refused instead, and the message says what
+to remove. Then measure again with a new `--key`, because the same request gives the run with the doubt.
 
 ## Waiting and stopping
 

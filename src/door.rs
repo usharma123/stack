@@ -121,7 +121,7 @@ fn answer(request: Request, most: u64, input: &mut impl Read) -> Result<Value> {
         Request::Why { name } => verbs::why(home, &name),
         Request::Put { files } => {
             let id = listed(&files)?;
-            if home.files("artifacts", &id).is_err() {
+            if home.check("artifacts", &id).is_err() {
                 let part = reserve(home, most, &files)?;
                 say("put", Ok(json!({ "send": id })))?;
                 part.fill(&files, input)?;

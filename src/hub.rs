@@ -44,7 +44,7 @@ pub fn put(home: &Home, store: &str, origin: &str) -> Result<Id> {
     make_dir(&dir)?;
     write(&dir.join(&id).with_extension("json"), &canon(&json!({ "v": 1, "files": files }))?)?;
     write(&dir.join(&id).with_extension("origin"), origin.as_bytes())?;
-    Ok(id)
+    home.check(store, &id).map(|()| id)
 }
 
 /// Bring the files of the artifact `id` here. On this disk they can be others than at the Hub, if it has one name for `A` and `a`.
