@@ -399,6 +399,50 @@ and the version was kept. The exam took two and a half minutes.
 Two things are weaker here than with questions of your own. Everyone can read the problems and the answers, and a model may have been trained on them. And
 do not compare the share of right answers with published ones: those ask all problems, and usually show the model several worked examples first.
 
+## An agent as the candidate
+
+A candidate need not be a model with a prompt. [`examples/agent`](../examples/agent) compares two versions of a program that asks a model. Both use the same prompt. The better one looks at the name, the
+goods and the city in the answer with code, and asks the model again for one that cannot be right. The task is that of the README. In an empty directory:
+
+```sh
+cp -R ../stack/examples/agent/* .
+cp ../stack/examples/extract/fetch.py ../stack/examples/extract/items.py ../stack/examples/extract/exam.json .
+cat ../stack/adapters/llamacpp.py > relay/engine.py
+./fetch.py Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 relay/model qwen2.5-0.5b-instruct-q8_0.gguf
+./items.py practice 100 > dev.jsonl
+stack init
+stack run first.json --wait 600
+stack run better.json --wait 600
+stack seal policy.json
+stack submit orders-agent r2 --wait 600
+```
+
+The engine is [`relay.py`](../examples/agent/relay/relay.py), and what a recipe has as `weights` is the agent: a directory with `agent.py`. For each question the relay starts it anew. This is the
+first version, which asks once:
+
+```python examples/agent/first/agent.py
+"""An agent that puts a prompt before the question and hands on what the model says."""
+
+import json
+import pathlib
+
+prompt = pathlib.Path(__file__).with_name("prompt.txt").read_text()
+question = json.loads(input())["messages"]
+print(json.dumps({"ask": [{"role": "system", "content": prompt}, *question]}), flush=True)
+print(json.dumps({"answer": json.loads(input())["text"]}))
+```
+
+- **All versions have the same model.** It is in the directory of the relay, whose name is `engine.adapter`. The policy frees `subject` alone, so an agent with another model is `not_comparable`.
+- **Any engine can hold it.** Put its adapter in `relay/engine.py` and the files of the model in `relay/model`. The relay asks it without a stream, and its server must answer that too, with `usage`.
+- **Half an answer is none.** An answer of the model without its `finish_reason` or its number of tokens ends the question without an answer, and so does an error, or an answer that was cut before
+  `max_tokens` because the context was full. One without text that ended by itself is an empty answer, which the agent gets.
+- **The relay counts.** An agent may ask the model as often as the option `calls` says, four times if it is left out. One more, and the question has no answer. The `tokens` of an answer are
+  those of all its calls. The settings in `sampling` go into every call.
+- **The relay is no wall.** On your own machine, an agent is a program like any other: it can reach the network and read your files. Submit only agents that you would run yourself.
+
+On a Mac with an M5 Pro, the first version got 62 of the 100 practice questions right, and the better one 82. In the exam it was 173 against 153 of 212, with 20 wins and no
+loss, and the version was kept.
+
 ## What a pass does not say
 
 - Someone on the same machine could have read the questions or changed the records. Every result says `self-judged` for this reason. See the

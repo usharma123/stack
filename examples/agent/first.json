@@ -1,0 +1,14 @@
+{
+  "hypothesis": "With a worked example in its prompt the model can turn an order into JSON",
+  "place": { "backend": "local", "max_seconds": 900 },
+  "measure": {
+    "recipe": {
+      "weights": "first",
+      "engine": { "adapter": "relay" },
+      "sampling": { "temperature": 0, "max_tokens": 200 }
+    },
+    "items": "dev.jsonl",
+    "scorer": "json",
+    "load": { "concurrency": 4 }
+  }
+}

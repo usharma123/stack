@@ -1,0 +1,18 @@
+{
+  "line": "orders-agent",
+  "family": "orders-agent",
+  "main": true,
+  "exam": "exam.json",
+  "anchor": {
+    "weights": "first",
+    "engine": { "adapter": "relay" },
+    "sampling": { "temperature": 0, "max_tokens": 200 }
+  },
+  "place": { "backend": "local", "max_seconds": 900 },
+  "goal": { "metric": "good", "min_effect_ppm": 100000 },
+  "free": ["subject"],
+  "alpha_ppb": 100000000,
+  "bet_ppm": 500000,
+  "disagree_ppm": 300000,
+  "drift": { "z_milli": 4000, "speed_ppm": 300000 }
+}

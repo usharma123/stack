@@ -118,6 +118,8 @@ fn project(example: &str) -> tempfile::TempDir {
         ("base/model.safetensors", ""),
         ("train.jsonl", r#"{"input": "1 + 1", "reference": "2"}"#),
         ("gguf/model.gguf", ""),
+        ("relay/model/model.gguf", ""),
+        ("relay/engine.py", &read("adapters/llamacpp.py")),
         ("held-out.jsonl", r#"{"input": "2 + 3", "reference": "5"}"#),
         ("dev.jsonl", r#"{"input": "4 + 4", "reference": "8"}"#),
         ("practice.jsonl", r#"{"input": "4 + 4", "reference": "8"}"#),
@@ -170,7 +172,7 @@ fn every_json_example_is_accepted() {
             }
         }
     }
-    for example in ["extract", "train", "parity", "gsm8k"] {
+    for example in ["extract", "train", "parity", "gsm8k", "agent"] {
         let dir = project(example);
         for file in fs::read_dir(format!("{REPO}/examples/{example}")).unwrap() {
             let path = file.unwrap().path();
@@ -212,6 +214,187 @@ fn guide(change: impl Fn(String) -> String) {
 #[test]
 fn the_example_adapters_work_as_the_guide_says() {
     guide(|script| script);
+}
+
+/// The engine with rules, which also answers without a stream, as the relay asks it.
+fn rules() -> String {
+    let whole = r#"            if asked.get("stream") is False and "stream_options" not in asked:
+                tokens = {"completion_tokens": len(answer.split())}
+                said = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}], "usage": tokens}
+                return self.wfile.write(json.dumps(said).encode())
+"#;
+    let (rules, stream) = (read("examples/parity/rules.py"), "            for event in (\n");
+    let (hears, json) = ("        def do_POST(self):\n", "self.headers[\"content-type\"] == \"application/json\"");
+    assert!(rules.contains(stream) && rules.contains(hears));
+    rules.replace(stream, &format!("{whole}{stream}")).replace(hears, &format!("{hears}            assert {json}\n"))
+}
+
+/// The agents of the example, with rules in the place of the model: it takes the goods for the name until it is asked for the name alone.
+#[test]
+fn an_agent_that_checks_its_answers_wins_its_exam_and_the_relay_counts_its_calls() {
+    let (dir, right) = (
+        project("agent"),
+        r#"{"name": "Ana Lima", "item": "mugs", "quantity": 3, "city": "Oslo", "due": "2026-05-07"}"#,
+    );
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    let wrong = right.replace("Ana Lima", "mugs");
+    let reference: Value = serde_json::from_str(right).unwrap();
+    let ask = |n: &str| format!("Order {n}: 3 mugs to Oslo by 7 May 2026. Ana Lima");
+    let items = format!(
+        "#!/usr/bin/env python3\nimport json, sys\nasked = json.load(sys.stdin)['in']\n\
+         print(json.dumps({{'ok': [{{'input': f'{}', 'reference': {right}}} for n in asked['numbers']]}}))\n",
+        ask("{n}")
+    );
+    write("items.py", &items);
+    write("relay/engine.py", &rules());
+    fs::remove_file(dir.path().join("relay/model/model.gguf")).unwrap();
+    write("relay/model/rules.txt", &format!("Who wrote => Ana Lima\n. => {wrong}\n"));
+    write("dev.jsonl", &serde_json::json!({ "input": ask("x"), "reference": reference }).to_string());
+    let edit = |file: &str, change: &dyn Fn(&mut Value)| {
+        let mut value = serde_json::from_str(&fs::read_to_string(dir.path().join(file)).unwrap()).unwrap();
+        change(&mut value);
+        write(file, &value.to_string());
+    };
+    let recipe = |recipe: &mut Value| _ = recipe.as_object_mut().unwrap().remove("sampling");
+    edit("policy.json", &|policy| {
+        recipe(&mut policy["anchor"]);
+        policy["place"]["gpus"] = 0.into();
+        (policy["goal"]["min_effect_ppm"], policy["disagree_ppm"]) = (900_000.into(), 950_000.into());
+    });
+    edit("better.json", &|better| {
+        recipe(&mut better["measure"]["recipe"]);
+        better["place"]["gpus"] = 0.into();
+    });
+    ok(dir.path(), &["seal", "policy.json"]);
+    let measured = |calls: u64| {
+        edit("better.json", &|better| better["measure"]["recipe"]["engine"]["options"]["calls"] = calls.into());
+        ok(dir.path(), &["run", "better.json", "--wait", "30"])
+    };
+    let cut = measured(1)["end"]["result"].clone();
+    assert!(cut["faults"]["first"].as_str().unwrap().contains("more than 1 times"), "{cut:#}");
+    let better = measured(4);
+    let answers = fs::read_to_string(better["end"]["result"]["answers"].as_str().unwrap()).unwrap();
+    let tokens = right.split(' ').count() + "mugs".split(' ').count();
+    let answer: Value = serde_json::from_str(&answers).unwrap();
+    assert_eq!((&answer["row"]["correct"], &answer["row"]["tokens_out"]), (&true.into(), &tokens.into()), "{answer:#}");
+    let run = better["run"].as_str().unwrap();
+    let taken = ok(dir.path(), &["submit", "orders-agent", run, "--wait", "30"])["end"]["result"].clone();
+    let verdict = &taken["verdict"];
+    assert_eq!((&verdict["outcome"], &verdict["best_good"]), (&"pass".into(), &0.into()), "{taken:#}");
+    assert_eq!(verdict["wins"], verdict["items"], "{taken:#}");
+}
+
+/// The project of one agent, whose model is the engine with rules after some changes and knows no rule.
+fn lone(agent: &str, engine: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = project("agent");
+    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    let changed = engine.iter().fold(rules(), |text, (old, new)| {
+        assert!(text.contains(old), "{old}");
+        text.replace(old, new)
+    });
+    write("relay/engine.py", &changed);
+    fs::remove_file(dir.path().join("relay/model/model.gguf")).unwrap();
+    write("relay/model/rules.txt", "never asked => never said\n");
+    write("better/agent.py", &read(agent));
+    let mut asked: Value = serde_json::from_str(&read("examples/agent/better.json")).unwrap();
+    asked["measure"]["recipe"].as_object_mut().unwrap().remove("sampling");
+    asked["place"] = serde_json::json!({ "backend": "local", "gpus": 0, "max_seconds": 300 });
+    write("better.json", &asked.to_string());
+    dir
+}
+
+/// What the agent of the example makes of an engine that says something else in a part of its answer, for each question that
+/// names a case. Its answer has four tokens, and it may use five.
+#[test]
+fn an_answer_of_the_model_that_is_not_whole_is_none_and_its_tokens_count() {
+    let choice =
+        |text: Value, finish: Value| serde_json::json!({ "message": { "content": text }, "finish_reason": finish });
+    let because = |finish: Value| serde_json::json!({ "choices": [choice("yes".into(), finish)] });
+    let used = |tokens: Value| serde_json::json!({ "completion_tokens": tokens });
+    let full = |tokens: u64| {
+        let mut said = because("length".into());
+        said["usage"] = used(tokens.into());
+        said
+    };
+    let mut tool = because("tool_calls".into());
+    tool["choices"][0]["message"] = serde_json::json!({ "content": null, "tool_calls": [{}] });
+    let none = serde_json::json!({ "choices": [choice(Value::Null, "length".into())], "usage": used(5.into()) });
+    let at = |index: Value| {
+        let mut said = because("stop".into());
+        said["choices"][0]["index"] = index;
+        said
+    };
+    let wanted = [
+        ("as it is", serde_json::json!({}), 4, true),
+        ("no token", serde_json::json!({ "usage": used(0.into()) }), 0, true),
+        ("a call of a tool", tool, 4, true),
+        ("as long as it may be", full(5), 5, true),
+        ("a full context", full(3), 3, false),
+        ("no usage", serde_json::json!({ "usage": null }), 0, false),
+        ("no count", serde_json::json!({ "usage": used(Value::Null) }), 0, false),
+        ("no reason", because(Value::Null), 4, false),
+        ("another reason", because("content_filter".into()), 4, false),
+        ("no text", serde_json::json!({ "choices": [choice(Value::Null, "stop".into())] }), 4, true),
+        ("no text and no room", none, 5, false),
+        ("no choice", serde_json::json!({ "choices": [] }), 4, false),
+        (
+            "two",
+            serde_json::json!({ "choices": [choice("a".into(), "stop".into()), choice("b".into(), "stop".into())] }),
+            4,
+            false,
+        ),
+        ("an error", serde_json::json!({ "error": {} }), 4, false),
+        ("the first place", at(0.into()), 4, true),
+        ("another place", at(1.into()), 4, false),
+        ("no place", at(false.into()), 4, false),
+        ("a failure", serde_json::json!({}), 4, false),
+        ("a half", serde_json::json!({}), 0, false),
+    ];
+    let odd: serde_json::Map<_, _> = wanted.iter().map(|(name, odd, ..)| (name.to_string(), odd.clone())).collect();
+    let sent = "return self.wfile.write(json.dumps(said).encode())";
+    let changed = format!(
+        "said |= json.loads('''{}''').get(question, {{}})\n                \
+         return self.wfile.write(json.dumps(said).encode()[: -1 if question == \"a half\" else None])",
+        Value::from(odd)
+    );
+    let settings = (r#"("lora", "system", "sampling")"#, r#"("lora", "system")"#);
+    let status = "\"I do not know.\")\n            self.send_response(200";
+    let failure = format!("{status} if question != \"a failure\" else 500");
+    let engine = [(sent, &changed[..]), (status, &failure), settings];
+    let dir = lone("examples/agent/first/agent.py", &engine);
+    let mut asked: Value = serde_json::from_str(&fs::read_to_string(dir.path().join("better.json")).unwrap()).unwrap();
+    asked["measure"]["recipe"]["sampling"] = serde_json::json!({ "max_tokens": 5 });
+    fs::write(dir.path().join("better.json"), asked.to_string()).unwrap();
+    let items = wanted.each_ref().map(|(name, ..)| serde_json::json!({ "input": name, "reference": {} }).to_string());
+    fs::write(dir.path().join("dev.jsonl"), items.join("\n")).unwrap();
+    let run = ok(dir.path(), &["run", "better.json", "--wait", "30"]);
+    let answers = fs::read_to_string(run["end"]["result"]["answers"].as_str().unwrap()).unwrap();
+    for (answer, (name, _, tokens, whole)) in answers.lines().zip(&wanted) {
+        let row = serde_json::from_str::<Value>(answer).unwrap()["row"].take();
+        assert_eq!((&row["tokens_out"], &row["intact"]), (&(*tokens).into(), &(*whole).into()), "{name}: {answer}");
+    }
+    assert_eq!(answers.lines().count(), wanted.len());
+}
+
+/// Each engine looks for its model in a way of its own: a file with some ending, or `config.json` at the top.
+#[test]
+fn every_engine_of_a_mac_finds_its_model_through_the_relay() {
+    let dir = project("agent");
+    for (engine, files, model) in [
+        ("llamacpp", &["model.gguf"][..], "{mount:relay}/model/model.gguf"),
+        ("mlx", &["config.json", "model.safetensors"], "{mount:relay}/model"),
+    ] {
+        fs::write(dir.path().join("relay/engine.py"), read(&format!("adapters/{engine}.py"))).unwrap();
+        fs::remove_dir_all(dir.path().join("relay/model")).unwrap();
+        fs::create_dir(dir.path().join("relay/model")).unwrap();
+        files.iter().for_each(|file| fs::write(dir.path().join("relay/model").join(file), "").unwrap());
+        let plan = ok(dir.path(), &["plan", "better.json"]);
+        let role = &plan["starts"]["launch"]["roles"][0];
+        let argv = role["argv"].as_array().unwrap_or_else(|| panic!("{plan:#}"));
+        let named = argv.iter().skip_while(|word| *word != "--model").nth(1);
+        assert_eq!(named, Some(&model.into()), "{plan:#}");
+        assert!(role["mounts"].as_object().unwrap().keys().eq(["agent", "relay"]), "{plan:#}");
+    }
 }
 
 /// Costs about a cent and needs a login: `STACK_MODAL=1 cargo test --test docs modal -- --ignored`.
