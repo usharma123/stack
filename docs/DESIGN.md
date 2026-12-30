@@ -27,6 +27,9 @@ State is what an append-only list of events adds up to. There are two lists, bec
 - A command decides on the current state and appends its events as one transaction. No other writer comes between the
   two, so nothing is ever decided on an old state.
 - A transaction is on disk before the command answers. A writer that dies at any byte leaves either all of it or nothing.
+  The end of its line is written once the rest is on disk. Whoever finds a whole line without its end brings it to the disk
+  before answering from it, so nobody acts on what a power cut could still undo.
+- What a reader could not take in again, such as JSON nested too deep, is refused before it is written.
 - On one machine a history is a file with one transaction per line, under a file lock. A server keeps the same transactions
   in a table whose sequence number is unique.
 
@@ -39,7 +42,7 @@ State is what an append-only list of events adds up to. There are two lists, bec
 | Armed before sent | A launch may exist from the moment it is written as armed. Its key at the backend is `<home>-<run>-<launch>` and is never used again |
 | No second launch | When an answer is lost, the backend is asked to find the key. Nothing is started again on a guess |
 | Closed last | A run ends only after every launch of it has ended for certain |
-| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with |
+| Money | A run is accepted only if what ended runs cost, plus the highest cost of every open run, stays within the grant. So does each launch when it is armed, and again before it is sent if it may not exist yet: the grant may have been lowered or have expired, and a run whose driver died may need more launches than it was accepted with. Until a launch has ended it counts at the highest price it was ever armed at |
 
 A **driver** process carries each run forward and holds its lock. It keeps nothing to itself: when it dies, the next
 `stack` command by anyone starts another, which reads the history and goes on from there. Scorers, generators and other short
@@ -66,7 +69,7 @@ except what hides its environment. Each has an end of its own at its time limit.
 - A Line has a revision. If it moved or got new rules while an exam was open, the verdict stands but moves nothing and earns
   nothing.
 - A best version that misses its own record in two exams in a row gives way to the version it beat, and its family loses
-  what it earned. The anchor cannot give way; its record is dropped and measured anew.
+  what it earned, once: if the owner makes it the best again and it gives way again, that costs nothing more. The anchor cannot give way; its record is dropped and measured anew.
 
 ## The keep rule
 
@@ -123,7 +126,7 @@ An adapter is a program: one JSON object on stdin, one on stdout, anything on st
 ```
 
 `code` is `unsupported`, `unknown_option`, `wrong_format` (with `needs`), `too_big`, `over_limit`, `no_capacity` or `conflict`. A refusal exits with 0;
-any other exit and any answer of another shape is a failure of the adapter. An adapter never rounds, substitutes or falls back.
+any other exit and any answer of another shape, such as an array in the place of an object, another `code` or another field in a refusal, is a failure of the adapter. An adapter never rounds, substitutes or falls back.
 The shapes are the types in `src/adapter.rs`. A field that Stack does not know in an answer is an error, and so is one that an
 engine does not know in a recipe or a place, because it would run something else than was asked.
 

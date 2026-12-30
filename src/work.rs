@@ -19,7 +19,8 @@ pub enum Event {
         experiment: Box<Experiment>,
         usd_micro: u64,
     },
-    /// Written before the launch is sent. From here on it may exist. `usd_micro` is the most it can cost.
+    /// Written before the launch is sent. From here on it may exist. `usd_micro` is the most it can cost, at the highest
+    /// price it was ever armed at.
     LaunchArmed {
         run: String,
         launch: String,
@@ -107,14 +108,19 @@ pub struct Run {
     pub end: Option<End>,
 }
 
+/// What launches cost, or the most they still can. No sum of such numbers is too large for its type.
+fn cost<'a>(launches: impl IntoIterator<Item = &'a Launched>) -> u128 {
+    launches.into_iter().map(|l| u128::from(l.usd_micro)).sum()
+}
+
 impl Run {
     /// What it cost, or the most it still can.
-    fn usd_micro(&self) -> u64 {
-        let used = self.launches.values().map(|l| l.usd_micro).sum();
+    fn usd_micro(&self) -> u128 {
+        let used = cost(self.launches.values());
         if self.end.is_some() {
             used
         } else {
-            self.reserved_usd_micro.max(used)
+            used.max(self.reserved_usd_micro.into())
         }
     }
 }
@@ -185,9 +191,9 @@ impl Work {
     }
 
     /// Whether the grant covers what was spent, what open runs may cost, and `more`.
-    fn afford(&self, more: u64, costs: bool, now_unix: u64) -> Result<()> {
-        let held: u64 = self.runs.iter().map(Run::usd_micro).sum();
-        if !costs || (held + more <= self.grant_usd_micro && now_unix < self.grant_expires_unix) {
+    fn afford(&self, more: u128, costs: bool, now_unix: u64) -> Result<()> {
+        let held: u128 = self.runs.iter().map(Run::usd_micro).sum();
+        if !costs || (held + more <= self.grant_usd_micro.into() && now_unix < self.grant_expires_unix) {
             return Ok(());
         }
         let (grant, until) = (self.grant_usd_micro, self.grant_expires_unix);
@@ -230,7 +236,7 @@ impl Work {
         }
         let tries = self.unnamed(&body).count();
         let key = key.map_or_else(|| format!("{body}#{}", tries + 1), str::to_string);
-        self.afford(usd, usd > 0, now_unix)?;
+        self.afford(usd.into(), usd > 0, now_unix)?;
         let run = format!("r{}", self.runs.len() + 1);
         let experiment = Box::new(experiment);
         let event = Event::RunAccepted { run: run.clone(), key, body, experiment, usd_micro: usd };
@@ -239,7 +245,8 @@ impl Work {
 
     /// Allow one launch of a run, which costs `usd` at most. Asking again for the same one is no second launch.
     /// The grant has to cover it here too: it may have been lowered or have expired since the run was accepted,
-    /// and a run whose driver died may need more launches than it was accepted with.
+    /// and a run whose driver died may need more launches than it was accepted with. If it was armed before, it may
+    /// exist at the price it had then, so a lower one changes nothing.
     pub fn arm(&self, run: &str, launch: &str, order: Id, usd: u64, now_unix: u64) -> Decision<()> {
         let found = self.run(run)?;
         if found.end.is_some() || found.stop {
@@ -252,8 +259,9 @@ impl Work {
         if armed.is_some_and(|armed| armed.handle.is_some()) {
             return Ok((Vec::new(), ()));
         }
+        let usd = armed.map_or(usd, |armed| armed.usd_micro.max(usd));
         let others = found.launches.iter().filter(|(name, _)| *name != launch);
-        let used = others.map(|(_, l)| l.usd_micro).sum::<u64>() + usd;
+        let used = cost(others.map(|(_, l)| l)) + u128::from(usd);
         self.afford(used.saturating_sub(found.usd_micro()), usd > 0 || found.reserved_usd_micro > 0, now_unix)?;
         let known = armed.is_some_and(|armed| armed.usd_micro == usd);
         let event = Event::LaunchArmed { run: run.into(), launch: launch.into(), order, usd_micro: usd };
@@ -345,6 +353,8 @@ mod tests {
         assert!(work.arm("r1", "main", "o".into(), 7, 100).is_ok());
         assert_eq!(work.arm("r1", "main", "o".into(), 7, 101).unwrap_err().code, "grant_spent", "it may not exist yet");
         assert!(work.arm("r1", "main", "o".into(), 10, 100).is_ok());
+        assert_eq!(accept(work, "b", "b", u64::MAX).unwrap_err().code, "grant_spent", "no sum is too large");
+        assert_eq!(work.arm("r1", "second", "o".into(), u64::MAX, 100).unwrap_err().code, "grant_spent");
         assert_eq!(work.arm("r1", "main", "o".into(), 11, 100).unwrap_err().code, "grant_spent", "dearer since");
         let ended =
             Event::LaunchEnded { run: "r1".into(), launch: "main".into(), reason: "exit 0".into(), usd_micro: 2 };
@@ -359,6 +369,33 @@ mod tests {
         assert_eq!(work.accept(Some("late"), job("d"), 0, 100).unwrap().1, "r3");
         work.apply(Event::GrantSet { usd_micro: 1000, expires_unix: 100 }, "owner", 7).unwrap();
         assert_eq!(accept(work, "c", "c", 1).unwrap_err().code, "grant_spent", "expired");
+    }
+
+    #[test]
+    fn a_launch_that_may_exist_keeps_the_highest_price_it_was_armed_at() {
+        let work = &mut Work::default();
+        work.apply(Event::GrantSet { usd_micro: 10, expires_unix: 101 }, "owner", 7).unwrap();
+        accept(work, "a", "a", 5).unwrap();
+        for usd in [9, 5] {
+            let decision = work.arm("r1", "main", "o".into(), usd, 100);
+            take(work, decision).unwrap();
+        }
+        assert_eq!(accept(work, "b", "b", 2).unwrap_err().code, "grant_spent");
+        accept(work, "b", "b", 1).unwrap();
+    }
+
+    #[test]
+    fn an_experiment_that_no_reader_could_take_in_is_not_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = crate::ledger::Ledger::<Work>::new(dir.path().join("l"));
+        let schema = (0..122).fold(json!({ "type": "integer" }), |inner, _| json!({ "items": inner }));
+        let recipe = json!({ "weights": "w", "engine": { "adapter": "a" }, "sampling": { "json_schema": schema } });
+        let place = json!({ "backend": "local", "max_seconds": 5 });
+        let text = json!({ "hypothesis": "h", "place": place, "serve": recipe }).to_string();
+        let experiment: Experiment = crate::spec::read(&text).unwrap();
+        let refused = ledger.update("agent", |work| work.accept(None, experiment, 0, 100));
+        assert_eq!(refused.unwrap_err().code, "unreadable");
+        assert!(ledger.read().unwrap().runs.is_empty());
     }
 
     #[test]

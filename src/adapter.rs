@@ -118,7 +118,7 @@ pub trait Backend {
 }
 
 impl dyn Backend + '_ {
-    fn ask<T: DeserializeOwned>(&self, op: &str, input: Value) -> Result<T> {
+    fn ask<T: Serialize + DeserializeOwned>(&self, op: &str, input: Value) -> Result<T> {
         parse(op, self.call(op, input)?)
     }
 
@@ -181,6 +181,32 @@ pub struct Identity {
     pub mutable: bool,
 }
 
+/// What an adapter cannot do as asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub code: Code,
+    pub why: String,
+    /// The setting it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// The format it takes instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    Unsupported,
+    UnknownOption,
+    WrongFormat,
+    TooBig,
+    OverLimit,
+    NoCapacity,
+    Conflict,
+}
+
 /// An adapter program.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -208,15 +234,15 @@ impl Program {
             Some(_) => match serde_json::from_slice(&ran.stdout) {
                 Ok(Answer::Ok(value)) => Ok(value),
                 Ok(Answer::Refuse(refusal)) => {
-                    let text = |field: &str| refusal[field].as_str().unwrap_or("no reason given").to_string();
-                    Err(StackError::new("refused", text("why")).details(vec![refusal.clone()]))
+                    let refusal: Refusal = parse(op, refusal)?;
+                    Err(StackError::new("refused", &*refusal.why).details(vec![json!(refusal)]))
                 }
                 Err(e) => Err(failed(format!("{e}\n{stderr}"))),
             },
         }
     }
 
-    pub fn ask<T: DeserializeOwned>(&self, op: &str, input: Value) -> Result<T> {
+    pub fn ask<T: Serialize + DeserializeOwned>(&self, op: &str, input: Value) -> Result<T> {
         parse(op, self.call(op, input)?)
     }
 }
@@ -227,6 +253,77 @@ impl Backend for Program {
     }
 }
 
-fn parse<T: DeserializeOwned>(op: &str, answer: Value) -> Result<T> {
-    serde_json::from_value(answer).map_err(|e| StackError::new("adapter_failed", format!("the answer to {op}: {e}")))
+fn parse<T: Serialize + DeserializeOwned>(op: &str, answer: Value) -> Result<T> {
+    let failed = |why: String| StackError::new("adapter_failed", format!("the answer to {op}: {why}"));
+    let read = T::deserialize(&answer).map_err(|e| failed(e.to_string()))?;
+    if !has_shape_of(&json!(read), &answer) {
+        return Err(failed("it has an object where another value belongs, or the other way round".into()));
+    }
+    Ok(read)
+}
+
+/// Whether `answer` has an object wherever `read`, which was read from it, has one, and nowhere else. Serde also reads
+/// the fields of a type from an array, by their order, and a word such as `ended` from an object with that one field.
+fn has_shape_of(read: &Value, answer: &Value) -> bool {
+    match (read, answer) {
+        (Value::Object(read), Value::Object(answer)) => {
+            read.iter().all(|(name, read)| answer.get(name).is_none_or(|answer| has_shape_of(read, answer)))
+        }
+        (Value::Object(_), _) | (_, Value::Object(_)) => false,
+        (Value::Array(read), Value::Array(answer)) => {
+            read.iter().zip(answer).all(|(read, answer)| has_shape_of(read, answer))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Says(Value);
+
+    impl Backend for Says {
+        fn call(&self, op: &str, input: Value) -> Result<Value> {
+            let argv = ["sh", "-c", "cat > /dev/null; printf %s \"$0\"", &self.0.to_string()].map(String::from).into();
+            Program { argv, timeout: Duration::from_secs(5) }.call(op, input)
+        }
+    }
+
+    /// What Stack makes of the answer to `observe`.
+    fn observed(answer: Value) -> std::result::Result<Seen, &'static str> {
+        (&Says(answer) as &dyn Backend).observe("h").map_err(|e| e.code)
+    }
+
+    #[test]
+    fn a_refusal_of_another_shape_or_with_another_code_is_a_failure() {
+        let said = json!({ "code": "wrong_format", "why": "no", "needs": "gguf" });
+        let refused = (&Says(json!({ "refuse": said })) as &dyn Backend).observe("h").unwrap_err();
+        assert_eq!((refused.code, &*refused.message, refused.details), ("refused", "no", vec![said]));
+        for refusal in [
+            json!({ "code": "unsupported", "why": "no", "extra": 1 }),
+            json!({ "code": "unheard_of", "why": "no" }),
+            json!({ "code": { "unsupported": null }, "why": "no" }),
+            json!({ "code": "unsupported" }),
+            json!({ "code": "unsupported", "why": 1 }),
+            json!(["unsupported", "no", null, null]),
+            json!("no"),
+        ] {
+            assert_eq!(observed(json!({ "refuse": refusal })), Err("adapter_failed"), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn an_answer_has_the_shape_that_is_asked_for() {
+        let seen = observed(json!({ "ok": { "phase": "ended", "exit": 0, "usd_micro": 5 } })).unwrap();
+        assert_eq!((seen.phase, seen.exit, seen.usd_micro), (Phase::Ended, Some(0), 5));
+        assert_eq!(observed(json!({ "ok": ["ended", 0, null, null, {}, null, 5] })), Err("adapter_failed"));
+        assert_eq!(observed(json!({ "ok": { "phase": { "ended": null }, "usd_micro": 5 } })), Err("adapter_failed"));
+        let plan = |role: Value| {
+            let answer = json!({ "launch": { "grace_s": 1, "roles": [role] }, "expect": { "a": [{}, []] } });
+            parse::<Plan>("plan", answer).map(|plan| plan.launch.roles.len()).map_err(|e| e.code)
+        };
+        assert_eq!(plan(json!({ "name": "engine", "argv": ["true"] })), Ok(1));
+        assert_eq!(plan(json!(["engine", ["true"], {}, [], {}])), Err("adapter_failed"));
+    }
 }

@@ -72,7 +72,7 @@ pub struct Version {
     pub run: Option<String>,
     /// The version it beat.
     pub beat: usize,
-    /// Whether keeping it earned its family allowance.
+    /// Whether its family has the allowance that keeping it earned. It loses that when the version is struck.
     pub earned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted: Option<Accepted>,
@@ -259,7 +259,7 @@ impl State for Judge {
                         let family = self.families.get_mut(&policy.family)?;
                         if line.best == 0 {
                             line.versions[0].accepted = None;
-                        } else if line.versions.get(line.best)?.earned {
+                        } else if std::mem::take(&mut line.versions.get_mut(line.best)?.earned) {
                             family.allowance_ppb = family.allowance_ppb.saturating_sub(family.alpha_ppb);
                         }
                     }
@@ -681,6 +681,23 @@ mod tests {
         assert_eq!(sit(judge, "r5", "main", 20, 20).reason, "best_drifted");
         assert!(judge.lines["main"].versions[0].accepted.is_none(), "the anchor stays and is measured anew");
         assert_eq!(sit(judge, "r6", "main", 20, 20).reason, "no_gain_shown");
+    }
+
+    #[test]
+    fn what_a_version_earned_is_taken_back_once() {
+        let judge = &mut Judge::default();
+        policy(judge, "main", true, json!({})).unwrap();
+        sit(judge, "r1", "main", 60, 80);
+        sit(judge, "r2", "main", 40, 90);
+        sit(judge, "r3", "main", 40, 90);
+        let decision = judge.revert("main", 1, true);
+        take(judge, decision).unwrap();
+        for run in ["r4", "r5"] {
+            let after = allowance(judge) - debit(judge.terms("main").unwrap().level_ppb);
+            assert_eq!(sit(judge, run, "main", 40, 90).reason, "best_drifted");
+            assert_eq!(allowance(judge), after, "{run} costs its charge and no more");
+        }
+        assert_eq!(judge.lines["main"].best, 0);
     }
 
     #[test]
