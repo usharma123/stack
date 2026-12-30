@@ -123,7 +123,7 @@ of its best version, in the place of the candidate, against the anchor, in the p
 ### What must be equal
 
 Every version has a record of what was observed while it ran, by path: `subject.*` (weights, adapter, system prompt),
-`engine.*` (adapter, build, options), `sampling.*`, `exam.*`, `place.*` (backend, device, system) and `load.*`. Two versions
+`engine.*` (adapter, build, options), `sampling.*`, `exam.*`, `place.*` (backend, device, gpus, system) and `load.*`. Two versions
 compare on speed if all of it is equal, and on quality if all but `place` and `load` is. The policy's `free` paths are left out;
 `exam`, `place` and `load` can never be free. What an engine reports about its weights is under `subject.weights.`, because it
 changes when they do. It is free too if the whole `engine` is, because another engine may load the same files in another way.

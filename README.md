@@ -23,15 +23,15 @@ Stack works on one machine, a Mac or a Linux computer, and on [machines rented f
 |---|---|---|
 | `mlx`, which is mlx-lm | safetensors | Macs with Apple silicon |
 | `llamacpp`, which is llama.cpp | GGUF | Macs with Apple silicon, and Linux on x64 with the CPU only |
-| `vllm`, which is vLLM | safetensors | One NVIDIA GPU of a rented machine |
-| `sglang`, which is SGLang | safetensors, not quantized | One NVIDIA GPU of a rented machine |
+| `vllm`, which is vLLM | safetensors | The NVIDIA GPUs of one rented machine |
+| `sglang`, which is SGLang | safetensors, not quantized | The NVIDIA GPUs of one rented machine |
 
 You can also [write an engine or a backend yourself](https://github.com/usharma123/stack/blob/main/docs/adapters.md). A
 backend is a place where programs run.
 
 To [train a model](https://github.com/usharma123/stack/blob/main/docs/training.md) there is an example with TRL and LoRA. It goes on from its last checkpoint if it is killed.
 
-`mlx` and `llamacpp` were tried with real models on a Mac, `vllm` and `sglang` with a model of 1 GB on a rented `L4`, and the training on both. On Linux, Stack is tested with a small engine that has no model.
+`mlx` and `llamacpp` were tried with real models on a Mac, `vllm` and `sglang` with a model of 1 GB on one and on two rented `L4`, and the training on both. On Linux, Stack is tested with a small engine that has no model.
 
 ## Build it from source
 

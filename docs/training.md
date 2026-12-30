@@ -69,12 +69,12 @@ This task is easy to learn, because all its messages are made from a few forms. 
 | Option | Meaning |
 |---|---|
 | `--model`, `--items`, `--out` | The directory of the model, a file with one item per line, and the directory for the result |
-| `--steps`, `--batch` | How often the weights are changed, and how many items are looked at each time |
+| `--steps`, `--batch` | How often the weights are changed, and how many items are looked at each time, on all GPUs together |
 | `--learning-rate`, `--rank` | How much they change, and the size of the LoRA adapter |
 | `--save-every` | How many steps lie between two checkpoints. There is none after the last step, so with a number as large as `--steps` there is none at all |
 | `--seed` | Decides the first weights of the adapter and the order of the items |
 | `--merge` | Write the whole model. Without it, only the adapter is written, and no engine of Stack takes that as `lora` |
-| `--cpu` | Do not use the GPU |
+| `--cpu` | Do not use the GPU. With a number, such as `--cpu 2`, so many processes train together |
 
 An item is asked as an engine would be asked it, without a system prompt, tools or `chat_template_kwargs`. If your recipe has a system prompt, put it into the items:
 `input` can be a list of messages. The trainer stops and names the item if the model would learn its answer after other tokens than an engine asks it with, which
@@ -113,6 +113,22 @@ which one, and so which version of everything.
 
 It needs the login and the grant that are described there. A training cost about 2 cents and took 75 to 96 seconds. The first one took two and a half
 minutes longer, because Modal had to fetch the image. The most it can cost is $1.14, for three starts of 15 minutes each.
+
+### More than one GPU
+
+With `"gpus": 2` in `place`, the trainer starts one process for each GPU of the machine, with `torchrun`, and they share the items of each step. Nothing else changes in
+the file: `--batch` is still the number of items per step in all. The trainer stops at once if the GPUs cannot share it evenly.
+
+- **The same training.** On the CPU of a Mac, eight steps with one process and with two had the same losses to four digits. Another seed changed them by up to 0.043.
+- **Checkpoints.** The first process writes a checkpoint after all have saved their part. It has the random numbers of each process, so go on from it with as many GPUs as before.
+- **If one process is killed**, `torchrun` ends the others, and the log says which one it was. The program then ends with an error, so Stack does not start it
+  again by itself. If the whole machine is taken away, it does, as with one GPU.
+
+On two `L4` the training above took 115 seconds and cost 5 cents, more than on one. Its model had 298 of 300 practice questions right, as those of one GPU. The losses were close too:
+0.202 in place of 0.198 in the first step, because numbers with 16 bits round differently in smaller batches. A training that we ended at step 44 went on from step 40. Its result was not
+the same bit for bit, but nearer to that of an undisturbed one than two undisturbed trainings with the same seed on one GPU are to each other.
+
+So a small model gains nothing from a second GPU. It can pay when each step takes long.
 
 ## When a training is killed
 
@@ -154,4 +170,5 @@ A trainer is any program that can run as a job. It reads its inputs at `{mount:N
 
 - **Learning items and exams.** Stack keeps the questions of measurements out of exams, but it does not know what a job learned from. With questions from a generator,
   as here, use another seed to learn. With a file, keep the exam's questions out of it yourself.
-- **One machine.** `sft.py` uses one GPU. A job can have up to 8 at Modal, but we have not tried training on more than one.
+- **One machine.** `sft.py` uses all GPUs of one machine, at Modal up to 8. It cannot train on several machines. Each GPU holds the whole model, so more of them
+  do not make room for a larger one.

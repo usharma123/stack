@@ -34,9 +34,9 @@ import time
 
 GPUS = {"L4": 206, "T4": 150, "A10": 275, "L40S": 553, "A100-40GB": 608, "A100-80GB": 747}
 GPUS |= {"RTX-PRO-6000": 942, "H100": 1192, "H200": 1386, "B200": 2081}
-"""Millionths of a dollar per second, as read on modal.com/pricing on 2026-12-29. So are the next two."""
-CORE, GIB = 39.42, 6.67
-CORES = 2
+"""Millionths of a dollar per second, as read on modal.com/pricing on 2026-12-29."""
+CORE, GIB = 3942, 667
+"""For one of each, in hundredths of that."""
 WAIT_S, MOST_SECONDS, MOST_GRACE_S = 60, 86_000, 25
 IMAGE = "python@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31"
 """python:3.12 of 2026-12-29. The build of llama.cpp needs a library that the slim one does not have."""
@@ -52,14 +52,18 @@ def refuse(code, field, why):
     sys.exit()
 
 
-def rate(place):
-    """What a launch costs in a second. It cannot use more than it asks for, so this is also the most."""
+def price(place, seconds):
+    """What a launch costs in that time. It cannot use more than it asks for, so this is also the most."""
+    (cores, gib), gpus = size(place), place.get("gpus", 1)
+    second = cores * CORE + gib * GIB + (gpus and 100 * gpus * GPUS[place.get("device") or "L4"])
+    return math.ceil(second * seconds / 100)
+
+
+def size(place):
+    """The cores and GiB of a machine. On several GPUs an engine has a process for each, which keeps a core busy and holds up
+    to 3 GB, and two more. One GPU was not faster with 4 cores."""
     gpus = place.get("gpus", 1)
-    return CORES * CORE + memory(place) * GIB + (gpus and gpus * GPUS[place.get("device") or "L4"])
-
-
-def memory(place):
-    return 16 if place.get("gpus", 1) else 4
+    return (gpus + 2 if gpus > 1 else 2), (12 + 4 * gpus if gpus else 4)
 
 
 def quote(launch, place):
@@ -80,7 +84,7 @@ def quote(launch, place):
     for applies, code, field, why in wrong:
         if applies:
             refuse(code, field, why)
-    return math.ceil(rate(place) * (WAIT_S + place["max_seconds"] + launch["grace_s"]))
+    return price(place, WAIT_S + place["max_seconds"] + launch["grace_s"])
 
 
 @functools.cache
@@ -187,7 +191,7 @@ def prepared(order):
     hosts, route = launch.get("network"), modal.OutboundRoute
     routes = [route.tls(domains=hosts)] if hosts else []
     gpus, device = place.get("gpus", 1), place.get("device") or "L4"
-    limits = [str(launch["grace_s"] or 0.01), str(place["max_seconds"])]
+    (cores, gib), limits = size(place), [str(launch["grace_s"] or 0.01), str(place["max_seconds"])]
     app = modal.App.lookup("stack", create_if_missing=True)
     return functools.partial(
         modal.Sandbox.create,
@@ -197,8 +201,8 @@ def prepared(order):
         env={name: fill(text) for name, text in role.get("env", {}).items()},
         timeout=WAIT_S + place["max_seconds"] + launch["grace_s"],
         gpu=f"{'H100!' if device == 'H100' else device}:{gpus}" if gpus else None,
-        cpu=(CORES, CORES),
-        memory=(memory(place) * 1024, memory(place) * 1024),
+        cpu=(cores, cores),
+        memory=(gib * 1024, gib * 1024),
         volumes=volumes,
         encrypted_ports=[PORT + n for n in range(len(ports))],
         outbound_policy=modal.OutboundPolicy(routes=[*routes, route.any().block()]),
@@ -274,7 +278,7 @@ def limited(key):
 def observe(key):
     entry, sandbox, why = known(key)
     if why:
-        return {"phase": "lost", "reason": why, "usd_micro": math.ceil(WAIT_S * rate(entry["place"]))}
+        return {"phase": "lost", "reason": why, "usd_micro": price(entry["place"], WAIT_S)}
     if not sandbox:
         return {"phase": "starting", "reason": "it gets its sandbox", "usd_micro": 0}
     try:
@@ -295,7 +299,7 @@ def observe(key):
             return observe(key)
     until = status.since.timestamp() if ended else time.time()
     seconds = max(0, until - (ran["since"] if ran else entry["at"]))
-    cost = min(entry["most"], math.ceil(seconds * rate(entry["place"])))
+    cost = min(entry["most"], price(entry["place"], seconds))
     seen = {"generation": sandbox.object_id, "device": ran and ran["device"], "usd_micro": cost}
     if not ended:
         if not ran["device"]:

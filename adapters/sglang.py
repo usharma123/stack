@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The engine `sglang`: the server of SGLang, on one NVIDIA GPU, from the image of its release.
+"""The engine `sglang`: the server of SGLang, on the NVIDIA GPUs of one machine, from the image of its release.
 
 As an adapter it follows docs/DESIGN.md. Its launch carries the text of this file. In the image `serve` looks at
 what the model's `config.json` says of the weights and becomes the stock server, which tells at `/server_info`
-what it runs. The routes that change weights, settings or the cache ask for a key there, and nobody knows it.
+what it runs. It has a process for each GPU, and ends all of them if it ends or one of them does. The routes that
+change weights, settings or the cache ask for a key there, and nobody knows it.
 """
 
 import base64
@@ -109,14 +110,15 @@ def plan(asked):
         if type(value) is not type(OPTIONS[name]) or (name != "prompt_cache" and value < 1):
             refuse("unsupported", f"{name} is a value like {json.dumps(OPTIONS[name])}", field=name)
     check_sampling(recipe.get("sampling", {}))
-    if asked["place"].get("gpus", 1) != 1:
-        refuse("unsupported", "this adapter runs sglang on exactly one GPU", field="gpus")
+    gpus = asked["place"].get("gpus", 1)
+    if not 1 <= gpus <= 8:
+        refuse("unsupported", "gpus is a number from 1 to 8 for sglang", field="gpus")
     if recipe.get("lora"):
         refuse("unsupported", "a request can leave out an adapter in sglang: merge it into the model", field="lora")
     check_files(asked["files"][recipe["weights"]])
     argv = ["python3", "-I", "-c", THIS_FILE, "serve", "--model-path", "{mount:weights}"]
     argv += ["--served-model-name", "default_model", "--context-length", str(options["ctx"])]
-    argv += ["--max-running-requests", str(options["parallel"])]
+    argv += ["--max-running-requests", str(options["parallel"]), "--tp-size", str(gpus)]
     argv += [] if options["prompt_cache"] else ["--disable-radix-cache"]
     argv += ["--sampling-defaults", "openai", "--random-seed", "0"]
     argv += ["--cuda-graph-max-bs-decode", str(options["parallel"]), "--disable-prefill-cuda-graph"]
@@ -127,7 +129,7 @@ def plan(asked):
     return {
         "launch": {"image": IMAGE, "grace_s": 5, "roles": [role]},
         "request": {"model": "default_model", "stream_options": {"include_usage": True}},
-        "expect": expect | {"engine.build": f"sglang {VERSION}"},
+        "expect": expect | {"engine.build": f"sglang {VERSION}", "place.gpus": gpus},
     }
 
 
@@ -157,7 +159,8 @@ def probe(asked):
 
 
 def identity(asked):
-    """As many requests run at once as the scheduler lets in, and as fit in the GPU's memory at full length."""
+    """As many requests run at once as the scheduler lets in, and as fit in the GPU's memory at full length. `tp_size` is that of
+    the scheduler on the first GPU, which starts only when one on each other GPU has joined it."""
     info = json.load(urllib.request.urlopen(asked["url"] + "/server_info", timeout=5))
     (state,) = info["internal_states"]
     fit = info["max_total_num_tokens"] // info["max_req_len"]
@@ -167,8 +170,16 @@ def identity(asked):
         "engine.options.parallel": min(state["effective_max_running_requests_per_dp"], fit),
         "engine.options.prompt_cache": not state["disable_radix_cache"],
         "subject.weights.type": state["quantization"] or state["dtype"],
+        "place.gpus": state["tp_size"],
     }
     return {"record": record, "mutable": info["admin_api_key"] is None}
+
+
+def shared(config, gpus):
+    """Whether so many GPUs can share the heads of a model. If not, SGLang would end without saying it in words."""
+    heads = config.get("num_attention_heads") or 0
+    pairs = config.get("num_key_value_heads") or heads
+    return not (heads % gpus or (pairs % gpus and gpus % pairs))
 
 
 def serve(argv):
@@ -183,6 +194,9 @@ def serve(argv):
     dtype = config.get("dtype") or config.get("torch_dtype")
     if dtype not in DTYPES:
         sys.exit(f"config.json has {dtype} as the dtype of the weights, not one of {', '.join(DTYPES)}")
+    if not shared(config, gpus := int(argv[argv.index("--tp-size") + 1])):
+        counts = ", ".join(str(n) for n in range(1, 9) if shared(config, n))
+        sys.exit(f"the model cannot be split over {gpus} GPUs, only over {counts}")
     os.environ["SGLANG_ADMIN_API_KEY"] = secrets.token_hex()
     os.execv(sys.executable, [sys.executable, "-I", "-m", "sglang.launch_server", "--dtype", dtype, *argv])
 

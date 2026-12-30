@@ -236,6 +236,21 @@ fn a_served_engine_says_what_to_send_with_each_request() {
 }
 
 #[test]
+fn an_engine_that_is_not_what_was_asked_for_is_not_served() {
+    let p = Project::new();
+    let mut recipe = fake(json!({}));
+    recipe["engine"]["options"] = json!({ "fault": "other_option" });
+    p.write(
+        "serve.json",
+        json!({ "hypothesis": "h", "place": { "backend": "local", "gpus": 0, "max_seconds": 20 }, "serve": recipe }),
+    );
+    let (exit, told) = p.call(&["run", "serve.json", "--wait", "10"]);
+    let end = &told["data"]["end"];
+    assert!(exit == 1 && end["reason"].as_str().unwrap().contains("engine.options.ctx is 2048, not 4096"), "{told:#}");
+    assert_eq!(told["data"]["note"], Value::Null, "nobody was told where it is");
+}
+
+#[test]
 fn an_exam_asks_nothing_that_was_practised_and_finds_out_first_if_its_questions_do_not_suffice() {
     let p = Project::new();
     let made = Command::new("python3").args(["parity.py", "dev", "60"]).current_dir(&p.0).output().unwrap();

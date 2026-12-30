@@ -38,7 +38,7 @@ shows what it would start. It reads the questions, looks for the scorer's progra
 |---|---|
 | `backend` | `local` is this machine, and `modal` is a [rented one](#on-a-rented-machine). Any other name is a [backend of your own](adapters.md) |
 | `max_seconds` | Each program that is started ends after this time, even if nobody is watching. On this machine at most seven days, on Modal at most 86,000 seconds |
-| `gpus` | 1 if you leave it out. With 0, the program runs beside others |
+| `gpus` | 1 if you leave it out. With 0, the program runs beside others. More than 1 are only on a [rented machine](#on-a-rented-machine) |
 | `device` | The name of the device it must run on, such as `"Apple M5 Pro"`. Optional |
 | `image` | The container image of a job, with its digest: `"name@sha256:…"`. Only on `modal`, see [there](#on-a-rented-machine). Optional |
 
@@ -75,7 +75,7 @@ which mean the same. A decimal in `sampling`, such as 0.7, is stored as a text a
 - No engine takes a directory that has both GGUF files and safetensors files, because those can be two different models.
 - `logit_bias` names tokens by their numbers, such as `"15"`. A number written in another way, such as `"015"`, is refused.
 - On Linux the build of llama.cpp has no GPU support. Set `gpu_layers` to 0 there.
-- `vllm` is vLLM 0.36.0 and `sglang` is SGLang 1.0.1. Both run on one NVIDIA GPU of a [rented machine](#on-a-rented-machine), from the image of that release.
+- `vllm` is vLLM 0.36.0 and `sglang` is SGLang 1.0.1. Both run on the NVIDIA GPUs of one [rented machine](#on-a-rented-machine), from the image of that release.
   - They need a directory with `config.json` and `model*.safetensors`, not quantized for MLX. `sglang` takes no quantized weights at all. Neither takes a
     `lora`: merge the adapter into the model first.
   - With a `temperature` of 0 they refuse a `top_p` other than 1, a `top_k` other than -1, and a `min_p` other than 0, which would do nothing. `vllm` also
@@ -382,12 +382,17 @@ stack grant 5 --days 7
 | `gpus` | What a program gets | Price per hour, on 2026-12-29 |
 |---|---|---|
 | 0 | 2 cores of a CPU and 4 GiB of memory | $0.38 |
-| 1 to 8 | That many GPUs of the kind `device`, with 2 cores and 16 GiB. Without `device` it is an `L4` | With one GPU: $1.21 for a `T4`, $1.41 for an `L4`, $4.96 for an `H100` |
+| 1 to 8 | That many GPUs of the kind `device`. Without `device` it is an `L4`. One has 2 cores and 16 GiB, 2 have 4 cores and 20 GiB, and each one more adds a core and 4 GiB | With one GPU: $1.21 for a `T4`, $1.41 for an `L4`, $4.96 for an `H100` |
 
 The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`, `RTX-PRO-6000`, `H100`, `H200` and `B200`.
 
-- **Engines.** `vllm` and `sglang` run there on one GPU. `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0, and `mlx` needs a Mac.
-  An engine of your own can use more GPUs.
+- **Engines.** `vllm` and `sglang` split the model over all GPUs of the machine: with `"gpus": 2`, each has about half of it. `llamacpp` runs there with `gpus` 0 and its option `gpu_layers` 0, and `mlx` needs a Mac.
+  - Not every number of GPUs can share a model. If the number does not fit, the run fails soon after the machine has started, and its `reason` says which numbers do.
+    `stack plan` cannot tell you, because it does not read the model.
+  - The engine reports how many GPUs it uses, as `place.gpus` under `record`. If that is not the number you rented, the result of a measurement has a doubt, and an engine that you `serve` is ended.
+  - `subject.weights.bytes` of `vllm` counts what all GPUs hold together. That is a little more than on one GPU, because each has a copy of the small weights.
+  - More GPUs make room for a larger model. They make a small one hardly faster: with 1 GB of weights, half of the answers came within 0.35 to 0.41 seconds on two
+    `L4`, and within 0.4 to 0.5 seconds on one. That is not worth the price of the second.
 - **Time to start.** The first run with an engine or a model takes longer, because Modal has to fetch the image, for which we saw five to six minutes, and the model is
   uploaded. That cost us less than a cent. After it, on an `L4` and with a model of 1 GB, `vllm` answered after about two and a half minutes and `sglang` after three.
   That counts towards `max_seconds`, and costs money. A measurement with 40 questions cost 6 cents with `vllm` and 7 cents with `sglang`.
