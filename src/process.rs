@@ -2233,11 +2233,6 @@ pub fn wait_for_deferred_shutdown() {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn deferred_shutdown_claimed_for_test() -> bool {
-    deferred_signal().is_some()
-}
-
 /// Write `bytes` best-effort to stderr within `budget`, without holding `REGISTRY` or Rust's global
 /// `StderrLock`. At most one writer thread may be outstanding at
 /// a time; additional warnings while that slot is occupied (or if the writer thread cannot spawn)
@@ -2469,16 +2464,6 @@ unsafe fn errno_location() -> *mut libc::c_int {
 #[cfg(target_os = "linux")]
 unsafe fn errno_location() -> *mut libc::c_int {
     libc::__errno_location()
-}
-
-/// The dispatcher owns its timeout.
-static MCP_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Start before reading the first frame.
-pub(crate) fn start_mcp_shutdown() -> io::Result<()> {
-    forwarder()?;
-    MCP_SERVER.store(true, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
 }
 
 mod dispatch;
@@ -2717,8 +2702,7 @@ fn admitted() -> io::Result<(std::sync::MutexGuard<'static, Registry>, u64)> {
         #[cfg(test)]
         stage(Stage::Deciding);
         let registry = registry();
-        let stopping = deferred_signal().or_else(|| passed_on().filter(|_| MCP_SERVER.load(std::sync::atomic::Ordering::SeqCst)));
-        if let Some(signal) = stopping {
+        if let Some(signal) = deferred_signal() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 format!("process is shutting down after signal {signal}"),

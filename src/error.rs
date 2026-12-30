@@ -370,8 +370,6 @@ codes! {
         "Check the bundle's git URL and your network or credentials, then retry; the message carries git's output.";
     "git_unavailable", false, [DOCTOR], "git is not installed or cannot run.",
         "Install git (git bundle sources need it), then retry; `stack doctor` checks it.";
-    "host_purge_disabled", false, [], "This MCP server does not delete service data of checkouts selected machine-wide (`stack_down` by `labels` with `purge`); nothing was stopped or removed.",
-        "Purge one project instead (`stack_down` with its `dir`, alone or with `project: true`), run `stack down --label K=V --purge` yourself, or start the server as `stack mcp --allow-host-purge`.";
     "init_failed", true, [UP], "An init task of a service failed, or its data directory vanished; services are still running.",
         "Read the task's output in details, fix the cause and run `stack up` again; it resumes from the failed task.";
     "init_invalid", false, [], "A service has an invalid `init` list or a task has invalid or unmatched `inputs`.",
@@ -456,8 +454,6 @@ codes! {
         "Run the snapshot command again or `stack up`: Stack first finishes or undoes the interrupted restore. Data marked `manual_recovery` must be moved back where details say, then the journal they name removed.";
     "root_unsupported", false, [], "PostgreSQL refuses to run as root, and Stack is running as root.",
         "Run Stack as an unprivileged user that owns the checkout (e.g. `su dev -c 'stack up'`); installs and tools-only commands work as root.";
-    "scope_denied", false, [], "The checkout cannot be resolved within this MCP server's `--scope`, the directory changed or the call selects shared resources.",
-        "Use an existing checkout inside the registered directory and omit fleet selectors. Scoped servers do not offer machine-wide or shared snapshot operations.";
     "secret_import_invalid", false, [], "A secret value or dotenv input is malformed, contains a NUL byte, is outside UTF-8 or exceeds a size or count limit. No keys changed.",
         "Fix the line the details name (KEY=value, optional `export `, quotes, # comments) and run `stack secrets import` again.";
     "secret_missing", false, [], "A key is absent from the store on removal, or a requested key could not be found in the store or resolved by fnox.",
@@ -522,8 +518,6 @@ codes! {
         "Use a service name `stack inspect` lists.";
     "unknown_task", false, [INSPECT], "No task has that name in stack.toml.",
         "Use a task name the hint or `stack inspect` lists, or add `[tasks.<name>]` to stack.toml.";
-    "unknown_tool", false, [], "The MCP server has no tool with that name.",
-        "Call `tools/list` and use one of the tools it returns.";
     "unlocked_service", false, [], "A service uses a preset Stack cannot lock.",
         "Use cockroachdb, mailpit, meilisearch, nats, postgres, qdrant, redis, spicedb or temporal, or give the service a `run` command.";
     "unsupported_platform", false, [], "`stack setup --gc-agent` knows no user service manager on this platform.",
@@ -555,41 +549,6 @@ pub fn registry_json() -> serde_json::Value {
             })
             .collect(),
     )
-}
-
-/// docs/user/errors.md, generated from [`REGISTRY`]. A test keeps the file in step.
-pub fn registry_markdown() -> String {
-    let mut out = String::from(
-        "# Error codes\n\n\
-         <!-- Generated from src/error.rs by `stack errors --markdown`; do not edit by hand. -->\n\n\
-         Every failure (`ok: false`) carries `error.code`, one of the codes below, plus `message`,\n\
-         `hint` (the site's own, or the default listed here), `retryable` (whether repeating the same\n\
-         call unchanged can succeed) and, where the fix is unambiguous, `next`: a list of\n\
-         `{command, tool, args}` naming the Stack operation to run, with this checkout's directory\n\
-         filled in. `stack errors --json` (MCP: `stack_errors`) returns this table.\n\n\
-         | Code | Meaning | Default hint | Retryable | Next |\n|---|---|---|---|---|\n",
-    );
-    for i in REGISTRY {
-        let next: Vec<String> = i
-            .next
-            .iter()
-            .map(|n| {
-                let mut words = vec![n.op];
-                words.extend(n.flags);
-                format!("`stack {}`", words.join(" "))
-            })
-            .collect();
-        out.push_str(&format!(
-            "| `{}` | {} | {} | {} | {} |\n",
-            i.code,
-            i.meaning.replace('|', "\\|"),
-            i.hint.replace('|', "\\|"),
-            if i.retryable { "yes" } else { "no" },
-            if next.is_empty() { "-".to_string() } else { next.join(", then ") }
-        ));
-    }
-    out.push_str("\n[All docs](../README.md)\n");
-    out
 }
 
 #[cfg(test)]
@@ -742,20 +701,6 @@ mod tests {
         assert_eq!(closest("purge_dry_run", &["dir", "purge"]), None);
         assert_eq!(closest("update_if_missing", &["dir", "update"]), None);
         assert_eq!(did_you_mean("compil", &["mcp", "completions", "compile"]), "did you mean `compile`? ");
-    }
-
-    #[test]
-    fn errors_md_is_generated_from_the_registry() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/user/errors.md");
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
-        if std::env::var_os("STACK_UPDATE_DOCS").is_some() {
-            std::fs::write(&path, registry_markdown()).unwrap();
-            return;
-        }
-        assert!(
-            current == registry_markdown(),
-            "docs/user/errors.md is out of date; run `STACK_UPDATE_DOCS=1 cargo test --lib errors_md` or `stack errors --markdown > docs/user/errors.md`"
-        );
     }
 
     #[test]

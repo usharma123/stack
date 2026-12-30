@@ -1,7 +1,6 @@
 # Agents working in this repository
 
-This file holds rules for coding agents and the people directing them. User-facing
-documentation about Stack's own agent features is in `docs/user/agents.md`.
+This file holds rules for coding agents and the people directing them.
 
 ## Commits
 

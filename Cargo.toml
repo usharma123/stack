@@ -3,7 +3,7 @@ name = "stack"
 version = "0.3.1"
 edition = "2021"
 rust-version = "1.88"
-description = "Reusable development stacks for people and agents"
+description = "Experiments that agents can run, compare and keep, from a Mac to many GPUs"
 publish = false
 
 [lib]
@@ -17,7 +17,6 @@ path = "src/main.rs"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-clap_complete = "4"
 flate2 = "1"
 fs2 = "0.4"
 indexmap = { version = "2", features = ["serde"] }
