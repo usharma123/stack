@@ -6,15 +6,17 @@
 #
 #   workflows     actionlint and zizmor on .github, shellcheck on the scripts
 #   dependencies  cargo-deny: licences, sources and versions of the crates
-#   advisories    cargo-deny against today's list of known vulnerabilities
+#   advisories    cargo-deny and uv audit against today's lists of known vulnerabilities
 #   format        rustfmt, without changing a file
 #   clippy        lints of all Rust code
 #   rust          every Rust test
+#   python        ruff on the adapters and every Python test, on the oldest Python they support
 #
 # On Linux the Rust steps use the static musl target that is released.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PATH=$PWD/target/ci-tools/bin:$PATH
+export UV_PYTHON=3.10
 target=()
 [ "$(uname -s)" != Linux ] || target=(--target "$(uname -m)-unknown-linux-musl")
 
@@ -27,10 +29,20 @@ run() {
       git ls-files -z 'scripts/*.sh' npm/bin/stack | xargs -0 shellcheck || status=1
       return "$status" ;;
     dependencies) cargo deny --locked check bans licenses sources ;;
-    advisories) cargo deny --locked check advisories ;;
+    advisories)
+      cargo deny --locked check advisories || status=1
+      uv audit --locked --project adapters || status=1
+      return "$status" ;;
     format) cargo fmt --check ;;
     clippy) cargo clippy --locked --all-targets ${target[@]+"${target[@]}"} -- -D warnings ;;
     rust) cargo nextest run --locked ${target[@]+"${target[@]}"} ;;
+    python)
+      cd adapters
+      uv run --locked ruff check || status=1
+      uv run --locked ruff format --check || status=1
+      uv run --locked pytest || status=1
+      cd ..
+      return "$status" ;;
     *) echo "unknown step: $1" >&2; return 2 ;;
   esac
 }

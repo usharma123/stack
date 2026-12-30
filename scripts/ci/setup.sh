@@ -14,7 +14,7 @@ unpack() {
   local name=$1 url=$2 sha=$3
   [ "$(cat "$tools/bin/$name.sha256" 2>/dev/null)" != "$sha" ] || return 0
   rm -f "$tools/bin/$name.sha256"
-  scripts/ci/fetch-verified.sh "$url" "$sha" "$tools/$sha"
+  scripts/ci/fetch-verified.sh "$sha" "$tools/$sha" "$url"
   rm -rf "$tools/unpacked"
   mkdir "$tools/unpacked"
   tar -xf "$tools/$sha" -C "$tools/unpacked"
@@ -29,7 +29,7 @@ unsupported() { echo "no pinned $1 for $platform" >&2; exit 2; }
 rust() { rustup toolchain install --no-self-update; }
 
 musl() {
-  local arch package shas version=1.2.4-2
+  local arch file package shas version=1.2.4-2
   case "$platform" in
     Darwin-*) return ;;
     Linux-x86_64)
@@ -47,7 +47,10 @@ musl() {
   rustup target add "$(uname -m)-unknown-linux-musl"
   ! command -v musl-gcc >/dev/null || return 0
   for package in musl musl-dev musl-tools; do
-    scripts/ci/fetch-verified.sh "https://snapshot.ubuntu.com/ubuntu/20250101T000000Z/pool/universe/m/musl/${package}_${version}_$arch.deb" "${shas[0]}" "$tools/$package.deb"
+    file=${package}_${version}_$arch.deb
+    scripts/ci/fetch-verified.sh "${shas[0]}" "$tools/$package.deb" \
+      "https://snapshot.ubuntu.com/ubuntu/20250101T000000Z/pool/universe/m/musl/$file" \
+      "https://launchpad.net/ubuntu/+archive/primary/+files/$file"
     shas=("${shas[@]:1}")
   done
   sudo dpkg -i "$tools"/musl.deb "$tools"/musl-dev.deb "$tools"/musl-tools.deb
@@ -71,6 +74,16 @@ deny() {
     *) unsupported cargo-deny ;;
   esac
   unpack cargo-deny "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-$asset.tar.gz" "$sha"
+}
+
+uv() {
+  local asset sha
+  case "$platform" in
+    Linux-x86_64) asset=x86_64-unknown-linux-musl sha=58ccf5f1792b8a5a88d01bc910ea131a8b3db4a319a17ad5fad75e0845a3e271 ;;
+    Darwin-arm64) asset=aarch64-apple-darwin sha=5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca ;;
+    *) unsupported uv ;;
+  esac
+  unpack uv "https://github.com/astral-sh/uv/releases/download/0.13.9/uv-$asset.tar.gz" "$sha"
 }
 
 linters() {
@@ -98,7 +111,9 @@ for step in "${steps[@]}"; do
   case "$step" in
     workflows) linters ;;
     format) rust ;;
-    dependencies | advisories) rust; deny ;;
+    dependencies) rust; deny ;;
+    advisories) rust; deny; uv ;;
+    python) uv ;;
     clippy | build) rust; musl ;;
     rust) rust; musl; nextest ;;
     *) echo "unknown step: $step" >&2; exit 2 ;;

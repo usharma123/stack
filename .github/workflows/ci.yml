@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            steps: workflows dependencies format clippy rust
+            steps: workflows dependencies format clippy rust python
           - os: macos-15
             steps: clippy rust
     runs-on: ${{ matrix.os }}
