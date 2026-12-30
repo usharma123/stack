@@ -184,7 +184,8 @@ impl Drive<'_> {
 
     /// Start both versions once and greet them. What does not start, does not answer or is not what it says is found here,
     /// before anything is charged or shown. Returns what each was seen to be, and those that stay for their first round: both
-    /// if they run `together`, or else the one that goes `first`, which is greeted last.
+    /// if they run `together`, or else the one that goes `first`, which is greeted last. Of two that run together the
+    /// candidate is started first: its files may have to travel, and nothing else runs and is paid meanwhile.
     fn rehearse(
         &self,
         exam: &Exam,
@@ -193,7 +194,10 @@ impl Drive<'_> {
         together: bool,
     ) -> Result<([Record; 2], [Option<Up>; 2])> {
         let start = |i: usize| self.start(sides[i].name, &sides[i].recipe);
-        let mut started = if together { [Some(start(0)?), Some(start(1)?)] } else { [None, None] };
+        let mut started = [None, None];
+        for i in [1, 0].into_iter().filter(|_| together) {
+            started[i] = Some(start(i)?);
+        }
         let (mut records, mut stay) = ([Record::new(), Record::new()], [None, None]);
         for i in [1 - first, first] {
             let engine = started[i].take().map_or_else(|| start(i), Ok)?;

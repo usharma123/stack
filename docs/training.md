@@ -245,6 +245,8 @@ A trainer is any program that can run as a job. It reads its inputs at `{mount:N
 - **The result is what engines read:** a directory with `config.json`, the tokenizer and safetensors, and nothing that changes from run to run, such as a date.
 - **It writes checkpoints** as [described there](experiments.md#a-job-that-goes-on-after-it-was-killed), and goes on from `STACK_RESUME` if that is set.
 - **It needs no network at Modal.** Put what it needs into the image or into its inputs.
+  With Transformers, set `"USE_HUB_KERNELS": "NO"` under `env`. If the package `kernels` is in the image, as in that of TRL, Transformers otherwise looks for faster
+  kernels at Hugging Face when it loads a model, and `from_pretrained` fails: `Version 2 of 'kernels-community/rotary' is not available in the local cache`. `sft.py` sets it too.
 
 ## Limits
 

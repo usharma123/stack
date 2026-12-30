@@ -610,6 +610,56 @@ fn what_a_run_cost_how_long_it_took_and_what_is_left_is_there_at_a_glance() {
     assert_eq!([&grant["usd_micro"], &grant["spent_or_held_usd_micro"]], [&json!(0), &json!(spent)], "{grant:#}");
 }
 
+/// The first start leaves a checkpoint and is killed. The second ends once there is a file `go`. The backend is slow to do what it is asked
+/// while there is a file `slow-<op>`, and fails while there is `broken-<op>`.
+#[test]
+fn the_status_of_a_run_tells_all_its_starts_what_they_cost_and_what_it_does_between_them() {
+    let p = Project::new();
+    let here = p.path("").display().to_string();
+    let slow = r#"while [[ "$asked" =~ \"op\":\"([a-z]*) && -e HERE/slow-${BASH_REMATCH[1]} ]]; do sleep 0.02; done"#;
+    let backend = fs::read_to_string(p.path(".stack/backends/fake")).unwrap();
+    let slow = format!("{slow}\n[ -e HERE/broken-${{BASH_REMATCH[1]}} ] && exit 1\nexec 3<>").replace("HERE", &here);
+    p.script(".stack/backends/fake", &backend.replace("exec 3<>", &slow));
+    ["slow-submit", "slow-fetch"].iter().for_each(|name| fs::write(p.path(name), "").unwrap());
+    let script = r#"
+        [ -n "$STACK_RESUME" ] && { while [ ! -e "$1/go" ]; do sleep 0.02; done; echo done; exit; }
+        mkdir -p "$2/ckpt/1" && cd "$2/ckpt/1" && echo a > state && echo "HASH  state" > DONE; kill -KILL 0"#;
+    let script = script.replace("HASH", &stack::hash::sha256(b"a\n"));
+    let job = json!({ "argv": ["sh", "-c", script, "sh", here, "{out}"], "starts": 2 });
+    let file = p.write("job.json", json!({ "hypothesis": "h", "place": Project::place("fake"), "job": job }));
+    let most = p.ok(&["run", &file, "--key", "train-1"])["usd_micro"].clone();
+    let told = || p.ok(&["status", "train-1"]);
+    let doing = |what: &str| until(what, || told()["doing"].as_str().is_some_and(|doing| doing.contains(what)));
+    doing("main-1");
+    fs::remove_file(p.path("slow-submit")).unwrap();
+    doing("copying the output");
+    fs::write(p.path("slow-submit"), "").unwrap();
+    fs::remove_file(p.path("slow-fetch")).unwrap();
+    doing("main-from-1-1");
+    assert_eq!(told().get("so_far_usd_micro"), None, "the second start may cost something already");
+    fs::remove_file(p.path("slow-submit")).unwrap();
+    until("the second start", || told()["launches"]["main-from-1-1"]["seen"]["phase"] == "running");
+    let run = told();
+    assert_eq!(run["launches"]["main-1"], json!({ "ended": "stopped", "usd_micro": 10 }), "{run:#}");
+    assert_eq!(
+        (&run["so_far_usd_micro"], &run["usd_micro"], &run["doing"]),
+        (&json!(20), &most, &Value::Null),
+        "{run:#}"
+    );
+    assert_eq!(run["note"]["step"], 1, "{run:#}");
+    fs::write(p.path("broken-observe"), "").unwrap();
+    assert_eq!(told().get("so_far_usd_micro"), None, "a part of the cost is not told as if it were all");
+    fs::remove_file(p.path("broken-observe")).unwrap();
+    let other = json!({ "hypothesis": "h", "place": Project::place("fake"), "job": { "argv": ["true"] } });
+    assert_eq!(p.ok(&["run", &p.write("other.json", other), "--key", "r1"])["run"], "r2");
+    assert_eq!(p.ok(&["status", "r1"])["run"], "r1", "a run's own name goes first");
+    fs::write(p.path("go"), "").unwrap();
+    let run = p.end("train-1");
+    assert_eq!((&run["usd_micro"], run.get("launches")), (&json!(20), None), "the rest is in why: {run:#}");
+    assert_eq!(p.ok(&["logs", "train-1"])["main-from-1-1"], "done\n");
+    assert_eq!((&p.ok(&["why", "train-1"])["run"], &p.ok(&["stop", "train-1"])["run"]), (&json!("r1"), &json!("r1")));
+}
+
 #[test]
 fn money_kept_for_exams_is_there_for_one_after_all_else_was_tried() {
     let p = Project::new();
@@ -638,12 +688,15 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
         let p = Project::new();
         p.together(together);
         p.seal("good", Project::recipe(500, "none"), 200_000);
+        let recipe = p.write("better.json", Project::recipe(900, "none"));
+        let held = p.ok(&["submit", "words", &recipe, "--plan"])["usd_micro"].as_u64().unwrap();
         let run = p.end(&p.submit(Project::recipe(900, "none")));
         assert_eq!(verdict(&run), ("pass", "gain_shown"), "{run:#}\n{}", p.log("r1"));
         let work = fs::read_to_string(p.path(".stack/work.jsonl")).unwrap();
-        let (mut open, mut most, mut all) = (0, 0, 0);
+        let (mut open, mut most, mut all, mut armed) = (0, 0, 0, Vec::new());
         for event in work.lines().flat_map(|line| answer(line.as_bytes())["events"].as_array().unwrap().clone()) {
             match event["type"].as_str().unwrap() {
+                "launch_armed" => armed.push(event["launch"].as_str().unwrap().to_string()),
                 "launch_seen" => (open, all) = (open + 1, all + 1),
                 "launch_ended" => open -= 1,
                 _ => {}
@@ -651,6 +704,8 @@ fn an_exam_starts_each_engine_once_if_both_run_together_and_only_one_of_them_twi
             most = most.max(open);
         }
         assert_eq!((all, most, open), if together { (2, 2, 0) } else { (3, 1, 0) }, "{work}");
+        assert_eq!(held, (all + 1) * 200, "the money is there for one more start");
+        assert!(!together || armed == ["candidate-1", "best-1"], "the one whose files may have to travel: {armed:?}");
         p.quiet();
     }
 }
@@ -708,7 +763,7 @@ fn an_exam_is_void_if_an_engine_that_stayed_for_its_questions_ran_out_of_time() 
     ];
     each(&cases, |p, &(together, best_first, device, slow)| {
         p.together(together);
-        let token_us = if slow == "answers" { 100_000 } else { 200 };
+        let token_us = if slow == "answers" { 300_000 } else { 200 };
         if slow == "questions" {
             let begun =
                 format!("op == 'items' and 'launch_seen' in open('{}').read()", p.path(".stack/work.jsonl").display());
@@ -737,7 +792,7 @@ fn an_exam_is_void_if_an_engine_that_stayed_for_its_questions_ran_out_of_time() 
 
 #[test]
 fn what_is_found_before_an_exam_opens_costs_no_attempt_also_if_both_engines_run_together() {
-    each(&["starts_twice", "killed"], |p, &case| {
+    each(&["starts_twice", "killed", "dear"], |p, &case| {
         p.together(true);
         p.seal("good", Project::recipe(500, "none"), 200_000);
         if case == "starts_twice" {
@@ -746,29 +801,42 @@ fn what_is_found_before_an_exam_opens_costs_no_attempt_also_if_both_engines_run_
             assert!(run["end"]["reason"].as_str().unwrap().contains("started it more than once"), "{run:#}");
             return assert_eq!(p.attempts(), 0);
         }
-        p.dear();
+        if case == "dear" {
+            p.dear();
+        }
         let lock = held(p, "r1");
         let run = p.submit(Project::recipe(900, "none"));
         drop(lock);
         kill(p, &run, "work.jsonl", 4, 1);
-        assert_eq!(verdict(&p.end(&run)), ("pass", "gain_shown"), "{}", p.log("r1"));
+        let ended = p.end(&run);
+        if case == "dear" {
+            let reason = ended["end"]["reason"].as_str().unwrap();
+            assert!(reason.contains("reservation_spent"), "both were lost, and one more is paid: {ended:#}");
+            return assert_eq!((p.attempts(), &ended["usd_micro"]), (json!(0), &json!(30)), "{ended:#}");
+        }
+        assert_eq!(verdict(&ended), ("pass", "gain_shown"), "{}", p.log("r1"));
         assert_eq!(p.attempts(), 1);
     });
 }
 
 #[test]
 fn an_exam_whose_money_runs_out_says_nothing_about_the_candidate() {
-    let p = Project::new();
-    p.dear();
-    p.seal("good", Project::recipe(500, "none"), 100_000);
-    p.order(1);
-    let lock = held(&p, "r1");
-    let run = p.submit(Project::recipe(900, "none"));
-    drop(lock);
-    kill(&p, &run, "work.jsonl", 3, 2);
-    let ended = p.end(&run);
-    assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
-    assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
+    each(&[(false, "good", 3, 2), (true, "total_p50_us", 4, 1)], |p, &(together, goal, step, times)| {
+        p.together(together);
+        p.dear();
+        p.seal(goal, Project::paced(600, 900), 100_000);
+        p.order(1);
+        let lock = held(p, "r1");
+        let recipe = p.write("faster.json", Project::paced(900, 100));
+        let most = p.ok(&["submit", "words", &recipe, "--plan"])["usd_micro"].as_u64().unwrap();
+        let run = p.submit(Project::paced(900, 100));
+        drop(lock);
+        kill(p, &run, "work.jsonl", step, times);
+        let ended = p.end(&run);
+        assert_eq!(verdict(&ended), ("void", "broken_off"), "{ended:#}");
+        assert!(ended["end"]["reason"].as_str().unwrap().contains("reservation_spent"), "{ended:#}");
+        assert_eq!(ended["usd_micro"], most, "{ended:#}");
+    });
 }
 
 /// Wait until `there` says so, for ten seconds at most.
@@ -1205,7 +1273,9 @@ fn what_a_job_makes_can_be_measured_and_exams_of_one_family_take_turns() {
     let job = json!({ "argv": argv, "inputs": { "from": "w500" } });
     let job = json!({ "hypothesis": "nine is more than five", "place": Project::place("stammers"), "job": job });
     let made = p.ok(&["run", &p.write("job.json", job), "--wait", "30"]);
-    assert!(made["end"]["output"].is_string(), "{made:#}");
+    let launch = p.ok(&["why", "r1"])["launches"]["main-1"]["handle"].as_str().unwrap().to_string();
+    let kept = fs::read_to_string(p.path("started").join(launch).join("kept")).unwrap();
+    assert_eq!(made["end"]["output"], kept, "the backend is told what it has: {made:#}");
     let recipe = |fault: &str| json!({ "weights": "r1", "engine": Project::recipe(0, fault)["engine"] });
     let asked = [p.submit(recipe("none")), p.submit(Project::recipe(600, "none"))];
     let ended = asked.map(|run| p.end(&run));

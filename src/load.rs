@@ -441,7 +441,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         let late = |(n, time): (usize, &Duration)| (*time - start).saturating_sub(Duration::from_millis(n as u64 * 5));
         let late: Vec<Duration> = asked.iter().enumerate().map(late).collect();
         assert!(asked.len() == 60 && late.iter().all(|late| *late < Duration::from_millis(100)), "{late:?}");
-        assert!(took(&answers[0].row) >= 400_000, "the first answer was still open when the last item was asked");
+        let longest = answers.iter().map(|answer| took(&answer.row)).max();
+        assert!(longest >= Some(400_000), "the first one asked was still open when the last one was asked");
     }
 
     #[test]

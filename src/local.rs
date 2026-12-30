@@ -18,7 +18,7 @@ use crate::ledger::now_ms;
 use crate::process::{self, DRIVER};
 use crate::procinfo::{self, Process};
 use crate::spec::Place;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -58,6 +58,7 @@ enum Question {
     Stop { handle: String },
     Logs { handle: String, bytes: u64 },
     Fetch { handle: String, into: PathBuf },
+    Keep(IgnoredAny),
 }
 
 /// A launch that was accepted.
@@ -229,6 +230,7 @@ impl Backend for Local {
             }
             Question::Logs { handle, bytes } => json!(self.launched(&handle)?.logs(bytes)?),
             Question::Fetch { handle, into } => self.launched(&handle)?.fetch(&into).map(|()| Value::Null)?,
+            Question::Keep(_) => Value::Null,
         })
     }
 }

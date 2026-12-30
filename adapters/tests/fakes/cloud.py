@@ -28,6 +28,10 @@ class AlreadyExistsError(Error):
     pass
 
 
+class InvalidError(Error):
+    pass
+
+
 class Stream:
     """What a sandbox reads, or what a command in it printed."""
 
@@ -51,7 +55,7 @@ class Sandbox:
     def __init__(self, cloud, argv, asked):
         self.cloud, self.argv, self.asked = cloud, argv, asked
         self.object_id = f"sb-{len(cloud.sandboxes)}"
-        self.told, self.cards, self.look, self.synced, self.forgotten = [], "", 0, 0, False
+        self.told, self.cards, self.look, self.synced, self.unsaved, self.forgotten = [], "", 0, 0, [], False
         self.stdin = Stream(self)
         self.become("created")
         cloud.sandboxes.append(self)
@@ -86,8 +90,10 @@ class Sandbox:
 
     def exec(self, program, *_):
         self.answer("exec")
-        self.synced += program == "sync"
-        return types.SimpleNamespace(stdout=Stream(text=self.cards), wait=lambda: 0 if program == "sync" else self.look)
+        code = self.look
+        if program == "sync":
+            self.synced, code = self.synced + 1, self.unsaved.pop() if self.unsaved else 0
+        return types.SimpleNamespace(stdout=Stream(text=self.cards), wait=lambda: code)
 
     def tunnels(self):
         self.answer("tunnels")
@@ -110,7 +116,8 @@ class Volume:
     """Its files by path. A value that is None is a directory, and one that is a path is a link."""
 
     def __init__(self, cloud, version):
-        self.cloud, self.version, self.files = cloud, version, {}
+        self.cloud, self.version, self.files, self.object_id = cloud, version, {}, f"vo-{len(cloud.made)}"
+        cloud.made.append(self)
 
     def hydrate(self):
         return self
@@ -137,7 +144,9 @@ class Volume:
             raise NotFoundError(path)
         kinds = {type(None): "DIRECTORY", bytes: "FILE"}
         kind = {name: types.SimpleNamespace(name=kinds.get(type(data), "SYMLINK")) for name, data in found.items()}
-        return [types.SimpleNamespace(path=name[1:], type=kind[name]) for name in found if name != path]
+        size = {name: len(data) if type(data) is bytes else 0 for name, data in found.items()}
+        entry = types.SimpleNamespace
+        return [entry(path=name[1:], type=kind[name], size=size[name]) for name in found if name != path or found[name]]
 
     def read_file(self, path):
         if path not in self.files:
@@ -169,7 +178,8 @@ class Cloud:
         self.Sandbox = types.SimpleNamespace(create=self.create, from_id=self.sandbox)
         self.Dict = types.SimpleNamespace(from_name=self.dict)
         objects = types.SimpleNamespace(delete=lambda name, allow_missing: self.volumes.pop(name, None))
-        self.Volume, self.uploads = types.SimpleNamespace(from_name=self.volume, rename=self.rename, objects=objects), 0
+        named = {"from_name": self.volume, "from_id": self.volume_of, "rename": self.rename, "objects": objects}
+        self.Volume, self.uploads, self.made = types.SimpleNamespace(**named), 0, []
         self.App = types.SimpleNamespace(lookup=lambda name, **_: name)
         self.Image = types.SimpleNamespace(from_registry=Image)
         self.environment = "main"
@@ -182,6 +192,8 @@ class Cloud:
 
     def create(self, *argv, **asked):
         self.answer("create")
+        if len({volume.object_id for volume, _ in asked["volumes"].values()}) < len(asked["volumes"]):
+            raise InvalidError("The same Volume cannot be mounted in multiple locations")
         return Sandbox(self, argv, asked)
 
     def sandbox(self, id):
@@ -199,8 +211,12 @@ class Cloud:
             raise NotFoundError(name)
         return self.volumes.setdefault(name, Volume(self, version))
 
+    def volume_of(self, id):
+        return next(volume for volume in self.made if volume.object_id == id)
+
     def rename(self, old, new):
         self.answer("rename")
+        self.volume(old)
         if new in self.volumes:
             raise AlreadyExistsError(new)
         self.volumes[new] = self.volumes.pop(old)

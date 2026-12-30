@@ -160,7 +160,8 @@ and starts it with `python3 -c`.
 A backend starts programs and must know at any time what became of them. It is a program in `.stack/backends`, and its file name is the name that
 `place.backend` uses. [`plain.py`](../examples/parity/plain.py) starts programs on this machine's CPU, in about 160 lines.
 
-It has eight operations: `describe`, `quote`, `submit`, `find`, `observe`, `stop`, `logs` and `fetch`. What makes a backend hard is that anything may die at any moment.
+It has eight operations: `describe`, `quote`, `submit`, `find`, `observe`, `stop`, `logs` and `fetch`. A ninth, [`keep`](DESIGN.md#adapters), spares a backend far away
+from getting back what it has just given out, and can be left out. What makes a backend hard is that anything may die at any moment.
 These are the promises that Stack builds on, and how the example keeps them:
 
 | Promise | In `plain.py` |

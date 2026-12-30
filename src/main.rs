@@ -46,7 +46,7 @@ enum Command {
     },
     /// Show one run with its result, or all Lines and the last 50 runs, what each came from and how it did
     Status {
-        /// A run, such as r7. Without it, all Lines and the last 50 runs
+        /// A run, such as r7, or its key. Without it, all Lines and the last 50 runs
         run: Option<String>,
         /// Wait for its end, but no longer than this. The run goes on after that
         #[arg(long, value_name = "SECONDS")]
@@ -54,7 +54,7 @@ enum Command {
     },
     /// Show the end of what the programs of a run printed, while they run or after. Not for an exam
     Logs {
-        /// A run, such as r7
+        /// A run, such as r7, or its key
         run: String,
         /// How much of it
         #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u64).range(1..))]
@@ -92,12 +92,12 @@ enum Command {
     },
     /// Stop a run and everything it started
     Stop {
-        /// A run, such as r7
+        /// A run, such as r7, or its key
         run: String,
     },
     /// Show all about a run and those it followed from, or a Line with what each candidate changed
     Why {
-        /// A run or a Line
+        /// A Line, a run or its key
         name: String,
     },
     /// Owner: keep experiments in this directory

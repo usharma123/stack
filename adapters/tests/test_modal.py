@@ -129,7 +129,7 @@ def test_a_stop_ends_the_sandbox_that_is_written_down_just_before_it_decides(mod
     modal.on["create"] = die
     with pytest.raises(Died):
         modal.ask("submit", **order())
-    sandbox = modal.create()
+    sandbox = modal.create(volumes={})
     modal.on["put"] = lambda: modal.dict("stack-launches").update({"k/box": {"id": sandbox.object_id}})
     assert modal.ask("stop", handle="k") is None
     assert sandbox.state == "terminated"
@@ -425,7 +425,7 @@ def mounted(model, key="k"):
 
 def volumes(modal):
     """What is stored of artifacts, whole or not."""
-    return {name: volume.files for name, volume in modal.volumes.items() if name != "stack-out"}
+    return {name: volume.files for name, volume in modal.volumes.items() if name.startswith(("stack-in-", "stack-up"))}
 
 
 def whole(model):
@@ -519,14 +519,15 @@ def test_a_sandbox_gets_what_the_launch_names_and_nothing_else(modal, model):
         asked = order(key, launch={"network": hosts, "roles": [order()["launch"]["roles"][0] | role]})
         modal.ask("submit", **asked | {"paths": {name: str(path)}})
     first, second = modal.sandboxes
-    files, out = modal.volumes[f"stack-in-{name[:55]}"], modal.volumes["stack-out"]
+    files, out, made = (modal.volumes[of] for of in [f"stack-in-{name[:55]}", "stack-out", "stack-made-k"])
     assert first.argv[3:5] == ("5", "100")
-    assert first.argv[5:] == ("serve", "0.0.0.0", "8000", f"/stack/in/{name}", "/stack/run/out")
+    assert first.argv[5:] == ("serve", "0.0.0.0", "8000", f"/stack/in/{name}", "/stack/out")
     assert first.asked["env"] == {"TOLD": f"/stack/in/{name} on 0.0.0.0"}
     assert first.asked["image"].program == []
     assert first.asked["volumes"] == {
         f"/stack/in/{name}": (files, {"read_only": True}),
         "/stack/run": (out, {"sub_path": "/k"}),
+        "/stack/out": (made, {}),
     }
     assert first.asked["outbound_policy"] == ["nothing else"]
     assert second.asked["outbound_policy"] == [["pypi.org"], "nothing else"]
@@ -536,15 +537,25 @@ def test_a_sandbox_gets_what_the_launch_names_and_nothing_else(modal, model):
 
 def test_what_a_running_program_wrote_is_saved_before_it_is_read(modal, tmp_path):
     sandbox = running(modal)
-    files = modal.volumes["stack-out"].files
+    files = modal.volumes["stack-made-k"].files
     assert modal.ask("logs", handle="k", bytes=9) == ""
-    files |= {"/k/log": "né".encode(), "/k/out/a": None, "/k/out/a/b": b"made", "/k/out/c": b""}
+    modal.volumes["stack-out"].files["/k/log"] = "né".encode()
+    files |= {"/a": None, "/a/b": b"made", "/c": b""}
     assert modal.ask("logs", handle="k", bytes=1) == "\ufffd"
     assert modal.ask("fetch", handle="k", into=str(tmp_path / "got")) is None
     assert sandbox.synced == 3
     assert ((tmp_path / "got/a/b").read_bytes(), (tmp_path / "got/c").read_bytes()) == (b"made", b"")
-    files["/k/out/link"] = pathlib.Path("a/b")
-    assert "k/out/link is a link" in modal.ask("fetch", handle="k", into=str(tmp_path / "links"))
+    files["/link"] = pathlib.Path("a/b")
+    assert "link is a link" in modal.ask("fetch", handle="k", into=str(tmp_path / "links"))
+
+
+def test_a_program_that_is_about_to_end_may_fail_to_save_for_a_moment(modal):
+    sandbox = running(modal)
+    modal.volumes["stack-out"].files["/k/log"] = b"log"
+    sandbox.unsaved = [1] * 9
+    assert modal.ask("logs", handle="k", bytes=9) == "log"
+    sandbox.unsaved = [1] * 99
+    assert "could not be saved" in modal.ask("logs", handle="k", bytes=9)
 
 
 def test_what_a_program_wrote_that_is_about_to_end_is_read_once_it_has(modal):
@@ -564,12 +575,60 @@ def test_what_a_program_wrote_that_is_about_to_end_is_read_once_it_has(modal):
 def test_two_files_that_are_one_on_this_machine_are_no_result(modal, tmp_path):
     running(modal)
     (tmp_path / "case").touch()
-    modal.volumes["stack-out"].files |= {"/k/out/A": b"upper", "/k/out/a": b"lower"}
+    modal.volumes["stack-made-k"].files |= {"/A": b"upper", "/a": b"lower"}
     got = modal.ask("fetch", handle="k", into=str(tmp_path / "got"))
     if (tmp_path / "CASE").exists():
         assert "FileExistsError" in got
     else:
         assert {path.name for path in (tmp_path / "got").iterdir()} == {"A", "a"}
+
+
+def left(modal, model, change=()):
+    """Launch `k` has made the files of `model`, with a `change` that nobody here has seen."""
+    running(modal).become("terminated", "exited", 0)
+    modal.volumes["stack-out"].files["/k/log"] = b""
+    modal.volumes["stack-made-k"].files |= {"/a": b"w", "/b": None, "/b/\u00e9": b""} | dict(change)
+    files = [{"path": "a", "size": 1, "exec": False}, {"path": "b/\u00e9", "size": 0, "exec": False}]
+    return {"handle": "k", "artifact": model[1], "files": files}
+
+
+def test_what_a_job_left_is_the_input_of_the_next_without_an_upload_and_can_still_be_fetched(modal, model, tmp_path):
+    asked = left(modal, model)
+    for _ in range(2):
+        assert modal.ask("keep", **asked) is None
+    assert modal.ask("submit", **mounted(model, "l")) == "l"
+    first, second = (sandbox.asked["volumes"] for sandbox in modal.sandboxes)
+    assert second[f"/stack/in/{model[1]}"] == (first["/stack/out"][0], {"read_only": True})
+    assert modal.uploads == 0
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "again")) is None
+    assert (tmp_path / "again/a").read_bytes() == b"w"
+
+
+@pytest.mark.parametrize("change", [{"/a": b"longer"}, {"/more": b""}])
+def test_what_is_not_what_was_fetched_does_not_get_the_name(modal, model, change):
+    assert "did not leave the files" in modal.ask("keep", **left(modal, model, change))
+    assert modal.ask("submit", **mounted(model, "l")) == "l"
+    assert (volumes(modal), modal.uploads) == (whole(model), 1)
+
+
+def test_what_a_program_may_still_write_to_does_not_get_a_name(modal, model):
+    asked = left(modal, model)
+    modal.sandboxes[0].become("terminating")
+    assert "did not leave the files" in modal.ask("keep", **asked)
+    assert volumes(modal) == {}
+
+
+def test_what_was_uploaded_before_stays_when_a_job_makes_the_same(modal, model):
+    modal.ask("submit", **mounted(model, "l"))
+    assert modal.ask("keep", **left(modal, model)) is None
+    assert (volumes(modal), "stack-made-k" in modal.volumes) == (whole(model), True)
+
+
+def test_only_a_launch_that_names_its_output_gets_a_volume_for_it(modal, tmp_path):
+    modal.ask("submit", **order(argv=["serve"]))
+    modal.sandboxes[0].become("terminated", "exited", 0)
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "none")) is None
+    assert list(modal.volumes) == ["stack-out"]
 
 
 @pytest.mark.parametrize("ended", [("user_terminated", None), ("preempted", None)])

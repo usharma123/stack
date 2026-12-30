@@ -4,6 +4,7 @@
 //! rounds, substitutes or falls back: what it cannot do as asked it refuses.
 
 use crate::error::{Result, StackError};
+use crate::hash::Entry;
 use crate::process::capture;
 use crate::spec::{Id, Job, Place, Record};
 use serde::de::DeserializeOwned;
@@ -134,6 +135,8 @@ pub struct Seen {
 ///   that no earlier `submit` can start it any more.
 /// - `stop` returns once nothing of the launch runs, or an error if that is not certain.
 /// - `fetch` puts what the program wrote to `{out}` in a new directory.
+/// - `keep` says that what `fetch` gave from a launch after its end is an artifact with these files, so the backend can
+///   mount it for the next launch from where it is. If it fails, nothing is lost: the files are here too.
 pub trait Backend {
     fn call(&self, op: &str, input: Value) -> Result<Value>;
 }
@@ -175,6 +178,10 @@ impl dyn Backend + '_ {
 
     pub fn fetch(&self, handle: &str, into: &str) -> Result<()> {
         self.ask("fetch", json!({ "handle": handle, "into": into }))
+    }
+
+    pub fn keep(&self, handle: &str, artifact: &str, files: &[Entry]) -> Result<()> {
+        self.ask("keep", json!({ "handle": handle, "artifact": artifact, "files": files }))
     }
 }
 

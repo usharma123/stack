@@ -4,7 +4,7 @@ version = "0"
 requires-python = ">=3.10"
 
 [dependency-groups]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "pytest-xdist", "ruff"]
 
 [tool.ruff]
 line-length = 120

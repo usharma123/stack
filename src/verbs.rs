@@ -12,7 +12,7 @@ use crate::ledger::now_ms;
 use crate::spec::{self, Exam, Experiment, Id, Policy, Recipe, Record, Submit, BUILT_IN};
 use crate::work::{Run, Work};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -99,7 +99,8 @@ pub fn submission(home: &Home, line: &str, what: &Written, hypothesis: Option<St
     Ok(Experiment { hypothesis, parent, place, job: None, serve: None, measure: None, submit })
 }
 
-/// What `experiment` would start, and the most it can cost.
+/// What `experiment` would start, and the most it can cost. An exam starts both versions for each round, and one of them once
+/// more if the backend does not run them together. With the money for one start to spare it can lose one and go on.
 fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
     let place = &experiment.place;
     if let Some(parent) = &experiment.parent {
@@ -142,7 +143,8 @@ fn foresee(home: &Home, experiment: &Experiment) -> Result<(Value, u64)> {
             let (_, best, best_usd) = engine(state.rival(submit)?)?;
             let (launch, candidate, usd) = engine(&submit.recipe)?;
             let terms = exam::terms(&state, submit, [&best, &candidate])?;
-            let usd = best_usd.saturating_add(usd).saturating_mul(1 + terms.rounds);
+            let more = usd.max(best_usd).saturating_mul(if site.together { 1 } else { 2 });
+            let usd = best_usd.saturating_add(usd).saturating_mul(terms.rounds).saturating_add(more);
             Ok((json!({ "exam": terms, "candidate": { "launch": launch, "expect": candidate } }), usd))
         }
         _ => Err(StackError::new("experiment_invalid", "an experiment has one intent")),
@@ -237,6 +239,7 @@ fn state(run: &Run) -> Value {
 }
 
 /// One run, waiting up to `wait` seconds for its end and starting a driver if its own dies, or all runs and Lines at a glance.
+/// `name` is that of a run or its key, here and in what follows.
 /// It does not tell where an engine that takes an exam is reached: whoever asked it too would disturb the exam.
 pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
     let Some(name) = name else {
@@ -270,7 +273,7 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
     };
     let (work, until) = (home.work(), Instant::now() + Duration::from_secs(wait));
     let (mut stamp, mut looked) = (work.stamp(), Instant::now());
-    let mut run = work.read()?.run(name)?.clone();
+    let mut run = work.read()?.named(name)?.clone();
     while run.end.is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         if looked.elapsed() > Duration::from_secs(1) {
@@ -279,22 +282,39 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
         }
         let now = work.stamp();
         if now != stamp {
-            (stamp, run) = (now, work.read()?.run(name)?.clone());
+            (stamp, run) = (now, work.read()?.run(&run.run)?.clone());
         }
     }
     let mut told = brief(&run);
     if run.end.is_none() {
-        let site = backend(home, &run.experiment.place.backend)?;
-        let open = run.launches.iter().filter(|(_, launch)| launch.ended.is_none());
-        let seen = open.filter_map(|(name, launch)| {
-            let handle = launch.handle.as_ref()?;
-            let mut seen = (*site).observe(handle).map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
+        let (site, mut launches, mut known) = (backend(home, &run.experiment.place.backend)?, Map::new(), true);
+        for (name, launch) in &run.launches {
+            if let Some(ended) = &launch.ended {
+                launches.insert(name.clone(), json!({ "ended": ended, "usd_micro": launch.usd_micro }));
+                continue;
+            }
+            let Some(handle) = &launch.handle else {
+                known = false;
+                told["doing"] = format!("giving {name} to the backend, with the files that it needs").into();
+                continue;
+            };
+            let seen = (*site).observe(handle);
+            known &= seen.is_ok();
+            let mut seen = seen.map_or_else(|e| json!(e.to_string()), |seen| json!(seen));
+            if run.experiment.job.is_some() && (seen["phase"] == "ended" || seen["phase"] == "lost") {
+                told["doing"] = "copying the output".into();
+            }
             if run.experiment.submit.is_some() {
                 seen.as_object_mut().map(|seen| seen.remove("urls"));
             }
-            Some((name.clone(), json!({ "handle": handle, "seen": seen })))
-        });
-        (told["launches"], told["note"]) = (Value::Object(seen.collect()), json!(run.note));
+            launches.insert(name.clone(), json!({ "handle": handle, "seen": seen }));
+        }
+        let cost = |launch: &Value| launch["usd_micro"].as_u64().or(launch["seen"]["usd_micro"].as_u64());
+        let so_far = launches.values().filter_map(cost).fold(0, u64::saturating_add);
+        if so_far > 0 && known {
+            told["so_far_usd_micro"] = so_far.into();
+        }
+        (told["launches"], told["note"]) = (Value::Object(launches), json!(run.note));
     }
     Ok(told)
 }
@@ -302,7 +322,7 @@ pub fn status(home: &Home, name: Option<&str>, wait: u64) -> Result<Value> {
 /// The last `bytes` of what each program of a run printed. In an exam that may be its questions.
 pub fn logs(home: &Home, name: &str, bytes: u64) -> Result<Value> {
     let work = home.work().read()?;
-    let run = work.run(name)?;
+    let run = work.named(name)?;
     if run.experiment.submit.is_some() {
         return Err(StackError::new("exam_hidden", format!("{name} is an exam, and its programs may print questions")));
     }
@@ -317,6 +337,7 @@ pub fn logs(home: &Home, name: &str, bytes: u64) -> Result<Value> {
 /// Ask a run to stop, and end what it has started without waiting for its driver. Once the backend was asked to, that
 /// may take ten seconds more before this answers all the same.
 pub fn stop(home: &Home, name: &str) -> Result<Value> {
+    let name = &home.work().read()?.named(name)?.run.clone();
     home.work().update(&me(), |work| work.stop(name))?;
     let run = home.work().read()?.run(name)?.clone();
     if run.end.is_none() {
@@ -337,7 +358,7 @@ pub fn why(home: &Home, name: &str) -> Result<Value> {
             StackError::new("name_unknown", format!("there is no run and no Line {name}"))
                 .hint("stack status lists them")
         };
-        let run = work.run(name).map_err(unknown)?;
+        let run = work.named(name).map_err(unknown)?;
         let mut told = json!(run);
         (told["state"], told["changed"]) = (state(run), changed(&work, &judge, run));
         let parent = |run: &&Run| run.experiment.parent.as_ref().and_then(|parent| work.run(parent).ok());

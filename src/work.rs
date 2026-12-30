@@ -199,6 +199,11 @@ impl Work {
             .ok_or_else(|| StackError::new("run_unknown", format!("there is no run {run}")))
     }
 
+    /// The run of this name, or else the one with this key.
+    pub fn named(&self, name: &str) -> Result<&Run> {
+        self.run(name).or_else(|e| self.runs.iter().find(|run| run.key == name).ok_or(e))
+    }
+
     /// What all runs cost, or the most that open ones still can.
     pub fn held(&self) -> u128 {
         self.runs.iter().map(Run::usd_micro).sum()

@@ -52,7 +52,7 @@ A recipe is everything that shapes the answers of a model.
 | Field | Meaning |
 |---|---|
 | `weights` | A directory or file with the model |
-| `lora` | A directory with a LoRA adapter, a small file that changes the model. Optional |
+| `lora` | A directory with a LoRA adapter, a small file that changes the model. Of the built-in engines only `mlx` takes one, in the form of mlx-lm. For the others merge it into the model first, as `--merge` of the [trainers](training.md) does. Optional |
 | `system` | The system prompt, sent before every question. Optional |
 | `engine` | `adapter` is the engine's name, and `options` are its settings |
 | `sampling` | Fields that go into each request, such as `temperature` and `max_tokens`. Optional |
@@ -205,7 +205,7 @@ mv ../DONE .
   Stack copies all of `{out}` before it starts the program again.
 - **Time and money.** Each start has `max_seconds` for itself, and `stack plan` counts all of them. You pay for the ones that are used.
 
-`stack why` shows the starts: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
+`stack status` shows the starts while the run is open, and `stack why` also later: `main-1` is the first, and `main-from-300-1` the one that went on from step 300. While the run is open, `note` in `stack status`
 names the checkpoint. It is an artifact, so another experiment can begin from it: name it under `inputs`, such as `"before"`, and set `"STACK_RESUME": "{mount:before}"` under `env`.
 
 ## Serving
@@ -291,10 +291,12 @@ only once, a prompt that was sent twice needs a difference, such as a number in 
 | `faults` | Only if answers did not come whole: how many, and under `first` why the first of them did not |
 | `answers` | A file with every question, answer and mark, one on each line. `jq 'select(.row.correct \| not)'` and its path show what went wrong |
 
-`stack status` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
+`stack status r2` keeps it short. `stack why r2` tells everything about the run: the whole experiment, under `record` what the engine said about
 itself while it ran, under `changed` the settings that are not those of its parent, and under `came_from` the runs before it.
 
-`stack status` also says how long a run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`.
+`stack status r2` also says how long the run took, together with the time that it waited for others, as `took_ms`, and [what it cost](#money) as `usd_micro`. While the run is open, `launches` has each start of a
+program, and once that has `ended` the reason and what it cost. `so_far_usd_micro` is what all of them have cost until now, and is left out while that is not known of one. `doing` says what goes on while no program
+runs: `giving … to the backend`, which can mean an upload, or `copying the output` of a job. After the end, `stack why` has the starts.
 
 `stack status` without a run lists the last 50, newest first, and for a measurement `good`, `items`, `ttft_p50_us`, `total_p95_us` and `good_per_ks`. So a
 search for the best settings needs no more than a file for each and a loop. If it breaks off, start it again: what was measured is not
@@ -324,7 +326,7 @@ stack run start.json --key again --wait 600
 ```
 
 The key makes a request safe to repeat. An agent that does not know whether its command arrived sends it again with the same key,
-and gets the same run, also if that run failed. The same key with another experiment is an error. A key cannot contain `#`.
+and gets the same run, also if that run failed. `status`, `why`, `logs` and `stop` take the key in the place of the run's name, unless a run has that very name. The same key with another experiment is an error. A key cannot contain `#`.
 
 ## Waiting and stopping
 
@@ -402,7 +404,8 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
 - **Privacy.** The files that a program uses are uploaded, and the questions of an exam pass through Modal. The address of an engine is on
   the public internet. It is long and random, but whoever knows it can ask the engine while it runs.
 - **What stays there.** The files of each artifact stay in a volume `stack-in-<name>`, so that the next run need not upload them, and
-  what programs wrote stays in the volume `stack-out`. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
+  what programs printed stays in the volume `stack-out`. The output of a job is at first in a volume `stack-made-<launch>`. Once it was copied to your machine, that volume becomes
+  `stack-in-<name>`, so a run that uses the output need not upload it. The one of a job that failed keeps its name. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
   `uvx modal volume delete` deletes one. Do that only when no run is open.
 - **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic
   beyond what is free, is not in it.
