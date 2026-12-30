@@ -6,11 +6,12 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const REPO: &str = env!("CARGO_MANIFEST_DIR");
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 8] = [
     "README.md",
     "docs/experiments.md",
     "docs/exams.md",
     "docs/adapters.md",
+    "docs/controller.md",
     "docs/DESIGN.md",
     "docs/RELEASING.md",
     "skills/stack/SKILL.md",

@@ -1,6 +1,7 @@
 //! The commands of agents as MCP tools, over standard input and output.
 
 use crate::contract::envelope;
+use crate::door::Far;
 use crate::drive;
 use crate::error::{io_error, Result, StackError};
 use crate::home::Home;
@@ -80,6 +81,9 @@ fn tools() -> Value {
 fn call(tool: &str, arguments: Value) -> Result<Value> {
     fn read<T: DeserializeOwned>(arguments: Value) -> Result<T> {
         serde_json::from_value(arguments).map_err(|e| StackError::new("usage", e.to_string()))
+    }
+    if let Some(far) = Far::named() {
+        return far.call(tool, arguments);
     }
     let named = |of: Of| of.name.ok_or_else(|| StackError::new("usage", "name is missing"));
     let home = Home::find(&std::env::current_dir().map_err(|e| io_error("the current directory", e))?)?;

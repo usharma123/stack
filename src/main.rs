@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
-use serde_json::Value;
+use serde_json::{json, Value};
+use stack::door::{self, Far};
 use stack::error::{io_error, Result, StackError};
 use stack::home::Home;
 use stack::{contract, drive, local, mcp, verbs};
@@ -134,6 +135,15 @@ enum Command {
     },
     /// Serve the commands of agents as MCP tools on the standard input and output
     Mcp,
+    /// Answer one request of an agent on another machine. SSH starts it for the agent's key
+    #[command(hide = true)]
+    Door {
+        /// The name of the agent, as runs show it
+        agent: String,
+        /// The most bytes that the whole project may take. When it is full, the door takes no files and no runs
+        #[arg(long, default_value_t = 2_000_000_000, value_name = "NUMBER")]
+        most_bytes: u64,
+    },
     #[command(hide = true)]
     Work { run: String },
     #[command(hide = true)]
@@ -152,7 +162,40 @@ fn waited(home: &Home, told: Value, wait: Option<u64>) -> Result<Value> {
     }
 }
 
+/// Send `command` to the project on another machine.
+fn send(far: &Far, command: Command) -> Result<Value> {
+    let written = |path: String| match path.as_str() {
+        "-" => serde_json::from_reader(std::io::stdin()).map_err(|e| StackError::new("file_invalid", e.to_string())),
+        _ => Ok(json!(path)),
+    };
+    let (op, input, wait) = match command {
+        Command::Plan { experiment } => ("plan", json!({ "experiment": written(experiment)? }), None),
+        Command::Put { path } => ("put", json!({ "path": path }), None),
+        Command::Run { experiment, key, wait } => {
+            ("run", json!({ "experiment": written(experiment)?, "key": key }), wait)
+        }
+        Command::Status { run, wait } => ("status", json!({ "name": run }), wait),
+        Command::Logs { run, bytes } => ("logs", json!({ "name": run, "bytes": bytes }), None),
+        Command::Submit { line, recipe, hypothesis, key, plan, wait } => {
+            let recipe = written(recipe)?;
+            let entry = json!({ "line": line, "recipe": recipe, "hypothesis": hypothesis, "key": key, "plan": plan });
+            ("submit", entry, wait)
+        }
+        Command::Audit { line, key, wait } => ("audit", json!({ "line": line, "key": key }), wait),
+        Command::Stop { run } => ("stop", json!({ "name": run }), None),
+        Command::Why { name } => ("why", json!({ "name": name }), None),
+        _ => {
+            return Err(StackError::new("owner_only", "this command works only on the machine that has the project")
+                .hint("STACK_HOME names a project on another machine; its owner can use the command there"))
+        }
+    };
+    far.wait(far.call(op, input)?, wait.unwrap_or(0))
+}
+
 fn answer(command: Command) -> Result<Value> {
+    if let Some(far) = Far::named() {
+        return send(&far, command);
+    }
     if matches!(command, Command::Init) {
         return verbs::init();
     }
@@ -179,7 +222,7 @@ fn answer(command: Command) -> Result<Value> {
         Command::Revert { line, version, best } => verbs::revert(home, &line, version, best),
         Command::Export { line, directory } => verbs::export(home, &line, &directory),
         Command::Work { run } => drive::work(home, &run).map(|()| Value::Null),
-        Command::Init | Command::Mcp | Command::Hold { .. } => unreachable!("answered before"),
+        Command::Init | Command::Mcp | Command::Door { .. } | Command::Hold { .. } => unreachable!("answered before"),
     }
 }
 
@@ -239,6 +282,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Hold { dir } => local::hold(&dir),
         Command::Mcp => mcp::serve().map(|()| Value::Null),
+        Command::Door { agent, most_bytes } => door::serve(&agent, most_bytes).map(|()| Value::Null),
         command => answer(command),
     };
     let code = match &result {

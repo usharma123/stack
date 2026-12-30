@@ -85,7 +85,7 @@ pub fn capture(command: &mut Command, input: Vec<u8>, timeout: Duration, limit: 
 
 /// Read `from` to its end on another thread. The answer is what had come by a given time, at most
 /// `limit` bytes of it, and whether there was more.
-fn keep(mut from: impl Read + Send + 'static, limit: usize) -> impl FnOnce(Instant) -> (Vec<u8>, bool) {
+pub fn keep(mut from: impl Read + Send + 'static, limit: usize) -> impl FnOnce(Instant) -> (Vec<u8>, bool) {
     let output = Arc::new(Mutex::new(Some((Vec::new(), false))));
     let (shared, (reading, ended)) = (output.clone(), mpsc::channel::<()>());
     thread::spawn(move || {

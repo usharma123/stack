@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod contract;
+pub mod door;
 pub mod drive;
 pub mod error;
 pub mod exam;
