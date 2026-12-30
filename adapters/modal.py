@@ -13,9 +13,8 @@ As an adapter it follows docs/DESIGN.md. All it knows is at Modal, so any machin
 |---|---|
 | Dict `stack-launches` | under the key of a launch what was ordered, or `{}` if it was given up |
 | | under `<key>/box` the `id` of its sandbox, or `why` it gets none; under `<key>/ran` how it was first seen to run |
-| | under the name of an artifact the volume that has all its files |
-| Volume `stack-<artifact>` | the files of one artifact |
-| Volume `stack-out` | in `<key>/` the `log` of a launch, what it wrote to `out/`, and when it `began` |
+| Volume `stack-in-<artifact>` | the files of one artifact. It has this name only once it is whole, and nobody writes to it then |
+| Volume `stack-out` | in `<key>/` the `log` of a launch, what it wrote to `out/`, and in `limit` what ended it if its time was over |
 
 Only who wrote a launch down makes a sandbox for it. That one starts nothing until it is told to go, and it is told once it is written down too.
 """
@@ -28,6 +27,7 @@ import math
 import os
 import pathlib
 import re
+import secrets
 import signal
 import sys
 import time
@@ -43,8 +43,8 @@ IMAGE = "python@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f80098
 RUN, PORT = "/stack/run", 8000
 HOLD = f"""mkdir -p {RUN}/out && exec > {RUN}/log 2>&1 || exit 1
 [ "$(timeout {WAIT_S} head -n 1)" = go ] || {{ echo "nobody told it to go"; exit 1; }}
-date +%s.%N > {RUN}/began
-exec timeout -k "$0" "$@" < /dev/null"""
+exec timeout -v -k "$0" "$1" sh -c 'shift && exec "$@" 2>&1' sh "$@" < /dev/null 2> {RUN}/limit"""
+"""Only `timeout` itself writes to `limit`, and only when it ends the program. What the program prints goes to the log."""
 
 
 def refuse(code, field, why):
@@ -103,22 +103,29 @@ def same_account():
         )
 
 
-def known(key, patience=WAIT_S):
-    """A launch, its sandbox, and why it gets none. Who wrote it down may have died before it said what it made."""
-    entry, made = launches().get(key), launches().get(f"{key}/box")
-    if not entry:
+def box(key, entry, made=None):
+    """The sandbox of a launch, or why it gets none. The first word counts, and it may be `made`. Who looks at the clock
+    `WAIT_S` after the launch was written down can only say that it gets none, even who comes with its sandbox."""
+    if not (said := launches().get(f"{key}/box")):
+        if time.time() >= entry["at"] + WAIT_S:
+            made = {"why": f"it had no sandbox after {WAIT_S} seconds"}
+        if made:
+            launches().put(f"{key}/box", made, skip_if_exists=True)
+            said = launches().get(f"{key}/box")
+    return said or {}
+
+
+def known(key, made=None):
+    """A launch, its sandbox, and why it gets none."""
+    if not (entry := launches().get(key)):
         sys.exit(f"there is no launch {key}")
-    if not made and time.time() >= entry["at"] + patience:
-        launches().put(f"{key}/box", {"why": "it is not known whether it got a machine"}, skip_if_exists=True)
-        made = launches().get(f"{key}/box")
-    made = made or {}
+    made = box(key, entry, made)
     return entry, made.get("id") and modal.Sandbox.from_id(made["id"]), made.get("why")
 
 
-def listed(root):
+def listed(files):
     """The files of an artifact, as its name counts them."""
-    paths = {path.relative_to(root).as_posix(): path for path in pathlib.Path(root).rglob("*") if path.is_file()}
-    for name, path in sorted(paths.items()):
+    for name, path in sorted(files.items()):
         digest, about = hashlib.sha256(), path.stat()
         with path.open("rb") as file:
             while block := file.read(1 << 20):
@@ -126,18 +133,31 @@ def listed(root):
         yield {"exec": about.st_mode & 0o111 != 0, "path": name, "sha256": digest.hexdigest(), "size": about.st_size}
 
 
+def touched(root):
+    """When each file and directory last changed. A change that was undone shows too."""
+    return sorted((str(path), path.stat().st_ctime_ns) for path in [root, *root.rglob("*")])
+
+
 def stored(artifact, path):
-    """The volume of an artifact. It counts only once it was compared with what is here after the upload."""
-    volume = modal.Volume.from_name(f"stack-{artifact[:56]}", create_if_missing=True, version=1).hydrate()
-    if launches().get(artifact) != volume.object_id:
-        with volume.batch_upload(force=True) as batch:
-            batch.put_directory(path, "/")
-        files = list(listed(path))
-        text = json.dumps({"files": files, "v": 1}, ensure_ascii=False, separators=(",", ":"))
-        there = {entry.path for entry in volume.listdir("/", recursive=True) if entry.type.name == "FILE"}
-        if hashlib.sha256(text.encode()).hexdigest() != artifact or there != {file["path"] for file in files}:
-            sys.exit(f"{path} or the volume stack-{artifact[:56]} does not hold the files that make its name")
-        launches().put(artifact, volume.object_id)
+    """The volume of an artifact. Each upload has a volume of its own, which gets the name if it is right and the first."""
+    name, own, root = f"stack-in-{artifact[:55]}", f"stack-upload-{secrets.token_hex(8)}", pathlib.Path(path)
+    with contextlib.suppress(modal.exception.NotFoundError):
+        return modal.Volume.from_name(name).hydrate().with_mount_options(read_only=True)
+    volume, before = modal.Volume.from_name(own, create_if_missing=True, version=1).hydrate(), touched(root)
+    files = {file.relative_to(root).as_posix(): file for file in root.rglob("*") if file.is_file()}
+    try:
+        with volume.batch_upload() as batch:
+            for name_there, file in files.items():
+                batch.put_file(file, f"/{name_there}")
+        text = json.dumps({"files": list(listed(files)), "v": 1}, ensure_ascii=False, separators=(",", ":"))
+        if hashlib.sha256(text.encode()).hexdigest() != artifact or touched(root) != before:
+            sys.exit(f"{path} does not hold the files that make its name, or changed during the upload")
+        modal.Volume.rename(own, name)
+    except BaseException as error:
+        modal.Volume.objects.delete(own, allow_missing=True)
+        if isinstance(error, modal.exception.AlreadyExistsError):
+            return stored(artifact, path)
+        raise
     return volume.with_mount_options(read_only=True)
 
 
@@ -198,12 +218,13 @@ def submit(order):
     if launches().get(key) is None:
         entry = {"order": digest, "most": quote(launch, place), "place": place}
         create, entry["ports"] = prepared(order), launch["roles"][0].get("ports", [])
-        if launches().put(key, entry | {"at": time.time()}, skip_if_exists=True):
+        entry["at"] = time.time()
+        if launches().put(key, entry, skip_if_exists=True):
             try:
                 made = {"id": create().object_id}
             except modal.exception.Error as error:
                 made = {"why": f"{type(error).__name__}: {error}"}
-            if not launches().put(f"{key}/box", made, skip_if_exists=True) and "id" in made:
+            if box(key, entry, made) != made and "id" in made:
                 modal.Sandbox.from_id(made["id"]).terminate()
     if launches().get(key).get("order") != digest:
         refuse("conflict", "key", f"{key} names another order, or was given up")
@@ -219,7 +240,7 @@ def find(key):
 
 
 def card(sandbox, asked, gpus):
-    """`asked` if the sandbox has so many of it and nothing else, or else the names of what it has."""
+    """`asked` if the sandbox has so many of it and nothing else, or else the names of what it has, if it can say them."""
     look = sandbox.exec("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
     names = look.stdout.read().replace("A10G", "A10").splitlines()
     words = [set(re.split(r"[^A-Za-z0-9]+", name)) for name in names]
@@ -230,7 +251,7 @@ def card(sandbox, asked, gpus):
 
 
 def first_seen(key, entry, sandbox, status):
-    """What is asked only once of a program that runs. The one who submitted it may not have told it to go."""
+    """What is asked of a program that runs until all is known. Who submitted it may not have told it to go."""
     go(sandbox)
     place, begun = entry["place"], status.state_name != "terminating"
     ran = {"since": status.since.timestamp() if begun else entry["at"]}
@@ -238,15 +259,16 @@ def first_seen(key, entry, sandbox, status):
     ran["device"] = card(sandbox, place.get("device") or "L4", gpus) if gpus else "cpu"
     tunnels = sandbox.tunnels() if entry["ports"] else {}
     ran["urls"] = {name: tunnels[PORT + n].url for n, name in enumerate(entry["ports"])}
-    launches().put(f"{key}/ran", ran, skip_if_exists=True)
+    if ran["device"]:
+        launches().put(f"{key}/ran", ran, skip_if_exists=True)
     return ran
 
 
-def lasted(key, until):
-    """How long the program itself ran, by the clock of its sandbox."""
+def limited(key):
+    """Whether the sandbox wrote down that it ended the program at its time limit."""
     with contextlib.suppress(FileNotFoundError):
-        return until - float(b"".join(written().read_file(f"/{key}/began")))
-    return 0
+        return any(written().read_file(f"/{key}/limit"))
+    return False
 
 
 def observe(key):
@@ -271,15 +293,16 @@ def observe(key):
             if sandbox.status().state_name != "terminated":
                 raise
             return observe(key)
-    until, limit = status.since.timestamp() if ended else time.time(), entry["place"]["max_seconds"]
+    until = status.since.timestamp() if ended else time.time()
     seconds = max(0, until - (ran["since"] if ran else entry["at"]))
     cost = min(entry["most"], math.ceil(seconds * rate(entry["place"])))
     seen = {"generation": sandbox.object_id, "device": ran and ran["device"], "usd_micro": cost}
     if not ended:
+        if not ran["device"]:
+            return {"phase": "starting", "reason": "its GPUs are not known yet", "usd_micro": cost}
         return seen | {"phase": "running", "urls": ran["urls"]}
     why, code = status.termination_reason_name, status.exit_code
-    stopped = why == "failed" and code in (124, 137) and lasted(key, until) >= limit - 0.5
-    if stopped or why == "timeout" and seconds >= limit:
+    if why == "failed" and code in (124, 137) and limited(key):
         return seen | {"phase": "ended", "reason": "time_limit"}
     if why in ("exited", "failed"):
         return seen | {"phase": "ended", "exit": code, "reason": f"exit {code}"}
@@ -288,8 +311,9 @@ def observe(key):
 
 
 def stop(key):
-    """Of a sandbox that Modal does not know nothing runs. `terminate` also raises if one had reached its limit."""
-    _, sandbox, _ = known(key, patience=0)
+    """A launch without a sandbox gets none any more. Of one that Modal does not know nothing runs. `terminate` also
+    raises if one had reached its limit."""
+    _, sandbox, _ = known(key, {"why": "it was stopped before it had a sandbox"})
     if not sandbox:
         return
     with contextlib.suppress(modal.exception.NotFoundError):

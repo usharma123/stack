@@ -317,8 +317,8 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
   and 400 milliseconds to each answer, the same for all answers of one program. So do not seal a policy with a goal of speed there.
 - **Privacy.** The files that a program uses are uploaded, and the questions of an exam pass through Modal. The address of an engine is on
   the public internet. It is long and random, but whoever knows it can ask the engine while it runs.
-- **What stays there.** The files of each artifact stay in a volume `stack-<name>`, so that the next run need not upload them, and
-  what programs wrote stays in the volume `stack-out`. Stack never deletes them. `uvx modal volume list` shows them, and
+- **What stays there.** The files of each artifact stay in a volume `stack-in-<name>`, so that the next run need not upload them, and
+  what programs wrote stays in the volume `stack-out`. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
   `uvx modal volume delete` deletes one. Do that only when no run is open.
 - **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic
   beyond what is free, is not in it.

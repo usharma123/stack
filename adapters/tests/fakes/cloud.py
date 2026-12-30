@@ -1,7 +1,6 @@
 """As much of Modal's client as `adapters/modal.py` uses, in memory. Nothing runs: a test says what became of a sandbox."""
 
 import datetime
-import pathlib
 import types
 
 
@@ -22,6 +21,10 @@ class ConflictError(Error):
 
 
 class ConnectionError(Error):
+    pass
+
+
+class AlreadyExistsError(Error):
     pass
 
 
@@ -107,8 +110,7 @@ class Volume:
     """Its files by path. A value that is None is a directory, and one that is a path is a link."""
 
     def __init__(self, cloud, version):
-        self.cloud, self.version, self.files, self.uploads = cloud, version, {}, 0
-        self.object_id = f"vo-{len(cloud.volumes)}"
+        self.cloud, self.version, self.files = cloud, version, {}
 
     def hydrate(self):
         return self
@@ -117,14 +119,14 @@ class Volume:
         return self
 
     def __exit__(self, *_):
-        self.uploads += 1
+        self.cloud.uploads += 1
+        self.cloud.answer("uploaded")
 
-    def batch_upload(self, force):
+    def batch_upload(self):
         return self
 
-    def put_directory(self, path, _):
-        self.files |= {f"/{p.relative_to(path)}": p.read_bytes() for p in pathlib.Path(path).rglob("*") if p.is_file()}
-        self.cloud.answer("uploaded")
+    def put_file(self, path, name):
+        self.files[name] = path.read_bytes()
 
     def with_mount_options(self, **options):
         return self, options
@@ -166,7 +168,8 @@ class Cloud:
         self.exception = types.SimpleNamespace(**{e.__name__: e for e in Error.__subclasses__()}, Error=Error)
         self.Sandbox = types.SimpleNamespace(create=self.create, from_id=self.sandbox)
         self.Dict = types.SimpleNamespace(from_name=self.dict)
-        self.Volume = types.SimpleNamespace(from_name=self.volume)
+        objects = types.SimpleNamespace(delete=lambda name, allow_missing: self.volumes.pop(name, None))
+        self.Volume, self.uploads = types.SimpleNamespace(from_name=self.volume, rename=self.rename, objects=objects), 0
         self.App = types.SimpleNamespace(lookup=lambda name, **_: name)
         self.Image = types.SimpleNamespace(from_registry=Image)
         self.environment = "main"
@@ -191,5 +194,13 @@ class Cloud:
         found.cloud, found.object_id = self, f"di-{self.environment}-{name}"
         return found
 
-    def volume(self, name, version, **_):
+    def volume(self, name, create_if_missing=False, version=None):
+        if name not in self.volumes and not create_if_missing:
+            raise NotFoundError(name)
         return self.volumes.setdefault(name, Volume(self, version))
+
+    def rename(self, old, new):
+        self.answer("rename")
+        if new in self.volumes:
+            raise AlreadyExistsError(new)
+        self.volumes[new] = self.volumes.pop(old)
