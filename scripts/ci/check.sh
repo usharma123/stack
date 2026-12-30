@@ -11,7 +11,7 @@
 #   clippy        lints of all Rust code
 #   rust          every Rust test
 #   door          the door of a project behind a real sshd, only on Linux
-#   python        ruff on the adapters and every Python test, on the oldest Python they support
+#   python        ruff on the adapters and the examples and every Python test, on the oldest Python they support
 #
 # On Linux the Rust steps use the static musl target that is released.
 set -euo pipefail
@@ -42,8 +42,8 @@ run() {
         scripts/ci/door.sh "target/${target[1]:-}/debug/stack" ;;
     python)
       cd adapters
-      uv run --locked ruff check || status=1
-      uv run --locked ruff format --check || status=1
+      uv run --locked ruff check . ../examples || status=1
+      uv run --locked ruff format --check . ../examples || status=1
       uv run --locked pytest || status=1
       cd ..
       return "$status" ;;

@@ -51,7 +51,9 @@ def arguments(argv):
     parser.add_argument("--log-every", type=count, default=10, help="steps between two printed lines")
     parser.add_argument("--seed", type=int, default=0, help="of the adapter's first weights and the order of the items")
     parser.add_argument("--merge", action="store_true", help="write the whole model and not the adapter alone")
-    parser.add_argument("--cpu", type=count, nargs="?", const=1, help="leave the GPU alone; use so many processes, or 1")
+    parser.add_argument(
+        "--cpu", type=count, nargs="?", const=1, help="leave the GPU alone; use so many processes, or 1"
+    )
     return parser.parse_args(argv)
 
 
@@ -97,7 +99,9 @@ def teachable(taught, tokenizer, last):
         if both[: len(asked)] != asked:
             sys.exit(f"item {line}: before its answer the question has other tokens than an engine asks it with")
         if last.isdisjoint(both[len(asked) :]):
-            sys.exit(f"item {line}: the chat template of the model does not end an answer with one of the tokens {last}")
+            sys.exit(
+                f"item {line}: the chat template of the model does not end an answer with one of the tokens {last}"
+            )
         yield lesson
 
 
