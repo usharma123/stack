@@ -11,7 +11,7 @@ As an adapter it follows docs/DESIGN.md. All it knows is at Modal, so any machin
 
 | | |
 |---|---|
-| Dict `stack-launches` | under the key of a launch what was ordered, or `{}` if it was given up |
+| Dict `stack-launches` | under the key of a launch what was ordered and the name of its sandbox, or `{}` if it was given up |
 | | under `<key>/box` the `id` of its sandbox, or `why` it gets none; under `<key>/ran` how it was first seen to run |
 | Volume `stack-in-<artifact>` | the files of one artifact. It has this name only once it is whole, and nobody writes to it then |
 | Volume `stack-out` | in `<key>/` the `log` of a launch, and in `limit` what ended it if its time was over |
@@ -180,7 +180,7 @@ def made_by(key, launch):
         return modal.Volume.from_name(f"stack-made-{key}", create_if_missing=True, version=2).hydrate()
 
 
-def prepared(order, made):
+def prepared(order, made, called):
     """What makes the sandbox, with its image and files already at Modal, so that it takes one short call.
     Modal's client would also wait until there is a machine for it."""
     from modal.sandbox._impl_v1 import SandboxImplV1
@@ -213,6 +213,7 @@ def prepared(order, made):
         modal.Sandbox.create,
         *["sh", "-c", HOLD, *limits, *map(fill, role["argv"])],
         app=app,
+        name=called,
         image=modal.Image.from_registry(launch.get("image", IMAGE)).entrypoint([]).build(app),
         env={name: fill(text) for name, text in role.get("env", {}).items()},
         timeout=WAIT_S + place["max_seconds"] + launch["grace_s"],
@@ -223,6 +224,28 @@ def prepared(order, made):
         encrypted_ports=[PORT + n for n in range(len(ports))],
         outbound_policy=modal.OutboundPolicy(routes=[*routes, route.any().block()]),
     )
+
+
+def made_once(called, create):
+    """The sandbox of a launch, or why it gets none. Modal is asked for it once. If it did not say no, but its answer is lost or
+    unclear, nobody knows whether it made one, and a second one would cost too. So the first is looked for by its name. When a
+    connection breaks, Modal's client may also let the error of the library below it through."""
+    from grpclib.exceptions import StreamTerminatedError
+
+    of = modal.exception
+    unclear = (of.AlreadyExistsError, of.ConnectionError, of.InternalError, of.ServiceError, of.TimeoutError)
+    broken = (StreamTerminatedError, AttributeError, OSError)
+    try:
+        return {"id": create().object_id}
+    except (of.Error, *broken) as error:
+        why = {"why": f"{type(error).__name__}: {error}"}
+        if not isinstance(error, unclear + broken):
+            return why
+    for wait_s in (0, 1, 2, 4, 8):
+        time.sleep(wait_s)
+        with contextlib.suppress(of.Error, *broken):
+            return {"id": modal.Sandbox.from_name("stack", called).object_id}
+    return why
 
 
 def go(sandbox):
@@ -236,16 +259,14 @@ def submit(order):
     key, launch, place = order["key"], order["launch"], order["place"]
     digest = hashlib.sha256(json.dumps([launch, place], sort_keys=True).encode()).hexdigest()
     if launches().get(key) is None:
-        entry = {"order": digest, "most": quote(launch, place), "place": place}
+        called = f"stack-{secrets.token_hex(8)}"
+        entry = {"order": digest, "most": quote(launch, place), "place": place, "name": called}
         made = made_by(key, launch)
-        create, entry["ports"] = prepared(order, made), launch["roles"][0].get("ports", [])
+        create, entry["ports"] = prepared(order, made, called), launch["roles"][0].get("ports", [])
         entry["made"] = made and made.object_id
         entry["at"] = time.time()
         if launches().put(key, entry, skip_if_exists=True):
-            try:
-                made = {"id": create().object_id}
-            except modal.exception.Error as error:
-                made = {"why": f"{type(error).__name__}: {error}"}
+            made = made_once(called, create)
             if box(key, entry, made) != made and "id" in made:
                 modal.Sandbox.from_id(made["id"]).terminate()
     if launches().get(key).get("order") != digest:
@@ -340,12 +361,14 @@ def observe(key):
 
 
 def stop(key):
-    """A launch without a sandbox gets none any more. Of one that Modal does not know nothing runs. `terminate` also
-    raises if one had reached its limit."""
-    _, sandbox, _ = known(key, {"why": "it was stopped before it had a sandbox"})
-    if not sandbox:
+    """A launch without a sandbox gets none any more. If one was made whose answer was lost, it is found by its name. An
+    entry without a name is of a Stack that gave none. Of one that Modal does not know nothing runs. `terminate` also raises if
+    one had reached its limit."""
+    entry, sandbox, _ = known(key, {"why": "it was stopped before it had a sandbox"})
+    if not sandbox and "name" not in entry:
         return
     with contextlib.suppress(modal.exception.NotFoundError):
+        sandbox = sandbox or modal.Sandbox.from_name("stack", entry["name"])
         with contextlib.suppress(modal.exception.SandboxTimeoutError):
             sandbox.terminate(wait=True)
         if (state := sandbox.status().state_name) != "terminated":
