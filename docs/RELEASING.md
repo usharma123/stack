@@ -31,8 +31,8 @@ scripts/ci/check.sh clippy rust
 
 ## Release
 
-1. Set the version in `Cargo.toml`, `Cargo.lock` and `npm/package.json`. `README.md` is also the page on npm, so with the first release after 0.3.1 its text
-   about npm has to change. Merge it, and wait for `CI passed` on `main`.
+1. Set the version in `Cargo.toml`, `Cargo.lock`, `npm/package.json`, and in the `git clone` of `README.md`, which is also the page on npm.
+   Merge it, and wait for `CI passed` on `main`.
 2. Push the tag: `git tag -a v1.2.3 -m 'Release 1.2.3' && git push origin v1.2.3`.
 
 `release.yml` then builds the four binaries, runs each one on its own system through the npm launcher (Intel Mac

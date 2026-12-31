@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' npm/package.json)
 grep -qx "version = \"$version\"" Cargo.toml || { echo "Cargo.toml and npm/package.json name different versions" >&2; exit 1; }
+grep -q -- "--branch v$version " README.md || { echo "README.md gets the examples of another version" >&2; exit 1; }
 [[ "$version" != *+* ]] || { echo "npm drops the build metadata of $version" >&2; exit 1; }
 
 expect_version() {
