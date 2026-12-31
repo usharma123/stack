@@ -42,8 +42,8 @@ FAULTS = {
     "blinks": "fails every other time that it is asked what it is",
     "forks": "answers each request by a program in a session of its own",
     "warms": "says for a little more than a second that it is not ready",
-    "ponders": "runs with another ctx than it was asked to, and its adapter takes longer than a second to say so",
-    "dawdles": "has an adapter that takes longer than a second to say what it is",
+    "ponders": "runs with another ctx than it was asked to, and its adapter takes three seconds to say so",
+    "dawdles": "has an adapter that takes three seconds to say what it is",
     "lingers": "goes on when it is asked to end",
     "leaves_child": "leaves a program behind in a session of its own",
 }
@@ -101,7 +101,7 @@ def probe(asked):
 def identity(asked):
     told = json.loads(get(asked["url"], "/identity"))
     if told["record"]["engine.options.fault"] in ("ponders", "dawdles"):
-        time.sleep(1.5)
+        time.sleep(3)
     return told
 
 
