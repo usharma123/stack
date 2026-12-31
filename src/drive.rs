@@ -698,9 +698,12 @@ impl<'a> Drive<'a> {
                 }
                 return Ok(End { output, ..ended(None) });
             }
-            let lost =
-                |e| self.failure(&handle, &format!("the job failed, and what it left could not be copied ({e})"));
-            fetched.map_err(lost)?;
+            self.go_on()?;
+            if let Err(e) = fetched {
+                return Err(
+                    self.failure(&handle, &format!("the job failed, and what it left could not be copied ({e})"))
+                );
+            }
             let begun = self.begun(&launch.roles[0]);
             let new = checkpoint(&made.join("ckpt"), step);
             let Some((step, whole)) = new.filter(|(_, path)| tree(path).ok() != begun) else {

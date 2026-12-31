@@ -569,7 +569,7 @@ fn an_order_whose_launcher_died_before_the_holder_ran_starts_when_asked_again_or
         assert_eq!(dying.submit(&sh(key, "true")).unwrap_err().code, "io");
         assert_eq!(site.find(key).unwrap(), std::slice::from_ref(key));
     }
-    assert_eq!(site.observe(never).unwrap().phase, Phase::Lost);
+    site.until(never, Phase::Lost);
     site.submit(&sh(again, "true")).unwrap();
     site.until(again, Phase::Ended);
     for key in [again, never] {
