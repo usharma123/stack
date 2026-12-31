@@ -1,5 +1,6 @@
 """What the backend `modal` promises when things go wrong between it and Modal. Nothing here reaches Modal."""
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -361,10 +362,12 @@ def test_an_end_says_why(modal, seconds, ended, seen):
     assert last == seen | {"phase": "ended", "device": "cpu", "generation": "sb-0"}
 
 
-def held(modal, run, limit, grace, script):
-    """What Modal would run for this script, on this machine and with `run` as its directory."""
-    modal.ask("submit", **order(place={"max_seconds": limit}, launch={"grace_s": grace}, argv=["sh", "-c", script]))
-    argv = [arg.replace("/stack/run", str(run)) for arg in modal.sandboxes[-1].argv]
+def held(modal, run, limit, grace, *argv, output=False):
+    """What Modal would run for this program, on this machine, with `run` as its directory and `out` in it for its files."""
+    (run / "out").mkdir()
+    env = {"OUT": "{out}"} if output else {}
+    modal.ask("submit", **order(place={"max_seconds": limit}, launch={"grace_s": grace}, argv=argv, env=env))
+    argv = [arg.replace("/stack/run", str(run)).replace("/stack/out", f"{run}/out") for arg in modal.sandboxes[-1].argv]
     program = subprocess.Popen(argv, stdin=subprocess.PIPE, text=True)
     program.stdin.write("go\n")
     program.stdin.close()
@@ -376,22 +379,34 @@ def held(modal, run, limit, grace, script):
     [
         (9, 9, "cat; echo out; echo err >&2; exit 124", 124, False, "out\nerr\n"),
         (9, 9, "kill -KILL $$", 137, False, ""),
+        (9, 9, "echo out", 0, False, "out\n"),
         (0.3, 9, "trap 'echo bye; exit 5' TERM; echo on; while :; do sleep 0.01; done", 124, True, "bye\n"),
         (0.3, 0, "trap '' TERM; while :; do sleep 0.01; done", 137, True, ""),
     ],
 )
+@pytest.mark.parametrize("output", [False, True])
 def test_the_sandbox_writes_down_that_the_time_limit_ended_its_program(
-    modal, tmp_path, limit, grace, script, code, limited, log
+    modal, tmp_path, limit, grace, script, code, limited, log, output
 ):
-    ended = held(modal, tmp_path, limit, grace, script).wait(timeout=5)
+    ended = held(modal, tmp_path, limit, grace, "sh", "-c", script, output=output).wait(timeout=5)
     assert (ended % 256 if ended >= 0 else 128 - ended) == code
     assert ((tmp_path / "limit").stat().st_size > 0) == limited
-    assert (tmp_path / "log").read_text().endswith(log)
+    assert log in (tmp_path / "log").read_text()
+    assert (tmp_path / "made").exists() == (output and code == 0)
 
 
-def test_a_program_that_is_stopped_has_its_grace(modal, tmp_path):
+@pytest.mark.parametrize("output", [False, True])
+def test_a_program_that_is_named_like_a_command_of_the_shell_is_what_runs(modal, monkeypatch, tmp_path, output):
+    (tmp_path / "test").write_text("#!/bin/sh\nexit 7\n")
+    (tmp_path / "test").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    assert held(modal, tmp_path, 9, 9, "test", "-n", "x", output=output).wait(timeout=5) == 7
+
+
+@pytest.mark.parametrize("output", [False, True])
+def test_a_program_that_is_stopped_has_its_grace(modal, tmp_path, output):
     script = "trap 'sleep 0.1; echo bye; exit 5' TERM; echo on; while :; do sleep 0.01; done"
-    program, until = held(modal, tmp_path, 9, 9, script), time.monotonic() + 5
+    program, until = held(modal, tmp_path, 9, 9, "sh", "-c", script, output=output), time.monotonic() + 5
     while not (tmp_path / "log").exists() or not (tmp_path / "log").read_text():
         assert time.monotonic() < until
     program.send_signal(signal.SIGTERM)
@@ -610,7 +625,8 @@ def test_a_sandbox_gets_what_the_launch_names_and_nothing_else(modal, model):
     first, second = modal.sandboxes
     files, out, made = (modal.volumes[of] for of in [f"stack-in-{name[:55]}", "stack-out", "stack-made-k"])
     assert first.argv[3:5] == ("5", "100")
-    assert first.argv[5:] == ("serve", "0.0.0.0", "8000", f"/stack/in/{name}", "/stack/out")
+    assert first.argv[5:9] == ("sh", "-c", first.argv[7], "sh")
+    assert first.argv[9:] == ("serve", "0.0.0.0", "8000", f"/stack/in/{name}", "/stack/out")
     assert first.asked["env"] == {"TOLD": f"/stack/in/{name} on 0.0.0.0"}
     assert first.asked["image"].program == []
     assert first.asked["volumes"] == {
@@ -672,10 +688,64 @@ def test_two_files_that_are_one_on_this_machine_are_no_result(modal, tmp_path):
         assert {path.name for path in (tmp_path / "got").iterdir()} == {"A", "a"}
 
 
+@pytest.mark.parametrize(
+    ("early", "lost"),
+    [
+        ({"/model": bytes(5)}, []),
+        ({"/model": b"whol"}, []),
+        ({"/last": None}, []),
+        ({"/more": b""}, []),
+        ({}, [b"[0-9a-f]{64}  ./last\0"]),
+        ({}, [b"end$"]),
+        ({"/last": None}, [b"[0-9a-f]{64}  ./last\0", b"end$"]),
+        ({"/last": None}, [b"[0-9a-f]{64}  ./last\0", b"\0end$"]),
+    ],
+)
+def test_what_modal_does_not_give_out_as_it_was_made_is_not_taken_until_it_does(modal, tmp_path, early, lost):
+    script = (
+        "cd {out} && printf whole > model && mkdir 'a b' empty && printf 1 > 'a b/two\nlines' && : > '\\' && : > last"
+    )
+    assert held(modal, tmp_path, 9, 9, "sh", "-c", script).wait(timeout=5) == 0
+    modal.sandboxes[0].become("terminated", "exited", 0)
+    made, out = (tmp_path / "made").read_bytes(), tmp_path / "out"
+    whole = {f"/{path.relative_to(out)}": path.read_bytes() if path.is_file() else None for path in out.rglob("*")}
+    seen = made
+    for part in lost:
+        seen = re.sub(part, b"", seen)
+    modal.volumes["stack-out"].files["/k/made"] = seen
+    modal.volumes["stack-made-k"].files = whole | early
+    assert "failed: what Modal gives out" in modal.ask("fetch", handle="k", into=str(tmp_path / "early"))
+    modal.volumes["stack-out"].files["/k/made"] = made
+    modal.volumes["stack-made-k"].files = whole
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "whole")) is None
+    got = {path.name: path.read_bytes() for path in (tmp_path / "whole").rglob("*") if path.is_file()}
+    assert got == {"model": b"whole", "two\nlines": b"1", "\\": b"", "last": b""}
+
+
+def test_that_a_job_left_nothing_is_known_only_when_its_sandbox_has_said_so(modal, tmp_path):
+    assert held(modal, tmp_path, 9, 9, "true", "{out}").wait(timeout=5) == 0
+    modal.sandboxes[0].become("terminated", "exited", 0)
+    kept = modal.volumes["stack-out"].files
+    kept["/k/made"] = b""
+    assert "failed: what Modal gives out" in modal.ask("fetch", handle="k", into=str(tmp_path / "early"))
+    kept["/k/made"] = (tmp_path / "made").read_bytes()
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "whole")) is None
+
+
+def test_what_a_program_left_that_ended_badly_is_given_out_without_hashes(modal, tmp_path):
+    running(modal).become("terminated", "failed", 124)
+    modal.volumes["stack-made-k"].files["/state"] = b"1"
+    assert "failed: " in modal.ask("fetch", handle="k", into=str(tmp_path / "early"))
+    modal.volumes["stack-out"].files["/k/log"] = b""
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "got")) is None
+    assert (tmp_path / "got/state").read_bytes() == b"1"
+
+
 def left(modal, model, change=()):
     """Launch `k` has made the files of `model`, with a `change` that nobody here has seen."""
     running(modal).become("terminated", "exited", 0)
-    modal.volumes["stack-out"].files["/k/log"] = b""
+    hashes = [f"{hashlib.sha256(data).hexdigest()}  ./{name}\0" for name, data in {"a": b"w", "b/\u00e9": b""}.items()]
+    modal.volumes["stack-out"].files["/k/made"] = "".join(hashes).encode() + b"end"
     modal.volumes["stack-made-k"].files |= {"/a": b"w", "/b": None, "/b/\u00e9": b""} | dict(change)
     files = [{"path": "a", "size": 1, "exec": False}, {"path": "b/\u00e9", "size": 0, "exec": False}]
     return {"handle": "k", "artifact": model[1], "files": files}
@@ -786,7 +856,7 @@ def test_only_a_program_that_never_started_may_have_written_nothing_at_all(modal
     assert list((tmp_path / "none").iterdir()) == []
     assert modal.ask("logs", handle="k", bytes=9) == ""
     modal.sandboxes[0].become("terminated", "exited", 0)
-    assert modal.ask("fetch", handle="k", into=str(tmp_path / "lost")).startswith("failed: NotFoundError")
+    assert modal.ask("fetch", handle="k", into=str(tmp_path / "lost")).startswith("failed: FileNotFoundError")
     assert modal.ask("logs", handle="k", bytes=9).startswith("failed: FileNotFoundError")
 
 

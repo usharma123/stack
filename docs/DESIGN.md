@@ -285,7 +285,10 @@ What it cannot promise:
   only had to bring files that are here too.
 - What a program cost is counted from when it was first seen to run, or from `submit` if it ended before anyone looked or before its GPUs were known. If it was stopped or given up and has no exit code, it only waited for a machine and cost
   nothing: each of 22 programs that we stopped while they started had one. The cost is never above the quote. Storage, also of an upload that broke off, and traffic that is not free, are not in it.
-- An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts.
+- An image needs `sh` and a `timeout` that knows `-v`, as that of GNU does. In others, such as those of Alpine, nothing starts. If a launch names `{out}`, it also needs `find`,
+  and a `sha256sum` that knows `-z`.
+- For some seconds Modal can give out a file that was just written to a volume with zeros in place of its content. We saw that from a function that had not saved the volume itself, and do
+  not know whether it can happen once a sandbox has ended. So when a program has ended well, its sandbox writes down the hash of each file in `{out}`, and `fetch` fails until what it got is the same. What is left by a program that did not end well has no such hashes, but a checkpoint has its own in `DONE`.
 - Files in `{out}` lose the permission to execute, but keep it where a kept output is mounted at Modal. `fetch` fails if there are links, or names that differ only in a way that this machine does not see, such as `A` and `a` on a Mac.
 - We could not make a sandbox wait for a machine, so we do not know whether Modal's own limit counts that time. If it does, a program can end early,
   with the reason `timeout`.

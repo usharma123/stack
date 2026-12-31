@@ -528,7 +528,8 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
 - **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic
   beyond what is free, is not in it. With a GPU the bill can be lower than the count. Modal billed us $12.68 for 59 sandboxes with one `L4` each. By its price list for Sandboxes, which Stack
   counts with, it would be $18.64.
-- **Results.** What a job writes comes back without the permission to execute it. Links in it are an error, and so are two names that are one on your machine,
+- **Results.** When the program of a job has ended well, its machine makes a hash of each file that it left, and Stack compares them with what it copied. The time for that
+  counts towards `max_seconds`. A program has to wait for all that it started before it ends: a file that is written later can make the copy fail. What a job writes comes back without the permission to execute it. Links in it are an error, and so are two names that are one on your machine,
   such as `A` and `a` on a Mac.
 - **One account.** A project keeps to the login and the environment of Modal that it first used, because its programs are known only there. With another one
   every question about them fails, and its open runs wait until the first one is back.

@@ -14,7 +14,7 @@ As an adapter it follows docs/DESIGN.md. All it knows is at Modal, so any machin
 | Dict `stack-launches` | under the key of a launch what was ordered and the name of its sandbox, or `{}` if it was given up |
 | | under `<key>/box` the `id` of its sandbox, or `why` it gets none; under `<key>/ran` how it was first seen to run |
 | Volume `stack-in-<artifact>` | the files of one artifact. It has this name only once it is whole, and nobody writes to it then |
-| Volume `stack-out` | in `<key>/` the `log` of a launch, and in `limit` what ended it if its time was over |
+| Volume `stack-out` | in `<key>/` the `log` of a launch, in `limit` what ended it if its time was over, and in `made` the hashes of its files |
 | Volume `stack-made-<key>` | what a launch wrote to `{out}`, if it names that. `keep` renames it to `stack-in-<artifact>` |
 
 Only who wrote a launch down makes a sandbox for it. That one starts nothing until it is told to go, and it is told once it is written down too.
@@ -44,8 +44,13 @@ IMAGE = "python@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f80098
 RUN, OUT, PORT = "/stack/run", "/stack/out", 8000
 HOLD = f"""exec > {RUN}/log 2>&1 || exit 1
 [ "$(timeout {WAIT_S} head -n 1)" = go ] || {{ echo "nobody told it to go"; exit 1; }}
-exec timeout -v -k "$0" "$1" sh -c 'shift && exec "$@" 2>&1' sh "$@" < /dev/null 2> {RUN}/limit"""
+exec timeout -v -k "$0" "$@" < /dev/null 2> {RUN}/limit"""
 """Only `timeout` itself writes to `limit`, and only when it ends the program. What the program prints goes to the log."""
+ONLY_RUN = 'exec "$@" 2>&1'
+RUN_AND_HASH = f"""exec 2>&1; trap : INT TERM; (exec "$@") || exit
+cd {OUT} && find . -type f -exec sha256sum -z {{}} + > {RUN}/made && printf end >> {RUN}/made"""
+"""For a program that has an output. If it ends well, `made` gets the hash of each file that it left, and `end` after the last.
+A signal reaches the program, and the shell waits until it has ended."""
 
 
 def refuse(code, field, why):
@@ -131,6 +136,11 @@ def known(key, made=None):
     return entry, made.get("id") and modal.Sandbox.from_id(made["id"]), made.get("why")
 
 
+def inside(root):
+    """The files of a directory, by their names in it."""
+    return {path.relative_to(root).as_posix(): path for path in root.rglob("*") if path.is_file()}
+
+
 def listed(files):
     """The files of an artifact, as its name counts them."""
     for name, path in sorted(files.items()):
@@ -156,7 +166,7 @@ def stored(artifact, path):
     with contextlib.suppress(modal.exception.NotFoundError):
         return modal.Volume.from_name(name).hydrate().with_mount_options(read_only=True)
     volume, before = modal.Volume.from_name(own, create_if_missing=True, version=1).hydrate(), touched(root)
-    files = {file.relative_to(root).as_posix(): file for file in root.rglob("*") if file.is_file()}
+    files = inside(root)
     try:
         with volume.batch_upload() as batch:
             for name_there, file in files.items():
@@ -208,10 +218,11 @@ def prepared(order, made, called):
     routes = [route.tls(domains=hosts)] if hosts else []
     gpus, device = place.get("gpus", 1), place.get("device") or "L4"
     (cores, gib), limits = size(place), [str(launch["grace_s"] or 0.01), str(place["max_seconds"])]
+    shell = ["sh", "-c", RUN_AND_HASH if made else ONLY_RUN, "sh"]
     app = modal.App.lookup("stack", create_if_missing=True)
     return functools.partial(
         modal.Sandbox.create,
-        *["sh", "-c", HOLD, *limits, *map(fill, role["argv"])],
+        *["sh", "-c", HOLD, *limits, *shell, *map(fill, role["argv"])],
         app=app,
         name=called,
         image=modal.Image.from_registry(launch.get("image", IMAGE)).entrypoint([]).build(app),
@@ -402,12 +413,13 @@ def logs(key, count):
 
 
 def fetch(key, into):
-    """A program that has an exit code has a log. If that is not there, what it wrote may not be there yet either."""
+    """What a program that ended well has left is compared with the hashes that its sandbox wrote down, because Modal can give out
+    zeros for what was just written. Of one that did not, at least the log has to be there."""
     launch, sandbox, _ = known(key)
     into.mkdir()
     if not sandbox or not launch["made"]:
         return
-    if commit(sandbox, OUT).exit_code is not None:
+    if code := commit(sandbox, OUT).exit_code:
         written().listdir(f"/{key}/log")
     made = modal.Volume.from_id(launch["made"])
     for entry in sorted(made.listdir("/", recursive=True), key=lambda entry: entry.path):
@@ -419,6 +431,11 @@ def fetch(key, into):
                 made.read_file_into_fileobj(entry.path, file)
         else:
             sys.exit(f"{entry.path} is a link, and Modal gives out only files")
+    if code == 0:
+        *hashes, last = b"".join(written().read_file(f"/{key}/made")).decode().split("\0")
+        got = [f"{file['sha256']}  ./{file['path']}" for file in listed(inside(into))]
+        if last != "end" or sorted(hashes) != sorted(got):
+            sys.exit(f"what Modal gives out is not yet what {key} has left")
 
 
 def keep(key, artifact, files):
