@@ -218,7 +218,8 @@ Who waits for the GPU has a lock on `~/.cache/stack-gpu-wanted`, which ends with
 **A job** is one launch with the program of the experiment and the image of `place`. A run may start it `job.starts` times. When a launch has ended without an exit code, the driver fetches
 its files and looks for the highest step above the last one in `{out}/ckpt` whose `DONE` lists all other files with their hashes. It stores that checkpoint and ends the launch. What
 the launch cost, the name of the checkpoint, its step, the number of starts and the seconds left are written down as one transaction, and only then the next launch starts and mounts the checkpoint. The step is in the
-name of that launch, so each checkpoint is gone on from once, whichever driver does it. A launch whose handle is written down, or that was allowed more than six days ago, is never sent again,
+name of that launch, so each checkpoint is gone on from once, whichever driver does it. If that was the last start that the run may have, the checkpoint is stored and the reason of the run names it. Nothing else is
+written down, so another driver finds it again. If a job with `starts` 1 is ended from outside, nothing is fetched. A launch whose handle is written down, or that was allowed more than six days ago, is never sent again,
 because a backend may have forgotten its key. If it has, the launch counts with the most that it could cost.
 
 With `job.max_seconds_in_all` the run is accepted with the price of that time and not of all starts: the quote for `max_seconds` as often as it fits in, and the quote for the rest. A launch gets

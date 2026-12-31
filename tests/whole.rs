@@ -1233,20 +1233,22 @@ fn a_job_that_is_killed_goes_on_from_its_last_whole_checkpoint_and_ends_as_if_no
         let model = p.ok(&["run", &training(p, backend, 1, json!({})), "--wait", "30"])["end"]["output"].clone();
         assert!(model.is_string());
         let cases = [
-            (3, json!({ "0": 5, "4": 8 }), "", 3),
-            (2, json!({ "0": 5, "4": 8 }), "the job failed: ", 2),
-            (3, json!({ "0": 1 }), "left no new checkpoint", 1),
-            (3, json!({ "0": 5, "4": 5 }), "left no new checkpoint", 2),
-            (3, json!({ "0": -5 }), "exit code 3", 1),
+            (3, json!({ "0": 5, "4": 8 }), "", 3, json!(8)),
+            (2, json!({ "0": 5, "4": 8 }), "the checkpoint of step 8, ", 2, json!(4)),
+            (3, json!({ "0": 1 }), "left no new checkpoint", 1, json!(null)),
+            (3, json!({ "0": 5, "4": 5 }), "left no new checkpoint", 2, json!(4)),
+            (3, json!({ "0": -5 }), "exit code 3", 1, json!(null)),
+            (1, json!({ "0": 5 }), "the job failed: ", 1, json!(null)),
         ];
         let runs = cases.clone().map(|(starts, ends, ..)| p.ok(&["run", &training(p, backend, starts, ends)]));
-        for ((_, _, why, count), run) in cases.iter().zip(runs) {
+        for ((_, _, why, count, step), run) in cases.iter().zip(runs) {
             let (told, all) = (p.end(run["run"].as_str().unwrap()), p.ok(&["why", run["run"].as_str().unwrap()]));
             let names: Vec<&String> = all["launches"].as_object().unwrap().keys().collect();
             assert_eq!(names, ["main-1", "main-from-4-1", "main-from-8-1"][..*count], "{backend}: {told:#}");
             assert_eq!(told["end"]["output"] == model, why.is_empty(), "{backend}: {told:#}");
             let reason = told["end"]["reason"].as_str().unwrap_or_default();
             assert!(reason.contains(why), "{backend}: {told:#}");
+            assert_eq!(all["note"]["step"], *step, "{backend}: {all:#}");
         }
     });
 }
@@ -1428,6 +1430,41 @@ fn a_job_goes_on_from_the_same_checkpoint_whoever_drives_it() {
     assert_eq!(p.ok(&["why", "r2"])["launches"].as_object().unwrap().len(), 3);
     let started: Vec<_> = fs::read_dir(p.path("started")).unwrap().map(|key| key.unwrap().path()).collect();
     assert_eq!(started.iter().filter(|key| key.join("0").exists()).count(), 4, "{started:?}");
+}
+
+#[test]
+fn the_checkpoint_of_the_last_start_is_kept_whoever_drives_the_job_and_another_job_goes_on_from_it() {
+    let p = Project::new();
+    let unbroken = p.ok(&["run", &training(&p, "fake", 1, json!({})), "--wait", "30"]);
+    let (lock, file) = (held(&p, "r2"), training(&p, "fake", 2, json!({ "0": 5, "4": 8 })));
+    p.ok(&["run", &file]);
+    drop(lock);
+    kill(&p, "r2", "work.jsonl", 1, 6);
+    let (run, why) = (p.end("r2"), p.ok(&["why", "r2"]));
+    let (_, kept) = run["end"]["reason"].as_str().unwrap().split_once("the checkpoint of step 8, ").expect("a hint");
+    assert_eq!((&run["state"], &why["note"]["step"]), (&json!("failed"), &json!(4)), "{why:#}");
+    assert_eq!(launches(&p, "r2"), ["main-1", "main-from-4-1"]);
+    let mut next = answer(&fs::read(p.path(&file)).unwrap());
+    next["job"]["inputs"] = json!({ "before": kept });
+    next["job"]["env"] = json!({ "STACK_RESUME": "{mount:before}" });
+    let run = p.ok(&["run", &p.write("next.json", next), "--wait", "30"]);
+    assert_eq!(run["end"]["output"], unbroken["end"]["output"], "{run:#}");
+}
+
+#[test]
+fn a_job_whose_output_cannot_be_copied_still_says_how_it_ended() {
+    each(&[2, 3], |p, starts| {
+        let script = r#"[ -z "$STACK_RESUME" ] || { ln -s missing "$1/broken"; echo so far; kill -KILL $$; }
+            mkdir -p "$1/ckpt/1" && cd "$1/ckpt/1" && echo a > state && echo "HASH  state" > DONE && kill -KILL $$"#;
+        let script = script.replace("HASH", &stack::hash::sha256(b"a\n"));
+        let place = json!({ "backend": "local", "gpus": 0, "max_seconds": 20 });
+        let job = json!({ "argv": ["sh", "-c", script, "sh", "{out}"], "starts": starts });
+        let file = p.write("job.json", json!({ "hypothesis": "h", "place": place, "job": job }));
+        let run = p.ok(&["run", &file, "--wait", "30"]);
+        let reason = run["end"]["reason"].as_str().unwrap();
+        assert!(reason.contains("could not be copied (io: ") && reason.contains("so far"), "{run:#}");
+        assert_eq!(p.ok(&["why", "r1"])["note"]["step"], 1, "{run:#}");
+    });
 }
 
 /// Kills itself after `$3`, in which `made N` makes the checkpoint of a step. Later it tells what it was given.

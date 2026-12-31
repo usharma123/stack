@@ -657,7 +657,8 @@ impl<'a> Drive<'a> {
 
     /// Run a job until its program ends by itself. One that is ended from outside is started again if it may be and left a new
     /// checkpoint. That is noted together with the cost of the last start, and how long the next one may take before that is
-    /// sent, so that another driver does the same. What the program made is copied to `made`.
+    /// sent, so that another driver does the same. The checkpoint of the last start that it may have is only named in the error,
+    /// and another driver finds it again. What the program made is copied to `made`.
     fn job(&self, job: &Job, made: &Path) -> Result<End> {
         loop {
             let mut note = self.home.work().read()?.run(&self.run)?.note.clone().unwrap_or_default();
@@ -680,14 +681,15 @@ impl<'a> Drive<'a> {
             let role = step.map_or("main".into(), |step| format!("main-from-{step}"));
             let (name, handle, _) = self.launch(&role, &launch, &place, true)?;
             let seen = self.gone(&handle)?;
-            if seen.exit.map_or(starts >= job.starts.into(), |code| code != 0) {
+            if seen.exit.map_or(job.starts < 2, |code| code != 0) {
                 return Err(self.failure(&handle, "the job failed"));
             }
-            self.patient(|| {
+            let fetched = self.patient(|| {
                 _ = fs::remove_dir_all(made);
                 self.backend.fetch(&handle, &made.to_string_lossy())
-            })?;
+            });
             if seen.exit.is_some() {
+                fetched?;
                 let some = fs::read_dir(made).map_err(|e| io_error(made.display(), e))?.next().is_some();
                 let output = some.then(|| self.home.put("artifacts", made)).transpose()?;
                 if let Some(id) = &output {
@@ -696,6 +698,9 @@ impl<'a> Drive<'a> {
                 }
                 return Ok(End { output, ..ended(None) });
             }
+            let lost =
+                |e| self.failure(&handle, &format!("the job failed, and what it left could not be copied ({e})"));
+            fetched.map_err(lost)?;
             let begun = self.begun(&launch.roles[0]);
             let new = checkpoint(&made.join("ckpt"), step);
             let Some((step, whole)) = new.filter(|(_, path)| tree(path).ok() != begun) else {
@@ -703,6 +708,10 @@ impl<'a> Drive<'a> {
             };
             let checkpoint = self.home.put("artifacts", &whole)?;
             _ = fs::remove_dir_all(made);
+            if starts >= job.starts.into() {
+                let hint = format!("another job can go on from the checkpoint of step {step}, {checkpoint}");
+                return Err(self.failure(&handle, "the job failed").hint(hint));
+            }
             let mut note = json!({ "checkpoint": checkpoint, "step": step, "starts": starts + 1 });
             if let Some(left) = left {
                 note["seconds_left"] = left.saturating_sub(seen.seconds.unwrap_or(place.max_seconds)).into();
