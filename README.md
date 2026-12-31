@@ -162,4 +162,5 @@ codex mcp add stack -- stack mcp
 - [Design](https://github.com/usharma123/stack/blob/main/docs/DESIGN.md): the exact contracts, for those who change Stack
 - [CI and releases](https://github.com/usharma123/stack/blob/main/docs/RELEASING.md)
 
-Stack is free software under the [MIT licence](https://github.com/usharma123/stack/blob/main/LICENSE).
+Stack is free software under the [MIT licence](https://github.com/usharma123/stack/blob/main/LICENSE). The licences of the software that its
+program contains are in the npm package, beside each program.

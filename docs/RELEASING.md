@@ -36,7 +36,7 @@ scripts/ci/check.sh clippy rust
 2. Push the tag: `git tag -a v1.2.3 -m 'Release 1.2.3' && git push origin v1.2.3`.
 
 `release.yml` then builds the four binaries, runs each one on its own system through the npm launcher (Intel Mac
-under Rosetta), packs them, installs the package and runs it, and publishes the package on npm and on GitHub. It
+under Rosetta), packs them with the licences of what is in them, installs the package and runs it, and publishes the package on npm and on GitHub. It
 publishes only a commit of `main` whose own CI run on `main` succeeded; a pull request's run does not count. A version
 with a hyphen goes to the npm tag `next`.
 
