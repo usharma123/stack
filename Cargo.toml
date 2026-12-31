@@ -4,6 +4,7 @@ version = "0.3.1"
 edition = "2021"
 rust-version = "1.93"
 description = "Experiments with language models for coding agents: run them, measure them, and keep a version only if it wins an exam"
+license = "MIT"
 publish = false
 
 [lib]

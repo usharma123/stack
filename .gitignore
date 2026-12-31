@@ -3,6 +3,7 @@
 /dist/
 /npm/binaries/
 /npm/README.md
+/npm/LICENSE
 
 # OS metadata and Python caches
 .DS_Store
