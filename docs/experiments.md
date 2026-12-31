@@ -244,6 +244,9 @@ mv ../DONE .
   Names of files must have no line break and no `\`. A link in `{out}` that leads nowhere makes the run fail, because then nothing can be copied.
 - **When it does not.** The program ended by itself with an error, or there is no newer checkpoint, or it has the same files as the one in `STACK_RESUME`. The run fails, as it
   would without `starts`.
+- **Save when told to end.** At the time limit the program gets the signal `SIGTERM`, and is killed if it has not ended 10 seconds later. At Modal, one whose machine was ended from outside got `SIGINT`,
+  and had about 10 seconds too. If it writes a whole checkpoint on either signal, the next start goes on from there. If you start it from a shell, use `exec`: a shell that waits for it can end first, and at Modal
+  the machine ends with it. Save now and then all the same: a machine can also be gone without a word.
 - **When the last start** that it may have is ended from outside too, the run fails. If it left a new checkpoint that can be copied, that is kept, and `reason` names it. Without `starts`, or with 1, Stack looks for none.
 - **How the program knows.** The variable `STACK_RESUME` has the path of the checkpoint. The first time it is not set. The arguments are the same each time,
   and `{out}` is empty again. So what the program still needs belongs into the checkpoint. Do not write there.
@@ -523,7 +526,8 @@ The devices are `L4`, `T4`, `A10` (at most 4), `L40S`, `A100-40GB`, `A100-80GB`,
   `stack-in-<name>`, so a run that uses the output need not upload it. The one of a job that failed keeps its name. An upload that was killed can leave a volume `stack-upload-…`. Stack never deletes these. `uvx modal volume list` shows them, and
   `uvx modal volume delete` deletes one. Do that only when no run is open.
 - **The bill.** Stack counts the time of each program, and never more than the most it said before. What Modal asks for storage, and for traffic
-  beyond what is free, is not in it.
+  beyond what is free, is not in it. With a GPU the bill can be lower than the count. Modal billed us $12.68 for 59 sandboxes with one `L4` each. By its price list for Sandboxes, which Stack
+  counts with, it would be $18.64.
 - **Results.** What a job writes comes back without the permission to execute it. Links in it are an error, and so are two names that are one on your machine,
   such as `A` and `a` on a Mac.
 - **One account.** A project keeps to the login and the environment of Modal that it first used, because its programs are known only there. With another one
