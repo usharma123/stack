@@ -240,15 +240,15 @@ impl Project {
         assert_eq!(String::from_utf8_lossy(&left.stdout), "");
     }
 
-    /// The program of the exam that hangs, once it does.
-    fn hanging(&self) -> Process {
+    /// The program that marks or asks for `run` and hangs, once it does.
+    fn hanging(&self, run: &str) -> Process {
         let until = Instant::now() + Duration::from_secs(30);
         loop {
             let pid = fs::read_to_string(self.path("held")).ok().and_then(|text| text.strip_suffix('\n')?.parse().ok());
             if let Some(program) = pid.and_then(process) {
                 return program;
             }
-            assert!(Instant::now() < until, "the exam's program was never asked");
+            assert!(Instant::now() < until, "the exam's program was never asked: {}", self.log(run));
             sleep(Duration::from_millis(5));
         }
     }
@@ -290,7 +290,7 @@ impl Project {
         assert_eq!(self.ok(ask)["run"], run);
         drop(lock);
         let mut driver = self.stack(&["work", run]).spawn().unwrap();
-        let program = self.hanging();
+        let program = self.hanging(run);
         driver.kill().unwrap();
         driver.wait().unwrap();
         program
@@ -660,7 +660,7 @@ fn files_that_were_mended_during_a_run_are_a_doubt_whatever_the_run_is() {
         } else {
             fs::write(p.path("hold-score"), "1").unwrap();
             p.ok(&ask);
-            p.hanging();
+            p.hanging("r1");
         }
         assert_eq!(p.ok(&["put", "w900"])["artifact"], *id);
         assert_eq!(fs::read_to_string(&stored).unwrap(), "900");
@@ -718,7 +718,7 @@ fn what_is_stopped_has_no_result_and_an_exam_costs_nothing_before_it_opens() {
             ("score", 1) => p.ok(&["run", &measure(p)])["run"].as_str().unwrap().to_string(),
             _ => p.submit(Project::recipe(900, "none")),
         };
-        p.hanging();
+        p.hanging(&run);
         scope(|scope| {
             scope.spawn(|| p.ok(&["stop", &run]));
             while p.ok(&["status", &run])["state"] == "open" {}
@@ -1076,7 +1076,7 @@ fn an_audit_of_a_line_that_gets_new_rules_meanwhile_does_not_count_and_says_so()
     fs::write(p.path("hold-score"), "1").unwrap();
     let mut audit = p.stack(&["audit", "words", "--wait", "60", "--json"]);
     let audit = audit.stdout(Stdio::piped()).spawn().unwrap();
-    p.hanging();
+    p.hanging("r2");
     p.reseal(json!({ "audit_every": 1, "drift": { "z_milli": 4500, "speed_ppm": 300_000 } }));
     fs::remove_file(p.path("hold-score")).unwrap();
     let out = audit.wait_with_output().unwrap();
@@ -1308,7 +1308,7 @@ fn a_start_that_was_ended_early_leaves_the_rest_of_the_time_to_the_next() {
 /// Run the job `file` at the fake until its driver asks what `asked` fits, and kill the driver then. Returns what was written
 /// down until then, and the lock that keeps the next driver away. That one is answered, and `submits` has a line for each
 /// start that the backend was asked for.
-fn dies_at(p: &Project, file: &str, asked: &str) -> (Value, File) {
+fn dies_at(p: &Project, file: &str, asked: &str) -> (Value, Held) {
     let script = r#"[[ "$asked" == ASKED && ! -e HERE/asking ]] && touch HERE/asking && while [ ! -e HERE/go ]; do sleep 0.01; done && [ ! -e HERE/late ] && exit 1
         [[ "$asked" == *'"op":"submit"'* ]] && echo >> HERE/submits
         [[ -e HERE/forgotten && "$asked" == *main-1*'"op":"fetch"'* ]] &&
@@ -1600,11 +1600,21 @@ fn kill(p: &Project, run: &str, history: &str, step: usize, times: usize) {
     }
 }
 
-/// Accept an experiment and keep its driver from starting. Dropping the file lets others start one.
-fn held(p: &Project, run: &str) -> File {
+/// The lock of a run. A program that another thread is starting has a copy of the file until it runs, and with it the lock
+/// if the file was only closed.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.unlock().unwrap();
+    }
+}
+
+/// Accept an experiment and keep its driver from starting. Dropping the lock lets others start one.
+fn held(p: &Project, run: &str) -> Held {
     let lock = OpenOptions::new().create(true).append(true).open(p.path(&format!(".stack/runs/{run}.lock"))).unwrap();
     lock.try_lock().unwrap();
-    lock
+    Held(lock)
 }
 
 #[test]
@@ -1648,7 +1658,7 @@ fn a_run_gets_a_driver_when_its_last_one_is_gone_and_while_someone_waits() {
         job("two");
         let mut dead = Command::new("true").spawn().unwrap();
         dead.wait().unwrap();
-        writeln!(lock, "{}", dead.id()).unwrap();
+        writeln!(lock.0, "{}", dead.id()).unwrap();
         scope(|scope| {
             scope.spawn(|| {
                 sleep(Duration::from_millis(2500));
@@ -2023,7 +2033,7 @@ fn a_candidate_whose_files_vanish_during_its_exam_does_not_pass() {
         fs::write(p.path("calls-items"), "").unwrap();
         fs::write(p.path(hold), at).unwrap();
         let run = p.submit(Project::recipe(900, "none"));
-        p.hanging();
+        p.hanging(&run);
         fs::rename(p.path(".stack/artifacts").join(model.as_str().unwrap()), p.path("gone")).unwrap();
         fs::remove_file(p.path(hold)).unwrap();
         assert_eq!(verdict(&p.end(&run)), ("fail", "unverified"), "{hold}");
