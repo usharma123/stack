@@ -1468,6 +1468,24 @@ fn a_job_whose_output_cannot_be_copied_still_says_how_it_ended() {
     });
 }
 
+#[test]
+fn a_job_that_is_stopped_while_its_output_is_copied_is_asked_nothing_more() {
+    each(&[("main-1", "exit 1"), ("main-from-4-1", "true")], |p, (start, then)| {
+        let script = r#"[[ "$asked" == *'"op":"logs"'* ]] && touch HERE/said
+            [[ "$asked" == *START*'"op":"fetch"'* ]] && touch HERE/asking && while [ ! -e HERE/go ]; do sleep 0.01; done && THEN"#;
+        let script = script.replace("HERE", &p.path("").display().to_string());
+        p.first_at_the_fake(&script.replace("START", start).replace("THEN", then));
+        p.ok(&["run", &training(p, "fake", 2, json!({ "0": 5, "4": 8 }))]);
+        until("the question", || p.path("asking").exists());
+        let mut stop = p.stack(&["stop", "r1"]).stdout(Stdio::null()).spawn().unwrap();
+        until("the wish", || fs::read_to_string(p.path(".stack/work.jsonl")).unwrap().contains("stop_requested"));
+        fs::write(p.path("go"), "").unwrap();
+        stop.wait().unwrap();
+        let run = p.end("r1");
+        assert!(run["state"] == "stopped" && !p.path("said").exists(), "{run:#}");
+    });
+}
+
 /// Kills itself after `$3`, in which `made N` makes the checkpoint of a step. Later it tells what it was given.
 const KILLED: &str = r#"
 [ -z "$STACK_RESUME" ] || [ -n "$4" ] || exec cat "$STACK_RESUME/state" "$2" "$5" "$6" > "$1/told"
