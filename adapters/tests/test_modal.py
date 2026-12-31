@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -43,6 +44,7 @@ def modal(monkeypatch, capsys, tmp_path_factory):
     program.write_bytes(PROGRAM.read_bytes())
     impl = types.SimpleNamespace(SandboxImplV1=type("SandboxImplV1", (), {}))
     names = {"modal": fake, "modal.exception": fake.exception, "modal.sandbox._impl_v1": impl}
+    names["grpclib.exceptions"] = types.SimpleNamespace(StreamTerminatedError=cloud.StreamTerminatedError)
     for name, module in names.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setenv("MODAL_SANDBOX_V2", "1")
@@ -52,7 +54,7 @@ def modal(monkeypatch, capsys, tmp_path_factory):
         spec = importlib.util.spec_from_file_location("backend", program)
         backend = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(backend)
-        backend.time = types.SimpleNamespace(time=lambda: fake.now, sleep=lambda _: fake.answer("sleep"))
+        backend.time = types.SimpleNamespace(time=lambda: fake.now, sleep=fake.sleep)
         backend.signal = types.SimpleNamespace(alarm=lambda _: None)
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"v": 1, "op": op, "in": asked})))
         capsys.readouterr()
@@ -149,11 +151,98 @@ def test_a_sandbox_that_comes_too_late_starts_nothing_whether_or_not_anyone_look
 
 def test_what_modal_refuses_is_the_reason_why_the_launch_is_lost(modal):
     def refuses():
-        raise cloud.ConnectionError("the limit of this workspace is reached")
+        raise cloud.ResourceExhaustedError("the limit of this workspace is reached")
 
-    modal.on["create"] = refuses
+    began, modal.on["create"] = modal.now, refuses
     assert modal.ask("submit", **order()) == "k"
-    assert modal.ask("observe", handle="k")["reason"] == "ConnectionError: the limit of this workspace is reached"
+    seen = modal.ask("observe", handle="k")
+    assert seen["reason"] == "ResourceExhaustedError: the limit of this workspace is reached"
+    assert (modal.sandboxes, modal.now) == ([], began)
+
+
+def failing(modal, moments, error):
+    """Each of these moments fails, one after the other. What did not fail yet is in the list that it returns."""
+    left = list(moments)
+
+    def fails():
+        left.pop(0)
+        modal.on.update({left[0]: fails} if left else {})
+        raise error
+
+    modal.on[left[0]] = fails
+    return left
+
+
+UNCLEAR = [getattr(cloud, f"{name}Error") for name in ("AlreadyExists", "Connection", "Internal", "Service", "Timeout")]
+
+
+@pytest.mark.parametrize("error", [*UNCLEAR, cloud.StreamTerminatedError, AttributeError, OSError])
+@pytest.mark.parametrize("lost", [["created"], ["created", "named"], ["created", *["named"] * 4]])
+def test_a_launch_whose_answer_was_lost_goes_on_with_the_sandbox_that_was_made(modal, error, lost):
+    left = failing(modal, lost, error("the connection was lost before the reply came"))
+    assert modal.ask("submit", **order()) == "k"
+    assert (left, told(modal)) == ([], [["go\n"]])
+    modal.sandboxes[0].become("running")
+    assert modal.ask("observe", handle="k")["generation"] == modal.sandboxes[0].object_id
+
+
+@pytest.mark.parametrize("moment, made", [("create", 0), ("created", 1)])
+def test_modal_is_asked_for_one_sandbox_only_and_a_launch_without_an_answer_is_lost(modal, moment, made):
+    began = modal.now
+    left = failing(modal, [moment, *["named"] * 5, "create", "named"], cloud.ConnectionError("no route"))
+    assert modal.ask("submit", **order()) == "k"
+    assert (left, modal.now - began, told(modal)) == (["create", "named"], 15, [[]] * made)
+    seen = modal.ask("observe", handle="k")
+    assert (seen["phase"], seen["reason"], seen["usd_micro"]) == ("lost", "ConnectionError: no route", spent(60))
+
+
+def test_a_sandbox_that_ended_before_it_was_found_is_not_made_again(modal):
+    def ends():
+        modal.sandboxes[0].become("terminated", "preempted")
+        raise cloud.ConnectionError("no route")
+
+    modal.on["created"] = ends
+    assert modal.ask("submit", **order()) == "k"
+    assert (modal.ask("observe", handle="k")["phase"], told(modal)) == ("lost", [[]])
+
+
+def test_a_stop_ends_a_sandbox_whose_answer_never_came(modal):
+    failing(modal, ["created", *["named"] * 5], cloud.ConnectionError("no route"))
+    modal.ask("submit", **order())
+    failing(modal, ["named"], cloud.ConnectionError("no route"))
+    assert modal.ask("stop", handle="k") == "failed: ConnectionError: no route"
+    assert modal.sandboxes[0].state == "created"
+    assert modal.ask("stop", handle="k") is None
+    assert modal.sandboxes[0].state == "terminated"
+    assert modal.ask("stop", handle="k") is None
+
+
+def test_a_stop_while_a_lost_answer_is_looked_for_ends_the_sandbox(modal):
+    def fails():
+        modal.on["named"] = lambda: modal.ask("stop", handle="k")
+        raise cloud.ConnectionError("no route")
+
+    modal.on["created"] = fails
+    assert modal.ask("submit", **order()) == "k"
+    assert [(sandbox.state, sandbox.told) for sandbox in modal.sandboxes] == [("terminated", [])]
+    assert modal.ask("observe", handle="k")["phase"] == "lost"
+
+
+@pytest.mark.parametrize("moment", ["create", "created"])
+def test_a_launch_of_a_stack_that_gave_no_names_can_be_stopped(modal, moment):
+    modal.on[moment] = die
+    with pytest.raises(Died):
+        modal.ask("submit", **order())
+    modal.dict("stack-launches")["k"].pop("name")
+    assert [modal.ask("stop", handle="k") for _ in range(2)] == [None, None]
+    assert modal.ask("observe", handle="k")["phase"] == "lost"
+
+
+def test_each_launch_has_a_name_of_its_own_that_modal_takes(modal):
+    for key in ("k", "a/b", "l" * 90):
+        assert modal.ask("submit", **order(key, argv=["true"])) == key
+    names = {sandbox.asked["name"] for sandbox in modal.sandboxes}
+    assert len(names) == 3 and all(re.fullmatch(r"stack-[0-9a-f]{16}", name) for name in names)
 
 
 def test_another_login_or_environment_says_nothing_about_a_launch(modal):
@@ -531,7 +620,7 @@ def test_a_sandbox_gets_what_the_launch_names_and_nothing_else(modal, model):
     }
     assert first.asked["outbound_policy"] == ["nothing else"]
     assert second.asked["outbound_policy"] == [["pypi.org"], "nothing else"]
-    expected = {"app", "image", "env", "timeout", "gpu", "cpu", "memory", "volumes", "encrypted_ports"}
+    expected = {"app", "name", "image", "env", "timeout", "gpu", "cpu", "memory", "volumes", "encrypted_ports"}
     assert first.asked.keys() == expected | {"outbound_policy"}
 
 

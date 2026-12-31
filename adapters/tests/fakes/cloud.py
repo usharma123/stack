@@ -28,8 +28,28 @@ class AlreadyExistsError(Error):
     pass
 
 
+class ServiceError(Error):
+    pass
+
+
+class InternalError(Error):
+    pass
+
+
+class TimeoutError(Error):
+    pass
+
+
+class ResourceExhaustedError(Error):
+    pass
+
+
 class InvalidError(Error):
     pass
+
+
+class StreamTerminatedError(Exception):
+    """Of the library `grpclib`, which Modal's client is made with."""
 
 
 class Stream:
@@ -175,7 +195,7 @@ class Cloud:
     def __init__(self):
         self.now, self.sandboxes, self.dicts, self.volumes, self.on = 1_000_000.0, [], {}, {}, {}
         self.exception = types.SimpleNamespace(**{e.__name__: e for e in Error.__subclasses__()}, Error=Error)
-        self.Sandbox = types.SimpleNamespace(create=self.create, from_id=self.sandbox)
+        self.Sandbox = types.SimpleNamespace(create=self.create, from_id=self.sandbox, from_name=self.named)
         self.Dict = types.SimpleNamespace(from_name=self.dict)
         objects = types.SimpleNamespace(delete=lambda name, allow_missing: self.volumes.pop(name, None))
         named = {"from_name": self.volume, "from_id": self.volume_of, "rename": self.rename, "objects": objects}
@@ -190,11 +210,29 @@ class Cloud:
     def answer(self, what):
         self.on.pop(what, lambda: None)()
 
+    def sleep(self, seconds):
+        self.now += seconds
+        self.answer("sleep")
+
     def create(self, *argv, **asked):
         self.answer("create")
         if len({volume.object_id for volume, _ in asked["volumes"].values()}) < len(asked["volumes"]):
             raise InvalidError("The same Volume cannot be mounted in multiple locations")
-        return Sandbox(self, argv, asked)
+        if self.holding(asked.get("name")):
+            raise AlreadyExistsError(asked["name"])
+        made = Sandbox(self, argv, asked)
+        self.answer("created")
+        return made
+
+    def holding(self, name):
+        """The sandboxes that have a name. One that has ended has it no longer."""
+        return [it for it in self.sandboxes if name and it.asked.get("name") == name and it.state != "terminated"]
+
+    def named(self, app, name):
+        self.answer("named")
+        if app != "stack" or not self.holding(name):
+            raise NotFoundError(name)
+        return self.holding(name)[0]
 
     def sandbox(self, id):
         found = [sandbox for sandbox in self.sandboxes if sandbox.object_id == id]
