@@ -168,25 +168,28 @@ fn accept(dir: &Path, text: &str) {
     }
 }
 
+/// A block that shows one of the files is not read a second time.
 #[test]
 fn every_json_example_is_accepted() {
-    let dir = project("extract");
-    for page in PAGES {
-        for (kind, text) in blocks(page).iter().filter(|(kind, _)| kind.split(' ').next() == Some("json")) {
-            if !kind.contains("parity") {
-                accept(dir.path(), text);
-            }
+    let files = ["extract", "train", "parity", "gsm8k", "agent"].map(|example| {
+        let names = fs::read_dir(format!("{REPO}/examples/{example}")).unwrap();
+        let names = names.map(|file| format!("examples/{example}/{}", file.unwrap().file_name().to_str().unwrap()));
+        (example, names.filter(|name| name.ends_with(".json")).collect::<Vec<_>>())
+    });
+    let known = |kind: &str| files.iter().flat_map(|(_, names)| names).any(|name| kind == format!("json {name}"));
+    let shown = PAGES.iter().flat_map(|page| blocks(page));
+    let shown = shown.filter(|(kind, _)| kind.split(' ').next() == Some("json") && !known(kind));
+    let shown: Vec<String> = shown.map(|(_, text)| text).collect();
+    std::thread::scope(|scope| {
+        for (example, names) in &files {
+            let shown = if *example == "extract" { &shown[..] } else { &[] };
+            scope.spawn(move || {
+                let dir = project(example);
+                let texts = names.iter().map(|name| read(name)).chain(shown.iter().cloned());
+                texts.for_each(|text| accept(dir.path(), &text));
+            });
         }
-    }
-    for example in ["extract", "train", "parity", "gsm8k", "agent"] {
-        let dir = project(example);
-        for file in fs::read_dir(format!("{REPO}/examples/{example}")).unwrap() {
-            let path = file.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "json") {
-                accept(dir.path(), &fs::read_to_string(path).unwrap());
-            }
-        }
-    }
+    });
 }
 
 #[test]

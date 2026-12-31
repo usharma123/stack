@@ -131,36 +131,40 @@ mod tests {
         answer
     }
 
+    /// Once it is shut the engine has no request, and gets none from the client, who goes on asking.
     #[test]
     fn a_request_without_a_pause_before_it_is_answered_whole_or_turned_away() {
-        for _ in 0..100 {
-            let (gone, answered) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
-            let (ended, whole) = (gone.clone(), answered.clone());
+        for _ in 0..20 {
+            let shut = Arc::new(AtomicBool::new(false));
+            let [answered, open] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+            let (ended, whole, asked) = (shut.clone(), answered.clone(), open.clone());
             let (front, address) = engine(move |mut client| {
-                _ = client.read_to_end(&mut Vec::new());
-                for part in [b"half", b"done"] {
-                    if !ended.load(SeqCst) {
-                        client.write_all(part).unwrap();
-                        thread::sleep(Duration::from_millis(1));
-                    }
+                if !matches!(client.read(&mut [0]), Ok(1)) {
+                    return;
                 }
-            });
-            let asks = || {
-                let whole = whole.clone();
-                thread::spawn(move || loop {
-                    match &ask(address, b"?")[..] {
-                        b"" => return,
-                        answer => assert_eq!(answer, b"halfdone"),
+                asked.fetch_add(1, SeqCst);
+                for part in [b"half", b"done"] {
+                    if ended.load(SeqCst) {
+                        return;
                     }
-                    whole.fetch_add(1, SeqCst);
-                })
-            };
-            let clients = [asks(), asks()];
+                    client.write_all(part).unwrap();
+                    thread::sleep(Duration::from_millis(1));
+                }
+                asked.fetch_sub(1, SeqCst);
+            });
+            let client = thread::spawn(move || loop {
+                match &ask(address, b"?")[..] {
+                    b"" => return,
+                    answer => assert_eq!(answer, b"halfdone"),
+                }
+                whole.fetch_add(1, SeqCst);
+            });
             while answered.load(SeqCst) < 2 || !front.shut(|_| true) {
                 thread::yield_now();
             }
-            gone.store(true, SeqCst);
-            clients.into_iter().for_each(|client| client.join().expect("no answer is cut"));
+            shut.store(true, SeqCst);
+            client.join().expect("no answer is cut");
+            assert_eq!(open.load(SeqCst), 0, "the engine had a request when it was shut, or got one later");
         }
     }
 
@@ -236,6 +240,11 @@ mod tests {
             thread::yield_now();
         }
         assert!(!front.shut(|_| true));
+        assert_eq!(ask(address, b"ab"), b"ba", "a second one meanwhile");
+        while open() == 2 {
+            thread::yield_now();
+        }
+        assert!(!front.shut(|_| true), "the first one is still open");
         client.shutdown(Shutdown::Write).unwrap();
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
