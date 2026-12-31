@@ -95,11 +95,12 @@ impl Project {
         self.dir.path().canonicalize().unwrap().join(name)
     }
 
-    /// Written by a shell: a file this process still had open for writing could not be started.
+    /// Written by a shell: a file this process still had open for writing could not be started. Nor can one that is being started
+    /// be written, so it is put in the place of the old one.
     fn script(&self, name: &str, text: &str) {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let write = "printf '%s' \"$1\" > \"$0\" && chmod +x \"$0\"";
+        let write = "printf '%s' \"$1\" > \"$0.new\" && chmod +x \"$0.new\" && mv \"$0.new\" \"$0\"";
         assert!(Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
     }
 
