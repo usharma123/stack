@@ -244,6 +244,7 @@ mv ../DONE .
   Names of files must have no line break and no `\`. A link in `{out}` that leads nowhere makes the run fail, because then nothing can be copied.
 - **When it does not.** The program ended by itself with an error, or there is no newer checkpoint, or it has the same files as the one in `STACK_RESUME`. The run fails, as it
   would without `starts`.
+- **When the last start** that it may have is ended from outside too, the run fails. If it left a new checkpoint that can be copied, that is kept, and `reason` names it. Without `starts`, or with 1, Stack looks for none.
 - **How the program knows.** The variable `STACK_RESUME` has the path of the checkpoint. The first time it is not set. The arguments are the same each time,
   and `{out}` is empty again. So what the program still needs belongs into the checkpoint. Do not write there.
 - **At the end** the program deletes `{out}/ckpt`, or the checkpoints become a part of the result. It should also delete old ones on the way, because
