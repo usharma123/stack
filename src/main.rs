@@ -261,14 +261,23 @@ fn say(text: &str) -> Result<()> {
     }
 }
 
+/// Who updated from the older product has its databases still running.
+const DATABASES: &str = "this is a command of Stack 0.3.1 and older, a tool for development databases. \
+    To get it back: npm install --global @ushawarma/stack@0.3.1";
+
 fn main() -> ExitCode {
     wait_for_children();
     let name = std::env::args().skip(1).find(|word| !word.starts_with('-')).unwrap_or_default();
     let cli = Cli::try_parse().unwrap_or_else(|e| {
-        if !e.use_stderr() || !std::env::args().any(|word| word == "--json") {
-            e.exit();
+        let mut wrong = StackError::new("usage", e.to_string().trim());
+        if matches!(name.as_str(), "up" | "down" | "env" | "setup" | "gc") {
+            wrong = wrong.hint(DATABASES);
         }
-        let wrong = StackError::new("usage", e.to_string().trim());
+        if !e.use_stderr() || !std::env::args().any(|word| word == "--json") {
+            _ = e.print();
+            wrong.hint.iter().for_each(|hint| eprintln!("\nhint: {hint}"));
+            std::process::exit(e.exit_code())
+        }
         println!("{}", contract::envelope(&name, Err(wrong)));
         std::process::exit(2)
     });

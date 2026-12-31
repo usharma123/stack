@@ -33,7 +33,9 @@ scripts/ci/check.sh clippy rust
 
 1. Set the version in `Cargo.toml`, `Cargo.lock`, `npm/package.json`, and in the `git clone` of `README.md`, which is also the page on npm.
    Merge it, and wait for `CI passed` on `main`.
-2. Push the tag: `git tag -a v1.2.3 -m 'Release 1.2.3' && git push origin v1.2.3`.
+2. Make a draft of the release page with its text: `gh release create v1.2.3 --draft --title 'Stack v1.2.3' --notes-file <file>`. Only those who can
+   write to the repository see it. Without a draft the page lists the merged pull requests.
+3. Push the tag: `git tag -a v1.2.3 -m 'Release 1.2.3' && git push origin v1.2.3`.
 
 `release.yml` then builds the four binaries, runs each one on its own system through the npm launcher (Intel Mac
 under Rosetta), packs them with the licences of what is in them, installs the package and runs it, and publishes the package on npm and on GitHub. It

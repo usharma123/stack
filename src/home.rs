@@ -109,7 +109,9 @@ impl Home {
             .iter()
             .try_for_each(|name| make_dir(&root.join(name)))?;
         if !root.join("id").exists() {
-            write(&root.join(".gitignore"), b"*\n")?;
+            if !root.join(".gitignore").exists() {
+                write(&root.join(".gitignore"), b"*\n")?;
+            }
             write(&root.join("id"), &hex(&random()?).as_bytes()[..8])?;
         }
         Ok(Self { root: root.canonicalize().map_err(|e| io_error(root.display(), e))? })
@@ -259,6 +261,19 @@ impl Home {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_in_the_directory_of_a_new_project_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join(".stack/.gitignore");
+        make_dir(&dir.path().join(".stack")).unwrap();
+        fs::write(&mine, "*\n!keep-me\n").unwrap();
+        Home::init(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "*\n!keep-me\n");
+        let new = tempfile::tempdir().unwrap();
+        Home::init(new.path()).unwrap();
+        assert_eq!(fs::read_to_string(new.path().join(".stack/.gitignore")).unwrap(), "*\n");
+    }
 
     #[test]
     fn what_is_stored_has_the_name_of_its_bytes_and_a_change_is_seen() {

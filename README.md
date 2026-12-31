@@ -21,7 +21,7 @@ Stack works on one machine, a Mac or a Linux computer, and on [machines rented f
 
 | Engine | Weights | Runs on |
 |---|---|---|
-| `mlx`, which is mlx-lm | safetensors | Macs with Apple silicon |
+| `mlx`, which is mlx-lm | safetensors | Macs with Apple silicon and macOS 15 or newer |
 | `llamacpp`, which is llama.cpp | GGUF | Macs with Apple silicon, and Linux on x64 with the CPU only |
 | `vllm`, which is vLLM | safetensors | The NVIDIA GPUs of one rented machine |
 | `sglang`, which is SGLang | safetensors, not quantized | The NVIDIA GPUs of one rented machine |
@@ -37,6 +37,10 @@ To [train a model](https://github.com/usharma123/stack/blob/main/docs/training.m
 
 ## Install it
 
+**Do you use Stack 0.3.1 or older?** That was another product, a tool for development databases, and this one replaces its program. To stay with it, name its
+version when you install or update: `npm install --global @ushawarma/stack@0.3.1`. To leave it, stop its databases first: this one cannot, and they would go on running. The
+[notes of 0.4.0](https://github.com/usharma123/stack/releases/tag/v0.4.0) say how.
+
 You need [Node.js](https://nodejs.org) 22.14 or newer for its `npm`, Python 3.10 or newer as `python3`, and [uv](https://docs.astral.sh/uv/) for the
 engine `mlx` and for Modal. Stack itself is one program, for macOS 13 or newer and for Linux, on x64 and on arm64.
 
@@ -44,16 +48,12 @@ engine `mlx` and for Modal. Stack itself is one program, for macOS 13 or newer a
 npm install --global @ushawarma/stack
 ```
 
-Until version 0.3.1, Stack was another product, a tool for development databases. This one has none of its commands. If you
-use that tool, stay with it: `npm install --global @ushawarma/stack@0.3.1`. Its code is at the [`v0.3.1` tag](https://github.com/usharma123/stack/tree/v0.3.1).
-If you leave it, stop its databases while you still have it, because this one cannot. Their files stay where they are.
-
 To build Stack from source you need [Rust](https://rustup.rs). `cargo build --release` in a copy of the repository makes `target/release/stack`.
 
 ## The first experiment
 
 The task: read a short message with an order, and answer with JSON. The model is a small one, Qwen2.5 0.5B Instruct in 4 bits.
-You need a Mac with Apple silicon. The download is 290 MB.
+You need a Mac with Apple silicon and macOS 15 or newer. The model is a download of 290 MB.
 
 **Prepare.** Get the source, which has the examples. Make an empty directory beside it, and put the files of the first example and
 the model in it. The program `fetch.py` downloads one commit of a model, and `items.py` makes questions with their answers. The
@@ -99,7 +99,7 @@ The answer to `stack submit` contains `outcome: pass` and `kept_as: 1`: the reci
 `stack why` shows how that came about. `stack export` writes the version in use, with its files, to the directory `best`.
 
 These are the right answers that we got on a Mac with an M5 Pro. Your exam has other questions, so its numbers will differ.
-From `stack run start.json` to `stack export` it took 58 seconds, with mlx-lm already installed.
+From `stack run start.json` to `stack export` it took about a minute, with mlx-lm already installed.
 
 | Recipe | Practice, 100 questions | Exam, 325 questions |
 |---|---|---|

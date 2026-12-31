@@ -46,8 +46,10 @@ Set two things: the key for this host in `~/.ssh/config`, and where the project 
 ```sh
 export STACK_HOME=ssh://stack@host.example
 stack status
-stack run start.json --wait 600
+stack run rented.json --wait 600
 ```
+
+`rented.json` stands for an experiment on [a rented machine](experiments.md#on-a-rented-machine). The door [refuses](#what-the-door-refuses) the backend `local`.
 
 Connect once by hand before, with `ssh stack@host.example`, to accept the key of the host. The door then waits for a request:
 end it with Ctrl-C. The commands ask you nothing, so they fail until then. An SSH port goes at the end: `ssh://stack@host.example:2222`.
