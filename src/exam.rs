@@ -363,14 +363,14 @@ fn used(home: &Home, state: &Judge) -> Result<HashSet<Id>> {
 /// How many exams of a Line can follow one another without a pass, by its family's allowance and by the questions that its
 /// pool has left. A program can always make more, so then nothing is said of them.
 pub fn without_a_pass(home: &Home, state: &Judge, line: &str) -> Result<Value> {
-    let (sizes, id) = (state.to_come(line)?, &state.policies[&state.line(line)?.policy].exam);
-    let mut told = json!({ "allowance": sizes.len() });
+    let ((count, sizes), id) = (state.to_come(line)?, &state.policies[&state.line(line)?.policy].exam);
+    let mut told = json!({ "allowance": count });
     if let Pool::Items(pool) = &state.exams[id].exam.pool {
         let (used, items) = (used(home, state)?, read_items(&home.path(STORE, pool)?)?);
         let ids = items.iter().map(Item::id).collect::<Result<Vec<_>>>()?;
         let mut left = ids.iter().filter(|id| !used.contains(*id)).count() as u64;
-        let paid = |size: &&u64| left.checked_sub(**size).map(|rest| left = rest).is_some();
-        told["questions"] = sizes.iter().take_while(paid).count().into();
+        let paid = |size: &u64| left.checked_sub(*size).map(|rest| left = rest).is_some();
+        told["questions"] = sizes.take_while(paid).count().into();
     }
     Ok(told)
 }

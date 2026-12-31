@@ -398,9 +398,10 @@ impl Judge {
         Ok(Terms { policy, revision, attempt: family.attempts + 1, level_ppb, rounds, round_items })
     }
 
-    /// How many questions each exam of the Line `name` takes from now on while none passes, for a thousand exams at most. An
-    /// audit that is due comes before the first one, so that has its questions too, unless one that counts has drawn them.
-    pub fn to_come(&self, name: &str) -> Result<Vec<u64>> {
+    /// How many exams the Line `name` can take from now on while none passes, a thousand at most, and how many questions each
+    /// takes. An audit that is due comes before the first one, so that has its questions too, unless one that counts has
+    /// drawn them. Once one takes too many, so do all after it: the last one tells whether all can be taken.
+    pub fn to_come(&self, name: &str) -> Result<(usize, impl Iterator<Item = u64> + '_)> {
         let line = self.line(name)?;
         let policy = &self.policies[&line.policy];
         let Family { allowance_ppb: mut left, open, .. } = self.families[&policy.family].clone();
@@ -410,11 +411,17 @@ impl Judge {
         let due = line.due(policy).is_some() && !begun;
         let mut audit = exam_at(policy, first_allowance(policy.alpha_ppb)).filter(|_| due);
         let next = || {
-            let (level_ppb, rounds, round_items) = exam_at(policy, left)?;
+            let (allowance, level_ppb) = (left, level(left, policy.bet_ppm));
             left -= debit(level_ppb);
-            Some(rounds * round_items + audit.take().map_or(0, |(_, rounds, items)| rounds * items))
+            (level_ppb >= LEAST_LEVEL_PPB).then_some(allowance)
         };
-        Ok(std::iter::from_fn(next).take(1000).collect())
+        let allowances: Vec<u64> = std::iter::from_fn(next).take(1000).collect();
+        let fits = |allowance: &u64| exam_at(policy, *allowance).is_some();
+        let all = allowances.last().is_none_or(fits);
+        let count = if all { allowances.len() } else { allowances.partition_point(fits) };
+        let sizes = allowances.into_iter().take(count).filter_map(|allowance| exam_at(policy, allowance));
+        let whole = |(_, rounds, round_items): (u64, u64, u64)| rounds * round_items;
+        Ok((count, sizes.map(move |exam| whole(exam) + audit.take().map_or(0, whole))))
     }
 
     /// Charge the family and use up `draw`. Nothing of it may have been shown before this is written.
@@ -937,8 +944,8 @@ mod tests {
             let goal = json!({ "metric": "good", "min_effect_ppm": 100_000 });
             let change = json!({ "goal": goal, "alpha_ppb": 100_000_000, "bet_ppm": bet, "disagree_ppm": 300_000 });
             policy(judge, "main", true, change).unwrap();
-            let to_come = judge.to_come("main").unwrap();
-            assert_eq!((to_come[0], to_come.len()), (first, exams));
+            let (count, mut sizes) = judge.to_come("main").unwrap();
+            assert_eq!((sizes.next(), count), (Some(first), exams));
             assert_eq!(judge.terms("main", false).unwrap().round_items, first);
         }
     }
