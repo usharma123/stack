@@ -17,7 +17,7 @@ The exact contract, with every operation and every field, is in the [design](DES
 
 ## Try it
 
-From an empty directory beside the source of Stack, with `stack` built as in the [README](../README.md#build-it-from-source):
+From an empty directory beside the source of Stack, with Stack [installed](../README.md#install-it):
 
 ```sh
 cp ../stack/examples/parity/* .

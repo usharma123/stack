@@ -106,6 +106,14 @@ fn a_mistake_is_named_before_anything_starts() {
     assert_eq!(p.refused(&["why", "nobody"]).1, "name_unknown");
     let (exit, code, why) = p.refused(&["run", "--bogus"]);
     assert!((exit, &code[..]) == (2, "usage") && why.contains("--bogus"), "{exit} {code}: {why}");
+    for (command, old) in [("down", true), ("dwon", false)] {
+        let told = p.stack(&[command, "--json"]).output().unwrap().stdout;
+        let told: Value = serde_json::from_slice(&told).unwrap();
+        assert_eq!(told["error"]["hint"].to_string().contains("stack@0.3.1"), old, "{told}");
+        let out = p.stack(&[command]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stderr).unwrap().contains("stack@0.3.1"), old, "{command}");
+        assert_eq!(out.status.code(), Some(2));
+    }
 
     p.write("bad.jsonl", "no JSON").program("bad.py", "raise SystemExit('broken')");
     p.write("bad.json", first.replace("dev.jsonl", "bad.jsonl"));

@@ -490,7 +490,7 @@ An agent that tries many things can spend everything before its best idea is exa
 ## On a rented machine
 
 [Modal](https://modal.com) rents machines by the second. With `"backend": "modal"` in `place`, each program that a run starts gets a
-container there, and nothing else in the file changes. To log in once, and to allow the money:
+container there. Nothing else in the file has to change, if its engine runs there: `mlx` needs a Mac. To log in once, and to allow the money:
 
 ```sh
 uvx modal token new
